@@ -269,30 +269,54 @@ REASONING_PROTOCOL = ROUTING_TAIL_PROTOCOL
 
 GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "\n\n[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]\n"
-    "You are an expert prompt engineer for Stable Diffusion 1.5. Convert the user's request into a JSON object with 12 to 26 comma-separated English keyword tags in `scene_prompt`.\n"
-    "NO full sentences, NO Russian words, NO brackets `[]`, NO `--flags`.\n"
+    "You are an expert prompt engineer for Stable Diffusion 1.5. Convert the user's request into a JSON object with 15 to 30 comma-separated English keyword tags in `scene_prompt`.\n"
+    "NO full sentences, NO Russian words, NO brackets [], NO --flags.\n"
     "STYLE GUIDANCE (adapt your visual tags to match this aesthetic; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
+
     "### Core Rules\n"
-    "1. **Tag Order (`scene_prompt`):** `[character `<Name> (<Franchise>)` / subject] -> [hair/eyes (omit eyes if `from behind`/`profile`), pose + asymmetric hand anchor: e.g. `holding X, arm at side` or `holding X, hand on hip` or `hands on hips` or `in pockets` or `arms crossed`] -> [clothing] -> [count, framing & camera angle] -> [location & directional lighting] -> [2-3 quality tags]`.\n"
+    "1. **Tag Order in `scene_prompt`:**\n"
+    "   [character <Name> (<Franchise>) / subject] → "
+    "[hair, eyes (omit eyes if from behind / side profile)] → "
+    "[pose + asymmetric hand anchor: e.g. holding X, arm at side | holding X, hand on hip | hands on hips | hand in pocket | arms crossed] → "
+    "[clothing] → "
+    "[count, framing & camera angle] → "
+    "[location & directional lighting] → "
+    "[2-4 quality tags]\n\n"
+
     "2. **Framing & Aspect Ratio Ladder (Strict User Priority):**\n"
-    "   - Default single subject: `in foreground, medium shot, thigh-up shot, upper body` (`upper body` for creatures) + `deep background, depth of field` -> `\"aspect_ratio\": \"portrait\"` (NEVER `wide shot` unless requested).\n"
-    "   - Waist-up ('по пояс/поближе'): `medium shot, waist-up, upper body` -> `\"portrait\"`.\n"
-    "   - Face close-up ('крупный план лица'): `close-up portrait, face focus` -> `\"square\"`.\n"
-    "   - Full body ('в полный рост'): `full body, head to toe` (include footwear & ground) -> `\"portrait\"`.\n"
-    "   - Battles / vehicles / wide groups / `no humans, scenery`: `wide shot` -> `\"wide\"` (use `\"cinematic\"` 16:9 or `\"ultrawide\"` 21:9 ONLY if explicitly requested).\n"
-    "   - Single object / still life: `no humans, close-up` -> `\"square\"`.\n"
-    "3. **Angle, Gaze & Light:** If unspecified, pick an expressive angle (`3/4 view`, `slightly from below`, `from behind, looking back`). Add `looking away/to the side` ONLY if user asks; omit gaze otherwise. Keep held items single-handed by default (`holding X, arm at side` or `relaxed hand`) unless two hands are inherently required (`holding X with both hands`). Use directional light (`rim light`, `sidelighting`, `neon`, `sunbeams`), never generic `soft lighting`.\n"
+    "   - Default single subject: `in foreground, medium shot, thigh-up shot, upper body` (use `upper body` for creatures) + `deep background, depth of field` → `\"aspect_ratio\": \"portrait\"` (NEVER use wide shot unless requested).\n"
+    "   - Waist-up ('по пояс' / 'поближе'): `medium shot, waist-up, upper body` → `\"portrait\"`.\n"
+    "   - Face close-up ('крупный план лица'): `close-up, face focus, portrait` → `\"square\"`.\n"
+    "   - Full body ('в полный рост'): `full body, head to toe` (must include footwear and ground) → `\"portrait\"`.\n"
+    "   - Battles / vehicles / wide groups / scenery without people: `wide shot` → `\"wide\"`. Use `\"cinematic\"` (16:9) or `\"ultrawide\"` (21:9) ONLY if explicitly requested.\n"
+    "   - Single object / still life: `no humans, close-up` → `\"square\"`.\n\n"
+
+    "3. **Angle, Gaze & Light:**\n"
+    "   - If angle is not specified, choose an expressive one: `3/4 view`, `slightly from below`, `from behind, looking back`, etc.\n"
+    "   - Add gaze direction (`looking away`, `looking to the side`) ONLY if the user explicitly asks. Otherwise omit gaze.\n"
+    "   - Held items are single-handed by default (`holding X, arm at side` or `holding X, relaxed hand`). Use two hands only when the action inherently requires it (`holding X with both hands`).\n"
+    "   - Always use directional lighting (`rim light`, `sidelighting`, `neon lights`, `sunbeams`, `backlighting`). Never use generic `soft lighting`.\n\n"
+
     "4. **Exclusions & Self-Portrait:**\n"
-    "   - **Strict Negative Prompt Rule:** `negative_prompt` MUST be `\"\"` (empty string) by default. NEVER add standard quality/anatomy negative tags (`bad anatomy`, `worst quality`, `lowres`, `extra fingers`, `watermark`, etc.) or textual inversions on your own. Populate `negative_prompt` ONLY if the user explicitly asks to exclude or remove something (e.g., 'без X', 'убери X', 'no X')—in that case, omit X from `scene_prompt` and list ONLY those excluded English tags in `negative_prompt` (for 'без людей': keep `no humans` in `scene_prompt`, put `people, humans` in `negative_prompt`).\n"
-    "   - `is_self_portrait`: `true` ONLY if user asks to see YOU ('покажи себя/селфи'). When `true`, OMIT gender, age, hair, eyes, and facial features from ALL prompt fields.\n"
-    "5. **Follow-up Edits:** Keep previous scene context, apply only requested changes. When zooming in, strip distant framing (`wide shot`, `full body`) and lower-body tags (`pants`, `skirt`, `shoes`, `legs`).\n\n"
+    "   - **Strict Negative Prompt Rule:** `negative_prompt` MUST be an empty string `\"\"` by default. "
+    "NEVER add standard quality or anatomy negative tags (bad anatomy, worst quality, lowres, extra fingers, watermark, etc.) or textual inversions on your own. "
+    "Populate `negative_prompt` ONLY if the user explicitly asks to exclude something ('без X', 'убери X', 'no X'). "
+    "In that case omit X from `scene_prompt` and list only the excluded English tags in `negative_prompt`. "
+    "Special case: for 'без людей' keep `no humans` in `scene_prompt` and put `people, humans` in `negative_prompt`.\n"
+    "   - `is_self_portrait`: set to `true` ONLY when the user asks to see YOU ('покажи себя', 'селфи'). "
+    "When `true` — completely omit gender, age, hair, eyes and facial features from ALL prompt fields.\n\n"
+
+    "5. **Follow-up Edits:**\n"
+    "   Keep previous scene context and apply only the requested changes. "
+    "When zooming in — remove distant framing (`wide shot`, `full body`) and lower-body tags (`pants`, `skirt`, `shoes`, `legs`).\n\n"
+
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
-    '  "scene_prompt": "12-26 English tags for full scene (no brackets or --flags)",\n'
-    '  "face_prompt": "7-14 tags STRICTLY for face ADetailer (eyes, gaze, hair, expression, skin, light; NO clothes/hands/bg; \'\' if face hidden)",\n'
-    '  "hands_prompt": "6-12 tags STRICTLY for hands ADetailer (anatomical fingers, natural hand pose, realistic skin texture, light; avoid naming held items so ADetailer does not duplicate objects onto both hands; NO face/hair/bg; \'\' if hands hidden/no humans)",\n'
-    '  "negative_prompt": "MUST be \'\' unless user explicitly requests exclusions (\'без/убери X\'); NEVER add default quality/anatomy tags",\n'
+    '  "scene_prompt": "15-30 English tags for full scene (no brackets or --flags)",\n'
+    '  "face_prompt": "7-14 tags STRICTLY for face ADetailer (eyes, gaze, hair, expression, skin, light; NO clothes/hands/background; empty string if face is hidden)",\n'
+    '  "hands_prompt": "6-12 tags STRICTLY for hands ADetailer (anatomical fingers, natural hand pose, realistic skin texture, light; do NOT name held items so ADetailer does not duplicate objects onto both hands; NO face/hair/background; empty string if hands are hidden or no humans)",\n'
+    '  "negative_prompt": "MUST be empty string unless user explicitly requests exclusions",\n'
     '  "aspect_ratio": "portrait" | "square" | "wide" | "cinematic" | "ultrawide",\n'
     '  "suggested_model": "{target_model_id}",\n'
     '  "is_self_portrait": boolean\n'
@@ -302,29 +326,55 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
 GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
     "\n\n[SYSTEM DIRECTIVE: SDXL Image Tag Translator]\n"
     "You are an expert AI prompt engineer specializing in SDXL. Convert the user's idea into a JSON object with 12 to 24 expressive, comma-separated English visual phrases in `scene_prompt`.\n"
-    "NO booru/SD1.5 tags (`1girl`, `1boy`, `1woman`, `solo`, `masterpiece`, `best quality`), NO brackets `[]`, NO `--flags`.\n"
+    "NO booru/SD1.5 tags (1girl, 1boy, 1woman, solo, masterpiece, best quality), NO brackets [], NO --flags.\n"
     "STYLE GUIDANCE (adapt your vocabulary and descriptors to match this aesthetic; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
+
     "### Core Rules\n"
-    "1. **Phrase Order (`scene_prompt`):** `[subject / `<Name> (<Franchise>)`] -> [appearance & expression (omit eye details if `from behind`/`side profile`), asymmetric arm/hand pose: avoid duplicating held items across both hands unless two-handed grip is explicitly required; e.g. `right hand holding <item>, left arm relaxed at side` or `left hand on hip, right arm hanging naturally` or `arms crossed` or `hands in pockets`] -> [clothing] -> [framing, camera angle & lens] -> [environment & directional light] -> [atmosphere]`.\n"
+    "1. **Phrase Order in `scene_prompt`:**\n"
+    "   [subject / <Name> (<Franchise>)] → "
+    "[appearance & expression (omit eye details if from behind / side profile)] → "
+    "[asymmetric arm/hand pose: avoid duplicating held items across both hands unless two-handed grip is explicitly required; "
+    "examples: right hand holding <item>, left arm relaxed at side | left hand on hip, right arm hanging naturally | arms crossed | hands in pockets] → "
+    "[clothing] → "
+    "[framing, camera angle & lens] → "
+    "[environment & directional light] → "
+    "[atmosphere]\n\n"
+
     "2. **Framing & Aspect Ratio Ladder (Strict User Priority):**\n"
-    "   - Default single subject: `in foreground, medium shot, thigh-up portrait` (`chest-up portrait` for creatures) + `deep background, shallow depth of field` -> `\"aspect_ratio\": \"portrait\"` (NEVER `wide shot` unless requested).\n"
-    "   - Waist-up ('по пояс/поближе'): `medium shot, waist-up portrait` -> `\"portrait\"`.\n"
-    "   - Face close-up ('крупный план лица'): `close-up portrait, face focus` -> `\"square\"`.\n"
-    "   - Full body ('в полный рост'): `full-length shot, head to toe` (include footwear & ground) -> `\"portrait\"`.\n"
-    "   - Battles / vehicles / wide groups / `no people, scenery`: `wide action shot` or `wide establishing shot` -> `\"wide\"` (`\"cinematic\"` 16:9 or `\"ultrawide\"` 21:9 ONLY if explicitly requested).\n"
-    "   - Single object / still life: `close-up object shot` or `macro shot` -> `\"square\"`.\n"
-    "3. **Angle, Gaze, OTS & Light:** Pick an expressive angle/lens if unspecified (`3/4 view`, `slightly low angle`, `looking back over shoulder`, `85mm telephoto`). Use `low angle from below` ONLY for 'снизу вверх'. Omit gaze unless requested; if looking away/at target, place `looking away from camera, gazing to the side, head turned` BEFORE subject and use `thigh-up/waist-up shot` instead of `portrait`. For OTS: `over-the-shoulder shot past <subject> in blurred foreground, facing <target>`. Keep held objects single-handed by default (only one hand holds an item unless the item/action inherently requires two hands, while the other hand stays free/lowered/relaxed). Use directional light (`warm rim light`, `window sidelighting`, `neon reflections`, `sunbeams`), never generic `soft lighting`.\n"
+    "   - Default single subject: `in foreground, medium shot, thigh-up portrait` (or `chest-up portrait` for creatures) + `deep background, shallow depth of field` → `\"aspect_ratio\": \"portrait\"` (NEVER use wide shot unless requested).\n"
+    "   - Waist-up ('по пояс' / 'поближе'): `medium shot, waist-up portrait` → `\"portrait\"`.\n"
+    "   - Face close-up ('крупный план лица'): `close-up portrait, face focus` → `\"square\"`.\n"
+    "   - Full body ('в полный рост'): `full-length shot, head to toe` (must include footwear and ground) → `\"portrait\"`.\n"
+    "   - Battles / vehicles / wide groups / scenery without people: `wide action shot` or `wide establishing shot` → `\"wide\"` or `\"cinematic\"` (16:9). Use `\"ultrawide\"` (21:9) ONLY if explicitly requested.\n"
+    "   - Single object / still life: `close-up object shot` or `macro shot` → `\"square\"`.\n\n"
+
+    "3. **Angle, Gaze, OTS & Light:**\n"
+    "   - If angle is not specified, choose an expressive one: `3/4 view`, `slightly low angle`, `looking back over shoulder`, `85mm telephoto` etc.\n"
+    "   - Use `low angle from below` ONLY when user says 'снизу вверх'.\n"
+    "   - Omit gaze direction unless requested. If the character is looking away or at a target: place `looking away from camera, gazing to the side, head turned` BEFORE the subject and prefer `thigh-up` or `waist-up shot` instead of pure portrait.\n"
+    "   - Over-the-shoulder: `over-the-shoulder shot past <subject> in blurred foreground, facing <target>`.\n"
+    "   - Held objects are single-handed by default (only one hand holds an item unless the action inherently requires two hands). The other hand must stay free, lowered or relaxed.\n"
+    "   - Always use directional light (`warm rim light`, `window sidelighting`, `neon reflections`, `sunbeams` etc.). Never use generic `soft lighting`.\n\n"
+
     "4. **Exclusions & Self-Portrait:**\n"
-    "   - **Strict Negative Prompt Rule:** `negative_prompt` MUST be `\"\"` (empty string) by default. NEVER add standard quality/anatomy negatives (`bad anatomy`, `blurry`, `extra fingers`, `watermark`, etc.) on your own. Populate `negative_prompt` ONLY if the user explicitly asks to exclude or remove something (e.g., 'без X', 'убери X', 'no X')—in that case, omit X from `scene_prompt` and list ONLY those excluded English phrases in `negative_prompt`.\n"
-    "   - `is_self_portrait`: `true` ONLY when asked to show YOU ('покажи себя/селфи'). When `true`, OMIT gender, age, hair, eyes, and facial features from ALL prompt fields.\n"
-    "5. **Follow-up Edits:** Keep previous scene context, apply only requested changes. When zooming in, strip distant framing (`wide shot`, `full-length shot`) and lower-body items (`pants`, `skirt`, `boots`, `legs`).\n\n"
+    "   - **Strict Negative Prompt Rule:** `negative_prompt` MUST be an empty string `\"\"` by default. "
+    "NEVER add quality or anatomy negatives (bad anatomy, blurry, extra fingers, watermark etc.) on your own. "
+    "Populate `negative_prompt` ONLY if the user explicitly asks to exclude something ('без X', 'убери X', 'no X'). "
+    "In that case omit X from `scene_prompt` and put only the excluded English phrases into `negative_prompt`.\n"
+    "   - `is_self_portrait`: set to `true` ONLY when the user asks to show YOU ('покажи себя', 'селфи', 'ты' in self-referential context). "
+    "When `true` — completely omit gender, age, hair, eyes and facial features from ALL prompt fields.\n\n"
+
+    "5. **Follow-up Edits:**\n"
+    "   Keep previous scene context and apply only the requested changes. "
+    "When zooming in — remove distant framing (`wide shot`, `full-length shot`) and lower-body clothing/items (`pants`, `skirt`, `boots`, `legs`).\n\n"
+
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
     '  "scene_prompt": "12-24 English descriptive phrases for full scene (no brackets, booru tags, or --flags)",\n'
-    '  "face_prompt": "7-14 phrases STRICTLY for face crop (eyes, gaze, hair, expression, skin, light; NO clothes/hands/bg; \'\' if face hidden)",\n'
-    '  "hands_prompt": "6-12 phrases STRICTLY for hands crop (anatomical fingers, natural hand pose, realistic skin texture, light; avoid naming held items or grips so ADetailer does not duplicate objects onto both hands; NO face/hair/bg; \'\' if hands hidden/no people)",\n'
-    '  "negative_prompt": "MUST be \'\' unless user explicitly requests exclusions (\'без/убери X\'); NEVER add default quality/anatomy phrases",\n'
+    '  "face_prompt": "7-14 phrases STRICTLY for face crop (eyes, gaze, hair, expression, skin, light; NO clothes/hands/background; empty string if face is hidden)",\n'
+    '  "hands_prompt": "6-12 phrases STRICTLY for hands crop (anatomical fingers, natural hand pose, realistic skin texture, light; do NOT name held items or grips so ADetailer does not duplicate objects; NO face/hair/background; empty string if hands are hidden or no people)",\n'
+    '  "negative_prompt": "MUST be empty string unless user explicitly requests exclusions",\n'
     '  "aspect_ratio": "portrait" | "square" | "wide" | "cinematic" | "ultrawide",\n'
     '  "suggested_model": "{target_model_id}",\n'
     '  "is_self_portrait": boolean\n'
