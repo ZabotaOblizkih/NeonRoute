@@ -216,3 +216,187 @@ def test_civitai_catalog_card_description_clean_render(qapp, tmp_path, monkeypat
     assert "CyberRealistic v3" in preview_text
 
     dialog.reject()
+
+
+def test_civitai_download_allows_r2_cdn_redirect_and_blocks_untrusted(tmp_path):
+    """
+    Проверяет SSRF-валидацию CivitaiDownloadWorker:
+    - разрешает редирект с *.civitai.com на *.r2.cloudflarestorage.com по HTTPS;
+    - блокирует редирект на сторонний хост.
+    """
+    from ui.dialogs.civitai_catalog_dialog import CivitaiDownloadWorker
+
+    dest_ok = tmp_path / "model_ok.safetensors"
+    worker_ok = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/123",
+        dest_path=dest_ok,
+    )
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.url = "https://civitai-delivery-worker-prod.5ac0637cfd0766c97916cefa3764fbdf.r2.cloudflarestorage.com/file.safetensors"
+    ok_resp.headers = {"content-length": "4"}
+    ok_resp.iter_content.return_value = [b"data"]
+    ok_resp.__enter__ = lambda s: s
+    ok_resp.__exit__ = lambda s, *a: None
+
+    finished = []
+    errors = []
+    worker_ok.finished_successfully.connect(lambda p: finished.append(p))
+    worker_ok.error_occurred.connect(lambda e: errors.append(e))
+
+    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", return_value=ok_resp):
+        worker_ok.run()
+
+    assert errors == []
+    assert len(finished) == 1
+    assert dest_ok.read_bytes() == b"data"
+
+    dest_bad = tmp_path / "model_bad.safetensors"
+    worker_bad = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/123",
+        dest_path=dest_bad,
+    )
+    bad_resp = MagicMock()
+    bad_resp.status_code = 200
+    bad_resp.url = "https://127.0.0.1/evil.safetensors"
+    bad_resp.headers = {"content-length": "4"}
+    bad_resp.__enter__ = lambda s: s
+    bad_resp.__exit__ = lambda s, *a: None
+
+    bad_errors = []
+    worker_bad.error_occurred.connect(lambda e: bad_errors.append(e))
+
+    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", return_value=bad_resp):
+        worker_bad.run()
+
+    assert len(bad_errors) == 1
+    assert "SSRF защита" in bad_errors[0]
+
+
+def test_civitai_download_worker_http_range_resume_and_sha256(tmp_path):
+    """Проверяет докачку по HTTP Range (206 Partial Content) и полную SHA-256 верификацию."""
+    import hashlib
+    from ui.dialogs.civitai_catalog_dialog import CivitaiDownloadWorker
+
+    dest = tmp_path / "resume_model.safetensors"
+    part = tmp_path / "resume_model.safetensors.part"
+    part.write_bytes(b"hello_")
+    full_data = b"hello_world"
+    expected_sha = hashlib.sha256(full_data).hexdigest()
+
+    worker = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/999",
+        dest_path=dest,
+        expected_sha256=expected_sha,
+    )
+
+    resp_206 = MagicMock()
+    resp_206.status_code = 206
+    resp_206.url = "https://cdn.r2.cloudflarestorage.com/resume_model.safetensors"
+    resp_206.headers = {"content-length": "5", "content-range": "bytes 6-10/11"}
+    resp_206.iter_content.return_value = [b"world"]
+    resp_206.__enter__ = lambda s: s
+    resp_206.__exit__ = lambda s, *a: None
+
+    finished = []
+    errors = []
+    worker.finished_successfully.connect(lambda p: finished.append(p))
+    worker.error_occurred.connect(lambda e: errors.append(e))
+
+    captured_headers = {}
+
+    def fake_get(self_sess, url, headers=None, **kwargs):
+        captured_headers.update(headers or {})
+        return resp_206
+
+    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", new=fake_get):
+        worker.run()
+
+    assert errors == []
+    assert captured_headers.get("Range") == "bytes=6-"
+    assert len(finished) == 1
+    assert dest.read_bytes() == full_data
+    assert not part.exists()
+
+
+def test_civitai_download_button_shows_resume_and_in_button_progress(qapp, tmp_path, monkeypatch):
+    """Проверяет отображение 'Продолжить' при наличии .part и прогресса прямо внутри кнопки."""
+    forge_root = tmp_path / "ResumeForge"
+    sd_dir = forge_root / "models" / "Stable-diffusion"
+    sd_dir.mkdir(parents=True)
+    (sd_dir / "model_x.safetensors.part").write_bytes(b"0" * (10 * 1024 * 1024))
+
+    monkeypatch.setattr(config, "FORGE_ROOT_DIR", forge_root)
+    monkeypatch.setattr(config, "get_forge_models_dir", lambda: sd_dir)
+
+    with patch.object(CivitaiCatalogDialog, "_on_search_clicked"):
+        dialog = CivitaiCatalogDialog(target_dir=sd_dir)
+
+    dialog.cards_data = [
+        {
+            "id": "777",
+            "name": "Model X",
+            "type": "Checkpoint",
+            "version_name": "v1",
+            "size_mb": 100.0,
+            "base_model": "SDXL 1.0",
+            "trained_words": [],
+            "filename": "model_x.safetensors",
+            "download_url": "https://civitai.com/api/download/models/777",
+            "meta": {},
+            "description": "",
+        }
+    ]
+    dialog.list_results.addItem("Model X")
+    dialog.list_results.setCurrentRow(0)
+    dialog._on_card_selected(dialog.list_results.item(0))
+
+    assert "Продолжить" in dialog.btn_download.text()
+    assert not dialog.btn_cancel_dl.isHidden()
+
+    dialog._on_download_progress(45, 45.0, 12.5)
+    assert "45%" in dialog.btn_download.text()
+    assert "qlineargradient" in dialog.btn_download.styleSheet()
+
+    # Полная отмена должна удалить .part-кэш и вернуть кнопку в "Скачать"
+    dialog._on_cancel_download_clicked()
+    assert not (sd_dir / "model_x.safetensors.part").exists()
+    assert "Скачать" in dialog.btn_download.text()
+    assert dialog.btn_cancel_dl.isHidden()
+    dialog.reject()
+    qapp.processEvents()
+
+
+def test_civitai_download_worker_preserves_part_on_truncated_stream(tmp_path):
+    """При обрыве потока (actual_size < total_size) .part сохраняется для докачки без удаления."""
+    from ui.dialogs.civitai_catalog_dialog import CivitaiDownloadWorker
+
+    dest = tmp_path / "truncated.safetensors"
+    part = tmp_path / "truncated.safetensors.part"
+
+    worker = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/888",
+        dest_path=dest,
+        expected_sha256="0" * 64,
+    )
+
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.url = "https://cdn.r2.cloudflarestorage.com/truncated.safetensors"
+    resp.headers = {"content-length": "100", "content-type": "application/octet-stream"}
+    resp.iter_content.return_value = [b"partial_data"]
+    resp.__enter__ = lambda s: s
+    resp.__exit__ = lambda s, *a: None
+
+    errors = []
+    worker.error_occurred.connect(lambda e: errors.append(e))
+
+    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", return_value=resp):
+        worker.run()
+
+    assert len(errors) == 1
+    assert "Продолжить" in errors[0]
+    assert part.exists()
+    assert part.read_bytes() == b"partial_data"
+    assert not dest.exists()
+

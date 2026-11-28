@@ -6,6 +6,7 @@ and safe background streaming downloads directly into SD Forge models directory.
 
 import hashlib
 import io
+import logging
 import time
 import urllib.parse
 from pathlib import Path
@@ -18,14 +19,21 @@ from PIL import Image
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QPainterPath, QColor
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
+    QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QCheckBox, QListWidget, QListWidgetItem,
     QTextEdit, QFrame, QSplitter, QMessageBox, QProgressBar, QWidget
 )
+from qframelesswindow import FramelessDialog
+from qfluentwidgets import FluentTitleBar, SmoothScrollDelegate, FluentIcon as FIF
+
+from ui.common.palette_utils import extract_adaptive_palette
 
 from config import DATA_DIR, FORGE_ROOT_DIR
+from services.bug_report_service import sanitize_text
 from services.civitai_service import clean_civitai_description
 from services.model_catalog_service import parse_civitai_meta
+
+logger = logging.getLogger("NeonRoute.CivitaiCatalog")
 
 CIVITAI_CACHE_DIR = DATA_DIR / "cache" / "civitai_thumbs"
 CIVITAI_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -266,7 +274,13 @@ class CivitaiSearchWorker(QThread):
                 continue
 
             versions = it.get("modelVersions") or []
-            primary_ver = versions[0] if versions else {}
+            if self.base_model and versions:
+                primary_ver = next(
+                    (v for v in versions if isinstance(v, dict) and v.get("baseModel") == self.base_model),
+                    versions[0],
+                )
+            else:
+                primary_ver = versions[0] if versions else {}
             files = primary_ver.get("files") or []
             primary_file = next((f for f in files if f.get("primary")), files[0] if files else {})
 
@@ -390,6 +404,7 @@ class CivitaiThumbnailsBatchWorker(QThread):
 
 class CivitaiDownloadWorker(QThread):
     progress_updated = pyqtSignal(int, float, float)  # (percent, downloaded_mb, speed_mbps)
+    paused = pyqtSignal(int, float)  # (percent, downloaded_mb)
     finished_successfully = pyqtSignal(Path)
     error_occurred = pyqtSignal(str)
 
@@ -401,7 +416,17 @@ class CivitaiDownloadWorker(QThread):
         self.expected_sha256 = expected_sha256.strip().lower() if expected_sha256 else None
         self.allowed_extensions = tuple(ext.lower() for ext in allowed_extensions)
         self._is_aborted = False
+        self._is_paused = False
         self._session: Optional[requests.Session] = None
+
+    def pause(self):
+        self._is_paused = True
+        self.requestInterruption()
+        if self._session:
+            try:
+                self._session.close()
+            except Exception:
+                pass
 
     def abort(self):
         self._is_aborted = True
@@ -412,8 +437,15 @@ class CivitaiDownloadWorker(QThread):
             except Exception:
                 pass
 
+    @staticmethod
+    def _parse_total_from_content_range(content_range: str) -> int:
+        if not content_range or "/" not in content_range:
+            return 0
+        total_part = content_range.rsplit("/", 1)[-1].strip()
+        return int(total_part) if total_part.isdigit() else 0
+
     def run(self):
-        if self._is_aborted or self.isInterruptionRequested():
+        if self._is_aborted or self._is_paused or self.isInterruptionRequested():
             return
 
         url = self.download_url
@@ -422,10 +454,13 @@ class CivitaiDownloadWorker(QThread):
             url = f"{url}{delim}token={self.api_token}"
 
         temp_part = self.dest_path.with_name(f"{self.dest_path.name}.part")
+        existing_size = temp_part.stat().st_size if temp_part.is_file() else 0
 
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         }
+        if existing_size > 0:
+            headers["Range"] = f"bytes={existing_size}-"
 
         self._session = requests.Session()
         try:
@@ -439,60 +474,127 @@ class CivitaiDownloadWorker(QThread):
             # 2. Проверка домена URL по белому списку (*.civitai.com) для защиты от SSRF
             parsed_url = urllib.parse.urlparse(url)
             hostname = (parsed_url.hostname or "").lower()
-            if not (hostname == "civitai.com" or hostname.endswith(".civitai.com")):
+            if parsed_url.scheme.lower() != "https" or not (hostname == "civitai.com" or hostname.endswith(".civitai.com")):
+                logger.warning(
+                    "[CivitaiDownload] SSRF blocked initial URL: scheme=%s host=%s",
+                    parsed_url.scheme,
+                    hostname or "<empty>",
+                )
                 raise ValueError(f"SSRF защита: домен '{hostname}' не входит в белый список разрешенных хостов (*.civitai.com).")
 
             self.dest_path.parent.mkdir(parents=True, exist_ok=True)
             with self._session.get(url, headers=headers, stream=True, timeout=20.0, allow_redirects=True) as resp:
-                if self._is_aborted or self.isInterruptionRequested():
+                if self._is_paused:
                     return
+                if self._is_aborted or self.isInterruptionRequested():
+                    temp_part.unlink(missing_ok=True)
+                    return
+
+                # Валидация хоста после перенаправлений (включая официальный CDN Civitai на Cloudflare R2)
+                final_parsed = urllib.parse.urlparse(resp.url)
+                final_hostname = (final_parsed.hostname or "").lower()
+                is_allowed_cdn = (
+                    final_hostname == "civitai.com"
+                    or final_hostname.endswith(".civitai.com")
+                    or final_hostname.endswith(".r2.cloudflarestorage.com")
+                )
+                if final_parsed.scheme.lower() != "https" or not is_allowed_cdn:
+                    logger.warning(
+                        "[CivitaiDownload] SSRF blocked redirect target: initial_host=%s final_scheme=%s final_host=%s",
+                        hostname,
+                        final_parsed.scheme,
+                        final_hostname or "<empty>",
+                    )
+                    raise ValueError(
+                        f"SSRF защита: итоговый хост '{final_hostname}' не входит в белый список "
+                        f"(*.civitai.com, *.r2.cloudflarestorage.com)."
+                    )
+
                 if resp.status_code in (401, 403):
                     raise RuntimeError("Требуется авторизация Civitai. Укажите API-токен.")
-                resp.raise_for_status()
 
-                # Валидация хоста после перенаправлений (редиректов)
-                final_hostname = (urllib.parse.urlparse(resp.url).hostname or "").lower()
-                if not (final_hostname == "civitai.com" or final_hostname.endswith(".civitai.com")):
-                    raise ValueError(f"SSRF защита: итоговый хост '{final_hostname}' не входит в белый список (*.civitai.com).")
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "text/html" in ctype:
+                    raise RuntimeError("Сервер Civitai вернул HTML-страницу вместо файла модели (возможно, требуется API-токен).")
 
-                total_size = int(resp.headers.get("content-length", 0))
-                downloaded = 0
-                chunk_size = 1024 * 1024  # 1 MB chunk (zero RAM bloating)
+                if resp.status_code == 416 and existing_size > 0:
+                    downloaded = existing_size
+                    total_size = existing_size
+                else:
+                    resp.raise_for_status()
+                    content_range = resp.headers.get("content-range", "")
+                    valid_range = (
+                        resp.status_code == 206
+                        and existing_size > 0
+                        and content_range.lower().startswith(f"bytes {existing_size}-")
+                    )
+                    if valid_range:
+                        total_size = self._parse_total_from_content_range(content_range)
+                        if total_size <= 0:
+                            total_size = existing_size + int(resp.headers.get("content-length", 0))
+                        downloaded = existing_size
+                        file_mode = "ab"
+                    else:
+                        total_size = int(resp.headers.get("content-length", 0))
+                        downloaded = 0
+                        file_mode = "wb"
 
-                start_time = time.time()
-                last_time = start_time
-                last_downloaded = 0
+                    chunk_size = 1024 * 1024  # 1 MB chunk (zero RAM bloating)
+                    start_time = time.time()
+                    last_time = start_time
+                    last_downloaded = downloaded
 
-                hasher = hashlib.sha256()
+                    with open(temp_part, file_mode) as f:
+                        for chunk in resp.iter_content(chunk_size=chunk_size):
+                            if self._is_paused:
+                                f.flush()
+                                pct = int((downloaded / total_size) * 100) if total_size > 0 else 0
+                                self.paused.emit(pct, downloaded / (1024 * 1024))
+                                return
+                            if self._is_aborted or self.isInterruptionRequested():
+                                f.close()
+                                temp_part.unlink(missing_ok=True)
+                                return
 
-                with open(temp_part, "wb") as f:
-                    for chunk in resp.iter_content(chunk_size=chunk_size):
-                        if self._is_aborted or self.isInterruptionRequested():
-                            f.close()
-                            temp_part.unlink(missing_ok=True)
-                            return
+                            if chunk:
+                                f.write(chunk)
+                                downloaded += len(chunk)
 
-                        if chunk:
-                            f.write(chunk)
-                            hasher.update(chunk)
-                            downloaded += len(chunk)
+                                now = time.time()
+                                if now - last_time >= 0.4:
+                                    duration = now - last_time
+                                    speed_mbps = ((downloaded - last_downloaded) / (1024 * 1024)) / max(0.01, duration)
+                                    percent = int((downloaded / total_size) * 100) if total_size > 0 else 0
+                                    if not (self._is_aborted or self._is_paused or self.isInterruptionRequested()):
+                                        self.progress_updated.emit(percent, downloaded / (1024 * 1024), speed_mbps)
+                                    last_time = now
+                                    last_downloaded = downloaded
 
-                            now = time.time()
-                            if now - last_time >= 0.4:
-                                duration = now - last_time
-                                speed_mbps = ((downloaded - last_downloaded) / (1024 * 1024)) / max(0.01, duration)
-                                percent = int((downloaded / total_size) * 100) if total_size > 0 else 0
-                                if not (self._is_aborted or self.isInterruptionRequested()):
-                                    self.progress_updated.emit(percent, downloaded / (1024 * 1024), speed_mbps)
-                                last_time = now
-                                last_downloaded = downloaded
-
+            if self._is_paused:
+                pct = int((downloaded / total_size) * 100) if total_size > 0 else 0
+                self.paused.emit(pct, downloaded / (1024 * 1024))
+                return
             if self._is_aborted or self.isInterruptionRequested():
                 temp_part.unlink(missing_ok=True)
                 return
 
-            # 3. Верификация SHA-256 хеша при наличии ожидаемого значения
+            # Проверяем полноту скачивания до SHA-256 (при обрыве связи сохраняем .part для докачки)
+            actual_size = temp_part.stat().st_size if temp_part.is_file() else 0
+            if total_size > 0 and actual_size < total_size:
+                raise RuntimeError(
+                    f"Соединение прервано на {actual_size / (1024 * 1024):.1f} / "
+                    f"{total_size / (1024 * 1024):.1f} MB. Нажмите «Продолжить» для докачки."
+                )
+
+            # 3. Верификация SHA-256 хеша по всему файлу (надёжно и после докачки)
             if self.expected_sha256:
+                hasher = hashlib.sha256()
+                with open(temp_part, "rb") as hf:
+                    while True:
+                        buf = hf.read(1024 * 1024)
+                        if not buf:
+                            break
+                        hasher.update(buf)
                 actual_hash = hasher.hexdigest().lower()
                 if actual_hash != self.expected_sha256:
                     temp_part.unlink(missing_ok=True)
@@ -500,13 +602,23 @@ class CivitaiDownloadWorker(QThread):
 
             # 4. Атомарное переименование .part -> целевое имя
             temp_part.replace(self.dest_path)
-            if not (self._is_aborted or self.isInterruptionRequested()):
+            if not (self._is_aborted or self._is_paused or self.isInterruptionRequested()):
                 self.finished_successfully.emit(self.dest_path)
 
         except Exception as e:
-            temp_part.unlink(missing_ok=True)
-            if not (self._is_aborted or self.isInterruptionRequested()):
-                self.error_occurred.emit(str(e))
+            if self._is_paused:
+                return
+            if self._is_aborted or self.isInterruptionRequested():
+                temp_part.unlink(missing_ok=True)
+                return
+            safe_err = sanitize_text(str(e))
+            logger.error(
+                "[CivitaiDownload] Download failed (host=%s, target=%s): %s",
+                (urllib.parse.urlparse(self.download_url).hostname or "<empty>").lower(),
+                self.dest_path.name,
+                safe_err,
+            )
+            self.error_occurred.emit(safe_err)
         finally:
             if self._session:
                 try:
@@ -516,14 +628,30 @@ class CivitaiDownloadWorker(QThread):
                 self._session = None
 
 
-class CivitaiCatalogDialog(QDialog):
+class CivitaiCatalogDialog(FramelessDialog):
     model_installed = pyqtSignal(dict)  # emitted when file is saved and ready for router
 
     def __init__(self, target_dir: Optional[Path] = None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("🌐 Каталог Civitai / Civitai Red — Модели и LoRA")
+        self.setObjectName("CivitaiCatalogDialog")
+        self.setWindowTitle("Каталог Civitai / Civitai Red — Модели и LoRA")
         self.resize(1200, 750)
         self.setMinimumSize(980, 600)
+
+        title_bar = FluentTitleBar(self)
+        self.setTitleBar(title_bar)
+        self.titleBar.setFixedHeight(46)
+        if hasattr(self.titleBar, "minBtn") and self.titleBar.minBtn:
+            self.titleBar.minBtn.hide()
+        if hasattr(self.titleBar, "maxBtn") and self.titleBar.maxBtn:
+            self.titleBar.maxBtn.hide()
+        if hasattr(self.titleBar, "closeBtn") and self.titleBar.closeBtn:
+            self.titleBar.closeBtn.setVisible(True)
+            try:
+                self.titleBar.closeBtn.clicked.disconnect()
+            except Exception:
+                pass
+            self.titleBar.closeBtn.clicked.connect(self.close)
 
         import config
         valid_target = None
@@ -548,48 +676,89 @@ class CivitaiCatalogDialog(QDialog):
         self._thumb_worker: Optional[CivitaiThumbnailsBatchWorker] = None
         self._download_worker: Optional[CivitaiDownloadWorker] = None
         self._cached_thumb_paths: Dict[int, str] = {}
+        self._last_dl_percent: int = 0
 
         self._setup_ui()
         self._on_search_clicked(reset_page=True)
 
+    def _resolve_pixmap(self) -> Optional[QPixmap]:
+        p = self.parent()
+        while p:
+            if hasattr(p, "background_pixmap") and p.background_pixmap and not p.background_pixmap.isNull():
+                return p.background_pixmap
+            if hasattr(p, "window") and hasattr(p.window, "background_pixmap") and p.window.background_pixmap:
+                return p.window.background_pixmap
+            p = p.parent()
+        return None
+
     def _setup_ui(self):
-        self.setStyleSheet("""
-            QDialog { background-color: #0E131F; color: #CBD5E1; border: 1px solid #1E273A; }
-            QLabel { color: #94A3B8; font-size: 11px; font-weight: bold; }
-            QLineEdit, QComboBox, QTextEdit {
+        palette = extract_adaptive_palette(self._resolve_pixmap())
+        self.setStyleSheet(f"""
+            CivitaiCatalogDialog#CivitaiCatalogDialog {{
+                background-color: {palette['bg']};
+                color: #CBD5E1;
+                border: 1px solid {palette['border']};
+                border-radius: 14px;
+            }}
+            FluentTitleBar {{
+                background-color: {palette['bg']};
+                border-top-left-radius: 14px;
+                border-top-right-radius: 14px;
+            }}
+            FluentTitleBar QLabel {{
+                color: #F8FAFC;
+                font-family: 'Segoe UI', -apple-system, sans-serif;
+                font-weight: 600;
+                font-size: 13px;
+            }}
+            QWidget#CivitaiCatalogBody {{
+                background-color: {palette['bg']};
+                border-bottom-left-radius: 14px;
+                border-bottom-right-radius: 14px;
+            }}
+            QLabel {{ color: #94A3B8; font-size: 11px; font-weight: bold; background: transparent; }}
+            QLineEdit, QComboBox, QTextEdit {{
                 background-color: #0A0D14; color: #F8FAFC; border: 1px solid #1E2B42;
                 border-radius: 6px; padding: 6px; font-size: 12px;
-            }
-            QLineEdit:focus, QComboBox:focus, QTextEdit:focus { border: 1px solid #00F0FF; }
-            QListWidget {
+            }}
+            QLineEdit:focus, QComboBox:focus, QTextEdit:focus {{ border: 1px solid #00F0FF; }}
+            QListWidget {{
                 background-color: #0A0D15; border: 1px solid #1E283D; border-radius: 8px;
                 padding: 6px; outline: none;
-            }
-            QListWidget::item {
+            }}
+            QListWidget::item {{
                 background-color: #121826; color: #E2E8F0; border: 1px solid #1E293B;
                 border-radius: 8px; padding: 4px; font-size: 11px; text-align: center;
-            }
-            QListWidget::item:hover { background-color: #182236; border-color: #00F0FF; }
-            QListWidget::item:selected {
+            }}
+            QListWidget::item:hover {{ background-color: #182236; border-color: #00F0FF; }}
+            QListWidget::item:selected {{
                 background-color: #16253D; border: 1.5px solid #00F0FF; color: #00F0FF; font-weight: bold;
-            }
-            QPushButton {
+            }}
+            QPushButton {{
                 background-color: #172133; color: #E2E8F0; border: 1px solid #283954;
                 border-radius: 6px; padding: 7px 14px; font-size: 12px; font-weight: 600;
-            }
-            QPushButton:hover { background-color: #202D45; border-color: #00F0FF; color: #00F0FF; }
-            QPushButton#btn_download {
+            }}
+            QPushButton:hover {{ background-color: #202D45; border-color: #00F0FF; color: #00F0FF; }}
+            QPushButton#btn_download {{
                 background-color: #004D54; border: 1px solid #00F0FF; color: #00F0FF; font-weight: bold; font-size: 13px;
-            }
-            QPushButton#btn_download:hover { background-color: #00737D; color: #FFFFFF; }
-            QPushButton#btn_cancel_dl {
+            }}
+            QPushButton#btn_download:hover {{ background-color: #00737D; color: #FFFFFF; }}
+            QPushButton#btn_cancel_dl {{
                 background-color: #3F1419; border: 1px solid #EF4444; color: #FCA5A5; font-weight: bold;
-            }
-            QPushButton#btn_cancel_dl:hover { background-color: #5C1D24; color: #FFFFFF; }
+            }}
+            QPushButton#btn_cancel_dl:hover {{ background-color: #5C1D24; color: #FFFFFF; }}
         """)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 46, 0, 0)
+        root_layout.setSpacing(0)
+
+        body = QWidget(self)
+        body.setObjectName("CivitaiCatalogBody")
+        root_layout.addWidget(body)
+
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(16, 12, 16, 16)
         layout.setSpacing(10)
 
         # 1. Верхняя панель фильтров
@@ -612,6 +781,8 @@ class CivitaiCatalogDialog(QDialog):
         self.combo_arch.addItem("Все архитектуры", None)
         self.combo_arch.addItem("🟢 SD 1.5 (Оптимально)", "SD 1.5")
         self.combo_arch.addItem("🟣 SDXL 1.0", "SDXL 1.0")
+        self.combo_arch.addItem("⚡ SDXL Lightning", "SDXL Lightning")
+        self.combo_arch.addItem("🚀 SDXL Hyper", "SDXL Hyper")
         self.combo_arch.addItem("🐴 Pony", "Pony")
         self.combo_arch.currentIndexChanged.connect(lambda: self._on_search_clicked(reset_page=True))
         filter_bar.addWidget(self.combo_arch, stretch=1)
@@ -658,6 +829,7 @@ class CivitaiCatalogDialog(QDialog):
         self.list_results.setGridSize(QSize(150, 205))
         self.list_results.setWordWrap(True)
         self.list_results.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self._results_scroll_delegate = SmoothScrollDelegate(self.list_results)
         self.list_results.currentItemChanged.connect(self._on_card_selected)
         left_layout.addWidget(self.list_results, stretch=1)
 
@@ -721,6 +893,7 @@ class CivitaiCatalogDialog(QDialog):
         self.text_preview = QTextEdit()
         self.text_preview.setReadOnly(True)
         self.text_preview.setPlaceholderText("Описание модели, рекомендованные параметры и промпты...")
+        self._preview_scroll_delegate = SmoothScrollDelegate(self.text_preview)
         rp_layout.addWidget(self.text_preview, stretch=1)
 
         # Блок прогресса скачивания
@@ -746,8 +919,10 @@ class CivitaiCatalogDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
-        self.btn_download = QPushButton("📥 Скачать модель в Forge")
+        self.btn_download = QPushButton("Скачать модель в Forge")
         self.btn_download.setObjectName("btn_download")
+        self.btn_download.setIcon(FIF.DOWNLOAD.icon())
+        self.btn_download.setIconSize(QSize(16, 16))
         self.btn_download.setFixedHeight(38)
         self.btn_download.setEnabled(False)
         self.btn_download.clicked.connect(self._on_download_clicked)
@@ -756,6 +931,7 @@ class CivitaiCatalogDialog(QDialog):
         self.btn_cancel_dl = QPushButton("✕ Отмена")
         self.btn_cancel_dl.setObjectName("btn_cancel_dl")
         self.btn_cancel_dl.setFixedHeight(38)
+        self.btn_cancel_dl.setToolTip("Полная отмена скачивания и удаление недокачанного файла (.part)")
         self.btn_cancel_dl.setVisible(False)
         self.btn_cancel_dl.clicked.connect(self._on_cancel_download_clicked)
         btn_row.addWidget(self.btn_cancel_dl, stretch=1)
@@ -978,9 +1154,66 @@ class CivitaiCatalogDialog(QDialog):
         self.poster_preview_lbl.setPixmap(pix)
 
         self.btn_download.setEnabled(bool(c.get("download_url")))
-        self.btn_download.setText(f"📥 Скачать {c['type']} ({sz_str})")
+        if self._download_worker and self._download_worker.isRunning():
+            return
+
+        save_dir = resolve_civitai_target_dir(c.get("type", "Checkpoint"), custom_target_dir=self.target_dir)
+        part_file = (save_dir / c["filename"]).with_name(f"{c['filename']}.part")
+        if part_file.is_file() and part_file.stat().st_size > 0:
+            part_mb = part_file.stat().st_size / (1024 * 1024)
+            total_mb = float(c.get("size_mb") or 0)
+            pct = min(99, int((part_mb / total_mb) * 100)) if total_mb > 0 else 0
+            self._last_dl_percent = pct
+            self.btn_download.setIcon(FIF.PLAY.icon())
+            self.btn_download.setText(f"Продолжить ({part_mb:.0f} MB / {sz_str})")
+            self._set_download_btn_progress(pct)
+            self.btn_cancel_dl.setVisible(True)
+        else:
+            self._last_dl_percent = 0
+            self.btn_download.setIcon(FIF.DOWNLOAD.icon())
+            self.btn_download.setText(f"Скачать {c['type']} ({sz_str})")
+            self._set_download_btn_progress(None)
+            self.btn_cancel_dl.setVisible(False)
+
+    def _set_download_btn_progress(self, percent: Optional[int]):
+        """Отрисовывает прогресс-заполнение прямо на фоне кнопки скачивания."""
+        if percent is None:
+            self.btn_download.setStyleSheet("")
+            return
+        pct = max(0, min(100, int(percent)))
+        stop1 = max(0.001, min(0.998, pct / 100.0))
+        stop2 = min(0.999, stop1 + 0.001)
+        self.btn_download.setStyleSheet(f"""
+            QPushButton#btn_download {{
+                background: qlineargradient(
+                    x1:0, y1:0, x2:1, y2:0,
+                    stop:0 rgba(0, 240, 255, 0.42),
+                    stop:{stop1:.3f} rgba(0, 240, 255, 0.35),
+                    stop:{stop2:.3f} #00353B,
+                    stop:1 #00353B
+                );
+                border: 1px solid #00F0FF;
+                color: #FFFFFF;
+                font-weight: bold;
+                font-size: 13px;
+            }}
+            QPushButton#btn_download:hover {{
+                border-color: #67E8F9;
+            }}
+        """)
 
     def _on_download_clicked(self):
+        # Если загрузка уже идёт — ставим на паузу (сохраняя .part для докачки)
+        if self._download_worker and self._download_worker.isRunning():
+            self.btn_download.setEnabled(False)
+            self._download_worker.pause()
+            self._download_worker.wait(1500)
+            self.btn_download.setEnabled(True)
+            self.btn_download.setIcon(FIF.PLAY.icon())
+            self.btn_download.setText(f"Продолжить ({self._last_dl_percent}%)")
+            self.dl_status_lbl.setText("Пауза. Нажмите кнопку для продолжения загрузки.")
+            return
+
         row = self.list_results.currentRow()
         if row < 0 or row >= len(self.cards_data):
             return
@@ -1004,11 +1237,16 @@ class CivitaiCatalogDialog(QDialog):
             )
             return
 
-        self.btn_download.setEnabled(False)
+        part_file = dest_file.with_name(f"{filename}.part")
+        is_resume = part_file.is_file() and part_file.stat().st_size > 0
+        self.btn_download.setEnabled(True)
+        self.btn_download.setIcon(FIF.PAUSE.icon())
+        self.btn_download.setText(f"{self._last_dl_percent}% • Докачка..." if is_resume else "0% • Подключение...")
+        self._set_download_btn_progress(self._last_dl_percent if is_resume else 0)
         self.btn_cancel_dl.setVisible(True)
         self.download_box.setVisible(True)
-        self.dl_status_lbl.setText("Подключение к серверу загрузки...")
-        self.dl_progress_bar.setValue(0)
+        self.dl_status_lbl.setText("Возобновление загрузки..." if is_resume else "Подключение к серверу загрузки...")
+        self.dl_progress_bar.setValue(self._last_dl_percent if is_resume else 0)
 
         self._download_worker = CivitaiDownloadWorker(
             download_url=c["download_url"],
@@ -1018,25 +1256,51 @@ class CivitaiCatalogDialog(QDialog):
             parent=self
         )
         self._download_worker.progress_updated.connect(self._on_download_progress)
+        self._download_worker.paused.connect(self._on_download_paused)
         self._download_worker.finished_successfully.connect(self._on_download_success)
         self._download_worker.error_occurred.connect(self._on_download_error)
         self._download_worker.start()
 
     def _on_download_progress(self, percent: int, downloaded_mb: float, speed_mbps: float):
+        self._last_dl_percent = percent
         self.dl_progress_bar.setValue(percent)
         self.dl_status_lbl.setText(f"Загрузка: {percent}% • {downloaded_mb:.1f} MB ({speed_mbps:.1f} MB/s)")
+        self.btn_download.setIcon(FIF.PAUSE.icon())
+        self.btn_download.setText(f"{percent}% • {downloaded_mb:.1f} MB ({speed_mbps:.1f} MB/s)")
+        self._set_download_btn_progress(percent)
+
+    def _on_download_paused(self, percent: int, downloaded_mb: float):
+        self._last_dl_percent = percent
+        self.dl_progress_bar.setValue(percent)
+        self.dl_status_lbl.setText(f"Пауза: {percent}% ({downloaded_mb:.1f} MB сохранено)")
+        self.btn_download.setEnabled(True)
+        self.btn_download.setIcon(FIF.PLAY.icon())
+        self.btn_download.setText(f"Продолжить ({percent}% • {downloaded_mb:.1f} MB)")
+        self._set_download_btn_progress(percent)
 
     def _on_cancel_download_clicked(self):
+        part_candidates = []
+        if self._download_worker is not None and getattr(self._download_worker, "dest_path", None):
+            dp = Path(self._download_worker.dest_path)
+            part_candidates.append(dp.with_name(f"{dp.name}.part"))
+
+        row = self.list_results.currentRow()
+        if 0 <= row < len(self.cards_data):
+            c = self.cards_data[row]
+            save_dir = resolve_civitai_target_dir(c.get("type", "Checkpoint"), custom_target_dir=self.target_dir)
+            part_candidates.append(save_dir / f"{c['filename']}.part")
+
         if self._download_worker and self._download_worker.isRunning():
-            try:
-                self._download_worker.progress_updated.disconnect()
-                self._download_worker.finished_successfully.disconnect()
-                self._download_worker.error_occurred.disconnect()
-            except Exception:
-                pass
+            for sig_name in ("progress_updated", "paused", "finished_successfully", "error_occurred"):
+                sig = getattr(self._download_worker, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect()
+                    except Exception:
+                        pass
             self._download_worker.abort()
             self._download_worker.quit()
-            self._download_worker.wait(300)
+            self._download_worker.wait(500)
             if self._download_worker.isRunning():
                 try:
                     self._download_worker.setParent(None)
@@ -1046,8 +1310,16 @@ class CivitaiCatalogDialog(QDialog):
                     )
                 except Exception:
                     pass
-            self._download_worker = None
-            self._reset_dl_ui()
+        self._download_worker = None
+        self._last_dl_percent = 0
+
+        for part_path in part_candidates:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        self._reset_dl_ui()
 
     def _on_download_success(self, saved_path: Path):
         self._reset_dl_ui()
@@ -1103,9 +1375,14 @@ class CivitaiCatalogDialog(QDialog):
 
     def _reset_dl_ui(self):
         self.btn_download.setEnabled(True)
+        self.btn_download.setIcon(FIF.DOWNLOAD.icon())
+        self._set_download_btn_progress(None)
         self.btn_cancel_dl.setVisible(False)
         self.download_box.setVisible(False)
         self.dl_progress_bar.setValue(0)
+        row = self.list_results.currentRow()
+        if 0 <= row < len(self.cards_data):
+            self._on_card_selected(self.list_results.item(row))
 
     def _stop_all_workers(self):
         """Безопасная остановка всех рабочих потоков диалога Civitai."""
@@ -1118,7 +1395,7 @@ class CivitaiCatalogDialog(QDialog):
             for sig_name in (
                 "results_ready", "error_occurred",
                 "thumb_loaded",
-                "progress_updated", "finished_successfully"
+                "progress_updated", "paused", "finished_successfully"
             ):
                 sig = getattr(worker, sig_name, None)
                 if sig is not None:
@@ -1127,8 +1404,13 @@ class CivitaiCatalogDialog(QDialog):
                     except Exception:
                         pass
 
-            # 2) Вызов abort() и quit()
-            if hasattr(worker, "abort"):
+            # 2) Для загрузчика при закрытии окна вызываем pause(), чтобы сохранить .part для докачки
+            if worker is self._download_worker and hasattr(worker, "pause"):
+                try:
+                    worker.pause()
+                except Exception:
+                    pass
+            elif hasattr(worker, "abort"):
                 try:
                     worker.abort()
                 except Exception:
