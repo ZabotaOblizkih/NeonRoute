@@ -9,16 +9,21 @@ ui/dialogs/updates_dialog.py
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
+import sys
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -26,7 +31,6 @@ from qframelesswindow import FramelessDialog
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    CheckBox,
     FluentIcon as FIF,
     FluentTitleBar,
     PrimaryPushButton,
@@ -43,6 +47,8 @@ from services.integrity_service import (
     ThreeWayReport,
     UpdateApplyResult,
     get_last_integrity_report,
+    get_rollback_snapshot_info,
+    is_atomic_code_file,
     load_local_manifest,
     verify_local_integrity,
 )
@@ -50,6 +56,7 @@ from ui.common.palette_utils import extract_adaptive_palette
 from ui.common.toast_helper import show_toast
 from ui.workers.integrity_worker import (
     RemoteUpdateCheckWorker,
+    RollbackUpdateWorker,
     SelectiveUpdateApplyWorker,
 )
 
@@ -84,14 +91,16 @@ class UpdatesDialog(FramelessDialog):
         self.setObjectName("UpdatesDialog")
         self._check_worker: Optional[RemoteUpdateCheckWorker] = None
         self._apply_worker: Optional[SelectiveUpdateApplyWorker] = None
+        self._rollback_worker: Optional[RollbackUpdateWorker] = None
         self._current_report: Optional[ThreeWayReport] = None
         self._current_meta: Optional[dict] = None
         self._entry_map: Dict[str, ThreeWayFileEntry] = {}
-        self._row_checkboxes: Dict[str, CheckBox] = {}
+        self._details_expanded: bool = False
 
         self._setup_ui()
         self._apply_palette()
         self._populate_local_status()
+        self._refresh_rollback_button()
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         p = self.parent()
@@ -160,6 +169,14 @@ class UpdatesDialog(FramelessDialog):
                 background-color: rgba(0, 240, 255, 0.16);
                 border-color: rgba(0, 240, 255, 0.45);
             }}
+            QTextBrowser#ChangelogBrowser {{
+                background-color: rgba(15, 23, 42, 0.85);
+                border: 1px solid rgba(148, 163, 184, 0.25);
+                border-radius: 10px;
+                color: #E2E8F0;
+                padding: 12px;
+                font-size: 13px;
+            }}
         """)
 
     def _setup_ui(self) -> None:
@@ -199,25 +216,33 @@ class UpdatesDialog(FramelessDialog):
         card_layout.addWidget(self.lbl_remote_status)
         layout.addWidget(info_card)
 
-        sel_row = QHBoxLayout()
-        sel_row.setSpacing(8)
-        self.btn_select_all = PushButton("Выбрать все", body)
-        self.btn_select_all.clicked.connect(lambda: self._set_all_checked(True))
-        self.btn_deselect_all = PushButton("Снять все", body)
-        self.btn_deselect_all.clicked.connect(lambda: self._set_all_checked(False))
-        self.btn_select_all.setEnabled(False)
-        self.btn_deselect_all.setEnabled(False)
-        sel_row.addWidget(self.btn_select_all)
-        sel_row.addWidget(self.btn_deselect_all)
-        sel_row.addStretch(1)
-        layout.addLayout(sel_row)
+        self.changelog_view = QTextBrowser(body)
+        self.changelog_view.setObjectName("ChangelogBrowser")
+        self.changelog_view.setOpenExternalLinks(True)
+        self.changelog_view.setReadOnly(True)
+        self.changelog_view.setPlaceholderText(
+            "Нажмите «Проверить», чтобы загрузить описание изменений с GitHub Releases."
+        )
+        self._changelog_scroll_delegate = SmoothScrollDelegate(self.changelog_view)
+        layout.addWidget(self.changelog_view, 1)
+
+        details_row = QHBoxLayout()
+        details_row.setSpacing(8)
+        self.btn_toggle_details = PushButton("Показать детали (0 файлов)", body)
+        self.btn_toggle_details.setVisible(False)
+        self.btn_toggle_details.clicked.connect(self._toggle_details_list)
+        details_row.addWidget(self.btn_toggle_details)
+        details_row.addStretch(1)
+        layout.addLayout(details_row)
 
         self.files_list = QListWidget(body)
         self.files_list.setObjectName("FilesList")
         self.files_list.setSpacing(4)
         self.files_list.setUniformItemSizes(False)
+        self.files_list.setMaximumHeight(180)
+        self.files_list.setVisible(False)
         self._files_scroll_delegate = SmoothScrollDelegate(self.files_list)
-        layout.addWidget(self.files_list, 1)
+        layout.addWidget(self.files_list)
 
         self.progress_bar = ProgressBar(body)
         self.progress_bar.setRange(0, 100)
@@ -230,15 +255,20 @@ class UpdatesDialog(FramelessDialog):
         self.btn_check = PrimaryPushButton(FIF.SYNC, "Проверить", body)
         self.btn_check.clicked.connect(self._on_check_clicked)
 
-        self.btn_apply = PrimaryPushButton(FIF.DOWNLOAD, "Обновить выбранные", body)
+        self.btn_apply = PrimaryPushButton(FIF.DOWNLOAD, "Обновить", body)
         self.btn_apply.setEnabled(False)
         self.btn_apply.clicked.connect(self._on_apply_clicked)
+
+        self.btn_rollback = PushButton(FIF.HISTORY, "Возврат к предыдущей версии", body)
+        self.btn_rollback.setEnabled(False)
+        self.btn_rollback.clicked.connect(self._on_rollback_clicked)
 
         self.btn_close = PushButton("Закрыть", body)
         self.btn_close.clicked.connect(self.close)
 
         btn_row.addWidget(self.btn_check)
         btn_row.addWidget(self.btn_apply)
+        btn_row.addWidget(self.btn_rollback)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_close)
         layout.addLayout(btn_row)
@@ -253,6 +283,13 @@ class UpdatesDialog(FramelessDialog):
             self.lbl_local_integrity.setText(
                 "Локальный release_manifest.json не найден (базовый эталон B недоступен)."
             )
+        elif report.version_mismatch:
+            code_v, manifest_v = report.version_mismatch
+            self.lbl_local_integrity.setText(
+                f"Локальная целостность: рассинхрон версий (код v{code_v} ≠ манифест v{manifest_v})! "
+                "Рекомендуется полное обновление."
+            )
+            self.lbl_local_integrity.setStyleSheet("color: #F87171;")
         elif not report.mismatches:
             self.lbl_local_integrity.setText(
                 f"Локальная целостность: OK ({report.checked_count} файлов проверено)."
@@ -264,17 +301,38 @@ class UpdatesDialog(FramelessDialog):
             )
             self.lbl_local_integrity.setStyleSheet("color: #FBBF24;")
 
-    def _set_all_checked(self, checked: bool) -> None:
-        for cb in self._row_checkboxes.values():
-            cb.setChecked(checked)
+    def _refresh_rollback_button(self) -> None:
+        info = get_rollback_snapshot_info(BASE_DIR)
+        if info:
+            prev_ver = str(info.get("previous_version") or "?")
+            created = str(info.get("created_at") or "").replace("T", " ")
+            self.btn_rollback.setEnabled(True)
+            self.btn_rollback.setToolTip(
+                f"Откатить файлы к версии v{prev_ver} (снимок от {created})"
+            )
+        else:
+            self.btn_rollback.setEnabled(False)
+            self.btn_rollback.setToolTip("Снимок предыдущей версии появится после первого обновления.")
+
+    def _toggle_details_list(self) -> None:
+        self._details_expanded = not self._details_expanded
+        self.files_list.setVisible(self._details_expanded)
+        count = self.files_list.count()
+        self.btn_toggle_details.setText(
+            f"Скрыть детали ({count} файлов)" if self._details_expanded else f"Показать детали ({count} файлов)"
+        )
 
     def _on_check_clicked(self) -> None:
         if self._check_worker and self._check_worker.isRunning():
             return
         self.btn_check.setEnabled(False)
         self.btn_apply.setEnabled(False)
+        self.btn_rollback.setEnabled(False)
         self.files_list.clear()
-        self._row_checkboxes.clear()
+        self.files_list.setVisible(False)
+        self._details_expanded = False
+        self.btn_toggle_details.setVisible(False)
+        self.changelog_view.clear()
         self.lbl_remote_status.setStyleSheet("color: #38BDF8;")
         self.lbl_remote_status.setText("Запрос последнего релиза и проверка aggregate_hash...")
 
@@ -284,6 +342,7 @@ class UpdatesDialog(FramelessDialog):
 
     def _on_check_finished(self, report: Optional[ThreeWayReport], meta: Optional[dict], error: Optional[str]) -> None:
         self.btn_check.setEnabled(True)
+        self._refresh_rollback_button()
         if error or report is None:
             self.lbl_remote_status.setStyleSheet("color: #F87171;")
             self.lbl_remote_status.setText(error or "Не удалось проверить обновления.")
@@ -293,37 +352,52 @@ class UpdatesDialog(FramelessDialog):
         self._current_meta = meta or {}
         self._entry_map = {e.rel_path: e for e in report.entries}
         self.files_list.clear()
-        self._row_checkboxes.clear()
+
+        release_body = str(self._current_meta.get("body") or "").strip()
+        if release_body:
+            self.changelog_view.setMarkdown(release_body)
+        else:
+            self.changelog_view.setPlainText("Описание изменений (changelog) в этом релизе на GitHub не указано.")
 
         if report.is_up_to_date:
             self.lbl_remote_status.setStyleSheet("color: #4ADE80;")
             self.lbl_remote_status.setText(
                 f"Обновлений не найдено. Установлена актуальная версия v{report.remote_version or APP_VERSION}."
             )
-            self.btn_select_all.setEnabled(False)
-            self.btn_deselect_all.setEnabled(False)
+            self.btn_toggle_details.setVisible(False)
             self.btn_apply.setEnabled(False)
             return
 
+        total_bytes = sum(max(0, int(e.remote_size or 0)) for e in report.entries)
+        total_kb = max(1, total_bytes // 1024)
+        conflicts_cnt = sum(
+            1 for e in report.entries
+            if e.status in (FileUpdateStatus.CONFLICT_LOCAL, FileUpdateStatus.NO_BASE_DIFF)
+        )
+        conflict_note = f" (для {conflicts_cnt} локально изменённых файлов будут созданы .bak)" if conflicts_cnt else ""
+
         self.lbl_remote_status.setStyleSheet("color: #38BDF8;")
         self.lbl_remote_status.setText(
-            f"Доступен релиз {report.remote_tag} ({len(report.entries)} изменённых файлов). "
-            "Локально изменённые файлы сняты с выбора по умолчанию."
+            f"Доступен релиз {report.remote_tag} • к обновлению {len(report.entries)} файлов (~{total_kb} КБ){conflict_note}."
         )
 
         for entry in report.entries:
+            is_code = is_atomic_code_file(entry.rel_path)
             if entry.status == FileUpdateStatus.UPDATE_SAFE:
                 tag_lbl = "Новый файл" if entry.local_sha is None else "Обновление"
                 badge_color = "#4ADE80"
                 badge_bg = "rgba(74, 222, 128, 0.14)"
             elif entry.status == FileUpdateStatus.CONFLICT_LOCAL:
-                tag_lbl = "Изменён локально (есть обновление)"
+                tag_lbl = "Изменён локально (.bak)"
                 badge_color = "#FBBF24"
                 badge_bg = "rgba(251, 191, 36, 0.14)"
             else:
-                tag_lbl = "Нет эталона B (требует выбора)"
+                tag_lbl = "Нет эталона B (.bak)"
                 badge_color = "#FDBA74"
                 badge_bg = "rgba(253, 186, 116, 0.14)"
+
+            if is_code:
+                tag_lbl = f"Код • {tag_lbl}"
 
             size_kb = max(1, entry.remote_size // 1024) if entry.remote_size else 1
 
@@ -333,12 +407,8 @@ class UpdatesDialog(FramelessDialog):
             row_layout.setContentsMargins(10, 6, 10, 6)
             row_layout.setSpacing(10)
 
-            cb = CheckBox(entry.rel_path, row_widget)
-            cb.setChecked(entry.default_checked)
-            cb.setMinimumHeight(24)
-            cb.setStyleSheet(
-                "CheckBox { color: #F8FAFC; font-weight: 600; font-size: 12px; background: transparent; }"
-            )
+            path_lbl = QLabel(entry.rel_path, row_widget)
+            path_lbl.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 12px;")
 
             badge = QLabel(f"{tag_lbl} • ~{size_kb} КБ", row_widget)
             badge.setMinimumHeight(24)
@@ -349,31 +419,27 @@ class UpdatesDialog(FramelessDialog):
                 "padding: 2px 8px; font-size: 11px; font-weight: 600;"
             )
 
-            row_layout.addWidget(cb, 1)
+            row_layout.addWidget(path_lbl, 1)
             row_layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
             item = QListWidgetItem(self.files_list)
             item.setData(Qt.ItemDataRole.UserRole, entry.rel_path)
             row_hint = row_widget.sizeHint()
-            item.setSizeHint(QSize(row_hint.width(), max(40, row_hint.height() + 4)))
+            item.setSizeHint(QSize(row_hint.width(), max(38, row_hint.height() + 4)))
             self.files_list.addItem(item)
             self.files_list.setItemWidget(item, row_widget)
-            self._row_checkboxes[entry.rel_path] = cb
 
         has_items = self.files_list.count() > 0
-        self.btn_select_all.setEnabled(has_items)
-        self.btn_deselect_all.setEnabled(has_items)
+        self.btn_toggle_details.setVisible(has_items)
+        self.btn_toggle_details.setText(f"Показать детали ({self.files_list.count()} файлов)")
         self.btn_apply.setEnabled(has_items and bool(self._current_meta.get("zip_url")))
 
-    def _get_selected_files(self) -> List[str]:
-        return [rel_path for rel_path, cb in self._row_checkboxes.items() if cb.isChecked()]
-
     def _on_apply_clicked(self) -> None:
-        selected = self._get_selected_files()
-        if not selected:
-            show_toast(self, "Обновление", "Выберите хотя бы один файл для обновления.", kind="warning")
+        if self._current_report is None or not self._current_report.entries:
+            show_toast(self, "Обновление", "Нет доступных файлов для обновления.", kind="warning")
             return
 
+        selected = [e.rel_path for e in self._current_report.entries]
         zip_url = (self._current_meta or {}).get("zip_url")
         remote_manifest = (self._current_meta or {}).get("remote_manifest")
         if not zip_url or not remote_manifest:
@@ -382,9 +448,10 @@ class UpdatesDialog(FramelessDialog):
 
         self.btn_check.setEnabled(False)
         self.btn_apply.setEnabled(False)
+        self.btn_rollback.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
-        self.lbl_remote_status.setText(f"Загрузка и применение {len(selected)} файлов...")
+        self.lbl_remote_status.setText(f"Загрузка и атомарное применение {len(selected)} файлов...")
 
         self._apply_worker = SelectiveUpdateApplyWorker(
             zip_url=zip_url,
@@ -403,15 +470,103 @@ class UpdatesDialog(FramelessDialog):
             self.progress_bar.setValue(pct)
         self.lbl_remote_status.setText(msg)
 
+    def _launch_external_updater_and_restart(self, mode: str) -> bool:
+        """Запускает внешний scripts/apply_staged_update.py и закрывает приложение для безопасной замены."""
+        updater_script = BASE_DIR / "scripts" / "apply_staged_update.py"
+        if not updater_script.is_file():
+            logger.error(f"[Updater] Внешний скрипт обновления не найден: {updater_script}")
+            return False
+
+        main_script = BASE_DIR / "main.py"
+        cmd = [
+            sys.executable,
+            str(updater_script),
+            "--base-dir",
+            str(BASE_DIR),
+            "--mode",
+            mode,
+            "--wait-pid",
+            str(os.getpid()),
+            "--relaunch-exe",
+            sys.executable,
+            "--relaunch-script",
+            str(main_script),
+        ]
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=str(BASE_DIR),
+                close_fds=True,
+                creationflags=creationflags,
+            )
+            logger.info(f"[Updater] Запущен внешний апдейтер (mode={mode}, pid={os.getpid()}), выход из приложения...")
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+            return True
+        except Exception as e:
+            logger.error(f"[Updater] Не удалось запустить внешний апдейтер: {e}")
+            return False
+
     def _on_apply_finished(self, result: Optional[UpdateApplyResult], error: Optional[str]) -> None:
         self.btn_check.setEnabled(True)
         self.progress_bar.setVisible(False)
+        self._refresh_rollback_button()
 
         if error or result is None:
             self.btn_apply.setEnabled(True)
             self.lbl_remote_status.setStyleSheet("color: #F87171;")
             self.lbl_remote_status.setText(f"Ошибка обновления: {error}")
             show_toast(self, "Ошибка обновления", str(error), kind="error")
+            return
+
+        if result.staged:
+            if result.errors or result.missing_in_archive:
+                self.btn_apply.setEnabled(True)
+                self.lbl_remote_status.setStyleSheet("color: #F87171;")
+                self.lbl_remote_status.setText(
+                    f"Не удалось подготовить пакет: {result.errors[:2] or result.missing_in_archive[:3]}"
+                )
+                show_toast(self, "Ошибка подготовки", self.lbl_remote_status.text(), kind="error")
+                return
+
+            self.lbl_remote_status.setStyleSheet("color: #4ADE80;")
+            self.lbl_remote_status.setText(
+                f"Пакет подготовлен ({len(result.applied_files)} файлов). Перезапуск для применения..."
+            )
+            if self._launch_external_updater_and_restart("update"):
+                return
+            show_toast(
+                self,
+                "Ошибка перезапуска",
+                "Пакет подготовлен в data/update_staging/, но не удалось запустить внешний апдейтер.",
+                kind="error",
+            )
+            return
+
+        if result.rolled_back:
+            self.btn_apply.setEnabled(True)
+            self.lbl_remote_status.setStyleSheet("color: #F87171;")
+            locked_preview = ", ".join(result.locked_files[:3])
+            msg = (
+                f"Обновление отменено (выполнен откат {len(result.rolled_back_files)} файлов). "
+                f"Занятые/ошибочные файлы: {locked_preview or ', '.join(result.errors[:2])}"
+            )
+            self.lbl_remote_status.setText(msg)
+            show_toast(
+                self.window or self,
+                "Обновление откачено",
+                "Часть файлов была занята или повреждена; все изменения откачены для сохранения целостности.",
+                kind="error",
+                duration=6000,
+            )
             return
 
         parts = [f"Обновлено файлов: {len(result.applied_files)}"]
@@ -451,11 +606,80 @@ class UpdatesDialog(FramelessDialog):
                 duration=5500,
             )
 
+    def _on_rollback_clicked(self) -> None:
+        if self._rollback_worker and self._rollback_worker.isRunning():
+            return
+        info = get_rollback_snapshot_info(BASE_DIR)
+        if not info:
+            self._refresh_rollback_button()
+            return
+
+        self.btn_check.setEnabled(False)
+        self.btn_apply.setEnabled(False)
+        self.btn_rollback.setEnabled(False)
+        prev_ver = str(info.get("previous_version") or "?")
+        self.lbl_remote_status.setStyleSheet("color: #FBBF24;")
+        self.lbl_remote_status.setText(f"Перезапуск для безопасного возврата к v{prev_ver}...")
+
+        if self._launch_external_updater_and_restart("rollback"):
+            return
+
+        # Fallback: если внешний скрипт недоступен, выполняем через воркер
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 0)
+        self._rollback_worker = RollbackUpdateWorker(BASE_DIR)
+        self._rollback_worker.rollback_finished.connect(self._on_rollback_finished)
+        self._rollback_worker.start()
+
+    def _on_rollback_finished(self, result: Optional[UpdateApplyResult], error: Optional[str]) -> None:
+        self.btn_check.setEnabled(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setVisible(False)
+        self._refresh_rollback_button()
+
+        if error or result is None:
+            self.lbl_remote_status.setStyleSheet("color: #F87171;")
+            self.lbl_remote_status.setText(f"Ошибка возврата: {error}")
+            show_toast(self, "Ошибка возврата", str(error), kind="error")
+            return
+
+        if result.rolled_back or result.locked_files or result.errors:
+            self.lbl_remote_status.setStyleSheet("color: #F87171;")
+            self.lbl_remote_status.setText(
+                f"Возврат прерван (занятые файлы: {', '.join(result.locked_files[:3]) or result.errors[:2]})."
+            )
+            show_toast(self, "Возврат прерван", "Не удалось заменить занятые файлы; состояние сохранено.", kind="error")
+            return
+
+        verify_local_integrity(BASE_DIR, log_warnings=False)
+        self._populate_local_status()
+        restored_manifest = load_local_manifest(BASE_DIR) or {}
+        restored_ver = str(restored_manifest.get("app_version") or "").strip()
+        if restored_ver:
+            self.setWindowTitle(f"Обновления — NeonRoute v{restored_ver}")
+            suffix = " (требуется перезапуск)" if restored_ver != APP_VERSION else ""
+            self.lbl_version.setText(f"Текущая версия: v{restored_ver}{suffix}")
+
+        self.lbl_remote_status.setStyleSheet("color: #4ADE80;")
+        self.lbl_remote_status.setText(
+            f"Выполнен возврат к предыдущей версии ({len(result.applied_files)} файлов). Перезапустите NeonRoute."
+        )
+        show_toast(
+            self.window or self,
+            "Возврат выполнен",
+            f"Восстановлено файлов: {len(result.applied_files)}. Перезапустите NeonRoute.",
+            kind="success",
+            duration=5500,
+        )
+
     def closeEvent(self, event) -> None:
         if self._apply_worker and self._apply_worker.isRunning():
             self._apply_worker.cancel()
             self._apply_worker.quit()
             self._apply_worker.wait(1500)
+        if self._rollback_worker and self._rollback_worker.isRunning():
+            self._rollback_worker.quit()
+            self._rollback_worker.wait(1500)
         if self._check_worker and self._check_worker.isRunning():
             self._check_worker.quit()
             self._check_worker.wait(1000)

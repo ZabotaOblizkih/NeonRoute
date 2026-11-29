@@ -18,8 +18,9 @@ from services.integrity_service import (
     GITHUB_REPO,
     ThreeWayFileEntry,
     analyze_three_way_updates,
-    download_and_apply_selective_update,
+    download_and_stage_update,
     fetch_remote_release_manifest,
+    rollback_to_previous_version,
     verify_local_integrity,
 )
 
@@ -102,7 +103,7 @@ class SelectiveUpdateApplyWorker(QThread):
 
     def run(self) -> None:
         try:
-            result = download_and_apply_selective_update(
+            result = download_and_stage_update(
                 zip_url=self._zip_url,
                 base_dir=self._base_dir,
                 selected_files=self._selected_files,
@@ -115,3 +116,21 @@ class SelectiveUpdateApplyWorker(QThread):
         except Exception as e:
             logger.error(f"[IntegrityWorker] Ошибка применения обновлений: {e}")
             self.apply_finished.emit(None, str(e))
+
+
+class RollbackUpdateWorker(QThread):
+    """Фоновый откат к предыдущей версии по сохранённому снимку data/update_rollback."""
+
+    rollback_finished = pyqtSignal(object, object)
+
+    def __init__(self, base_dir: Path):
+        super().__init__(parent=None)
+        self._base_dir = Path(base_dir)
+
+    def run(self) -> None:
+        try:
+            result = rollback_to_previous_version(self._base_dir)
+            self.rollback_finished.emit(result, None)
+        except Exception as e:
+            logger.error(f"[IntegrityWorker] Ошибка отката к предыдущей версии: {e}")
+            self.rollback_finished.emit(None, str(e))

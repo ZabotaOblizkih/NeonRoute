@@ -237,7 +237,7 @@ NeonRoute/
 │   ├── forge_patcher.py                 # Аудит пакетов Forge (.dist-info), фиксация constraints, лог [ForgePatcher], игнорирование путей
 │   ├── git_sandbox.py                   # GitSandboxManager: локальный Git репозиторий песочницы
 │   ├── hybrid_search.py                 # Гибридный поиск: BM25 (TF + stopwords) + FastEmbed ONNX + Weighted Normalized RRF (v3)
-│   ├── integrity_service.py             # SSOT периметра целостности, SHA-256/aggregate_hash, release_manifest.json, 3-way обновления
+│   ├── integrity_service.py             # SSOT периметра целостности, SHA-256/aggregate_hash, Stage+Restart обновления, откат в 1 клик
 │   ├── knowledge_manager.py             # Менеджер базы знаний: [RAG-Trace], Context Stitching, has_document_anaphora, registry.json
 │   ├── knowledge_watcher.py             # QFileSystemWatcher сателлит с дебаунсом 2.0 с
 │   ├── layer_budgeter.py                # Топологический аудитор GPU, парсер GGUF и калькулятор слоев NGL
@@ -413,7 +413,7 @@ NeonRoute/
 │   └── workers/                         # Фоновые воркеры интерфейса
 │       ├── __init__.py                  # Инициализация пакета workers
 │       ├── bug_report_worker.py         # Фоновый QThread отправки отчёта об ошибке на Cloudflare Worker
-│       ├── integrity_worker.py          # Фоновая warn-only проверка целостности, проверка и применение обновлений
+│       ├── integrity_worker.py          # Фоновая warn-only проверка целостности, проверка обновлений, staging и откат
 │       ├── model_discovery_worker.py    # Фоновое сканирование установленных моделей
 │       ├── shutdown_worker.py           # Грациозная остановка внешних рантаймов
 │       └── tool_execution_worker.py     # Выполнение инструментов песочницы в рабочем потоке
@@ -426,6 +426,7 @@ NeonRoute/
 │   └── system_monitor.py                # Мониторинг VRAM/RAM через pynvml / nvidia-smi / psutil
 │
 ├── scripts/                             # Диагностические и сервисные CLI-инструменты
+│   ├── apply_staged_update.py           # Внешний апдейтер: ожидание PID NeonRoute, применение staging/rollback и автоперезапуск
 │   ├── assistant_prompt_stand.py        # Интерактивный CLI-стенд инспекции системного промпта, скиллов и арт-пайплайна Ассистента
 │   ├── build_model_catalog.py           # Детерминированный генератор и merger версионированного каталога data/model_presets_catalog.json (вызывается в build_release.bat)
 │   ├── build_release.py                 # Автоматический конвейер релизной сборки (AST-аудит, Quality Gate, release_manifest.json, ZIP, GitHub Releases)
@@ -1950,31 +1951,30 @@ $$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text
 
 ---
 
-## 9. Контроль целостности, релизный манифест и выборочные обновления
+## 9. Контроль целостности, релизный манифест и атомарные обновления (Stage + Restart)
 
 Подсистема контроля целостности и доставки обновлений спроектирована вокруг единого источника правды (SSOT) в `services/integrity_service.py`, связывающего сборочный конвейер и клиентский рантайм:
 
 1. **Единый периметр целостности и защита от самохэширования**:
    - Периметр включает штатные корневые файлы сборки (за исключением пользовательского `server_config.ini`), директории кода/ассетов (`core/`, `services/`, `ui/`, `mobile_server/`, `utils/`, `scripts/`, `audio/`, `assets/`), эталонные каталоги `data/` (`model_presets_catalog.json`, `lora_registry.json`, `skill_icons/`) и штатные аватары.
-   - Пользовательские настройки, БД, кэши и рантайм (`config.json`, `server_config.ini`, `data/memory.db*`, `data/user_personas.json`, `data/cache/`, `history/`, `logs/`, `models/`, `bin/`, `runtime/`, `*.pyc`, `*.log`, `*.bak`, `hotfix_*`, а также сам `release_manifest.json`) строго исключены из периметра и расчёта `aggregate_hash`.
+   - Пользовательские настройки, БД, кэши, буферы апдейтера и рантайм (`config.json`, `server_config.ini`, `data/memory.db*`, `data/user_personas.json`, `data/cache/`, `data/update_staging/`, `data/update_rollback/`, `history/`, `logs/`, `models/`, `bin/`, `runtime/`, `*.pyc`, `*.log`, `*.bak`, `hotfix_*`, а также сам `release_manifest.json`) строго исключены из периметра и расчёта `aggregate_hash`.
    - Пофайловый SHA-256 считается в бинарном режиме (`rb`) чанками по 128 КБ (hex в нижнем регистре), а `aggregate_hash` — от канонической UTF-8 строки `f"{rel_path}:{sha256}:{size}\n"` по отсортированным POSIX-путям.
 
 2. **Релизный конвейер (`build_release.bat` / `scripts/build_release.py`)**:
    - На этапе версионирования обновляется `config.APP_VERSION` без автоматической перезаписи `hotfix.md`. Описание релиза (`body`) при публикации читается из `hotfix.md` строго в режиме чтения (`read_hotfix_section`).
-   - В `assemble_release()` формируется `release_manifest.json` (`schema_version = 1`, `app_version`, `tag`, `target_branch = "ui-fluent-redesign"`, `aggregate_hash`, `files`), который упаковывается в `dist/NeonRoute_v{version}.zip` и дублируется в `dist/release_manifest.json`.
+   - В `assemble_release()` перед генерацией манифеста и упаковкой ZIP проверяется строгое совпадение `config.py APP_VERSION`, версии релиза и `release_manifest.json["app_version"]`, затем формируется `release_manifest.json` (`schema_version = 1`, `app_version`, `tag`, `target_branch = "ui-fluent-redesign"`, `aggregate_hash`, `files`), который упаковывается в `dist/NeonRoute_v{version}.zip` и дублируется в `dist/release_manifest.json`.
    - После успешного прохождения всех этапов сборки и тестов `build_release.bat` запрашивает `[Y/N]` на публикацию в GitHub Releases (`ZabotaOblizkih/NeonRoute`) через `--publish-only` с авторизацией через `git credential fill`, удалением одноимённых ассетов и загрузкой ZIP + `release_manifest.json`.
 
-3. **Фоновая проверка при старте (Warn-Only)**:
+3. **Фоновая проверка при старте и контроль версий (Warn-Only)**:
    - `LocalIntegrityWorker` (`QThread`, `parent=None`) запускается через `QTimer.singleShot` уже после `startup_ready` и не входит в `StartupBarrier`, не задерживая скрытие splash-экрана.
-   - Отсутствие локального `release_manifest.json` или несовпадение хэшей логируется (`INFO` / `WARNING [HASH MISMATCH] ...`) без исключений и без прерывания запуска приложения.
+   - В `config.py` сохраняется исходная константа `CODE_APP_VERSION` (до наложения версии из манифеста). `verify_local_integrity()` проверяет как хэши файлов, так и совпадение `CODE_APP_VERSION` с `release_manifest.json["app_version"]` (`version_mismatch`), логируя статус с указанием версий и `aggregate_hash` без прерывания запуска приложения.
 
-4. **3-Way анализ и выборочное обновление в UI (`UpdatesDialog`)**:
+4. **Обновление в 1 клик, Stage + Restart и откат к предыдущей версии (`UpdatesDialog`)**:
    - Точки входа расположены в «Параметры и настройки» -> «Справка» -> «Обновления» (`MenuBuilder.create_settings_menu` и `SettingsDialog._build_help_page` -> `DialogControllerMixin._open_updates_dialog`).
-   - Быстрая проверка сверяет удалённый `aggregate_hash` и версию; при отличиях выполняется 3-way классификация по `(B, L, R)`:
-     - `UPDATE_SAFE` (`L == B` и `R != B`, либо новый файл): отмечен по умолчанию;
-     - `CONFLICT_LOCAL` (`L != B` и `R != B` и `L != R`): помечается как изменённый локально, по умолчанию снят с выбора; при явном выборе создаётся резервная копия `.bak`;
-     - `NO_BASE_DIFF` (`B is None`): требует осознанного выбора пользователя.
-   - Выборочное применение (`apply_selective_update_from_zip`) распаковывает только отмеченные файлы во временную директорию `tempfile.TemporaryDirectory()` с защитой от Zip Slip и снятием корневого префикса `NeonRoute_v{version}/`, обрабатывает `PermissionError` / `WinError 32` без остановки обновления остальных файлов и атомарно обновляет локальный `release_manifest.json` через `atomic_write_json`.
+   - Быстрая проверка в `analyze_three_way_updates()` сверяет `aggregate_hash` (при полном совпадении `local_aggregate_hash == remote_aggregate_hash` обновление не требуется даже при отличии тега, что исключает цикл обновлений); при отличиях выполняется 3-way классификация по `(B, L, R)`.
+   - Основной экран `UpdatesDialog` отображает Markdown-патчлог релиза с GitHub (`release_meta["body"]`), сводку по объёму обновления и сворачиваемый список деталей *только для чтения*, а также кнопки **«Обновить»** и **«Возврат к предыдущей версии»**.
+   - **Stage + Apply on Restart**: `download_and_stage_update()` скачивает ZIP во временную папку, проверяет комплектность (с расширением на единый атомарный `.py`-бандл через `expand_atomic_code_selection()`) и распаковывает файлы в `data/update_staging/` без изменения живых модулей в памяти. Далее запускается внешний скрипт `scripts/apply_staged_update.py` с передачей `--wait-pid`, который дожидается выхода `NeonRoute` (Win32 `WaitForSingleObject`), применяет `apply_staged_update()` (с созданием `.bak` для конфликтов, атомарным откатом `atomic_rollback` при ошибках и записью лога в `logs/updater.log`) и перезапускает приложение.
+   - **Откат в 1 клик**: перед применением staged-обновления `_persist_rollback_snapshot()` сохраняет в `data/update_rollback/` прежние файлы, предыдущий `release_manifest.json`, копию `config.json` и консистентный SQLite-бэкап `data/memory.db` (`sqlite3.Connection.backup()`). Кнопка **«Возврат к предыдущей версии»** запускает `scripts/apply_staged_update.py --mode rollback`, который после выхода из процесса восстанавливает код, манифест, `config.json` и `data/memory.db`, а также сбрасывает `data/models_cache.json` для пересборки под прежнюю схему.
 
 ---
 
@@ -1990,7 +1990,7 @@ $$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text
 2. **Сервис диагностики, маскирования и сборки (`services/bug_report_service.py`)**:
    - Не зависит от Qt-виджетов (прямо тестируется в `pytest`).
    - `sanitize_text()`: маскирует пути пользователя Windows (`C:\Users\<name>\...`, `C:/Users/<name>/...` без учёта регистра), значения `USERPROFILE`, `HOME`, `BASE_DIR`, `FORGE_ROOT_DIR`, `USERNAME`, учётные данные в URL (`user:pass@`), а также известные форматы токенов и API-ключей (`ghp_...`, `github_pat_...`, `hf_...`, `sk-...`, query/header/key-value секреты).
-   - `collect_environment_summary()`: собирает срез окружения (версия приложения, ОС, Python, GPU/VRAM через `pynvml`/реестр, RAM через `psutil`, недостающие зависимости через `EnvironmentDoctor.check_missing(verbose=False)` и версии ключевых пакетов); каждый блок изолирован `try/except` с fallback `"N/A"`.
+   - `collect_environment_summary()`: собирает срез окружения (версия приложения, ОС, Python, GPU/VRAM через `pynvml`/реестр, RAM через `psutil`, статус целостности `Integrity` с выявлением `VERSION_DESYNC` при расхождении версий `config.py` и манифеста, недостающие зависимости через `EnvironmentDoctor.check_missing(verbose=False)` и версии ключевых пакетов); каждый блок изолирован `try/except` с fallback `"N/A"`.
    - `build_bug_report_payload()`: формирует очищенный `BugReportPayload` (окружение, источник, суть ошибки, traceback и хвост свежих логов из `_CURRENT_SESSION_LOGS` / `logs/neonroute.log` / `logs/crash.log`) с усечением по `max_body_chars`.
    - `send_bug_report()`: выполняет явный `requests.post` на эндпоинт (по умолчанию `DEFAULT_BUG_REPORT_ENDPOINT = "https://neonroute-bug-reporter.neonroute-logs-2026.workers.dev"`, с приоритетом `NEONROUTE_BUG_REPORT_URL` и `bug_report_endpoint_url` в `config.json`), перехватывает сетевые и HTTP-ошибки и возвращает нормализованный `BugReportResult`.
 

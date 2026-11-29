@@ -445,9 +445,21 @@ def assemble_release(
     else:
         print("\n[INFO] Bundling of embedded Python runtime skipped (--no-embedded-python).")
 
-    # 9.5. Generate release_manifest.json inside release_dir and copy to dist/
+    # 9.5. Verify version consistency and generate release_manifest.json inside release_dir
+    staged_cfg = release_dir / "config.py"
+    if staged_cfg.is_file():
+        cfg_ver = read_app_version(staged_cfg)
+        if cfg_ver != str(version):
+            raise RuntimeError(
+                f"Version mismatch before packaging: config.py APP_VERSION={cfg_ver!r} != release version={version!r}"
+            )
+
     print("\nGenerating release_manifest.json...")
     manifest_data = build_release_manifest(release_dir, app_version=version, target_branch=TARGET_BRANCH)
+    if str(manifest_data.get("app_version")) != str(version):
+        raise RuntimeError(
+            f"Manifest version mismatch: {manifest_data.get('app_version')!r} != {version!r}"
+        )
     save_local_manifest(release_dir, manifest_data)
     save_local_manifest(dist_dir, manifest_data)
     print(f"  [OK] {MANIFEST_FILENAME} generated ({len(manifest_data['files'])} files, aggregate={manifest_data['aggregate_hash'][:12]}...)")

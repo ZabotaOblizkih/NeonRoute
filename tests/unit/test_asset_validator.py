@@ -185,6 +185,7 @@ def test_asset_validator_missing_paths_resilience(tmp_path, monkeypatch, caplog)
     monkeypatch.setattr("services.asset_validator.FORGE_BASE_DIR", None)
     monkeypatch.setattr("services.asset_validator.MODELS_SD_DIR", None)
     monkeypatch.setattr("services.asset_validator.MODELS_ADETAILER_DIR", None)
+    monkeypatch.setattr("config.FORGE_SD_MODELS_DIR", non_existent / "Stable-diffusion")
     monkeypatch.setattr("core.forge_locator.find_forge_root", lambda *a, **kw: None)
 
     with caplog.at_level(logging.WARNING, logger="NeonRoute.AssetValidator"):

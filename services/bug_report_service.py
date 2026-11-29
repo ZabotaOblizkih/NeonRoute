@@ -378,7 +378,17 @@ def collect_environment_summary() -> Dict[str, Any]:
                 summary["integrity"] = "NO_MANIFEST"
             elif rep.mismatches:
                 preview = ", ".join(sanitize_text(m[0]) for m in rep.mismatches[:5])
-                summary["integrity"] = f"MISMATCH ({len(rep.mismatches)}/{rep.checked_count}: {preview})"
+                ver_note = (
+                    f", VERSION_DESYNC(code={rep.version_mismatch[0]}!=manifest={rep.version_mismatch[1]})"
+                    if getattr(rep, "version_mismatch", None)
+                    else ""
+                )
+                summary["integrity"] = f"MISMATCH ({len(rep.mismatches)}/{rep.checked_count}: {preview}){ver_note}"
+            elif getattr(rep, "version_mismatch", None):
+                code_v, manifest_v = rep.version_mismatch
+                summary["integrity"] = (
+                    f"VERSION_DESYNC (code=v{code_v} != manifest=v{manifest_v}, {rep.checked_count} files OK)"
+                )
             else:
                 summary["integrity"] = f"OK ({rep.checked_count} files)"
     except Exception:

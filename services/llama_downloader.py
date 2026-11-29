@@ -39,7 +39,7 @@ SERVER_PROFILES: Dict[str, Dict[str, Any]] = {
         "label": "PrismML llama.cpp (PTQ1_0 / Ternary-Bonsai)",
         "releases_latest": "https://api.github.com/repos/PrismML-Eng/llama.cpp/releases/latest",
         "releases_list": "https://api.github.com/repos/PrismML-Eng/llama.cpp/releases?per_page=5",
-        "target_dir": config.CUSTOM_BIN_PRISM_DIR,
+        "target_dir": getattr(config, "CUSTOM_BIN_PRISM_DIR", config.LOCAL_BIN_DIR / "prismml"),
     },
 }
 

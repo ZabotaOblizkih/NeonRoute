@@ -294,3 +294,290 @@ def test_resolve_effective_app_version_prefers_newer_manifest(tmp_path):
     # Старый манифест не должен откатывать более новую версию из config.py
     save_local_manifest(tmp_path, {"app_version": "0.9.8.0-beta", "files": {}})
     assert resolve_effective_app_version(tmp_path, "0.9.9.0-beta") == "0.9.9.0-beta"
+
+
+def test_atomic_code_bundle_expands_all_py_files(tmp_path):
+    """При atomic_code=True выбор одного .py-файла подтягивает все изменённые .py-файлы (включая config.py)."""
+    (tmp_path / "main.py").write_text("v1\n", encoding="utf-8")
+    (tmp_path / "config.py").write_text('APP_VERSION = "0.9.8.9-beta"\n', encoding="utf-8")
+    (tmp_path / "services").mkdir()
+    (tmp_path / "services" / "llama_downloader.py").write_text("old\n", encoding="utf-8")
+    old_manifest = build_release_manifest(tmp_path, app_version="0.9.8.9-beta")
+    save_local_manifest(tmp_path, old_manifest)
+
+    # Локально изменён config.py (CONFLICT_LOCAL)
+    (tmp_path / "config.py").write_text('APP_VERSION = "0.9.8.9-beta"\nCUSTOM = 1\n', encoding="utf-8")
+
+    remote_root = tmp_path / "_remote"
+    remote_root.mkdir()
+    (remote_root / "main.py").write_text("v2\n", encoding="utf-8")
+    (remote_root / "config.py").write_text('APP_VERSION = "0.9.9.0-beta"\nCUSTOM_BIN_PRISM_DIR = "bin/prismml"\n', encoding="utf-8")
+    (remote_root / "services").mkdir()
+    (remote_root / "services" / "llama_downloader.py").write_text("new\n", encoding="utf-8")
+    remote_manifest = build_release_manifest(remote_root, app_version="0.9.9.0-beta")
+
+    report = analyze_three_way_updates(tmp_path, remote_manifest, local_manifest=old_manifest)
+    entry_map = {e.rel_path: e for e in report.entries}
+
+    zip_path = tmp_path / "NeonRoute_v0.9.9.0-beta.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("NeonRoute_v0.9.9.0-beta/main.py", "v2\n")
+        zf.writestr(
+            "NeonRoute_v0.9.9.0-beta/config.py",
+            'APP_VERSION = "0.9.9.0-beta"\nCUSTOM_BIN_PRISM_DIR = "bin/prismml"\n',
+        )
+        zf.writestr("NeonRoute_v0.9.9.0-beta/services/llama_downloader.py", "new\n")
+
+    res = apply_selective_update_from_zip(
+        zip_path=zip_path,
+        base_dir=tmp_path,
+        selected_files=["services/llama_downloader.py"],
+        remote_manifest=remote_manifest,
+        entry_map=entry_map,
+        atomic_code=True,
+        atomic_rollback=True,
+    )
+
+    assert sorted(res.applied_files) == ["config.py", "main.py", "services/llama_downloader.py"]
+    assert sorted(res.auto_added_code_files) == ["config.py", "main.py"]
+    assert res.rolled_back is False
+    assert "CUSTOM_BIN_PRISM_DIR" in (tmp_path / "config.py").read_text(encoding="utf-8")
+    assert len(res.backup_files) == 1
+
+
+def test_atomic_rollback_on_permission_error_leaves_app_unchanged(tmp_path):
+    """При atomic_rollback=True блокировка одного файла откатывает все уже применённые файлы и не трогает манифест."""
+    (tmp_path / "config.py").write_text("old_cfg\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("old_main\n", encoding="utf-8")
+    old_manifest = build_release_manifest(tmp_path, app_version="0.9.8.9-beta")
+    save_local_manifest(tmp_path, old_manifest)
+
+    remote_root = tmp_path / "_r"
+    remote_root.mkdir()
+    (remote_root / "config.py").write_text("new_cfg\n", encoding="utf-8")
+    (remote_root / "main.py").write_text("new_main\n", encoding="utf-8")
+    (remote_root / "new_mod.py").write_text("brand_new\n", encoding="utf-8")
+    remote_manifest = build_release_manifest(remote_root, app_version="0.9.9.0-beta")
+
+    zip_path = tmp_path / "upd.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("NeonRoute_v0.9.9.0-beta/config.py", "new_cfg\n")
+        zf.writestr("NeonRoute_v0.9.9.0-beta/main.py", "new_main\n")
+        zf.writestr("NeonRoute_v0.9.9.0-beta/new_mod.py", "brand_new\n")
+
+    orig_replace = __import__("os").replace
+
+    def fake_replace(src, dst):
+        if Path(dst).name == "main.py":
+            raise PermissionError("WinError 32 mock")
+        return orig_replace(src, dst)
+
+    with patch("services.integrity_service.os.replace", side_effect=fake_replace):
+        res = apply_selective_update_from_zip(
+            zip_path=zip_path,
+            base_dir=tmp_path,
+            selected_files=["config.py", "main.py", "new_mod.py"],
+            remote_manifest=remote_manifest,
+            atomic_rollback=True,
+        )
+
+    assert res.rolled_back is True
+    assert res.applied_files == []
+    assert res.locked_files == ["main.py"]
+    assert res.manifest_updated is False
+    assert (tmp_path / "config.py").read_text(encoding="utf-8") == "old_cfg\n"
+    assert (tmp_path / "main.py").read_text(encoding="utf-8") == "old_main\n"
+    assert not (tmp_path / "new_mod.py").exists()
+    assert load_local_manifest(tmp_path)["app_version"] == "0.9.8.9-beta"
+
+
+def test_verify_local_integrity_detects_version_desync(tmp_path, caplog):
+    """verify_local_integrity фиксирует рассинхрон версий между config.py и release_manifest.json."""
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    manifest = build_release_manifest(tmp_path, app_version="0.9.9.0-beta")
+    save_local_manifest(tmp_path, manifest)
+
+    with caplog.at_level("WARNING"):
+        rep = verify_local_integrity(tmp_path, log_warnings=True, code_version="0.9.8.9-beta")
+
+    assert rep.manifest_present is True
+    assert rep.mismatches == []
+    assert rep.version_mismatch == ("0.9.8.9-beta", "0.9.9.0-beta")
+    assert "Рассинхрон версий" in caplog.text
+
+
+def test_llama_downloader_safe_fallback_without_custom_bin_prism_dir(monkeypatch):
+    """Даже при отсутствии config.CUSTOM_BIN_PRISM_DIR модуль services.llama_downloader не падает."""
+    import importlib
+    import config as cfg
+    import services.llama_downloader as ld
+
+    monkeypatch.delattr(cfg, "CUSTOM_BIN_PRISM_DIR", raising=False)
+    reloaded = importlib.reload(ld)
+    try:
+        assert reloaded.SERVER_PROFILES["prismml"]["target_dir"] == cfg.LOCAL_BIN_DIR / "prismml"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(ld)
+
+
+def test_rollback_to_previous_version_restores_files_and_manifest(tmp_path):
+    """Сохранение снимка при обновлении позволяет одной кнопкой откатиться к предыдущей версии."""
+    from services.integrity_service import (
+        get_rollback_snapshot_info,
+        rollback_to_previous_version,
+    )
+
+    (tmp_path / "config.py").write_text('APP_VERSION = "0.9.8.9-beta"\n', encoding="utf-8")
+    (tmp_path / "main.py").write_text("old_main\n", encoding="utf-8")
+    old_manifest = build_release_manifest(tmp_path, app_version="0.9.8.9-beta")
+    save_local_manifest(tmp_path, old_manifest)
+
+    remote_root = tmp_path / "_remote"
+    remote_root.mkdir()
+    (remote_root / "config.py").write_text('APP_VERSION = "0.9.9.0-beta"\n', encoding="utf-8")
+    (remote_root / "main.py").write_text("new_main\n", encoding="utf-8")
+    (remote_root / "services").mkdir()
+    (remote_root / "services" / "new_feature.py").write_text("x = 1\n", encoding="utf-8")
+    remote_manifest = build_release_manifest(remote_root, app_version="0.9.9.0-beta")
+
+    zip_path = tmp_path / "NeonRoute_v0.9.9.0-beta.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("NeonRoute_v0.9.9.0-beta/config.py", 'APP_VERSION = "0.9.9.0-beta"\n')
+        zf.writestr("NeonRoute_v0.9.9.0-beta/main.py", "new_main\n")
+        zf.writestr("NeonRoute_v0.9.9.0-beta/services/new_feature.py", "x = 1\n")
+        zf.writestr(
+            "NeonRoute_v0.9.9.0-beta/release_manifest.json",
+            json.dumps(remote_manifest, ensure_ascii=False, indent=2),
+        )
+
+    res_upd = apply_selective_update_from_zip(
+        zip_path=zip_path,
+        base_dir=tmp_path,
+        selected_files=["config.py", "main.py", "services/new_feature.py"],
+        remote_manifest=remote_manifest,
+        atomic_code=True,
+        atomic_rollback=True,
+        save_rollback_snapshot=True,
+    )
+    assert sorted(res_upd.applied_files) == ["config.py", "main.py", "services/new_feature.py"]
+    assert (tmp_path / "services" / "new_feature.py").is_file()
+    assert load_local_manifest(tmp_path)["app_version"] == "0.9.9.0-beta"
+
+    snap_info = get_rollback_snapshot_info(tmp_path)
+    assert snap_info is not None
+    assert snap_info["previous_version"] == "0.9.8.9-beta"
+    assert snap_info["target_version"] == "0.9.9.0-beta"
+
+    res_rb = rollback_to_previous_version(tmp_path)
+    assert res_rb.rolled_back is False
+    assert sorted(res_rb.applied_files) == ["config.py", "main.py", "services/new_feature.py"]
+    assert (tmp_path / "config.py").read_text(encoding="utf-8") == 'APP_VERSION = "0.9.8.9-beta"\n'
+    assert (tmp_path / "main.py").read_text(encoding="utf-8") == "old_main\n"
+    assert not (tmp_path / "services" / "new_feature.py").exists()
+    assert load_local_manifest(tmp_path)["app_version"] == "0.9.8.9-beta"
+    assert get_rollback_snapshot_info(tmp_path) is None
+
+
+def test_staged_update_and_external_script_with_db_and_config_rollback(tmp_path):
+    """
+    Stage -> внешний scripts/apply_staged_update.py -> полный откат (код + config.json + memory.db).
+    """
+    import sqlite3
+    from scripts.apply_staged_update import main as updater_main
+    from services.integrity_service import (
+        STAGING_DIR_REL,
+        prepare_staged_update_from_zip,
+    )
+
+    # 1. Исходное состояние приложения (v0.9.8.9-beta)
+    (tmp_path / "config.py").write_text('APP_VERSION = "0.9.8.9-beta"\n', encoding="utf-8")
+    (tmp_path / "main.py").write_text("v1\n", encoding="utf-8")
+    (tmp_path / "config.json").write_text('{"theme": "old"}', encoding="utf-8")
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "data" / "memory.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE t (x TEXT)")
+        conn.execute("INSERT INTO t VALUES ('before_update')")
+        conn.commit()
+    finally:
+        conn.close()
+    (tmp_path / "data" / "models_cache.json").write_text('{"schema": 4}', encoding="utf-8")
+
+    old_manifest = build_release_manifest(tmp_path, app_version="0.9.8.9-beta")
+    save_local_manifest(tmp_path, old_manifest)
+
+    # 2. Релиз v0.9.9.0-beta
+    remote_root = tmp_path / "_remote"
+    remote_root.mkdir()
+    (remote_root / "config.py").write_text('APP_VERSION = "0.9.9.0-beta"\n', encoding="utf-8")
+    (remote_root / "main.py").write_text("v2\n", encoding="utf-8")
+    remote_manifest = build_release_manifest(remote_root, app_version="0.9.9.0-beta")
+
+    zip_path = tmp_path / "NeonRoute_v0.9.9.0-beta.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("NeonRoute_v0.9.9.0-beta/config.py", 'APP_VERSION = "0.9.9.0-beta"\n')
+        zf.writestr("NeonRoute_v0.9.9.0-beta/main.py", "v2\n")
+        zf.writestr(
+            "NeonRoute_v0.9.9.0-beta/release_manifest.json",
+            json.dumps(remote_manifest, ensure_ascii=False, indent=2),
+        )
+
+    # 3. Stage не должен трогать живые файлы
+    stage_res = prepare_staged_update_from_zip(
+        zip_path=zip_path,
+        base_dir=tmp_path,
+        selected_files=["config.py", "main.py"],
+        remote_manifest=remote_manifest,
+        atomic_code=True,
+    )
+    assert stage_res.staged is True
+    assert sorted(stage_res.applied_files) == ["config.py", "main.py"]
+    assert (tmp_path / "main.py").read_text(encoding="utf-8") == "v1\n"
+    assert (tmp_path / STAGING_DIR_REL / "staging_meta.json").is_file()
+
+    # 4. Внешний скрипт применяет staged-обновление
+    rc = updater_main(["--base-dir", str(tmp_path), "--mode", "update"])
+    assert rc == 0
+    assert (tmp_path / "main.py").read_text(encoding="utf-8") == "v2\n"
+    assert load_local_manifest(tmp_path)["app_version"] == "0.9.9.0-beta"
+    assert not (tmp_path / STAGING_DIR_REL).exists()
+
+    # 5. Имитируем изменения в БД и конфиге уже в новой версии
+    (tmp_path / "config.json").write_text('{"theme": "new_corrupted"}', encoding="utf-8")
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("INSERT INTO t VALUES ('after_update')")
+        conn.commit()
+    finally:
+        conn.close()
+    (tmp_path / "data" / "models_cache.json").write_text('{"schema": 5}', encoding="utf-8")
+
+    # 6. Внешний скрипт откатывает всё назад (код + config.json + memory.db, models_cache сброшен)
+    rc_rb = updater_main(["--base-dir", str(tmp_path), "--mode", "rollback"])
+    assert rc_rb == 0
+    assert (tmp_path / "main.py").read_text(encoding="utf-8") == "v1\n"
+    assert (tmp_path / "config.json").read_text(encoding="utf-8") == '{"theme": "old"}'
+    assert not (tmp_path / "data" / "models_cache.json").exists()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = [r[0] for r in conn.execute("SELECT x FROM t").fetchall()]
+    finally:
+        conn.close()
+    assert rows == ["before_update"]
+
+
+def test_analyze_three_way_ignores_tag_mismatch_when_aggregate_hash_identical(tmp_path):
+    """При совпадении aggregate_hash цикл обновлений не запускается даже при разном tag."""
+    (tmp_path / "main.py").write_text("same\n", encoding="utf-8")
+    local_m = build_release_manifest(tmp_path, app_version="0.9.9.0-beta")
+    save_local_manifest(tmp_path, local_m)
+
+    remote_m = dict(local_m)
+    remote_m["app_version"] = "0.9.9.0-hotfix"
+    remote_m["tag"] = "v0.9.9.0-hotfix"
+
+    rep = analyze_three_way_updates(tmp_path, remote_m, local_manifest=local_m)
+    assert rep.is_up_to_date is True
+    assert rep.entries == []

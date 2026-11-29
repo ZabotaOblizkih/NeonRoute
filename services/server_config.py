@@ -257,7 +257,8 @@ class ServerConfigResolver:
         )
 
         if profile == "prismml":
-            prism_exe = config.CUSTOM_BIN_PRISM_DIR / "llama-server.exe"
+            prism_dir = getattr(config, "CUSTOM_BIN_PRISM_DIR", config.LOCAL_BIN_DIR / "prismml")
+            prism_exe = prism_dir / "llama-server.exe"
             if prism_exe.is_file():
                 return prism_exe.resolve()
 

@@ -2,30 +2,45 @@
 
 ## v0.9.9.1-beta (2026-11-29)
 
-> **Ключевое обновление:** фоновая загрузка и докачка моделей Civitai с авто-реконнектом, вкладка «Последние загрузки», шифрованное хранение API-ключа (Windows DPAPI), единый Fluent-интерфейс и скроллеры во всех диалогах, полная синхронизация манифеста при обновлениях и расширенная диагностика в баг-репортах.
+> **Ключевое обновление:** фоновая загрузка и докачка моделей Civitai с авто-реконнектом, вкладка «Последние загрузки» и шифрование API-ключа через Windows DPAPI, атомарный апдейтер `Stage + Restart` с откатом к предыдущей версии в 1 клик, единый Fluent-интерфейс и плавные скроллеры во всех диалогах, а также расширенная диагностика баг-репортов.
 
-### Что добавлено
+### Что изменилось
 
-- **Фоновая загрузка, докачка и вкладка «Последние загрузки» в каталоге Civitai (`ui/dialogs/civitai_catalog_dialog.py`, `ui/workers/shutdown_worker.py`):**
-  - Добавлен менеджер фоновой загрузки `CivitaiDownloadManager`: закрытие «Каталога Civitai» больше не прерывает скачивание, а при полном выходе из приложения загрузка ставится на паузу (`ShutdownWorker`) с сохранением `*.part` и закрытием активного сокета (`_close_active_io`).
-  - Добавлены пауза/докачка по HTTP `Range` (`206 Partial Content`, `416`), автоматическое переподключение при обрывах (`IncompleteRead`, `ChunkedEncodingError`, `ConnectionError`, `Timeout`), расчёт оставшегося времени (ETA) и отображение прогресса со значком паузы прямо в кнопке скачивания, а также кнопка полной отмены с удалением `*.part`.
-  - Добавлена проверка свободного места на диске (`shutil.disk_usage` с запасом 100 МБ), уведомление через `toast_success` и авторегистрация в открытом `ModelsManagerDialog` при завершении в фоне.
-  - Добавлена вкладка «Последние загрузки» (`collect_recent_civitai_downloads`, `data/civitai_downloads.json`) с реальной проверкой папок Forge и фильтрацией (`Все загрузки`, `Скачано`, `Скачивается / Недокачано`), а также фильтры архитектур `SDXL Lightning` и `SDXL Hyper`.
-  - Добавлено подключение аккаунта Civitai (`🔑 Войти` / `🔑 Подключён`) с шифрованием API-ключа через Windows DPAPI (`dpapi:<base64>`) и синхронизацией с `MainWindow.app_config`.
-- **Каскадное определение папки чекпоинтов Forge (`core/forge_locator.py`):**
-  - В `resolve_forge_models_directory()` добавлена проверка `*/webui/models/Stable-diffusion` и `webui/models/Stable-diffusion` для новых и существующих установок Forge.
-- **Единый Fluent-стиль окон и скроллеров (`ui/dialogs/`, `ui/components/`):**
-  - Окна «Модели генерации» (`models_manager_dialog.py`), «Знания инженера» (`engineer_skills_dialog.py`), «Очистка кэша и временных файлов» (`clean_cache_dialog.py`) и «Каталог Civitai» переведены на `FramelessDialog` с `FluentTitleBar` и адаптивной палитрой.
-  - Подключён `SmoothScrollDelegate` в «Логах», «Обновлениях», «Баг-репорте», «Знаниях инженера», «Моделях генерации», «Настройках текстовой модели», «Каталоге Civitai» и окне промптов предпросмотра изображений; исправлена высота строк в списке файлов `UpdatesDialog`.
-- **Обновления и диагностика баг-репортов (`services/integrity_service.py`, `config.py`, `services/bug_report_service.py`):**
-  - Реализована полная синхронизация `release_manifest.json` (включая удаление устаревших записей) при обновлении из архива и автоматическое определение более новой версии из манифеста (`resolve_effective_app_version`).
-  - В баг-репорт добавлены fallback `build_hash` на `aggregate_hash`, статус целостности файлов (`Integrity`), свободная VRAM, владелец GPU (`VRAMArbiter`), срез `runtime_profile` и хвост `logs/stderr.log`.
-- **Полировка UI и генерации иллюстраций в РП-чате:**
-  - **Окно «Знания Эларии» (`ui/dialogs/knowledge_manager_dialog.py`):** исправлен порядок инициализации `FluentTitleBar` (`46px`, скрыты `minBtn`/`maxBtn`, штатный `closeBtn` справа), убраны лишний левый крестик и дублирующая кнопка закрытия, подключена адаптивная палитра (`extract_adaptive_palette`) и скругление `14px`.
-  - **Капсулы источников в баблах (`ui/components/chat_message_widget.py`):** `KnowledgeHUDWidget` переведён на прозрачный `FlowLayout` без внешней рамки; `KnowledgeSourceChip` оформлен как капсула (`border-radius: 10px`) без дублирующей иконки у памяти (`🧠 Память #N`) и с векторной иконкой для документов.
-  - **Плавные края миниатюр арта (`ui/components/bubbles/avatar_renderer.py`):** в `render_rounded_art_pixmap()` убрана жёсткая 1px-рамка и добавлено мягкое затухание альфа-канала по всем четырём краям (`CompositionMode_DestinationIn`).
-  - **Выравнивание верхней шапки главного окна (`ui/main_window.py`, `ui/components/sidebar_widget.py`, `ui/components/chat_header_widget.py`):** высота `FluentTitleBar` уменьшена с `48` до `32` px, а верхние отступы сайдбара «ДИАЛОГИ» и шапки чата выровнены (`6px`) без лесенки.
-  - **Чистый JSON-промптинг сцен в РП-чате (`services/roleplay_prompt_builder.py`, `services/roleplay_flow_controller.py`):** из `get_cinematic_scene_directive()` и `_generate_ephemeral_rp_art_prompt()` убраны инструкции, примеры и запреты `[IMAGE_PROMPT: ...]`, конфликтовавшие с `ART_DIRECTOR_RP_SCENE_JSON_SCHEMA`, и добавлена защитная очистка хвоста `[IMAGE_PROMPT: ...]` при разборе `scene_prompt`.
+#### Фоновая загрузка, докачка и аккаунт Civitai
+
+- **Фоновая загрузка и докачка моделей с авто-реконнектом:** закрытие окна «Каталог Civitai» больше не прерывает скачивание — загрузка продолжается в фоне, отображает прогресс, оставшееся время (ETA) и значок паузы прямо в кнопке, умеет ставить скачивание на паузу и возобновлять его с прерванного места (`HTTP Range`), автоматически переподключаться при обрывах связи и аккуратно сохранять недокачанный `.part`-файл при выходе из программы.
+- **Проверка места на диске и авторегистрация модели:** перед стартом загрузки проверяется свободное место на диске (с запасом 100 МБ), а после завершения программа показывает уведомление и сразу добавляет модель в открытое окно «Модели генерации».
+- **Вкладка «Последние загрузки» и новые фильтры архитектур:** добавлена история загрузок с проверкой реального наличия файлов в папках Forge и фильтрами (`Все загрузки`, `Скачано`, `Скачивается / Недокачано`), а также поддержка архитектур `SDXL Lightning` и `SDXL Hyper`.
+- **Подключение аккаунта Civitai с шифрованием ключа (Windows DPAPI):** в каталоге появилась кнопка входа (`🔑 Войти` / `🔑 Подключён`) для скачивания закрытых моделей — API-ключ шифруется средствами Windows DPAPI (`dpapi:...`) и не хранится в открытом виде.
+
+#### Безопасные обновления, откат в 1 клик и диагностика баг-репортов
+
+- **Атомарный апдейтер `Stage + Restart` и защита от полусостояния:** обновления теперь скачиваются и распаковываются в изолированный буфер `data/update_staging/` без перезаписи живых файлов работающей программы, а применяются внешним скриптом после завершения процесса (защита от блокировки файлов Windows `WinError 32` и рассинхрона модулей в памяти). Все `.py`-файлы обновляются единым пакетом с автоматическим откатом при любой ошибке.
+- **Патчлог GitHub и кнопка «Возврат к предыдущей версии» в 1 клик:** окно «Обновления и целостность» теперь показывает читаемый патчлог релиза, единую кнопку «Обновить» и сохраняет полный снимок предыдущей версии перед обновлением (код, манифест, конфиг и резервную копию базы памяти `memory.db`), позволяя откатиться назад одной кнопкой.
+- **Контроль версий, синхронизация манифеста и расширенные баг-репорты:** устранена рассинхронизация версий между `config.py` и `release_manifest.json` (защита от повторного предложения того же обновления), автоматизировано определение папки чекпоинтов Forge (`*/webui/models/Stable-diffusion`), а в баг-репорты добавлены статус целостности файлов, свободная VRAM, активный владелец GPU и хвост `stderr.log`.
+
+#### Единый Fluent-стиль диалогов и полировка интерфейса
+
+- **Единый Fluent-интерфейс и плавные скроллеры во всех окнах:** окна «Модели генерации», «Знания инженера», «Знания Эларии», «Очистка кэша и временных файлов» и «Каталог Civitai» переведены на безрамочный `FramelessDialog` с `FluentTitleBar` и адаптивной палитрой, а во всех списках и текстовых полях диалогов подключена плавная прокрутка `SmoothScrollDelegate`.
+- **Выравнивание шапки главного окна и капсулы источников:** уменьшена высота верхней панели окна (`32px`) и выровнены отступы заголовка «ДИАЛОГИ» и шапки чата без «лесенки»; источники памяти и документов в сообщениях оформлены в аккуратные компактные капсулы, а у миниатюр арта убрана жёсткая рамка в пользу мягкого затухания краёв.
+- **Чистый JSON-промптинг сцен в РП-чате:** устранены конфликтующие текстовые инструкции `[IMAGE_PROMPT: ...]` при генерации JSON-схемы иллюстрации сцены и добавлена защитная очистка хвостов промпта.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Фоновая загрузка, докачка и аккаунт Civitai (`ui/dialogs/civitai_catalog_dialog.py`, `ui/workers/shutdown_worker.py`):**
+  - Реализован менеджер `CivitaiDownloadManager` с поддержкой фоновой работы после закрытия диалога, корректной постановкой на паузу в `ShutdownWorker` с закрытием сокета (`_close_active_io`) и сохранением `*.part`.
+  - Внедрены пауза/докачка по HTTP `Range` (`206 Partial Content`, `416`), авто-реконнект при сетевых сбоях (`IncompleteRead`, `ChunkedEncodingError`, `ConnectionError`, `Timeout`), расчёт ETA, отображение прогресса в кнопке скачивания и кнопка полной отмены с удалением `*.part`.
+  - Добавлены проверка свободного места (`shutil.disk_usage` с резервом 100 МБ), уведомление `toast_success`, авторегистрация в открытом `ModelsManagerDialog`, вкладка «Последние загрузки» (`collect_recent_civitai_downloads`, `data/civitai_downloads.json`) с фильтрацией, фильтры архитектур `SDXL Lightning` / `SDXL Hyper` и авторизация Civitai с шифрованием ключа через Windows DPAPI (`dpapi:<base64>`).
+- **Атомарное обновление, откат и контроль целостности (`services/integrity_service.py`, `scripts/apply_staged_update.py`, `ui/dialogs/updates_dialog.py`, `ui/workers/integrity_worker.py`, `scripts/build_release.py`, `config.py`, `services/bug_report_service.py`, `core/forge_locator.py`):**
+  - Реализована двухфазная схема обновления `Stage + Restart` через `data/update_staging/` и внешний скрипт `scripts/apply_staged_update.py` с ожиданием завершения PID, атомарным бандлом `.py`-файлов (`expand_atomic_code_selection`) и автооткатом (`atomic_rollback=True`).
+  - В `UpdatesDialog` добавлены отображение Markdown-патчлога (`release_meta["body"]`), единая кнопка «Обновить», сворачиваемый список файлов и резервное копирование в `data/update_rollback/` (включая `sqlite3.Connection.backup()` для `data/memory.db`) с кнопкой «Возврат к предыдущей версии».
+  - Добавлены `CODE_APP_VERSION` в `config.py`, детект `VERSION_DESYNC` в `verify_local_integrity()`, защита от цикла обновлений в `analyze_three_way_updates()`, полная синхронизация `release_manifest.json` (`resolve_effective_app_version`), проверка `*/webui/models/Stable-diffusion` в `resolve_forge_models_directory()` и расширенный диагностический блок в `bug_report_service.py` (`build_hash` / `aggregate_hash`, `Integrity`, свободная VRAM, владелец `VRAMArbiter`, `runtime_profile`, хвост `logs/stderr.log`).
+- **Единый Fluent-стиль окон, скроллеры и визуальная полировка (`ui/dialogs/`, `ui/main_window.py`, `ui/components/`, `services/roleplay_prompt_builder.py`, `services/roleplay_flow_controller.py`):**
+  - Переведены на `FramelessDialog` + `FluentTitleBar` и адаптивную палитру `models_manager_dialog.py`, `engineer_skills_dialog.py`, `clean_cache_dialog.py`, `civitai_catalog_dialog.py` и `knowledge_manager_dialog.py`; подключён `SmoothScrollDelegate` в 8 диалогах и исправлена высота строк в `UpdatesDialog`.
+  - В `main_window.py`, `sidebar_widget.py` и `chat_header_widget.py` высота `FluentTitleBar` снижена до `32px` с выравниванием верхних отступов (`6px`); в `chat_message_widget.py` переработаны `KnowledgeHUDWidget` (`FlowLayout`) и `KnowledgeSourceChip`; в `avatar_renderer.py` добавлено плавное альфа-затухание краёв миниатюр (`CompositionMode_DestinationIn`).
+  - Из `get_cinematic_scene_directive()` и `_generate_ephemeral_rp_art_prompt()` удалены инструкции `[IMAGE_PROMPT: ...]`, конфликтовавшие с `ART_DIRECTOR_RP_SCENE_JSON_SCHEMA`, и добавлена очистка хвоста `[IMAGE_PROMPT: ...]` при разборе `scene_prompt`.
 
 ## v0.9.9.0-beta (2026-11-28)
 
