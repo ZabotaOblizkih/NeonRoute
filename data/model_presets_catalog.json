@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-29T17:43:45Z",
+  "generated_at": "2026-11-29T21:29:33Z",
   "models": [
     {
       "match": {
@@ -720,7 +720,7 @@
         "steps": 7
       },
       "style_and_prompts": {
-        "llm_guidance": "",
+        "llm_guidance": "(masterpiece:1.2), (best quality:1.2), (very aesthetic:1.2), (absurdres:1.2), (detailed background), newest, ai-generated",
         "negative_prompt": "(lowres, (bad), text, error, fewer, extra, missing, (worst quality), (low quality),jpeg artifacts,  watermark, unfinished, displeasing, oldest, early, chromatic aberration, signature, extra digits, artistic error, username, scan, abstract, bad anatomy, bad hands, bad feet, bad hand, bad hands, bad finger, bad fingers, extra finger, extra fingers, split finger, split fingers, extra digits, fused arms, fused hands:1.6)",
         "routing_description": "\"Dense Danbooru anime illustration tags, crisp modern anime lineart, vibrant cel-and-soft shading, dynamic lighting, expressive anime eyes; strictly avoid photorealistic, 3D render, 35mm, and sketch terms.\"",
         "style_triggers": [],
