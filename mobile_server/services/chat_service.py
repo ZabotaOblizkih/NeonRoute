@@ -167,7 +167,7 @@ def build_chat_context_and_params(
         from services.assistant_prompt_builder import ART_DIRECTOR_ASSISTANT_JSON_SCHEMA
         sampling_params["response_format"] = ART_DIRECTOR_ASSISTANT_JSON_SCHEMA
 
-    sampling_params["context_length"] = profile.get("context_length", 14336)
+    sampling_params["context_length"] = profile.get("model_effective_context") or profile.get("context_length", 14336)
     sampling_params["is_roleplay"] = is_roleplay
     sampling_params["is_engineer"] = is_engineer
     return context_msgs, sampling_params, target_mode, profile, card_obj

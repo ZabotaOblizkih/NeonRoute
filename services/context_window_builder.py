@@ -26,10 +26,10 @@ from services.regex_filter import TextRegexFilter
 logger = logging.getLogger("NeonRoute.ContextWindowBuilder")
 
 
-def get_mode_profile(mode: str = "assistant") -> Dict[str, Any]:
+def get_mode_profile(mode: str = "assistant", model_name: Optional[str] = None) -> Dict[str, Any]:
     """Получает профиль режима из services.session_manager."""
     from services.session_manager import get_mode_profile as _gmp
-    return _gmp(mode)
+    return _gmp(mode, model_name=model_name)
 
 
 LORE_TRIGGER_PATTERNS = [
@@ -102,7 +102,7 @@ class ContextWindowBuilder:
                 if m.get("active", True) and (m.get("routing_description") or m.get("description") or "").strip()
             ]
             if not active:
-                return "   - (локальные модели генерации не настроены; используйте автоматический выбор)"
+                return "   - cyberrealistic: фотореализм, студия, косплей\n   - realistic: повседневная жизнь"
             lines = []
             for m in active:
                 m_id = str(m.get("id", "")).strip()
@@ -112,7 +112,7 @@ class ContextWindowBuilder:
             return "\n".join(lines)
         except Exception as e:
             logger.warning(f"[ContextWindowBuilder] Ошибка чтения моделей для промпта: {e}")
-            return "   - (локальные модели генерации не настроены; используйте автоматический выбор)"
+            return "   - cyberrealistic: фотореализм, студия, косплей\n   - realistic: повседневная жизнь\n   - artistic: фэнтези, 3D\n   - anime: 2D аниме"
 
     @staticmethod
     def build_system_prompt(
@@ -802,16 +802,26 @@ class ContextWindowBuilder:
             system_content = system_prompt.replace("{user_name}", safe_user_name)
             system_message = {"role": "system", "content": system_content}
 
-            # 5. Определение бюджета токенов max_context_tokens (24K Budget)
-            rp_profile = get_mode_profile("roleplay")
+            # 5. Определение бюджета токенов max_context_tokens (с учетом адаптивного лимита модели)
+            req_model_name = kwargs.get("model") or kwargs.get("model_name")
+            rp_profile = get_mode_profile("roleplay", model_name=req_model_name)
             target_ctx_len = int(rp_profile.get("context_length", 24576))
+            mode_tgt = int(rp_profile.get("mode_target_context") or target_ctx_len)
+            if target_ctx_len < mode_tgt:
+                base_h = int(rp_profile.get("base_history_tokens") or rp_profile.get("history_tokens", 18000))
+                scaled_h = int(rp_profile.get("history_tokens", base_h))
+                logger.info(
+                    f"[AdaptiveCtx] Mode 'roleplay' clamped by model budget: "
+                    f"{mode_tgt} -> {target_ctx_len}, history_tokens: {base_h} -> {scaled_h}"
+                )
             # Резерв на генерацию ответа модели (обычно 1024–2048 токенов, до 4096)
             configured_max_resp = int(rp_profile.get("sampling", {}).get("max_tokens", 4096))
             generation_reserve = max(1024, min(configured_max_resp, MASTER_MAX_RESPONSE_TOKENS))
             SCENE_INJECTION_RESERVE = 1200
             SAFETY_MARGIN = 128
 
-            max_allowed_context = max(4000, target_ctx_len - generation_reserve - SCENE_INJECTION_RESERVE - SAFETY_MARGIN)
+            total_reserve = max(2560, generation_reserve + SCENE_INJECTION_RESERVE + SAFETY_MARGIN)
+            max_allowed_context = max(2048, target_ctx_len - total_reserve)
 
             effective_max_tokens = max_context_tokens if max_context_tokens is not None else kwargs.get("max_context_tokens")
             if effective_max_tokens is None:
@@ -933,7 +943,19 @@ class ContextWindowBuilder:
         # -------------------------------------------------------------
         else:
             active_mode_key = "engineer" if is_engineer else "assistant"
-            target_history_tokens = get_mode_profile(active_mode_key).get("history_tokens", 11000)
+            req_model_name = kwargs.get("model") or kwargs.get("model_name")
+            mode_prof = get_mode_profile(active_mode_key, model_name=req_model_name)
+            target_history_tokens = int(mode_prof.get("history_tokens", 11000))
+            mode_tgt = int(mode_prof.get("mode_target_context") or mode_prof.get("context_length", 14336))
+            active_ctx_val = int(mode_prof.get("context_length", mode_tgt))
+            if active_ctx_val < mode_tgt:
+                base_h = int(mode_prof.get("base_history_tokens") or target_history_tokens)
+                logger.info(
+                    f"[AdaptiveCtx] Mode '{active_mode_key}' clamped by model budget: "
+                    f"{mode_tgt} -> {active_ctx_val}, history_tokens: {base_h} -> {target_history_tokens}"
+                )
+            if max_context_tokens is not None and int(max_context_tokens) > 0:
+                target_history_tokens = min(target_history_tokens, max(2048, int(max_context_tokens) - 2560))
             if len(history) <= 4:
                 recent_history = [dict(m) for m in history]
             elif is_engineer:

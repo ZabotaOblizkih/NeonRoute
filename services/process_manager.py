@@ -1089,7 +1089,14 @@ class ProcessManager(QObject):
                     self.lms_status_changed.emit(False, "Бинарник llama-server.exe не найден.")
                     return False
 
-                effective_ctx = context_length or ini_cfg.get("default_context", 14336)
+                if context_length:
+                    effective_ctx = int(context_length)
+                else:
+                    try:
+                        from services.layer_budgeter import LayerBudgeter
+                        effective_ctx = LayerBudgeter.get_effective_model_context(model_path)
+                    except Exception:
+                        effective_ctx = int(ini_cfg.get("default_context", 14336) or 14336)
 
                 # Read KV-cache type and Flash Attention settings from config.json (with ini_cfg fallback)
                 app_cfg = {}
@@ -1474,8 +1481,12 @@ class ProcessManager(QObject):
                     from config import MODE_PROFILES
                     cfg_init = ConfigManager.load_config()
                     target_model = cfg_init.get("assistant_model_name") or cfg_init.get("active_model")
-                    def_ctx = MODE_PROFILES.get("assistant", {}).get("context_length", 14336)
-                    target_ctx = int(cfg_init.get("context_length_assistant", def_ctx))
+                    if target_model:
+                        from services.layer_budgeter import LayerBudgeter
+                        target_ctx = LayerBudgeter.get_effective_model_context(target_model)
+                    else:
+                        def_ctx = MODE_PROFILES.get("assistant", {}).get("context_length", 14336)
+                        target_ctx = int(cfg_init.get("context_length_assistant", def_ctx))
                 except Exception:
                     pass
 
@@ -1526,6 +1537,8 @@ class ProcessManager(QObject):
                 [lms_bin, "server", "start"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=25,
                 startupinfo=s_info,
                 creationflags=s_flags
@@ -1625,6 +1638,8 @@ class ProcessManager(QObject):
                 [lms_bin, "ls", "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=8,
                 startupinfo=s_info,
                 creationflags=s_flags
@@ -1650,6 +1665,8 @@ class ProcessManager(QObject):
                     [lms_bin, "ls"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=8,
                     startupinfo=s_info,
                     creationflags=s_flags
@@ -1718,6 +1735,8 @@ class ProcessManager(QObject):
                 [lms_bin, "ps", "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
                 startupinfo=s_info,
                 creationflags=s_flags
@@ -1744,6 +1763,8 @@ class ProcessManager(QObject):
                     [lms_bin, "ps"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                     startupinfo=s_info,
                     creationflags=s_flags
@@ -1883,6 +1904,8 @@ class ProcessManager(QObject):
                 [lms_bin, "load", model_key, "--gpu", gpu_param, "--context-length", target_context, "-y"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=120,
                 startupinfo=s_info,
                 creationflags=s_flags

@@ -31,6 +31,8 @@ from services.integrity_service import (
     compute_aggregate_hash,
     compute_file_sha256,
     is_path_in_integrity_perimeter,
+    load_local_manifest,
+    save_local_manifest,
     verify_local_integrity,
 )
 
@@ -234,3 +236,61 @@ def test_selective_apply_handles_permission_error(tmp_path):
     assert res.locked_files == ["main.py"]
     assert res.applied_files == ["config.py"]
     assert (tmp_path / "config.py").read_text(encoding="utf-8") == "c2\n"
+
+
+def test_selective_apply_syncs_manifest_from_archive_and_prunes_removed_files(tmp_path):
+    """После обновления локальный release_manifest.json синхронизируется с архивом/релизом."""
+    (tmp_path / "main.py").write_bytes(b"v1\n")
+    (tmp_path / "config.py").write_bytes(b"same\n")
+    (tmp_path / "obsolete.py").write_bytes(b"old\n")
+    old_manifest = build_release_manifest(tmp_path, app_version="0.9.8.0-beta")
+    save_local_manifest(tmp_path, old_manifest)
+
+    # Удаляем obsolete.py локально (или он удалён в новом релизе)
+    (tmp_path / "obsolete.py").unlink()
+
+    remote_root = tmp_path / "_remote_v2"
+    remote_root.mkdir()
+    (remote_root / "main.py").write_bytes(b"v2\n")
+    (remote_root / "config.py").write_bytes(b"same\n")
+    archive_manifest = build_release_manifest(remote_root, app_version="0.9.9.0-beta")
+
+    zip_path = tmp_path / "NeonRoute_v0.9.9.0-beta.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("NeonRoute_v0.9.9.0-beta/main.py", "v2\n")
+        zf.writestr("NeonRoute_v0.9.9.0-beta/config.py", "same\n")
+        zf.writestr(
+            "NeonRoute_v0.9.9.0-beta/release_manifest.json",
+            __import__("json").dumps(archive_manifest, ensure_ascii=False, indent=2),
+        )
+
+    res = apply_selective_update_from_zip(
+        zip_path=zip_path,
+        base_dir=tmp_path,
+        selected_files=["main.py"],
+        remote_manifest=archive_manifest,
+    )
+    assert res.applied_files == ["main.py"]
+    assert res.manifest_updated is True
+
+    updated_local = load_local_manifest(tmp_path)
+    assert updated_local is not None
+    assert updated_local["app_version"] == "0.9.9.0-beta"
+    assert updated_local["aggregate_hash"] == archive_manifest["aggregate_hash"]
+    assert "obsolete.py" not in updated_local["files"]
+    assert "config.py" in updated_local["files"]
+
+    report = verify_local_integrity(tmp_path, log_warnings=False)
+    assert report.mismatches == []
+
+
+def test_resolve_effective_app_version_prefers_newer_manifest(tmp_path):
+    """config.resolve_effective_app_version берёт версию из манифеста, только если она новее."""
+    from config import resolve_effective_app_version
+
+    save_local_manifest(tmp_path, {"app_version": "0.9.9.1-beta", "files": {}})
+    assert resolve_effective_app_version(tmp_path, "0.9.9.0-beta") == "0.9.9.1-beta"
+
+    # Старый манифест не должен откатывать более новую версию из config.py
+    save_local_manifest(tmp_path, {"app_version": "0.9.8.0-beta", "files": {}})
+    assert resolve_effective_app_version(tmp_path, "0.9.9.0-beta") == "0.9.9.0-beta"

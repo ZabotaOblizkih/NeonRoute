@@ -109,7 +109,14 @@ class TaskLifecycleMixin:
         from services.session_manager import get_mode_profile
         active_loaded_ctx = getattr(self.lm_client, "_current_loaded_ctx", None)
         if not active_loaded_ctx:
-            active_loaded_ctx = get_mode_profile(self.current_mode).get("context_length", 24576)
+            if model_name:
+                try:
+                    from services.layer_budgeter import LayerBudgeter
+                    active_loaded_ctx = LayerBudgeter.get_effective_model_context(model_name)
+                except Exception:
+                    active_loaded_ctx = get_mode_profile(self.current_mode).get("context_length", 24576)
+            else:
+                active_loaded_ctx = get_mode_profile(self.current_mode).get("context_length", 24576)
 
         tr_cfg = self.app_config.get("translation_settings", {})
         tr_temp = float(tr_cfg.get("temperature", 0.20))

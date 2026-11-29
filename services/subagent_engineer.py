@@ -364,11 +364,19 @@ class SubagentEngineer:
         architect_temp = max(0.05, min(1.50, raw_temp))
         worker_temp = min(architect_temp, SubagentEngineer.CODER_TEMPERATURE)
 
+        effective_eng_ctx = SubagentEngineer.ENGINEER_CONTEXT_LENGTH
+        if target_model:
+            try:
+                from services.layer_budgeter import LayerBudgeter
+                effective_eng_ctx = LayerBudgeter.get_effective_model_context(target_model)
+            except Exception:
+                pass
+
         if client and hasattr(client, "ensure_model_loaded"):
             try:
                 client.ensure_model_loaded(
                     preferred_model=target_model,
-                    context_length=SubagentEngineer.ENGINEER_CONTEXT_LENGTH,
+                    context_length=effective_eng_ctx,
                     gpu_ratio=SubagentEngineer.ENGINEER_GPU_RATIO
                 )
             except Exception as _e_load:
@@ -391,7 +399,7 @@ class SubagentEngineer:
                 target_model=target_model,
                 session_history=session_history,
                 is_analysis=is_analysis,
-                context_length=SubagentEngineer.ENGINEER_CONTEXT_LENGTH,
+                context_length=effective_eng_ctx,
                 gpu_ratio=SubagentEngineer.ENGINEER_GPU_RATIO,
                 available_libs=scan_installed_libraries(),
                 temperature=architect_temp,
@@ -495,7 +503,7 @@ class SubagentEngineer:
                 client=client,
                 target_model=target_model,
                 safe_send_message=_safe_send_message,
-                context_length=SubagentEngineer.ENGINEER_CONTEXT_LENGTH,
+                context_length=effective_eng_ctx,
                 gpu_ratio=SubagentEngineer.ENGINEER_GPU_RATIO
             )
 
@@ -571,7 +579,7 @@ class SubagentEngineer:
                         model=target_model,
                         temperature=current_temp,
                         max_tokens=SubagentEngineer.ENGINEER_MAX_TOKENS,
-                        context_length=SubagentEngineer.ENGINEER_CONTEXT_LENGTH,
+                        context_length=effective_eng_ctx,
                         gpu_ratio=SubagentEngineer.ENGINEER_GPU_RATIO,
                         stream=True,
                         emit_signal=False,
@@ -592,7 +600,7 @@ class SubagentEngineer:
                             model=target_model,
                             temperature=current_temp,
                             max_tokens=SubagentEngineer.ENGINEER_MAX_TOKENS,
-                            context_length=SubagentEngineer.ENGINEER_CONTEXT_LENGTH,
+                            context_length=effective_eng_ctx,
                             gpu_ratio=SubagentEngineer.ENGINEER_GPU_RATIO,
                             stream=True,
                             emit_signal=False,

@@ -966,6 +966,12 @@ class ChatFlowControllerMixin:
         stop_tokens = None if is_roleplay else ["\n\nПользователь:", "\n\nUser:"]
 
         target_ctx_len = mode_profile.get("context_length", 8192)
+        if model_name:
+            try:
+                from services.layer_budgeter import LayerBudgeter
+                target_ctx_len = LayerBudgeter.get_effective_model_context(model_name)
+            except Exception:
+                pass
 
         from services.assistant_flow import resolve_effective_thinking
         mode_str = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")

@@ -25,6 +25,7 @@ from qfluentwidgets import (
     SpinBox,
     PushButton,
     PrimaryPushButton,
+    SmoothScrollDelegate,
     FluentIcon as FIF,
 )
 
@@ -126,6 +127,7 @@ class ModelSamplingDialog(FramelessDialog):
         mode: str = "assistant",
         is_engineer_mode: bool = False,
         is_global_defaults: bool = False,
+        model_name: Optional[str] = None,
         parent=None
     ):
         super().__init__(parent=parent)
@@ -133,10 +135,18 @@ class ModelSamplingDialog(FramelessDialog):
         self.mode = mode
         self.is_engineer_mode = is_engineer_mode
         self.is_global_defaults = is_global_defaults
+        self.model_name = (model_name or "").strip()
         self.current_params = dict(current_params or {})
         self.was_reset_to_defaults = False
         self._is_resetting = False
         self._current_palette: Dict[str, str] = {}
+        self.is_context_auto = True
+        self._recommended_ctx = 14336
+        self._max_ctx_limit = 28672
+        self._resolved_model_path = None
+        self._hw_snapshot: Dict[str, Any] = {}
+        self._initial_effective_ctx = 14336
+        self._init_context_hardware_info()
 
         title_prefix = "🎛️ Глобальные параметры по умолчанию" if is_global_defaults else "⚙️ Настройки модели"
         self.setWindowTitle(f"{title_prefix} — Сэмплинг")
@@ -165,6 +175,45 @@ class ModelSamplingDialog(FramelessDialog):
         self._init_values_and_locks()
         self._connect_signals()
         self.update_adaptive_palette()
+
+    def _init_context_hardware_info(self) -> None:
+        """Кэширует метаданные модели и аппаратный профиль для мгновенного прогноза при движении ползунка."""
+        from config import HARDWARE_MAX_CONTEXT_LENGTH
+        self._max_ctx_limit = int(HARDWARE_MAX_CONTEXT_LENGTH)
+        self._recommended_ctx = 14336
+        if not self.model_name:
+            return
+        try:
+            from services.layer_budgeter import LayerBudgeter
+            from utils.config_manager import ConfigManager
+            p = LayerBudgeter._resolve_model_path_safe(self.model_name)
+            self._resolved_model_path = p if (p is not None and p.is_file()) else None
+            cfg = ConfigManager.load_config()
+            kv_type = str(cfg.get("kv_cache_type") or "q8_0")
+
+            total_vram_mb = 0
+            try:
+                from utils.system_monitor import SystemMonitor
+                total_vram_mb = int(SystemMonitor().get_total_vram_mb() or 0)
+            except Exception:
+                total_vram_mb = 0
+
+            self._hw_snapshot = {
+                "total_vram_mb": total_vram_mb,
+                "available_ram_mb": LayerBudgeter.get_available_host_memory_mb(),
+                "cache_type": kv_type,
+            }
+
+            if self._resolved_model_path is not None:
+                meta = LayerBudgeter.parse_gguf_metadata(self._resolved_model_path)
+                self._hw_snapshot["params_billions"] = float(meta.get("params_billions") or 7.0)
+                native_ctx = int(meta.get("context_length") or 0)
+                if native_ctx > 0:
+                    self._max_ctx_limit = max(4096, min(int(HARDWARE_MAX_CONTEXT_LENGTH), native_ctx))
+                res = LayerBudgeter.resolve_model_adaptive_context(self._resolved_model_path, cache_type=kv_type)
+                self._recommended_ctx = int(res.get("recommended_ctx") or 14336)
+        except Exception:
+            pass
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         """Ищет активные обои в иерархии родительских окон для адаптивной палитры."""
@@ -299,23 +348,6 @@ class ModelSamplingDialog(FramelessDialog):
                 background-color: {palette['group_title']};
                 border-color: {palette['group_title']};
             }}
-            #ModelSamplingDialog QScrollBar:vertical {{
-                background: transparent;
-                width: 6px;
-                margin: 0;
-            }}
-            #ModelSamplingDialog QScrollBar::handle:vertical {{
-                background: {palette['border']};
-                min-height: 24px;
-                border-radius: 3px;
-            }}
-            #ModelSamplingDialog QScrollBar::handle:vertical:hover {{
-                background: {palette['accent']};
-            }}
-            #ModelSamplingDialog QScrollBar::add-line:vertical,
-            #ModelSamplingDialog QScrollBar::sub-line:vertical {{
-                height: 0px;
-            }}
         """)
 
     def _setup_ui(self):
@@ -358,6 +390,7 @@ class ModelSamplingDialog(FramelessDialog):
         scroll = QScrollArea(body_widget)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._sampling_scroll_delegate = SmoothScrollDelegate(scroll)
 
         scroll_content = QWidget()
         scroll_layout = QVBoxLayout(scroll_content)
@@ -591,6 +624,47 @@ class ModelSamplingDialog(FramelessDialog):
         lay_tokens.addWidget(self.slider_max_tokens)
         scroll_layout.addWidget(card_tokens)
 
+        # 9. Context Length Card (Adaptive + Manual Override)
+        card_ctx = QFrame(scroll_content)
+        card_ctx.setProperty("class", "ParamCard")
+        lay_ctx = QVBoxLayout(card_ctx)
+        lay_ctx.setContentsMargins(12, 10, 12, 10)
+        lay_ctx.setSpacing(6)
+
+        hdr_ctx = QHBoxLayout()
+        ctx_title = f"Контекстное окно ({self.model_name}):" if self.model_name else "Контекстное окно (Context Length):"
+        self.lbl_ctx = QLabel(ctx_title, card_ctx)
+        self.lbl_ctx.setProperty("class", "param_label")
+        self.lbl_ctx.setWordWrap(True)
+
+        self.btn_ctx_auto = PushButton("Авто", card_ctx)
+        self.btn_ctx_auto.setObjectName("btn_ctx_auto")
+        self.btn_ctx_auto.setToolTip("Сбросить на автоматически подобранный контекст под вашу GPU/RAM")
+        self.btn_ctx_auto.setFixedHeight(28)
+
+        self.spin_ctx = SamplingSpinBox(card_ctx)
+        self.spin_ctx.setRange(4096, max(4096, self._max_ctx_limit))
+        self.spin_ctx.setSingleStep(512)
+
+        hdr_ctx.addWidget(self.lbl_ctx, 1)
+        hdr_ctx.addWidget(self.btn_ctx_auto)
+        hdr_ctx.addWidget(self.spin_ctx)
+        lay_ctx.addLayout(hdr_ctx)
+
+        self.slider_ctx = SamplingSlider(Qt.Orientation.Horizontal, card_ctx)
+        self.slider_ctx.setRange(4096, max(4096, self._max_ctx_limit))
+        self.slider_ctx.setSingleStep(512)
+        self.slider_ctx.setPageStep(2048)
+        lay_ctx.addWidget(self.slider_ctx)
+
+        self.lbl_ctx_forecast = QLabel("", card_ctx)
+        self.lbl_ctx_forecast.setObjectName("lbl_ctx_forecast")
+        self.lbl_ctx_forecast.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        self.lbl_ctx_forecast.setWordWrap(True)
+        lay_ctx.addWidget(self.lbl_ctx_forecast)
+
+        scroll_layout.addWidget(card_ctx)
+
         scroll.setWidget(scroll_content)
         body_layout.addWidget(scroll, 1)
 
@@ -690,6 +764,34 @@ class ModelSamplingDialog(FramelessDialog):
         self.spin_max_tokens.setValue(init_max_tokens)
         self._on_max_tokens_spin_changed(init_max_tokens)
 
+        # Инициализация контекста: для сессии — из current_params["context_length"], для глобальных — из model_context_overrides
+        init_override = None
+        if not self.is_global_defaults and self.current_params.get("context_length"):
+            try:
+                init_override = int(self.current_params["context_length"])
+            except (ValueError, TypeError):
+                init_override = None
+        elif self.model_name:
+            try:
+                from services.layer_budgeter import LayerBudgeter
+                init_override = LayerBudgeter._get_manual_context_override(
+                    self.model_name, resolved_path=self._resolved_model_path
+                )
+            except Exception:
+                init_override = None
+
+        if init_override is not None and init_override > 0:
+            self.is_context_auto = False
+            init_ctx = max(4096, min(self._max_ctx_limit, int(init_override)))
+        else:
+            self.is_context_auto = True
+            init_ctx = max(4096, min(self._max_ctx_limit, int(self._recommended_ctx)))
+
+        self._initial_effective_ctx = init_ctx
+        self._initial_is_context_auto = self.is_context_auto
+        self._set_ctx_widgets(init_ctx)
+        self._update_ctx_forecast(init_ctx)
+
     def _connect_signals(self):
         """Connect signals for real-time dynamic synchronization on the fly."""
         self.slider_temp.valueChanged.connect(self._on_temp_slider_changed)
@@ -723,6 +825,11 @@ class ModelSamplingDialog(FramelessDialog):
         self.slider_max_tokens.valueChanged.connect(self._on_max_tokens_slider_changed)
         self.slider_max_tokens.sliderMoved.connect(self._on_max_tokens_slider_changed)
         self.spin_max_tokens.valueChanged.connect(self._on_max_tokens_spin_changed)
+
+        self.slider_ctx.valueChanged.connect(self._on_ctx_slider_changed)
+        self.slider_ctx.sliderMoved.connect(self._on_ctx_slider_changed)
+        self.spin_ctx.valueChanged.connect(self._on_ctx_spin_changed)
+        self.btn_ctx_auto.clicked.connect(self._on_ctx_auto_clicked)
 
     def _on_user_input_changed(self):
         if not getattr(self, "_is_resetting", False):
@@ -856,6 +963,89 @@ class ModelSamplingDialog(FramelessDialog):
             self.slider_max_tokens.setValue(val)
             self.slider_max_tokens.blockSignals(False)
 
+    def _set_ctx_widgets(self, val: int) -> None:
+        clamped = max(4096, min(self._max_ctx_limit, int(val)))
+        self.spin_ctx.blockSignals(True)
+        self.spin_ctx.setValue(clamped)
+        self.spin_ctx.blockSignals(False)
+        self.slider_ctx.blockSignals(True)
+        self.slider_ctx.setValue(clamped)
+        self.slider_ctx.blockSignals(False)
+
+    def _on_ctx_slider_changed(self, val: int) -> None:
+        self._on_user_input_changed()
+        self.is_context_auto = False
+        snapped = round(val / 512) * 512
+        snapped = max(4096, min(self._max_ctx_limit, snapped))
+        if self.spin_ctx.value() != snapped:
+            self.spin_ctx.blockSignals(True)
+            self.spin_ctx.setValue(snapped)
+            self.spin_ctx.blockSignals(False)
+        self._update_ctx_forecast(snapped)
+
+    def _on_ctx_spin_changed(self, val: int) -> None:
+        self._on_user_input_changed()
+        self.is_context_auto = False
+        clamped = max(4096, min(self._max_ctx_limit, int(val)))
+        if self.slider_ctx.value() != clamped:
+            self.slider_ctx.blockSignals(True)
+            self.slider_ctx.setValue(clamped)
+            self.slider_ctx.blockSignals(False)
+        self._update_ctx_forecast(clamped)
+
+    def _on_ctx_auto_clicked(self) -> None:
+        self.is_context_auto = True
+        rec = max(4096, min(self._max_ctx_limit, int(self._recommended_ctx)))
+        self._set_ctx_widgets(rec)
+        self._update_ctx_forecast(rec)
+
+    def _update_ctx_forecast(self, ctx_val: int) -> None:
+        mode_tag = f"Авто ({self._recommended_ctx})" if self.is_context_auto else "Ручной"
+        if self._resolved_model_path is None:
+            self.lbl_ctx_forecast.setText(f"Режим: {mode_tag} • Прогноз VRAM недоступен (GGUF-файл не выбран)")
+            self.lbl_ctx_forecast.setStyleSheet("font-size: 11px; color: #94A3B8;")
+            return
+        try:
+            from services.layer_budgeter import LayerBudgeter
+            post_forge_used = float(LayerBudgeter.FORGE_RESIDENT_CUDA_MB)
+            eval_margin = LayerBudgeter._get_eval_margin_mb(float(self._hw_snapshot.get("params_billions") or 7.0))
+            ngl, can_run, _, audit = LayerBudgeter.calculate_layer_offload(
+                self._resolved_model_path,
+                target_context=int(ctx_val),
+                total_vram_mb=self._hw_snapshot.get("total_vram_mb"),
+                available_ram_mb=self._hw_snapshot.get("available_ram_mb"),
+                cache_type=self._hw_snapshot.get("cache_type"),
+                is_arbiter_managed=True,
+                current_used_vram_mb=post_forge_used,
+                fragmentation_margin_mb=eval_margin,
+                silent=True,
+            )
+            tot_layers = int(audit.get("total_layers") or 28)
+            eff_gpu = tot_layers if ngl >= tot_layers else max(0, int(ngl))
+            ram_layers = max(0, tot_layers - eff_gpu)
+            kv_mb = int(audit.get("kv_cache_mb") or 0)
+            tot_vram = int(audit.get("total_vram_mb") or 0)
+            est_used_mb = (
+                float(audit.get("base_overhead_mb") or 0.0)
+                + eff_gpu * float(audit.get("layer_weight_mb") or 0.0)
+                + kv_mb
+                + float(audit.get("compute_buffer_mb") or 0.0)
+            )
+            vram_str = f"{est_used_mb / 1024.0:.1f} / {tot_vram / 1024.0:.1f} ГБ" if tot_vram > 0 else "CPU"
+            status_txt = f"{mode_tag} • GPU: {eff_gpu}/{tot_layers} слоёв • RAM: {ram_layers} • KV: {kv_mb} МБ • VRAM: ~{vram_str}"
+            if not can_run:
+                color = "#EF4444"
+                status_txt += " (Недостаточно RAM/VRAM!)"
+            elif ram_layers > 0:
+                color = "#F59E0B"
+            else:
+                color = "#10B981"
+            self.lbl_ctx_forecast.setText(status_txt)
+            self.lbl_ctx_forecast.setStyleSheet(f"font-size: 11px; color: {color};")
+        except Exception:
+            self.lbl_ctx_forecast.setText(f"Режим: {mode_tag} • Контекст: {ctx_val}")
+            self.lbl_ctx_forecast.setStyleSheet("font-size: 11px; color: #94A3B8;")
+
     def _reset_defaults(self):
         self._is_resetting = True
         try:
@@ -894,6 +1084,11 @@ class ModelSamplingDialog(FramelessDialog):
             self.spin_max_tokens.setValue(defaults["max_tokens"])
             self.slider_max_tokens.setValue(defaults["max_tokens"])
 
+            self.is_context_auto = True
+            rec = max(4096, min(self._max_ctx_limit, int(self._recommended_ctx)))
+            self._set_ctx_widgets(rec)
+            self._update_ctx_forecast(rec)
+
             self.current_params["top_p"] = top_p_def
         finally:
             self._is_resetting = False
@@ -918,7 +1113,23 @@ class ModelSamplingDialog(FramelessDialog):
         # Аккуратно сохраняем флаг is_dm_mode, если он уже присутствовал в параметрах
         if "is_dm_mode" in self.current_params:
             params["is_dm_mode"] = self.current_params["is_dm_mode"]
+        if not self.is_global_defaults and not self.is_context_auto:
+            params["context_length"] = int(self.spin_ctx.value())
         return params
+
+    def get_context_override(self) -> Optional[int]:
+        """Возвращает ручной оверрайд контекста или None при режиме 'Авто'."""
+        if self.is_context_auto:
+            return None
+        return int(self.spin_ctx.value())
+
+    @property
+    def context_changed(self) -> bool:
+        """True, если пользователь изменил значение контекста или режим Авто/Ручной."""
+        return (
+            int(self.spin_ctx.value()) != int(getattr(self, "_initial_effective_ctx", 0))
+            or bool(self.is_context_auto) != bool(getattr(self, "_initial_is_context_auto", True))
+        )
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:

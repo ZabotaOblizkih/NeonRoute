@@ -280,6 +280,8 @@ class LMStudioClient(QObject):
                     ["lms", "unload", "--all"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15.0,
                     startupinfo=startupinfo,
                     creationflags=creationflags
@@ -543,6 +545,8 @@ class LMStudioClient(QObject):
                     cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=90,
                     startupinfo=startupinfo,
                     creationflags=creationflags

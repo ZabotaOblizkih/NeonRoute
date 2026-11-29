@@ -219,6 +219,17 @@ class RoleplayFlowControllerMixin:
         mode_profile = get_mode_profile("roleplay") or {}
         profile_sampling = mode_profile.get("sampling", {})
         target_ctx_len = int(mode_profile.get("context_length", 24576))
+        if is_custom and sampling.get("context_length"):
+            try:
+                target_ctx_len = int(sampling["context_length"])
+            except (ValueError, TypeError):
+                pass
+        elif model_name:
+            try:
+                from services.layer_budgeter import LayerBudgeter
+                target_ctx_len = int(LayerBudgeter.get_effective_model_context(model_name))
+            except Exception:
+                pass
 
         sampling = (self.current_session.get("sampling_params") or {}) if self.current_session else {}
         is_custom = bool(self.current_session.get("is_custom_sampling", False)) if self.current_session else False

@@ -192,8 +192,40 @@ DEFAULT_SD_SETTINGS = {
 
 # Application UI Strings & Metadata
 APP_NAME = "NeonRoute"
-APP_VERSION = "0.9.8.9-beta"
+APP_VERSION = "0.9.9.0-beta"
 APP_TAGLINE = "Local AI Orchestrator • 8GB VRAM Optimized"
+
+
+def _version_sort_key(ver: str):
+    """Возвращает сопоставимый ключ версии (например, '0.9.9.1-beta' > '0.9.9.0-beta')."""
+    import re
+    raw = str(ver or "").strip().lstrip("vV")
+    core, _, suffix = raw.partition("-")
+    nums = [int(x) for x in re.findall(r"\d+", core)]
+    while len(nums) < 4:
+        nums.append(0)
+    return (tuple(nums), 1 if not suffix else 0, suffix.lower())
+
+
+def resolve_effective_app_version(base_dir: Path, fallback_version: str) -> str:
+    """
+    Возвращает актуальную версию из release_manifest.json, если она новее fallback_version.
+    Защищает от отката версии при разработке (если локальный манифест устарел).
+    """
+    import json
+    manifest_path = Path(base_dir) / "release_manifest.json"
+    try:
+        if manifest_path.is_file():
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_ver = str((data or {}).get("app_version") or "").strip()
+            if manifest_ver and _version_sort_key(manifest_ver) > _version_sort_key(fallback_version):
+                return manifest_ver
+    except Exception:
+        pass
+    return fallback_version
+
+
+globals()["APP_VERSION"] = resolve_effective_app_version(BASE_DIR, APP_VERSION)
 
 # Базовый промпт ролевого режима (по умолчанию, если не задана карточка)
 ROLEPLAY_DEFAULT_PROMPT = "[Язык: выразительный художественный русский без цензуры и калек с английского. Строго держи характер персонажа: его темперамент, манеру речи и внутренние границы. Детально передавай телесные реакции, физический контакт, взгляды и дыхание. Развивай сцену органично, без спешки. Формат: действия *в звёздочках*.]"

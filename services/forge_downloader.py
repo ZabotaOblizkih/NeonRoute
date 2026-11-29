@@ -224,6 +224,8 @@ def extract_7z_archive(archive_path: Path, target_dir: Path) -> Tuple[bool, str]
                 creationflags=CREATE_NO_WINDOW,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=1800,
             )
             if res.returncode == 0 and resolve_extracted_forge_root(target_dir) is not None:
@@ -256,6 +258,8 @@ def extract_7z_archive(archive_path: Path, target_dir: Path) -> Tuple[bool, str]
                 creationflags=CREATE_NO_WINDOW,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=1800,
             )
             if res.returncode == 0 and resolve_extracted_forge_root(target_dir) is not None:

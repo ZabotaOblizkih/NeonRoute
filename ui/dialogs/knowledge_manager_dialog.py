@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any, Callable
 
 from PyQt6.QtCore import Qt, QUrl
-from PyQt6.QtGui import QDesktopServices, QFont
+from PyQt6.QtGui import QDesktopServices, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QFrame, QLabel,
     QStackedWidget, QSplitter, QListWidgetItem
@@ -43,6 +43,7 @@ from qfluentwidgets import (
 
 from services.knowledge_manager import KnowledgeManager
 from ui.common.icon_utils import SafeFIF
+from ui.common.palette_utils import extract_adaptive_palette
 from ui.common.toast_helper import toast_success, toast_info, toast_warning, toast_error
 
 logger = logging.getLogger("NeonRoute.KnowledgeManagerDialog")
@@ -233,29 +234,68 @@ class KnowledgeManagerDialog(FramelessDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
+        self.setObjectName("KnowledgeManagerDialog")
         self.setWindowTitle("Знания Эларии")
         self.resize(860, 600)
         self.setMinimumSize(700, 480)
         self._current_selected_skill_id: Optional[str] = None
 
-        # Стилизация темного Fluent-окна
-        self.setStyleSheet("""
-            KnowledgeManagerDialog {
-                background-color: #0E131F;
-                border: 1px solid rgba(0, 240, 255, 0.22);
-                border-radius: 12px;
-            }
-        """)
+        # Единый Fluent TitleBar (без дублирования стандартного заголовка)
+        title_bar = FluentTitleBar(self)
+        self.setTitleBar(title_bar)
+        self.titleBar.setFixedHeight(46)
+        if hasattr(self.titleBar, "minBtn") and self.titleBar.minBtn:
+            self.titleBar.minBtn.hide()
+        if hasattr(self.titleBar, "maxBtn") and self.titleBar.maxBtn:
+            self.titleBar.maxBtn.hide()
+        if hasattr(self.titleBar, "closeBtn") and self.titleBar.closeBtn:
+            self.titleBar.closeBtn.setVisible(True)
+            try:
+                self.titleBar.closeBtn.clicked.disconnect()
+            except Exception:
+                pass
+            self.titleBar.closeBtn.clicked.connect(self.reject)
+            self.close_btn = self.titleBar.closeBtn
+            self.btn_close = self.titleBar.closeBtn
 
-        # Fluent TitleBar
-        self.titleBar = FluentTitleBar(self)
-        self.titleBar.setTitle("")
-        self.setTitleBar(self.titleBar)
-
+        self._setup_style()
         self._setup_ui()
         self.reload_documents()
         self._load_skills_list()
         self._load_system_prompt()
+
+    def _resolve_pixmap(self) -> Optional[QPixmap]:
+        p = self.parent()
+        while p:
+            if hasattr(p, "background_pixmap") and p.background_pixmap and not p.background_pixmap.isNull():
+                return p.background_pixmap
+            if hasattr(p, "window") and hasattr(p.window, "background_pixmap") and p.window.background_pixmap:
+                return p.window.background_pixmap
+            if hasattr(p, "_bg_render_cache") and p._bg_render_cache:
+                return p._bg_render_cache
+            p = p.parent()
+        return None
+
+    def _setup_style(self):
+        palette = extract_adaptive_palette(self._resolve_pixmap())
+        self.setStyleSheet(f"""
+            KnowledgeManagerDialog#KnowledgeManagerDialog {{
+                background-color: {palette['bg']};
+                border: 1px solid {palette['border']};
+                border-radius: 14px;
+            }}
+            FluentTitleBar {{
+                background-color: {palette['bg']};
+                border-top-left-radius: 14px;
+                border-top-right-radius: 14px;
+            }}
+            FluentTitleBar QLabel {{
+                color: #F8FAFC;
+                font-family: 'Segoe UI', -apple-system, sans-serif;
+                font-weight: 600;
+                font-size: 13px;
+            }}
+        """)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -265,10 +305,10 @@ class KnowledgeManagerDialog(FramelessDialog):
 
     def _setup_ui(self):
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(24, 40, 24, 20)
+        root_layout.setContentsMargins(24, 54, 24, 20)
         root_layout.setSpacing(14)
 
-        # 1. Заголовок и счетчик + кнопка закрытия [ ✕ ]
+        # 1. Заголовок и счетчик
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(10)
@@ -285,14 +325,6 @@ class KnowledgeManagerDialog(FramelessDialog):
         header_text_layout.addWidget(self.caption_label)
 
         header_layout.addLayout(header_text_layout, 1)
-
-        # Кнопка закрытия [ ✕ ]
-        self.close_btn = TransparentToolButton(FIF.CLOSE, self)
-        self.close_btn.setToolTip("Закрыть")
-        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.close_btn.clicked.connect(self.reject)
-        self.btn_close = self.close_btn  # Дополнительный алиас
-        header_layout.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
 
         root_layout.addLayout(header_layout)
 

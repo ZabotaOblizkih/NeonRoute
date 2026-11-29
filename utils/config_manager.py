@@ -67,6 +67,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "context_length_roleplay": 24576,
     "context_length_assistant": 14336,
     "context_length_engineer": 28672,
+    "model_context_overrides": {},
 
     # 3. Default Sampling Presets (Ограничены мастер-предохранителем 4K)
     "default_sampling_roleplay": {

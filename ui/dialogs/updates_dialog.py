@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import (
     QFrame,
@@ -32,6 +32,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     ProgressBar,
     PushButton,
+    SmoothScrollDelegate,
     SubtitleLabel,
 )
 
@@ -42,6 +43,8 @@ from services.integrity_service import (
     ThreeWayReport,
     UpdateApplyResult,
     get_last_integrity_report,
+    load_local_manifest,
+    verify_local_integrity,
 )
 from ui.common.palette_utils import extract_adaptive_palette
 from ui.common.toast_helper import show_toast
@@ -146,8 +149,7 @@ class UpdatesDialog(FramelessDialog):
                 background-color: rgba(30, 41, 59, 0.65);
                 border: 1px solid rgba(148, 163, 184, 0.14);
                 border-radius: 6px;
-                margin: 2px 0px;
-                padding: 2px 4px;
+                padding: 0px;
                 color: #F8FAFC;
             }}
             QListWidget#FilesList::item:hover {{
@@ -212,6 +214,9 @@ class UpdatesDialog(FramelessDialog):
 
         self.files_list = QListWidget(body)
         self.files_list.setObjectName("FilesList")
+        self.files_list.setSpacing(4)
+        self.files_list.setUniformItemSizes(False)
+        self._files_scroll_delegate = SmoothScrollDelegate(self.files_list)
         layout.addWidget(self.files_list, 1)
 
         self.progress_bar = ProgressBar(body)
@@ -252,6 +257,7 @@ class UpdatesDialog(FramelessDialog):
             self.lbl_local_integrity.setText(
                 f"Локальная целостность: OK ({report.checked_count} файлов проверено)."
             )
+            self.lbl_local_integrity.setStyleSheet("color: #4ADE80;")
         else:
             self.lbl_local_integrity.setText(
                 f"Локальная целостность: обнаружены расхождения ({len(report.mismatches)} из {report.checked_count})."
@@ -324,16 +330,19 @@ class UpdatesDialog(FramelessDialog):
             row_widget = QWidget(self.files_list)
             row_widget.setStyleSheet("background: transparent;")
             row_layout = QHBoxLayout(row_widget)
-            row_layout.setContentsMargins(8, 6, 8, 6)
+            row_layout.setContentsMargins(10, 6, 10, 6)
             row_layout.setSpacing(10)
 
             cb = CheckBox(entry.rel_path, row_widget)
             cb.setChecked(entry.default_checked)
+            cb.setMinimumHeight(24)
             cb.setStyleSheet(
                 "CheckBox { color: #F8FAFC; font-weight: 600; font-size: 12px; background: transparent; }"
             )
 
             badge = QLabel(f"{tag_lbl} • ~{size_kb} КБ", row_widget)
+            badge.setMinimumHeight(24)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
             badge.setStyleSheet(
                 f"color: {badge_color}; background-color: {badge_bg}; "
                 f"border: 1px solid {badge_color}; border-radius: 5px; "
@@ -341,11 +350,12 @@ class UpdatesDialog(FramelessDialog):
             )
 
             row_layout.addWidget(cb, 1)
-            row_layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignRight)
+            row_layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
             item = QListWidgetItem(self.files_list)
             item.setData(Qt.ItemDataRole.UserRole, entry.rel_path)
-            item.setSizeHint(row_widget.sizeHint())
+            row_hint = row_widget.sizeHint()
+            item.setSizeHint(QSize(row_hint.width(), max(40, row_hint.height() + 4)))
             self.files_list.addItem(item)
             self.files_list.setItemWidget(item, row_widget)
             self._row_checkboxes[entry.rel_path] = cb
@@ -420,6 +430,17 @@ class UpdatesDialog(FramelessDialog):
         else:
             self.lbl_remote_status.setStyleSheet("color: #4ADE80;")
             self.lbl_remote_status.setText(summary)
+
+        if result.manifest_updated:
+            verify_local_integrity(BASE_DIR, log_warnings=False)
+            self._populate_local_status()
+            if not result.locked_files and not result.errors and not result.missing_in_archive:
+                updated_manifest = load_local_manifest(BASE_DIR) or {}
+                new_ver = str(updated_manifest.get("app_version") or "").strip()
+                if new_ver:
+                    self.setWindowTitle(f"Обновления — NeonRoute v{new_ver}")
+                    suffix = " (требуется перезапуск)" if new_ver != APP_VERSION else ""
+                    self.lbl_version.setText(f"Текущая версия: v{new_ver}{suffix}")
 
         if result.applied_files:
             show_toast(

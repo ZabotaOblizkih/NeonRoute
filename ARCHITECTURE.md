@@ -133,7 +133,7 @@ flowchart TD
 ```
 
 1. **Core Domain (`core/`)**:
-   - `core/forge_locator.py`: 5-уровневый каскад обнаружения директории Forge, парсинг аргументов лаунчера (`--models-dir`, `--ckpt-dir`, `--lora-dir`), разрешение NTFS-симлинков и Junctions, изоляция окружения `get_clean_forge_env`, каскадный поиск интерпретатора `find_forge_python`, неблокирующий аудит зависимостей `check_forge_environment_ready`, запись в `server_config.ini`.
+   - `core/forge_locator.py`: 5-уровневый каскад обнаружения директории Forge, парсинг аргументов лаунчера (`--models-dir`, `--ckpt-dir`, `--lora-dir`), каскадное разрешение каталога чекпоинтов `resolve_forge_models_directory` (`*/webui/models/Stable-diffusion`, `webui/models/Stable-diffusion`, `models/Stable-diffusion`), разрешение NTFS-симлинков и Junctions, изоляция окружения `get_clean_forge_env`, каскадный поиск интерпретатора `find_forge_python`, неблокирующий аудит зависимостей `check_forge_environment_ready`, запись в `server_config.ini`.
    - `core/win32_job.py`: `Win32JobManager` (Singleton) на чистом `ctypes` — привязка дочерних процессов к Windows Job Object с флагом `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000)`.
    - `core/session_manager.py`: фасад совместимости для SessionManager.
 2. **Application Services (`services/`)**:
@@ -342,7 +342,7 @@ NeonRoute/
 │   │   ├── card_visual_setup_dialog.py  # Визуальный конфигуратор ДНК внешности персонажа
 │   │   ├── characters_gallery_dialog.py # Двухпанельная галерея персонажей, светофор токенов
 │   │   ├── chub_catalog_dialog.py       # Каталог персонажей Chub.ai: поиск, импорт карточек
-│   │   ├── civitai_catalog_dialog.py    # Каталог Civitai: безопасное скачивание .safetensors, SHA-256
+│   │   ├── civitai_catalog_dialog.py    # Каталог Civitai (FramelessDialog): SDXL Lightning/Hyper, HTTP Range докачка/пауза/авто-реконнект, «Последние загрузки», DPAPI API-ключ, SSRF/SHA-256
 │   │   ├── civitai_lora_dialog.py       # Браузер и загрузчик LoRA-адаптеров с Civitai API
 │   │   ├── clean_cache_dialog.py        # Очиститель кэша Forge, логов, превью и LanceDB
 │   │   ├── dependency_dialog.py         # Менеджер внешних пакетов и утилит окружения (cb_dont_show)
@@ -939,6 +939,13 @@ sequenceDiagram
 6. **Pre-flight RAM Guard & Жизненный цикл процессов**:
    - При частичном оффлоаде на CPU проверяется свободная системная ОЗУ с запасом 1024–1500 МБ для ОС; при полном GPU-оффлоаде (`CPU слои == 0`) буфер `CUDA_HOST_PINNED_RAM_MB` (`400 МБ`) закладывается только при `available_ram_mb >= 4096 МБ` (ниже порога `ProcessManager` выставляет `GGML_CUDA_NO_PINNED=1`), а `SLOT_RESTORE_HEADROOM_MB` (`600 МБ`) — только при наличии на диске `data/kv_slots/slot_metadata.json`.
    - Исключение «зомби-NGL» и привязка к модели: при диффузионной выгрузке `ProcessManager` сохраняет `_evicted_for_forge_ngl = min(ngl, total_layers)` и `_evicted_for_forge_model`. При возврате LLM проверяется совпадение модели (сброс в `None` при смене модели пользователем), что исключает ошибочный перенос NGL на другую архитектуру. Реальный NGL передаётся в `LMStudioClient` для прозрачного логирования (`GPU layers: 48/48` или `GPU layers: 99 (all layers)`).
+7. **Адаптивный подбор контекстного окна (`resolve_model_adaptive_context`, `get_effective_model_context`)**:
+   - В `parse_gguf_metadata` извлекается число параметров `params_billions` (из `general.size_label`, имени файла или размера весов).
+   - Для каждой модели задаётся потолок здравого смысла `tier_cap` (`<= 4.5B -> 12288`, `<= 9.5B -> 20480`, `<= 15.0B -> 32768`, `> 15.0B -> 65536`), а итоговый потолок ограничен $\min(28672,\, \text{native\_ctx},\, \text{tier\_cap})$.
+   - Бинарный поиск с шагом `512` (от `4096` до потолка) через `calculate_layer_offload(..., silent=True)` подбирает максимальный `recommended_ctx` с приоритетами: (1) `0` слоёв в RAM, (2) допуск `<= 2` слоёв в RAM, (3) максимум при `can_run=True` (fallback `4096`).
+   - Расчёт учитывает резидентный CUDA-контекст SD Forge (`FORGE_RESIDENT_CUDA_MB = 550 МБ`) и пиковый резерв графа вычислений `_get_eval_margin_mb` (`+450 МБ` для `>= 20B`, `+100 МБ` для `>= 10B`, `0 МБ` для `< 10B`).
+   - Результат и отпечаток железа `adaptive_ctx_hw` (`vram_total_mb`, `ram_total_mb`, `kv_cache_type`, `os_reserve_mb`, `forge_resident_mb`, `eval_margin_v1`) кэшируются в `data/models_cache.json` и пересчитываются только при смене железа или `kv_cache_type`.
+   - Единый SSOT-резолвер `get_effective_model_context(model_path)` возвращает ручной оверрайд из `config.json -> model_context_overrides` (с ограничением сверху по `native_ctx`), если он задан, иначе `recommended_ctx`, с диагностическим логированием `[AdaptiveCtx]`.
 
 ---
 
@@ -1207,10 +1214,14 @@ sequenceDiagram
 1. **Re-entrancy Guard локатора (`_is_locating_forge`)**: флаг-блокиратор в `core/forge_locator.py` предотвращает лавинное открытие диалоговых окон выбора директории при серии быстрых кликов пользователя.
 2. **Правило мягкого отказа**: если пользователь закрывает окно поиска Forge кнопкой «Отмена», статус Forge переходит в `STOPPED`, а система продолжает полноценную работу в текстовых и инженерных режимах без блокировки GUI.
 3. **Ленивая загрузка тяжелых диалогов (PEP 562 Lazy Loading)**: модули `ui/dialogs/` импортируются динамически при первом вызове через механизм `__getattr__` в `ui/dialogs/__init__.py`, что снижает потребление RAM при старте и исключает фризы инициализации.
-4. **Безопасность каталога Civitai (`ui/dialogs/civitai_catalog_dialog.py`)**:
-   - Потоковое скачивание чекпоинтов с расчетом AutoV2 SHA-256 на лету.
-   - Разрешение целевой папки через `config.get_forge_models_dir()` с автоматическим раскрытием NTFS Junctions и символических ссылок.
-   - Строгая фильтрация расширений: загрузка разрешена исключительно для безопасного формата `.safetensors` (файлы `.ckpt` и `.pt` блокируются).
+4. **Каталог Civitai (`ui/dialogs/civitai_catalog_dialog.py`)**:
+   - **UI и навигация**: `FramelessDialog` с `FluentTitleBar`, `SmoothScrollDelegate` и пропорциями сплиттера `[636, 532]` под 4 колонки карточек. Фильтр архитектур включает `SD 1.5`, `SDXL 1.0`, `SDXL Lightning`, `SDXL Hyper` и `Pony` с приоритетным выбором версии модели по `baseModel`.
+   - **Фоновая загрузка, докачка и авто-реконнект (`CivitaiDownloadManager`, `CivitaiDownloadWorker`)**:
+     - `CivitaiDownloadManager` (синглтон уровня приложения) позволяет закрывать диалог без прерывания загрузки, восстанавливает правую карточку и прогресс при повторном открытии, разделяет отображение активной фоновой модели и просматриваемой карточки (блокируя случайную отмену чужой загрузки), не закрывает окно самовольно при завершении (`toast_success`), а при закрытом диалоге уведомляет через `ui/common/toast_helper.py` и регистрирует модель в открытом `ModelsManagerDialog`.
+     - Потоковое скачивание в `*.part` чанками по 1 МБ с поддержкой HTTP `Range` (`206 Partial Content`, `416`), сглаженным расчётом ETA (EMA), отображением значка паузы/продолжения и прогресса прямо внутри кнопки, кнопкой полной отмены с удалением `*.part`, предварительной проверкой свободного места (`shutil.disk_usage` с запасом 100 МБ), авто-реконнектом при обрывах (`IncompleteRead` / `ChunkedEncodingError` / `ConnectionError` / `Timeout`) и авто-паузой при выходе из приложения в `ShutdownWorker` (с закрытием сокета в `_close_active_io` и таймаутом `(10.0, 15.0)`).
+   - **Вкладка «Последние загрузки»**: `collect_recent_civitai_downloads()` сканирует целевые папки Forge и сопоставляет с историей `data/civitai_downloads.json`, разделяя статусы (`Скачивается`, `Недокачано`, `Скачано`) с фильтрацией и докачкой `*.part` по сохранённому `dest_path`.
+   - **Авторизация (Windows DPAPI)**: кнопка `🔑 Войти` / `🔑 Подключён` открывает `https://civitai.com/user/account` в браузере, шифрует введённый API-ключ через `CryptProtectData` (`dpapi:<base64>`) и синхронизирует `civitai_api_key` с `config.json` и `MainWindow.app_config` (защита от перезаписи в `ShutdownWorker`).
+   - **Безопасность**: SSRF-валидация исходного хоста (`*.civitai.com`) и редиректов (`*.civitai.com`, `*.r2.cloudflarestorage.com`), отклонение `text/html` ответов, разрешение целевой папки через `resolve_civitai_target_dir()` / `config.get_forge_models_dir()`, строгий белый список расширений (`.safetensors`; `.pt` только для `TextualInversion`/`Embeddings`) и полная верификация SHA-256 по итоговому `*.part` перед атомарным переименованием.
 
 ### 5.4. Модульная архитектура менеджера моделей (`ui/models_manager/`)
 
@@ -1332,7 +1343,8 @@ classDiagram
    - Функция инспектирует реальное присутствие кнопок управления шагом: `compactSpinButton` (для `CompactSpinBoxBase`) либо `upButton` и `downButton` (для `InlineSpinBoxBase`), рассчитывает безопасные отступы и гарантирует инвариант:
      $$\text{lineEdit().width()} \ge 24, \quad \text{lineEdit().isVisible()} = \text{True}$$
    - Реализован миксин `SpinBoxGeometrySyncMixin` (автоматическая синхронизация при `resizeEvent`, `showEvent`, `changeEvent`) и универсальный фильтр событий `SpinBoxGeometryEventFilter(QObject)` для подключения к готовым виджетам без глубокого рефакторинга наследования.
-   - Унифицированное поведение внедрено во все критические спинбоксы: `ModelSamplingDialog` (параметры сэмплирования LLM) и `ui/models_manager/widgets.py` (параметры инференса Forge).
+   - Унифицированное поведение внедрено во все критические спинбоксы: `ModelSamplingDialog` (параметры сэмплирования и контекстного окна LLM) и `ui/models_manager/widgets.py` (параметры инференса Forge).
+   - В `ModelSamplingDialog` (`ui/dialogs/model_sampling_dialog.py`) встроен регулятор контекстного окна (`SamplingSlider` + `SamplingSpinBox` с шагом `512`, кнопка сброса на **«Авто»**, живой прогноз слоёв GPU/RAM и VRAM через `LayerBudgeter.calculate_layer_offload(..., silent=True)`): в глобальном режиме (`_open_global_model_sampling_dialog`) ручной оверрайд сохраняется в `config.json -> model_context_overrides`, в сессионном режиме ПКМ (`_open_model_sampling_dialog`) — в `current_session["sampling_params"]`; при изменении контекста вызываются `clear_kv_slot_cache()` и `restart_llama_server_async()`.
 
 ### 5.8. Безопасность превью изображений и гигиена курсоров
 
@@ -1411,6 +1423,10 @@ classDiagram
    - `services/lm_studio.py` (`chat_completion`): сквозное логирование `id_slot`, имени вызывающей функции (`caller`) и количества сообщений для выявления несанкционированного затирания слота 0 фоновыми службами (`MemoryExtractor`, генерация тегов).
    - `services/process_manager.py` (`_restore_kv_slot_after_start`): логирование параметров восстановления слота (`saved_ngl`, `expected_ngl`, `mtime_diff` и статус валидации) для выявления причин инвалидации дампов при смене NGL после возврата из SD Forge.
    - `services/context_window_builder.py` (`get_lm_studio_messages`): вычисление и логирование MD5-хэша префикса промпта (`messages[0]` и `messages[1]`) для верификации побитовой стабильности начала контекста в рантайме.
+8. **Адаптивное ограничение логического окна без перезапуска сервера**:
+   - При запуске `llama-server` (`ProcessManager`, `VRAMArbiter`) физический размер `-c` берётся из `LayerBudgeter.get_effective_model_context(model_path)`.
+   - При переключении режимов (`Ассистент` 14K / `РП-чат` 24K / `Инженер` 28K) `LMStudioClient` не перезапускает сервер, если выделенный `-c` покрывает лимит режима.
+   - В `SessionManager.get_mode_profile`, `TokenBudgetManager` и `ContextWindowBuilder` (для Desktop UI и `mobile_server`) логический предел окна вычисляется как `active_ctx = min(mode_target_ctx, model_effective_ctx)`. При `active_ctx < mode_target_ctx` бюджет `history_tokens` пропорционально масштабируется (`max(2048, int(base * (active_ctx / mode_target_ctx)))`) с гарантированным резервом `>= 2560` токенов под системные якоря и генерацию ответа и логированием `[AdaptiveCtx] Mode '...' clamped by model budget`.
 
 ### 6.4. Гибридный поиск RAG (`services/hybrid_search.py`, `services/knowledge_manager.py`)
 
@@ -1715,21 +1731,20 @@ flowchart TD
 
 ## 7. Контроль качества и тестовая инфраструктура (Testing & Quality Gates)
 
-### 7.1. Структура тестового сьюта (948 тестов, 100% Pass Rate на полном прогоне `pytest -q`)
+### 7.1. Структура тестового сьюта (`pytest -q`)
 
-Пирамида тестирования NeonRoute состоит из 948 автоматических тестов в 99 тестовых модулях, разделенных на четыре изолированных контура:
+Пирамида тестирования NeonRoute разделена на четыре изолированных контура (включая `tests/unit/test_adaptive_context.py` с матрицей 6 конфигураций ПК RTX/AMD × 3 модели):
 
-| Контур | Модулей | Тестов | Область покрытия |
-| :--- | :---: | :---: | :--- |
-| **`tests/smoke/`** | 16 | 113 | Быстрые сквозные смоук-тесты: контракт синхронизации закрытия диалога моделей (`test_dialog_sync_smoke.py`, 5 тестов: async reload, неблокирующий save_all, дедупликация ModelRouter, фоновый refresh_checkpoints, сброс WaitCursor), единый консолидированный сьют РП-чата (`test_roleplay_e2e_smoke.py`), гигиена batch-файлов, проброс ADetailer, матрица профилей VRAM/RAM Forge, Layer Budgeter, жизненный цикл MainWindow, холодный старт на чистом ПК без Forge (`test_clean_pc_startup_smoke.py`), реактивный жизненный цикл `ForgeSettingsDialog` |
-| **`tests/unit/`** | 68 | 648 | Изолированное модульное тестирование: жизненный цикл `MobileServerDialog` и безопасность превью (`test_mobile_server_dialog.py`, 5 тестов), синхронизация геометрии QLineEdit в спинбоксах (`test_spinbox_geometry.py`, 6 тестов), динамический каскад ассетов и моделей Forge (`test_asset_validator.py`, 10 тестов), аудит игнорирования патчей Forge и нормализация путей (`test_forge_patch_ignored.py`, 6 тестов), гигиена pythonw.exe, перенаправление stdout/stderr и crash.log (`test_logging_hygiene.py`), встроенный загрузчик Forge (`test_forge_downloader.py`), сквозные тесты ModelsManagerDialog (`test_models_manager_dialog.py`), 3-слойный ADetailer и Structured JSON (`test_adetailer_dialog.py`), 5-уровневый каскад локатора Forge, динамический поиск интерпретатора `find_forge_python` и аудит зависимостей `check_forge_environment_ready` (`test_forge_locator.py`, 18 тестов), адаптивная политика VRAM и автоинжекция `--skip-install` (`test_forge_vram_policy.py`, 28 тестов), защита отката и аудит коммитов git HEAD (`test_forge_patcher.py`, 17 тестов), гейт ADetailer, fallback чекпоинтов и различение keep-alive сброса от оффлайна (`test_forge_client.py`, 104 теста), предотвращение запуска второго процесса на занятом порту 7860 (`test_forge_handshake.py`, 7 тестов), автозагрузчик llama-server, клиенты Forge и LM Studio, патчер Forge, память MemoryDB, FastEmbed ONNX, Deferred RAG |
-| **`tests/integration/`** | 3 | 14 | Сквозные тесты периметра безопасности песочницы (`test_sandbox_security.py`), отказоустойчивости e2e (`test_e2e_fault_tolerance.py`) и сквозного арбитража видеопамяти (`test_vram_arbitrage_flow.py`, включая идемпотентность выгрузок и `schedule_llm_reload` / `cancel_llm_reload`) |
-| **`tests/` (root)** | 12 | 175 | Интеграционные, регрессионные и характеризационные тесты: базовые контракты MainWindow (14 тестов), Token Budget Manager, Tavern Parser, Thought Stream Parser, Layer Budgeter, Three Anchors (включая стабильность префикса KV-кэша лорбука), FP8 Safety, Gallery Directives, Mobile Server Gateway, Prompt & Anchor Viewer, Chat Flow & Gallery Override (`test_chat.py`) |
-| **ИТОГО** | **99** | **956** | **100% Pass Rate на полном прогоне `pytest -q`** |
+| Контур | Модулей | Область покрытия |
+| :--- | :---: | :--- |
+| **`tests/smoke/`** | 16 | Быстрые сквозные смоук-тесты: контракт синхронизации закрытия диалога моделей (`test_dialog_sync_smoke.py`), единый сьют РП-чата (`test_roleplay_e2e_smoke.py`), гигиена batch-файлов, проброс ADetailer, матрица профилей VRAM/RAM Forge, Layer Budgeter, жизненный цикл MainWindow, холодный старт на чистом ПК без Forge (`test_clean_pc_startup_smoke.py`), реактивный жизненный цикл `ForgeSettingsDialog` |
+| **`tests/unit/`** | 69 | Изолированное модульное тестирование: адаптивный контекст и матрица 6 ПК RTX/AMD × 3 модели (`test_adaptive_context.py`), жизненный цикл `MobileServerDialog`, синхронизация геометрии QLineEdit в спинбоксах, динамический каскад ассетов и моделей Forge, гигиена `pythonw.exe` и `crash.log`, загрузчик Forge, `ModelsManagerDialog`, 3-слойный ADetailer и Structured JSON, 5-уровневый локатор Forge, адаптивная политика VRAM, `ForgeClient`, `llama-server`, `MemoryDB`, FastEmbed ONNX, Deferred RAG |
+| **`tests/integration/`** | 3 | Сквозные тесты периметра безопасности песочницы (`test_sandbox_security.py`), отказоустойчивости e2e (`test_e2e_fault_tolerance.py`) и сквозного арбитража видеопамяти (`test_vram_arbitrage_flow.py`) |
+| **`tests/` (root)** | 12 | Интеграционные, регрессионные и характеризационные тесты: базовые контракты MainWindow, Token Budget Manager, Tavern Parser, Thought Stream Parser, Layer Budgeter, Three Anchors, FP8 Safety, Gallery Directives, Mobile Server Gateway, Prompt & Anchor Viewer, Chat Flow & Gallery Override (`test_chat.py`) |
 
 ### 7.2. Правила верификации для ИИ-агента
 
-- **Команда полного прогона**: `pytest -q` (гарантирует прохождение всех 956 тестов).
+- **Команда полного прогона**: `pytest -q`.
 - **Автоматическая изоляция окружения**: флаг `PYTEST_CURRENT_TEST` и airgap-фикстуры в `conftest.py` изолируют сеть, файловую систему и системный реестр Windows.
 - **Блокировка побочных эффектов**: фоновые daemon-потоки `ProcessManager`, модальные диалоги онбординга Forge и фоновые таймеры автоматически подавляются в тестовом режиме.
 - **Безопасная эмуляция процессов**: вместо запуска реальных внешних дочерних процессов (Forge, llama-server) используются легковесные in-process заставки и моки.

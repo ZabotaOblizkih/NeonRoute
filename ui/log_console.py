@@ -38,6 +38,7 @@ from qfluentwidgets import (
     SegmentedWidget,
     CaptionLabel,
     BodyLabel,
+    SmoothScrollDelegate,
     FluentIcon as FIF,
 )
 
@@ -208,19 +209,6 @@ class LogConsoleDialog(FramelessDialog):
                 border-color: {palette['border']};
                 color: #F8FAFC;
             }}
-            #LogConsoleDialog QScrollBar:vertical {{
-                background: transparent;
-                width: 8px;
-                margin: 0px;
-            }}
-            #LogConsoleDialog QScrollBar::handle:vertical {{
-                background: {palette['border']};
-                min-height: 24px;
-                border-radius: 4px;
-            }}
-            #LogConsoleDialog QScrollBar::handle:vertical:hover {{
-                background: {palette['accent']};
-            }}
         """)
 
     def _setup_ui(self):
@@ -272,6 +260,7 @@ class LogConsoleDialog(FramelessDialog):
         self.text_edit.setObjectName("LogTerminal")
         self.text_edit.setReadOnly(True)
         self.text_edit.setMaximumBlockCount(4000)
+        self._log_scroll_delegate = SmoothScrollDelegate(self.text_edit)
         body_layout.addWidget(self.text_edit, stretch=1)
 
         # --- 3. Нижняя панель действий и статус ---

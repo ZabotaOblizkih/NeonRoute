@@ -404,6 +404,17 @@ class AssistantFlowControllerMixin:
         else:
             target_max_tokens = min(int(user_max_tokens), MASTER_MAX_RESPONSE_TOKENS)
         target_ctx_len = mode_profile.get("context_length", 14336)
+        if is_custom and sampling.get("context_length"):
+            try:
+                target_ctx_len = int(sampling["context_length"])
+            except (ValueError, TypeError):
+                pass
+        elif model_name:
+            try:
+                from services.layer_budgeter import LayerBudgeter
+                target_ctx_len = LayerBudgeter.get_effective_model_context(model_name)
+            except Exception:
+                pass
 
         logger.info(
             f"[SamplingResolve] Режим 'assistant' | Сессия: {curr_sess_id} | "

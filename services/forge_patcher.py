@@ -51,6 +51,8 @@ def _get_forge_git_head(webui_dir: Optional[Path]) -> Optional[str]:
             ["git", "-C", str(w_path), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2.0,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )

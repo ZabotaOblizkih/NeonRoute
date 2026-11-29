@@ -8,6 +8,7 @@ import os
 import sys
 import json
 import math
+import re
 import struct
 import io
 import logging
@@ -26,6 +27,7 @@ from config import (
     OS_RESERVE_PRIMARY_DISPLAY_MB,
     HYSTERESIS_LAYER_DELTA,
     DEFAULT_LLAMA_UBATCH_SIZE,
+    HARDWARE_MAX_CONTEXT_LENGTH,
 )
 from services.server_config import resolve_kv_cache_types
 
@@ -43,6 +45,8 @@ class LayerBudgeter:
     OS_HEADROOM_RAM_MB: float = 1500.0
     CUDA_HOST_PINNED_RAM_MB: float = 400.0
     SLOT_RESTORE_HEADROOM_MB: float = 600.0
+    # Резидентный CUDA-контекст SD Forge в VRAM после выгрузки чекпоинта (~526-550 МБ на 8 ГБ картах)
+    FORGE_RESIDENT_CUDA_MB: float = 550.0
 
     @classmethod
     def get_available_host_memory_mb(cls) -> float:
@@ -101,7 +105,7 @@ class LayerBudgeter:
     # 1. Аудит топологии GPU (Pure Compute vs Primary Display)
     # -------------------------------------------------------------------------
     @classmethod
-    def detect_gpu_topology(cls) -> Tuple[bool, int]:
+    def detect_gpu_topology(cls, silent: bool = False) -> Tuple[bool, int]:
         """
         Опрашивает pynvml.
         Аппаратный флаг NVML первичнее цифры текущей занятости:
@@ -168,16 +172,18 @@ class LayerBudgeter:
                     logger.debug(f"[LayerBudgeter] Ошибка сканирования графических процессов NVML: {proc_err}")
 
             if display_active or has_display_proc:
-                logger.info(
-                    f"[LayerBudgeter] Топология: PRIMARY DISPLAY (VRAM used: {used_mb:.1f} MB, "
-                    f"display_active={display_active}, display_proc={has_display_proc}) -> резерв {OS_RESERVE_PRIMARY_DISPLAY_MB} МБ"
-                )
+                if not silent:
+                    logger.info(
+                        f"[LayerBudgeter] Топология: PRIMARY DISPLAY (VRAM used: {used_mb:.1f} MB, "
+                        f"display_active={display_active}, display_proc={has_display_proc}) -> резерв {OS_RESERVE_PRIMARY_DISPLAY_MB} МБ"
+                    )
                 return (False, int(OS_RESERVE_PRIMARY_DISPLAY_MB))
             else:
-                logger.info(
-                    f"[LayerBudgeter] Топология: PURE COMPUTE (VRAM used: {used_mb:.1f} MB, "
-                    f"display_active={display_active}, display_proc={has_display_proc}) -> резерв {OS_RESERVE_PURE_COMPUTE_MB} МБ"
-                )
+                if not silent:
+                    logger.info(
+                        f"[LayerBudgeter] Топология: PURE COMPUTE (VRAM used: {used_mb:.1f} MB, "
+                        f"display_active={display_active}, display_proc={has_display_proc}) -> резерв {OS_RESERVE_PURE_COMPUTE_MB} МБ"
+                    )
                 return (True, int(OS_RESERVE_PURE_COMPUTE_MB))
 
         except Exception as e:
@@ -543,6 +549,7 @@ class LayerBudgeter:
                 "key_length_swa": None,
                 "value_length_swa": None,
                 "vocab_size": 0,
+                "params_billions": None,
             }
 
         stat = p.stat()
@@ -562,6 +569,7 @@ class LayerBudgeter:
                 and "sliding_window" in cached_data
                 and "vocab_size" in cached_data
                 and cached_data.get("vocab_size") is not None
+                and "params_billions" in cached_data
             ):
                 return dict(cached_data)
 
@@ -581,6 +589,8 @@ class LayerBudgeter:
         key_length_swa: Optional[int] = None
         value_length_swa: Optional[int] = None
         vocab_size: int = 0
+        params_billions: Optional[float] = None
+
         base_overhead_mb: Optional[float] = None
         blocks_weight_mb: Optional[float] = None
         tensor_types: list = []
@@ -799,8 +809,27 @@ class LayerBudgeter:
                             vocab_size = int(v)
                             break
 
+            # Params (in billions) from general.size_label
+            size_label = str(kv.get("general.size_label") or "").strip()
+            if size_label:
+                m_lbl = re.search(r"(\d+(?:[.,]\d+)?)\s*([bmBM])\b", size_label)
+                if m_lbl:
+                    num = float(m_lbl.group(1).replace(",", "."))
+                    unit = m_lbl.group(2).lower()
+                    params_billions = round(num / 1000.0 if unit == "m" else num, 3)
+
         except Exception as e:
             logger.debug(f"[LayerBudgeter] Сбой прямого чтения GGUF заголовка '{p.name}': {e}. Применяется эвристика.")
+
+        if params_billions is None or params_billions <= 0:
+            m_name = re.search(r"(?:^|[^a-zA-Z0-9])(\d+(?:[.,]\d+)?)\s*([bB])(?:[^a-zA-Z0-9]|$)", p.name)
+            if m_name:
+                try:
+                    params_billions = round(float(m_name.group(1).replace(",", ".")), 3)
+                except ValueError:
+                    params_billions = None
+        if params_billions is None or params_billions <= 0:
+            params_billions = round(max(1.0, model_size_mb / 600.0), 2) if model_size_mb > 0 else 7.0
 
         # 2. Эвристический фоллбэк по размеру, если block_count не извлечен
         if not parsed_layers or parsed_layers <= 0:
@@ -834,6 +863,7 @@ class LayerBudgeter:
             "key_length_swa": key_length_swa,
             "value_length_swa": value_length_swa,
             "vocab_size": vocab_size,
+            "params_billions": params_billions,
         }
         result["server_profile"] = cls.detect_required_server_profile(p, gguf_meta=result)
 
@@ -1047,6 +1077,7 @@ class LayerBudgeter:
         current_used_vram_mb: Optional[float] = None,
         fragmentation_margin_mb: int = 0,
         ubatch_size: int = DEFAULT_LLAMA_UBATCH_SIZE,
+        silent: bool = False,
     ) -> Tuple[int, bool, str, Dict[str, Any]]:
         """
         1) Опрашивает detect_gpu_topology() и берет Total_VRAM из system_monitor (или NVML).
@@ -1084,7 +1115,7 @@ class LayerBudgeter:
         p = Path(model_path)
 
         # 1. Топология и Total VRAM
-        is_pure_compute, os_reserve_mb = cls.detect_gpu_topology()
+        is_pure_compute, os_reserve_mb = cls.detect_gpu_topology(silent=silent)
 
         if total_vram_mb is None:
             try:
@@ -1200,7 +1231,7 @@ class LayerBudgeter:
                 if can_apply_hysteresis:
                     calculated_ngl = current_running_ngl
                     hysteresis_applied = True
-                else:
+                elif not silent:
                     logger.info(
                         f"[LayerBudgeter] Сброс гистерезиса NGL: текущий {current_running_ngl} отклонен "
                         f"(недостаточно свободного бюджета блоков VRAM). NGL пересчитан в {calculated_ngl}."
@@ -1259,7 +1290,8 @@ class LayerBudgeter:
                 f"(требуется {int(total_required_host_mb)} MB [CPU слои={int(cpu_weights_mb)} MB, хост-буферы={int(total_required_host_mb - cpu_weights_mb)} MB] | "
                 f"доступно RAM/Commit={int(available_ram_mb)} MB)"
             )
-            logger.warning(f"[LayerBudgeter] 🛑 Pre-flight RAM Guard: блокировка запуска! {reason}")
+            if not silent:
+                logger.warning(f"[LayerBudgeter] 🛑 Pre-flight RAM Guard: блокировка запуска! {reason}")
             audit_data = {
                 "model_path": str(p),
                 "target_context": target_context,
@@ -1294,7 +1326,8 @@ class LayerBudgeter:
                 "can_run": False,
                 "reason": reason,
             }
-            cls.log_audit_report(audit_data)
+            if not silent:
+                cls.log_audit_report(audit_data)
             return (0, can_run, reason, audit_data)
         else:
             usable_ram_mb = max(0.0, available_ram_mb - headroom_mb)
@@ -1339,7 +1372,8 @@ class LayerBudgeter:
             "reason": "Безопасный CPU-режим: видеокарта не обнаружена или VRAM <= 512 МБ (ngl=0)" if total_vram <= 512 else reason,
         }
         final_reason = "Безопасный CPU-режим: видеокарта не обнаружена или VRAM <= 512 МБ (ngl=0)" if total_vram <= 512 else reason
-        cls.log_audit_report(audit_data)
+        if not silent:
+            cls.log_audit_report(audit_data)
         return (calculated_ngl, can_run, final_reason, audit_data)
 
     # -------------------------------------------------------------------------
@@ -1383,3 +1417,309 @@ class LayerBudgeter:
             f"Статус: {audit_data.get('reason')}"
         )
         logger.info(report)
+
+    # -------------------------------------------------------------------------
+    # 6. Адаптивный подбор контекста и единый резолвер (SSOT)
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _resolve_model_path_safe(model_path: Optional[Union[str, Path]]) -> Optional[Path]:
+        """Разрешает путь к GGUF-файлу по имени/пути через ServerConfigResolver."""
+        if not model_path:
+            return None
+        raw = str(model_path).strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        if p.is_file():
+            return p.resolve()
+        try:
+            from services.server_config import ServerConfigResolver
+            resolved = ServerConfigResolver.resolve_model_path(raw)
+            if resolved and resolved.is_file():
+                return resolved.resolve()
+        except Exception:
+            pass
+        return p
+
+    @staticmethod
+    def _get_tier_cap_by_params(params_billions: float) -> int:
+        """Возвращает потолок здравого смысла (tier_cap) по числу параметров модели (в миллиардах)."""
+        if params_billions <= 4.5:
+            return 12288
+        if params_billions <= 9.5:
+            return 20480
+        if params_billions <= 15.0:
+            return 32768
+        return 65536
+
+    @staticmethod
+    def _get_eval_margin_mb(params_billions: float) -> int:
+        """Дополнительный запас VRAM под пиковый eval-граф крупных моделей (сверх Base_Graph_MB)."""
+        if params_billions >= 20.0:
+            return 450
+        if params_billions >= 10.0:
+            return 100
+        return 0
+
+    @classmethod
+    def _get_hardware_fingerprint(cls, cache_type: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
+        """Собирает текущий отпечаток железа и эффективный тип KV-кэша."""
+        eff_cache_type = cache_type
+        if not eff_cache_type:
+            try:
+                from utils.config_manager import ConfigManager
+                eff_cache_type = str(ConfigManager.load_config().get("kv_cache_type") or "q8_0")
+            except Exception:
+                eff_cache_type = "q8_0"
+
+        _, os_reserve_mb = cls.detect_gpu_topology(silent=True)
+        total_vram_mb = 0
+        try:
+            from utils.system_monitor import SystemMonitor
+            total_vram_mb = int(SystemMonitor().get_total_vram_mb() or 0)
+        except Exception:
+            total_vram_mb = 0
+
+        try:
+            ram_total_mb = int(round(psutil.virtual_memory().total / (1024.0 * 1024.0)))
+        except Exception:
+            ram_total_mb = 16384
+
+        fingerprint = {
+            "vram_total_mb": int(total_vram_mb),
+            "ram_total_mb": int(ram_total_mb),
+            "kv_cache_type": str(eff_cache_type),
+            "os_reserve_mb": int(os_reserve_mb),
+            "forge_resident_mb": int(cls.FORGE_RESIDENT_CUDA_MB),
+            "eval_margin_v1": 2,
+        }
+        return fingerprint, str(eff_cache_type)
+
+    @classmethod
+    def resolve_model_adaptive_context(
+        cls,
+        model_path: Union[str, Path],
+        cache_type: Optional[str] = None,
+        force_recalc: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Однократно подбирает оптимальный контекст (recommended_ctx, шаг 512) для GGUF-модели:
+        - ceiling_ctx = min(HARDWARE_MAX_CONTEXT_LENGTH, native_ctx, tier_cap)
+        - допуск не более 2 слоев в RAM при can_run=True (с fallback на максимум при can_run=True)
+        - кэширует результат и отпечаток железа в data/models_cache.json.
+        """
+        p = cls._resolve_model_path_safe(model_path) or Path(str(model_path))
+        meta = cls.parse_gguf_metadata(p)
+        fingerprint, eff_cache_type = cls._get_hardware_fingerprint(cache_type=cache_type)
+
+        if (
+            not force_recalc
+            and isinstance(meta.get("recommended_ctx"), (int, float))
+            and int(meta["recommended_ctx"]) > 0
+            and meta.get("adaptive_ctx_hw") == fingerprint
+        ):
+            return {
+                "recommended_ctx": int(meta["recommended_ctx"]),
+                "hardware_fingerprint": fingerprint,
+                "params_billions": float(meta.get("params_billions") or 7.0),
+                "native_ctx": int(meta.get("context_length") or 0),
+                "cached": True,
+            }
+
+        params_b = float(meta.get("params_billions") or 7.0)
+        tier_cap = cls._get_tier_cap_by_params(params_b)
+        native_ctx = int(meta.get("context_length") or 0)
+        ceiling_ctx = min(int(HARDWARE_MAX_CONTEXT_LENGTH), tier_cap)
+        if native_ctx > 0:
+            ceiling_ctx = min(ceiling_ctx, native_ctx)
+        ceiling_ctx = max(4096, (ceiling_ctx // 512) * 512)
+
+        total_layers = int(meta.get("total_layers") or 28)
+        total_vram_mb = fingerprint["vram_total_mb"]
+        avail_ram_mb = cls.get_available_host_memory_mb()
+        # Учитываем только резидентный CUDA-контекст SD Forge (550 МБ), не включая уже запущенный llama-server
+        post_forge_used_vram = float(cls.FORGE_RESIDENT_CUDA_MB)
+        eval_margin_mb = cls._get_eval_margin_mb(params_b)
+
+        candidates = list(range(4096, ceiling_ctx + 1, 512))
+        if not candidates:
+            candidates = [4096]
+
+        def _search_max_ctx(max_ram_layers: Optional[int]) -> Optional[int]:
+            best: Optional[int] = None
+            lo, hi = 0, len(candidates) - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = candidates[mid]
+                ngl, can_run, _, _ = cls.calculate_layer_offload(
+                    p,
+                    target_context=cand,
+                    current_running_ngl=None,
+                    total_vram_mb=total_vram_mb,
+                    available_ram_mb=avail_ram_mb,
+                    cache_type=eff_cache_type,
+                    is_arbiter_managed=True,
+                    current_used_vram_mb=post_forge_used_vram,
+                    fragmentation_margin_mb=eval_margin_mb,
+                    silent=True,
+                )
+                eff_ngl = total_layers if ngl >= total_layers else max(0, ngl)
+                ram_layers = max(0, total_layers - eff_ngl)
+                if can_run and (max_ram_layers is None or ram_layers <= max_ram_layers):
+                    best = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best
+
+        # Приоритет 1: 100% GPU (0 слоев в RAM) даже после работы SD Forge
+        # Приоритет 2: допуск <= 2 слоев в RAM
+        # Приоритет 3: максимум безопасного с can_run=True (минимум 4096)
+        recommended_ctx = _search_max_ctx(0)
+        if recommended_ctx is None:
+            recommended_ctx = _search_max_ctx(2)
+        if recommended_ctx is None:
+            recommended_ctx = _search_max_ctx(None)
+        if recommended_ctx is None:
+            recommended_ctx = 4096
+
+        # Финальный аудит для диагностического лога [AdaptiveCtx]
+        _, _, _, final_audit = cls.calculate_layer_offload(
+            p,
+            target_context=recommended_ctx,
+            current_running_ngl=None,
+            total_vram_mb=total_vram_mb,
+            available_ram_mb=avail_ram_mb,
+            cache_type=eff_cache_type,
+            is_arbiter_managed=True,
+            current_used_vram_mb=post_forge_used_vram,
+            fragmentation_margin_mb=eval_margin_mb,
+            silent=True,
+        )
+        final_ngl = int(final_audit.get("final_ngl") or 0)
+        eff_gpu_layers = total_layers if final_ngl >= total_layers else max(0, final_ngl)
+        ram_layers = max(0, total_layers - eff_gpu_layers)
+        kv_mb = int(final_audit.get("kv_cache_mb") or 0)
+        est_vram_used = int(round(
+            float(final_audit.get("base_overhead_mb") or 0.0)
+            + eff_gpu_layers * float(final_audit.get("layer_weight_mb") or 0.0)
+            + kv_mb
+            + float(final_audit.get("compute_buffer_mb") or 0.0)
+        ))
+        log_msg = (
+            f"[AdaptiveCtx] {p.name}: params={params_b}B, native={native_ctx}, tier_cap={tier_cap}, "
+            f"recommended={recommended_ctx} | layers={eff_gpu_layers}/{total_layers} (ram={ram_layers}), "
+            f"kv={kv_mb}MB, vram_used={est_vram_used}/{total_vram_mb}MB"
+        )
+        if ram_layers > 0 or recommended_ctx <= 4096:
+            logger.warning(log_msg)
+        else:
+            logger.info(log_msg)
+
+        # Обновляем запись в data/models_cache.json
+        if p.exists() and p.is_file():
+            try:
+                rp = p.resolve()
+                st = rp.stat()
+                cache_key = f"{str(rp)}::{st.st_mtime}::{st.st_size}"
+                cache = cls._read_models_cache()
+                entry = cache.get(cache_key)
+                if not isinstance(entry, dict):
+                    entry = dict(meta)
+                entry["recommended_ctx"] = int(recommended_ctx)
+                entry["adaptive_ctx_hw"] = fingerprint
+                cache[cache_key] = entry
+                cls._write_models_cache(cache)
+            except Exception as e:
+                logger.debug(f"[LayerBudgeter] Ошибка обновления recommended_ctx в кэше: {e}")
+
+        return {
+            "recommended_ctx": int(recommended_ctx),
+            "ceiling_ctx": int(ceiling_ctx),
+            "tier_cap": int(tier_cap),
+            "native_ctx": int(native_ctx),
+            "params_billions": params_b,
+            "hardware_fingerprint": fingerprint,
+            "cached": False,
+        }
+
+    @classmethod
+    def _get_manual_context_override(cls, model_path: Union[str, Path], resolved_path: Optional[Path] = None) -> Optional[int]:
+        """Ищет ручной оверрайд контекста в config.json -> model_context_overrides."""
+        try:
+            from utils.config_manager import ConfigManager
+            overrides = ConfigManager.load_config().get("model_context_overrides") or {}
+        except Exception:
+            return None
+        if not isinstance(overrides, dict) or not overrides:
+            return None
+
+        candidates = []
+        raw = str(model_path).strip()
+        if raw:
+            candidates.append(raw)
+        if resolved_path is not None:
+            candidates.extend([str(resolved_path), resolved_path.name, resolved_path.stem])
+        else:
+            p = Path(raw)
+            candidates.extend([p.name, p.stem])
+
+        for key in candidates:
+            if key in overrides and overrides[key] is not None:
+                try:
+                    val = int(overrides[key])
+                    if val > 0:
+                        return val
+                except (ValueError, TypeError):
+                    pass
+
+        lower_map = {str(k).strip().lower(): v for k, v in overrides.items() if v is not None}
+        for key in candidates:
+            lk = str(key).strip().lower()
+            if lk in lower_map:
+                try:
+                    val = int(lower_map[lk])
+                    if val > 0:
+                        return val
+                except (ValueError, TypeError):
+                    pass
+        return None
+
+    @classmethod
+    def get_effective_model_context(
+        cls,
+        model_path: Optional[Union[str, Path]],
+        cache_type: Optional[str] = None,
+    ) -> int:
+        """
+        Единый SSOT-резолвер физического контекста модели:
+        1) Ручной оверрайд из config.json (model_context_overrides), ограниченный native_ctx.
+        2) Иначе recommended_ctx из resolve_model_adaptive_context.
+        """
+        if not model_path:
+            return 14336
+
+        p = cls._resolve_model_path_safe(model_path)
+        manual_ctx = cls._get_manual_context_override(model_path, resolved_path=p)
+        if manual_ctx is not None:
+            eff_override = manual_ctx
+            rec_val: Any = "N/A"
+            if p is not None and p.is_file():
+                meta = cls.parse_gguf_metadata(p)
+                native_ctx = int(meta.get("context_length") or 0)
+                if native_ctx > 0:
+                    eff_override = min(manual_ctx, native_ctx)
+                if meta.get("recommended_ctx"):
+                    rec_val = int(meta["recommended_ctx"])
+            model_lbl = p.name if p is not None else Path(str(model_path)).name
+            logger.info(
+                f"[AdaptiveCtx] {model_lbl}: active_ctx={eff_override} "
+                f"(source=manual_override, recommended={rec_val})"
+            )
+            return eff_override
+
+        if p is None or not p.is_file():
+            return 14336
+
+        res = cls.resolve_model_adaptive_context(p, cache_type=cache_type)
+        return int(res.get("recommended_ctx") or 14336)

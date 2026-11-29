@@ -13,11 +13,13 @@ logger = logging.getLogger("NeonRoute.ModelsManagerDialog")
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
+    QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QHeaderView, QMessageBox, QFrame, QWidget, QApplication,
     QSplitter, QFormLayout, QScrollArea
 )
+from qframelesswindow import FramelessDialog
 from qfluentwidgets import (
+    FluentTitleBar,
     LineEdit,
     SearchLineEdit,
     ComboBox,
@@ -28,6 +30,7 @@ from qfluentwidgets import (
     TransparentToolButton,
     SwitchButton,
     TableWidget,
+    SmoothScrollDelegate,
     FluentIcon as FIF,
     setTheme,
     Theme,
@@ -78,7 +81,7 @@ from ui.models_manager.mixins import (
 
 
 class ModelsManagerDialog(
-    QDialog,
+    FramelessDialog,
     ModelPipelineFormMixin,
     ForgeCivitaiSyncMixin,
     FP8ConversionMixin,
@@ -142,10 +145,25 @@ class ModelsManagerDialog(
         self._fp8_source_name: str = ""
 
         self.setObjectName("ModelsManagerDialog")
-        self.setWindowTitle("🎨 Модели генерации, параметры пайплайна и роутинг — NeonRoute")
+        self.setWindowTitle("Модели генерации, параметры пайплайна и роутинг — NeonRoute")
         self.resize(1260, 780)
         self.setMinimumSize(1020, 680)
         self.setModal(True)
+
+        title_bar = FluentTitleBar(self)
+        self.setTitleBar(title_bar)
+        self.titleBar.setFixedHeight(46)
+        if hasattr(self.titleBar, "minBtn") and self.titleBar.minBtn:
+            self.titleBar.minBtn.hide()
+        if hasattr(self.titleBar, "maxBtn") and self.titleBar.maxBtn:
+            self.titleBar.maxBtn.hide()
+        if hasattr(self.titleBar, "closeBtn") and self.titleBar.closeBtn:
+            self.titleBar.closeBtn.setVisible(True)
+            try:
+                self.titleBar.closeBtn.clicked.disconnect()
+            except Exception:
+                pass
+            self.titleBar.closeBtn.clicked.connect(self.close)
 
         self._setup_ui()
         self._populate_table()
@@ -187,11 +205,27 @@ class ModelsManagerDialog(
         self._current_palette = palette
 
         self.setStyleSheet(f"""
-            QDialog#ModelsManagerDialog {{
+            ModelsManagerDialog#ModelsManagerDialog {{
                 background-color: {palette['bg']};
                 color: #CBD5E1;
                 border: 1px solid {palette['border']};
                 border-radius: 14px;
+            }}
+            FluentTitleBar {{
+                background-color: {palette['bg']};
+                border-top-left-radius: 14px;
+                border-top-right-radius: 14px;
+            }}
+            FluentTitleBar QLabel {{
+                color: #F8FAFC;
+                font-family: 'Segoe UI', -apple-system, sans-serif;
+                font-weight: 600;
+                font-size: 13px;
+            }}
+            QWidget#ModelsManagerBody {{
+                background-color: {palette['bg']};
+                border-bottom-left-radius: 14px;
+                border-bottom-right-radius: 14px;
             }}
             QLabel {{
                 color: #CBD5E1;
@@ -329,8 +363,16 @@ class ModelsManagerDialog(
             pixmap = self._resolve_pixmap()
             self._current_palette = extract_adaptive_palette(pixmap)
 
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(18, 16, 18, 16)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 46, 0, 0)
+        root_layout.setSpacing(0)
+
+        body_widget = QWidget(self)
+        body_widget.setObjectName("ModelsManagerBody")
+        root_layout.addWidget(body_widget)
+
+        main_layout = QVBoxLayout(body_widget)
+        main_layout.setContentsMargins(18, 14, 18, 16)
         main_layout.setSpacing(12)
 
         # 1. Header
@@ -415,6 +457,7 @@ class ModelsManagerDialog(
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
         right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._editor_scroll_delegate = SmoothScrollDelegate(right_scroll)
         right_scroll.setStyleSheet("""
             QScrollArea {
                 background: transparent;

@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QApplication, QSizePolicy
 )
+from qfluentwidgets import SmoothScrollDelegate
 
 def _get_selectable_text_browser():
     from ui.components.chat_bubble import SelectableTextBrowser
@@ -393,6 +394,7 @@ class GenerationInfoAccordionWidget(QWidget):
             self.prompt_browser.setMinimumHeight(55)
             self.prompt_browser.setMaximumHeight(110)
             self.prompt_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self._prompt_scroll_delegate = SmoothScrollDelegate(self.prompt_browser)
             cf_layout.addWidget(self.prompt_browser)
 
         neg_prompt = self.params.get("negative_prompt", "").strip()
@@ -442,6 +444,7 @@ class GenerationInfoAccordionWidget(QWidget):
             self.neg_browser.setMinimumHeight(55)
             self.neg_browser.setMaximumHeight(110)
             self.neg_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self._neg_scroll_delegate = SmoothScrollDelegate(self.neg_browser)
             cf_layout.addWidget(self.neg_browser)
 
         layout.addWidget(self.content_frame)

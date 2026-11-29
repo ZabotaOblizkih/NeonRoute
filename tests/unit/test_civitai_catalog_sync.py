@@ -354,9 +354,10 @@ def test_civitai_download_button_shows_resume_and_in_button_progress(qapp, tmp_p
     assert "Продолжить" in dialog.btn_download.text()
     assert not dialog.btn_cancel_dl.isHidden()
 
-    dialog._on_download_progress(45, 45.0, 12.5)
+    dialog._on_download_progress(45, 45.0, 12.5, 125)
     assert "45%" in dialog.btn_download.text()
     assert "qlineargradient" in dialog.btn_download.styleSheet()
+    assert "Осталось ~2 мин 05 с" in dialog.dl_status_lbl.text()
 
     # Полная отмена должна удалить .part-кэш и вернуть кнопку в "Скачать"
     dialog._on_cancel_download_clicked()
@@ -365,6 +366,207 @@ def test_civitai_download_button_shows_resume_and_in_button_progress(qapp, tmp_p
     assert dialog.btn_cancel_dl.isHidden()
     dialog.reject()
     qapp.processEvents()
+
+
+def test_civitai_download_worker_auto_resumes_on_incomplete_read(tmp_path):
+    """При ChunkedEncodingError / IncompleteRead воркер автоматически докачивает остаток по Range."""
+    import requests
+    from ui.dialogs.civitai_catalog_dialog import CivitaiDownloadWorker
+
+    dest = tmp_path / "auto_resume.safetensors"
+    worker = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/555",
+        dest_path=dest,
+    )
+
+    def broken_iter(chunk_size=None):
+        yield b"part1_"
+        raise requests.exceptions.ChunkedEncodingError("IncompleteRead(6 bytes read, 5 more expected)")
+
+    resp1 = MagicMock()
+    resp1.status_code = 200
+    resp1.url = "https://cdn.r2.cloudflarestorage.com/auto_resume.safetensors"
+    resp1.headers = {"content-length": "11", "content-type": "application/octet-stream"}
+    resp1.iter_content.side_effect = broken_iter
+    resp1.__enter__ = lambda s: s
+    resp1.__exit__ = lambda s, *a: None
+
+    resp2 = MagicMock()
+    resp2.status_code = 206
+    resp2.url = "https://cdn.r2.cloudflarestorage.com/auto_resume.safetensors"
+    resp2.headers = {"content-length": "5", "content-range": "bytes 6-10/11", "content-type": "application/octet-stream"}
+    resp2.iter_content.return_value = [b"part2"]
+    resp2.__enter__ = lambda s: s
+    resp2.__exit__ = lambda s, *a: None
+
+    finished = []
+    errors = []
+    worker.finished_successfully.connect(lambda p: finished.append(p))
+    worker.error_occurred.connect(lambda e: errors.append(e))
+
+    with (
+        patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", side_effect=[resp1, resp2]),
+        patch("ui.dialogs.civitai_catalog_dialog.time.sleep"),
+    ):
+        worker.run()
+
+    assert errors == []
+    assert len(finished) == 1
+    assert dest.read_bytes() == b"part1_part2"
+
+
+def test_background_download_survives_dialog_close_and_pauses_on_app_exit(qapp, tmp_path, monkeypatch):
+    """Закрытие диалога не останавливает фоновую загрузку, а pause_active_civitai_download ставит её на паузу."""
+    from ui.dialogs.civitai_catalog_dialog import (
+        CivitaiDownloadManager,
+        pause_active_civitai_download,
+    )
+
+    forge_root = tmp_path / "BgForge"
+    sd_dir = forge_root / "models" / "Stable-diffusion"
+    sd_dir.mkdir(parents=True)
+    monkeypatch.setattr(config, "FORGE_ROOT_DIR", forge_root)
+    monkeypatch.setattr(config, "get_forge_models_dir", lambda: sd_dir)
+
+    mgr = CivitaiDownloadManager.get_instance()
+    fake_worker = MagicMock()
+    fake_worker.isRunning.return_value = True
+    mgr.worker = fake_worker
+    mgr.active_dest = sd_dir / "bg_model.safetensors"
+    mgr.last_percent = 33
+    mgr.last_downloaded_mb = 200.0
+    mgr.last_speed_mbps = 1.2
+    mgr.last_eta_sec = 90
+
+    try:
+        with patch.object(CivitaiCatalogDialog, "_on_search_clicked"):
+            dialog = CivitaiCatalogDialog(target_dir=sd_dir)
+
+        # При повторном открытии UI сразу восстанавливает прогресс фоновой загрузки
+        assert "33%" in dialog.btn_download.text()
+        assert not dialog.download_box.isHidden()
+
+        # Закрытие диалога НЕ должно ставить фоновую загрузку на паузу
+        dialog.reject()
+        qapp.processEvents()
+        fake_worker.pause.assert_not_called()
+
+        # А при полном выходе из приложения вызывается pause_active_civitai_download()
+        pause_active_civitai_download(wait_ms=100)
+        fake_worker.pause.assert_called_once()
+        fake_worker.wait.assert_called_once_with(100)
+    finally:
+        mgr.worker = None
+        mgr.active_dest = None
+        mgr.last_percent = 0
+
+
+def test_background_ui_restores_card_separates_other_card_and_checks_disk_space(qapp, tmp_path, monkeypatch):
+    """Проверяет восстановление правой карточки, блокировку чужой карточки и проверку места на диске."""
+    from collections import namedtuple
+    from ui.dialogs.civitai_catalog_dialog import CivitaiDownloadManager, CivitaiDownloadWorker
+
+    forge_root = tmp_path / "SpaceForge"
+    sd_dir = forge_root / "models" / "Stable-diffusion"
+    sd_dir.mkdir(parents=True)
+    monkeypatch.setattr(config, "FORGE_ROOT_DIR", forge_root)
+    monkeypatch.setattr(config, "get_forge_models_dir", lambda: sd_dir)
+
+    mgr = CivitaiDownloadManager.get_instance()
+    fake_worker = MagicMock()
+    fake_worker.isRunning.return_value = True
+    mgr.worker = fake_worker
+    mgr.active_card = {
+        "name": "Active BG Model",
+        "version_name": "v2",
+        "type": "Checkpoint",
+        "base_model": "SDXL Hyper",
+        "size_mb": 4096.0,
+        "filename": "active_bg.safetensors",
+        "download_url": "https://civitai.com/api/download/models/1",
+    }
+    mgr.active_dest = sd_dir / "active_bg.safetensors"
+    mgr.last_percent = 55
+    mgr.last_downloaded_mb = 2250.0
+    mgr.last_speed_mbps = 2.5
+
+    try:
+        with patch.object(CivitaiCatalogDialog, "_on_search_clicked"):
+            dialog = CivitaiCatalogDialog(target_dir=sd_dir)
+
+        # 1. Правая карточка восстановлена
+        assert "Active BG Model" in dialog.lbl_title.text()
+
+        # 2. При выборе ДРУГОЙ карточки кнопка не даёт отменить фоновую загрузку
+        dialog.cards_data = [
+            {
+                "id": "2",
+                "name": "Other Model",
+                "type": "Checkpoint",
+                "version_name": "v1",
+                "size_mb": 100.0,
+                "base_model": "SD 1.5",
+                "trained_words": [],
+                "filename": "other.safetensors",
+                "download_url": "https://civitai.com/api/download/models/2",
+                "meta": {},
+                "description": "",
+            }
+        ]
+        dialog.list_results.addItem("Other Model")
+        dialog.list_results.setCurrentRow(0)
+        dialog._on_card_selected(dialog.list_results.item(0))
+        assert not dialog.btn_download.isEnabled()
+        assert "Идёт загрузка: Active BG Model" in dialog.btn_download.text()
+        assert dialog.btn_cancel_dl.isHidden()
+
+        # 3. Завершение загрузки не закрывает диалог (accept не вызывается)
+        with patch.object(dialog, "accept") as mock_acc:
+            dialog._on_download_success(sd_dir / "active_bg.safetensors", mgr.active_card)
+            mock_acc.assert_not_called()
+
+        dialog.reject()
+        qapp.processEvents()
+    finally:
+        mgr.worker = None
+        mgr.active_card = None
+        mgr.active_dest = None
+        mgr.last_percent = 0
+
+    # 4. Проверка свободного места в CivitaiDownloadWorker
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    worker = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/99",
+        dest_path=sd_dir / "huge.safetensors",
+    )
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.url = "https://cdn.r2.cloudflarestorage.com/huge.safetensors"
+    resp.headers = {"content-length": str(10 * 1024 ** 3), "content-type": "application/octet-stream"}
+    resp.__enter__ = lambda s: s
+    resp.__exit__ = lambda s, *a: None
+
+    errs = []
+    worker.error_occurred.connect(lambda e: errs.append(e))
+    with (
+        patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", return_value=resp),
+        patch("ui.dialogs.civitai_catalog_dialog.shutil.disk_usage", return_value=DiskUsage(100, 99, 500 * 1024 * 1024)),
+    ):
+        worker.run()
+    assert len(errs) == 1
+    assert "Недостаточно места на диске" in errs[0]
+
+    # 5. Проверка start_download() на CivitaiDownloadManager (связывание всех сигналов без AttributeError)
+    with patch("ui.dialogs.civitai_catalog_dialog.CivitaiDownloadWorker.start") as mock_start:
+        mgr.start_download(
+            card={"name": "StartTest", "filename": "s.safetensors"},
+            download_url="https://civitai.com/api/download/models/1",
+            dest_path=sd_dir / "s.safetensors",
+        )
+        mock_start.assert_called_once()
+    mgr.worker = None
+    mgr.active_card = None
+    mgr.active_dest = None
 
 
 def test_civitai_download_worker_preserves_part_on_truncated_stream(tmp_path):
@@ -391,7 +593,8 @@ def test_civitai_download_worker_preserves_part_on_truncated_stream(tmp_path):
     errors = []
     worker.error_occurred.connect(lambda e: errors.append(e))
 
-    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", return_value=resp):
+    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", return_value=resp), \
+         patch("ui.dialogs.civitai_catalog_dialog.time.sleep"):
         worker.run()
 
     assert len(errors) == 1
@@ -399,4 +602,316 @@ def test_civitai_download_worker_preserves_part_on_truncated_stream(tmp_path):
     assert part.exists()
     assert part.read_bytes() == b"partial_data"
     assert not dest.exists()
+
+
+def test_civitai_api_key_save_load_and_button_state(qapp, tmp_path, monkeypatch):
+    """Проверяет шифрование/расшифровку API-токена Civitai (DPAPI) и обновление кнопки в UI."""
+    from ui.dialogs.civitai_catalog_dialog import decrypt_civitai_token, encrypt_civitai_token
+
+    forge_root = tmp_path / "AuthForge"
+    sd_dir = forge_root / "models" / "Stable-diffusion"
+    sd_dir.mkdir(parents=True)
+    monkeypatch.setattr(config, "FORGE_ROOT_DIR", forge_root)
+    monkeypatch.setattr(config, "get_forge_models_dir", lambda: sd_dir)
+
+    encrypted = encrypt_civitai_token("my_civitai_secret_123")
+    assert encrypted.startswith("dpapi:")
+    assert "my_civitai_secret_123" not in encrypted
+    assert decrypt_civitai_token(encrypted) == "my_civitai_secret_123"
+
+    with (
+        patch("utils.config_manager.ConfigManager.load_config", return_value={"civitai_api_key": encrypted}),
+        patch("utils.config_manager.ConfigManager.update_setting") as mock_upd,
+        patch.object(CivitaiCatalogDialog, "_on_search_clicked"),
+    ):
+        dialog = CivitaiCatalogDialog(target_dir=sd_dir)
+        assert dialog._civitai_api_token == "my_civitai_secret_123"
+        assert dialog.btn_api_key.text() == "🔑 Подключён"
+
+        dialog._save_civitai_api_token("another_secret_456")
+        saved_key, saved_val = mock_upd.call_args[0]
+        assert saved_key == "civitai_api_key"
+        assert saved_val.startswith("dpapi:")
+        assert decrypt_civitai_token(saved_val) == "another_secret_456"
+
+        # Проверяем синхронизацию с app_config родительского окна (защита от перезаписи в ShutdownWorker)
+        from PyQt6.QtWidgets import QWidget
+        fake_main = QWidget()
+        fake_main.app_config = {}
+        with patch.object(dialog, "parent", return_value=fake_main):
+            dialog._save_civitai_api_token("sync_secret_789")
+        assert fake_main.app_config["civitai_api_key"].startswith("dpapi:")
+        assert decrypt_civitai_token(fake_main.app_config["civitai_api_key"]) == "sync_secret_789"
+
+        dialog._save_civitai_api_token("")
+        assert dialog.btn_api_key.text() == "🔑 Войти"
+
+        dialog.reject()
+        qapp.processEvents()
+
+
+def test_recent_downloads_tab_scans_forge_and_filters(qapp, tmp_path, monkeypatch):
+    """Проверяет вкладку 'Последние загрузки': реальную проверку папки Forge и фильтрацию."""
+    from ui.dialogs.civitai_catalog_dialog import (
+        collect_recent_civitai_downloads,
+        record_civitai_download_entry,
+    )
+
+    forge_root = tmp_path / "RecentForge"
+    sd_dir = forge_root / "models" / "Stable-diffusion"
+    lora_dir = forge_root / "models" / "Lora"
+    sd_dir.mkdir(parents=True)
+    lora_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "FORGE_ROOT_DIR", forge_root)
+    monkeypatch.setattr(config, "get_forge_models_dir", lambda: sd_dir)
+    monkeypatch.setattr(config, "DEFAULT_FORGE_LORA_DIR", lora_dir)
+
+    hist_path = tmp_path / "civitai_downloads.json"
+    monkeypatch.setattr("ui.dialogs.civitai_catalog_dialog.CIVITAI_DOWNLOADS_HISTORY_PATH", hist_path)
+
+    done_file = sd_dir / "ready_model.safetensors"
+    done_file.write_bytes(b"done_bytes")
+    part_file = lora_dir / "partial_lora.safetensors.part"
+    part_file.write_bytes(b"part_bytes")
+
+    record_civitai_download_entry(
+        {
+            "id": "10",
+            "name": "Partial LoRA",
+            "type": "LORA",
+            "size_mb": 50.0,
+            "download_url": "https://civitai.com/api/download/models/10",
+        },
+        lora_dir / "partial_lora.safetensors",
+        history_path=hist_path,
+    )
+
+    entries = collect_recent_civitai_downloads(custom_target_dir=sd_dir, history_path=hist_path)
+    by_name = {e["filename"]: e for e in entries}
+    assert by_name["ready_model.safetensors"]["status"] == "downloaded"
+    assert by_name["partial_lora.safetensors"]["status"] == "incomplete"
+    assert by_name["partial_lora.safetensors"]["download_url"] == "https://civitai.com/api/download/models/10"
+
+    with patch.object(CivitaiCatalogDialog, "_on_search_clicked"):
+        dialog = CivitaiCatalogDialog(target_dir=sd_dir)
+
+    dialog._switch_left_tab(1)
+    assert dialog.list_downloads.count() == 2
+
+    # Фильтр "Скачано"
+    idx_done = dialog.combo_dl_filter.findData("downloaded")
+    dialog.combo_dl_filter.setCurrentIndex(idx_done)
+    assert dialog.list_downloads.count() == 1
+    assert "ready_model.safetensors" in dialog.list_downloads.item(0).text()
+
+    # Фильтр "Скачивается / Недокачано"
+    idx_inc = dialog.combo_dl_filter.findData("incomplete")
+    dialog.combo_dl_filter.setCurrentIndex(idx_inc)
+    assert dialog.list_downloads.count() == 1
+    assert "partial_lora.safetensors" in dialog.list_downloads.item(0).text()
+
+    dialog.reject()
+    qapp.processEvents()
+
+
+def test_civitai_download_worker_auto_resumes_on_incomplete_read(tmp_path):
+    """При ChunkedEncodingError / IncompleteRead воркер автоматически докачивает остаток по Range."""
+    import requests
+    from ui.dialogs.civitai_catalog_dialog import CivitaiDownloadWorker
+
+    dest = tmp_path / "auto_resume.safetensors"
+    worker = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/555",
+        dest_path=dest,
+    )
+
+    def broken_iter(chunk_size=None):
+        yield b"part1_"
+        raise requests.exceptions.ChunkedEncodingError("IncompleteRead(6 bytes read, 5 more expected)")
+
+    resp1 = MagicMock()
+    resp1.status_code = 200
+    resp1.url = "https://cdn.r2.cloudflarestorage.com/auto_resume.safetensors"
+    resp1.headers = {"content-length": "11", "content-type": "application/octet-stream"}
+    resp1.iter_content.side_effect = broken_iter
+    resp1.__enter__ = lambda s: s
+    resp1.__exit__ = lambda s, *a: None
+
+    resp2 = MagicMock()
+    resp2.status_code = 206
+    resp2.url = "https://cdn.r2.cloudflarestorage.com/auto_resume.safetensors"
+    resp2.headers = {"content-length": "5", "content-range": "bytes 6-10/11", "content-type": "application/octet-stream"}
+    resp2.iter_content.return_value = [b"part2"]
+    resp2.__enter__ = lambda s: s
+    resp2.__exit__ = lambda s, *a: None
+
+    finished = []
+    errors = []
+    worker.finished_successfully.connect(lambda p: finished.append(p))
+    worker.error_occurred.connect(lambda e: errors.append(e))
+
+    with (
+        patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", side_effect=[resp1, resp2]),
+        patch("ui.dialogs.civitai_catalog_dialog.time.sleep"),
+    ):
+        worker.run()
+
+    assert errors == []
+    assert len(finished) == 1
+    assert dest.read_bytes() == b"part1_part2"
+
+
+def test_background_download_survives_dialog_close_and_pauses_on_app_exit(qapp, tmp_path, monkeypatch):
+    """Закрытие диалога не останавливает фоновую загрузку, а pause_active_civitai_download ставит её на паузу."""
+    from ui.dialogs.civitai_catalog_dialog import (
+        CivitaiDownloadManager,
+        pause_active_civitai_download,
+    )
+
+    forge_root = tmp_path / "BgForge"
+    sd_dir = forge_root / "models" / "Stable-diffusion"
+    sd_dir.mkdir(parents=True)
+    monkeypatch.setattr(config, "FORGE_ROOT_DIR", forge_root)
+    monkeypatch.setattr(config, "get_forge_models_dir", lambda: sd_dir)
+
+    mgr = CivitaiDownloadManager.get_instance()
+    fake_worker = MagicMock()
+    fake_worker.isRunning.return_value = True
+    mgr.worker = fake_worker
+    mgr.active_dest = sd_dir / "bg_model.safetensors"
+    mgr.last_percent = 33
+    mgr.last_downloaded_mb = 200.0
+    mgr.last_speed_mbps = 1.2
+    mgr.last_eta_sec = 90
+
+    try:
+        with patch.object(CivitaiCatalogDialog, "_on_search_clicked"):
+            dialog = CivitaiCatalogDialog(target_dir=sd_dir)
+
+        # При повторном открытии UI сразу восстанавливает прогресс фоновой загрузки
+        assert "33%" in dialog.btn_download.text()
+        assert not dialog.download_box.isHidden()
+
+        # Закрытие диалога НЕ должно ставить фоновую загрузку на паузу
+        dialog.reject()
+        qapp.processEvents()
+        fake_worker.pause.assert_not_called()
+
+        # А при полном выходе из приложения вызывается pause_active_civitai_download()
+        pause_active_civitai_download(wait_ms=100)
+        fake_worker.pause.assert_called_once()
+        fake_worker.wait.assert_called_once_with(100)
+    finally:
+        mgr.worker = None
+        mgr.active_dest = None
+        mgr.last_percent = 0
+
+
+def test_background_ui_restores_card_separates_other_card_and_checks_disk_space(qapp, tmp_path, monkeypatch):
+    """Проверяет восстановление правой карточки, блокировку чужой карточки и проверку места на диске."""
+    from collections import namedtuple
+    from ui.dialogs.civitai_catalog_dialog import CivitaiDownloadManager, CivitaiDownloadWorker
+
+    forge_root = tmp_path / "SpaceForge"
+    sd_dir = forge_root / "models" / "Stable-diffusion"
+    sd_dir.mkdir(parents=True)
+    monkeypatch.setattr(config, "FORGE_ROOT_DIR", forge_root)
+    monkeypatch.setattr(config, "get_forge_models_dir", lambda: sd_dir)
+
+    mgr = CivitaiDownloadManager.get_instance()
+    fake_worker = MagicMock()
+    fake_worker.isRunning.return_value = True
+    mgr.worker = fake_worker
+    mgr.active_card = {
+        "name": "Active BG Model",
+        "version_name": "v2",
+        "type": "Checkpoint",
+        "base_model": "SDXL Hyper",
+        "size_mb": 4096.0,
+        "filename": "active_bg.safetensors",
+        "download_url": "https://civitai.com/api/download/models/1",
+    }
+    mgr.active_dest = sd_dir / "active_bg.safetensors"
+    mgr.last_percent = 55
+    mgr.last_downloaded_mb = 2250.0
+    mgr.last_speed_mbps = 2.5
+
+    try:
+        with patch.object(CivitaiCatalogDialog, "_on_search_clicked"):
+            dialog = CivitaiCatalogDialog(target_dir=sd_dir)
+
+        # 1. Правая карточка восстановлена
+        assert "Active BG Model" in dialog.lbl_title.text()
+
+        # 2. При выборе ДРУГОЙ карточки кнопка не даёт отменить фоновую загрузку
+        dialog.cards_data = [
+            {
+                "id": "2",
+                "name": "Other Model",
+                "type": "Checkpoint",
+                "version_name": "v1",
+                "size_mb": 100.0,
+                "base_model": "SD 1.5",
+                "trained_words": [],
+                "filename": "other.safetensors",
+                "download_url": "https://civitai.com/api/download/models/2",
+                "meta": {},
+                "description": "",
+            }
+        ]
+        dialog.list_results.addItem("Other Model")
+        dialog.list_results.setCurrentRow(0)
+        dialog._on_card_selected(dialog.list_results.item(0))
+        assert not dialog.btn_download.isEnabled()
+        assert "Идёт загрузка: Active BG Model" in dialog.btn_download.text()
+        assert dialog.btn_cancel_dl.isHidden()
+
+        # 3. Завершение загрузки не закрывает диалог (accept не вызывается)
+        with patch.object(dialog, "accept") as mock_acc:
+            dialog._on_download_success(sd_dir / "active_bg.safetensors", mgr.active_card)
+            mock_acc.assert_not_called()
+
+        dialog.reject()
+        qapp.processEvents()
+    finally:
+        mgr.worker = None
+        mgr.active_card = None
+        mgr.active_dest = None
+        mgr.last_percent = 0
+
+    # 4. Проверка свободного места в CivitaiDownloadWorker
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    worker = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/99",
+        dest_path=sd_dir / "huge.safetensors",
+    )
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.url = "https://cdn.r2.cloudflarestorage.com/huge.safetensors"
+    resp.headers = {"content-length": str(10 * 1024 ** 3), "content-type": "application/octet-stream"}
+    resp.__enter__ = lambda s: s
+    resp.__exit__ = lambda s, *a: None
+
+    errs = []
+    worker.error_occurred.connect(lambda e: errs.append(e))
+    with (
+        patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", return_value=resp),
+        patch("ui.dialogs.civitai_catalog_dialog.shutil.disk_usage", return_value=DiskUsage(100, 99, 500 * 1024 * 1024)),
+    ):
+        worker.run()
+    assert len(errs) == 1
+    assert "Недостаточно места на диске" in errs[0]
+
+    # 5. Проверка start_download() на CivitaiDownloadManager (связывание всех сигналов без AttributeError)
+    with patch("ui.dialogs.civitai_catalog_dialog.CivitaiDownloadWorker.start") as mock_start:
+        mgr.start_download(
+            card={"name": "StartTest", "filename": "s.safetensors"},
+            download_url="https://civitai.com/api/download/models/1",
+            dest_path=sd_dir / "s.safetensors",
+        )
+        mock_start.assert_called_once()
+    mgr.worker = None
+    mgr.active_card = None
+    mgr.active_dest = None
 

@@ -740,13 +740,25 @@ def apply_selective_update_from_zip(
         extract_root = Path(tmp_dir) / "extracted"
         extract_root.mkdir(parents=True, exist_ok=True)
         extracted_map: Dict[str, Path] = {}
+        archive_manifest: Optional[Dict[str, Any]] = None
 
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.infolist():
                 if member.is_dir():
                     continue
                 rel_path = _strip_release_archive_prefix(member.filename, app_version=app_ver)
-                if not rel_path or rel_path not in selected_set:
+                if not rel_path:
+                    continue
+                if rel_path == MANIFEST_FILENAME:
+                    try:
+                        with zf.open(member, "r") as mf:
+                            parsed_m = json.loads(mf.read().decode("utf-8"))
+                        if isinstance(parsed_m, dict) and isinstance(parsed_m.get("files"), dict):
+                            archive_manifest = parsed_m
+                    except Exception as m_err:
+                        logger.warning(f"[Updater] Не удалось прочитать {MANIFEST_FILENAME} из архива: {m_err}")
+                    continue
+                if rel_path not in selected_set:
                     continue
 
                 target_tmp = (extract_root / rel_path).resolve()
@@ -808,27 +820,46 @@ def apply_selective_update_from_zip(
                     except OSError:
                         pass
 
-    # Обновление локального release_manifest.json
-    if result.applied_files:
+    # Обновление локального release_manifest.json (приоритет у манифеста из архива)
+    effective_remote = archive_manifest or remote_manifest
+    if result.applied_files or archive_manifest is not None:
+        eff_ver = str(effective_remote.get("app_version", app_ver))
         local_manifest = load_local_manifest(base) or {
             "schema_version": SCHEMA_VERSION,
-            "app_version": app_ver,
-            "tag": remote_manifest.get("tag", f"v{app_ver}"),
-            "target_branch": remote_manifest.get("target_branch", TARGET_BRANCH),
+            "app_version": eff_ver,
+            "tag": effective_remote.get("tag", f"v{eff_ver}"),
+            "target_branch": effective_remote.get("target_branch", TARGET_BRANCH),
             "files": {},
         }
         files_dict = dict(local_manifest.get("files") or {})
-        remote_files = remote_manifest.get("files") or {}
+        remote_files = effective_remote.get("files") or {}
+        locked_or_errored = set(result.locked_files) | {e.split(":", 1)[0] for e in result.errors}
 
-        for rel_path in result.applied_files:
-            if rel_path in remote_files:
-                files_dict[rel_path] = dict(remote_files[rel_path])
+        # 1. Применённые файлы и файлы, уже совпадающие локально с эталоном релиза
+        for raw_rel, r_meta in remote_files.items():
+            rel_path = normalize_rel_path(raw_rel)
+            if not isinstance(r_meta, dict):
+                continue
+            if rel_path in result.applied_files:
+                files_dict[rel_path] = dict(r_meta)
+            elif rel_path not in locked_or_errored:
+                r_sha = str(r_meta.get("sha256", "")).strip().lower()
+                if r_sha and compute_file_sha256(base / rel_path) == r_sha:
+                    files_dict[rel_path] = dict(r_meta)
 
-        # Если конфликтов/пропусков не осталось, обновляем метаданные релиза полностью
+        # 2. Удаляем устаревшие записи о файлах, которых больше нет в новом релизе
+        for old_rel in list(files_dict.keys()):
+            if old_rel not in remote_files and not (base / old_rel).is_file():
+                files_dict.pop(old_rel, None)
+
+        # Если конфликтов/блокировок/пропусков не осталось, принимаем метаданные релиза полностью
         if not result.locked_files and not result.errors and not result.missing_in_archive:
-            local_manifest["app_version"] = app_ver
-            local_manifest["tag"] = remote_manifest.get("tag", f"v{app_ver}")
-            local_manifest["target_branch"] = remote_manifest.get("target_branch", TARGET_BRANCH)
+            for old_rel in list(files_dict.keys()):
+                if old_rel not in remote_files:
+                    files_dict.pop(old_rel, None)
+            local_manifest["app_version"] = eff_ver
+            local_manifest["tag"] = effective_remote.get("tag", f"v{eff_ver}")
+            local_manifest["target_branch"] = effective_remote.get("target_branch", TARGET_BRANCH)
 
         local_manifest["files"] = files_dict
         local_manifest["aggregate_hash"] = compute_aggregate_hash(files_dict)

@@ -217,13 +217,19 @@ class TokenBudgetManager:
         }
 
     @staticmethod
-    def get_target_context_window(mode: str = "assistant") -> int:
+    def get_target_context_window(mode: str = "assistant", model_name: Optional[str] = None) -> int:
         """
-        Возвращает целевой контекст активного режима из config.MODE_PROFILES:
-        - 14336 для Ассистента
-        - 24576 для Ролевого режима (RP)
-        - 28672 для Инженера
+        Возвращает целевой контекст активного режима с учетом адаптивного лимита модели:
+        active_ctx = min(mode_target_ctx, model_effective_ctx).
         """
+        try:
+            from services.session_manager import get_mode_profile
+            profile = get_mode_profile(mode, model_name=model_name)
+            if isinstance(profile, dict) and profile.get("context_length"):
+                return int(profile["context_length"])
+        except Exception:
+            pass
+
         try:
             from config import MODE_PROFILES
         except ImportError:
@@ -248,6 +254,7 @@ class TokenBudgetManager:
         mode: str = "assistant",
         free_vram_mb: Optional[int] = None,
         target_context_window: Optional[int] = None,
+        model_name: Optional[str] = None,
     ) -> ContextTierDecision:
         """
         Двухконтурная модель управления контекстом (Token Budget + Emergency VRAM Guard).
@@ -274,7 +281,7 @@ class TokenBudgetManager:
         prompt_tokens = max(0, prompt_tokens)
 
         if target_context_window is None or target_context_window <= 0:
-            target_ctx = cls.get_target_context_window(mode)
+            target_ctx = cls.get_target_context_window(mode, model_name=model_name)
         else:
             target_ctx = int(target_context_window)
 

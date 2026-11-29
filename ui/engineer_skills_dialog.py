@@ -15,21 +15,25 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize
 from PyQt6.QtGui import QPixmap, QIcon, QColor, QBrush, QFont
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QWidget,
+    QVBoxLayout, QHBoxLayout, QLabel, QFrame, QWidget,
     QSplitter, QScrollArea, QFileDialog, QMessageBox, QHeaderView,
     QProgressBar, QListWidgetItem, QTableWidgetItem
 )
+from qframelesswindow import FramelessDialog
 from qfluentwidgets import (
+    FluentTitleBar,
     LineEdit,
     TextEdit,
     PushButton,
     PrimaryPushButton,
     ListWidget,
     TableWidget,
+    SmoothScrollDelegate,
     FluentIcon as FIF,
     InfoBar,
     InfoBarPosition
 )
+from ui.common.palette_utils import extract_adaptive_palette
 from ui.common.toast_helper import toast_success, toast_warning, toast_error
 
 from services.engineer_skill_router import (
@@ -260,7 +264,7 @@ class RoutingTestWorker(QThread):
                 self.error_occurred.emit(str(e))
 
 
-class EngineerSkillsDialog(QDialog):
+class EngineerSkillsDialog(FramelessDialog):
     """
     Центр управления знаниями инженера (Skills Hub):
     - Сплит 35% / 65% (Список скиллов + Форма просмотра/редактирования)
@@ -269,9 +273,25 @@ class EngineerSkillsDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("🧠 Знания инженера (Skills Hub)")
+        self.setObjectName("EngineerSkillsDialog")
+        self.setWindowTitle("Знания инженера (Skills Hub) — NeonRoute")
         self.resize(1020, 780)
         self.setMinimumSize(880, 640)
+
+        title_bar = FluentTitleBar(self)
+        self.setTitleBar(title_bar)
+        self.titleBar.setFixedHeight(46)
+        if hasattr(self.titleBar, "minBtn") and self.titleBar.minBtn:
+            self.titleBar.minBtn.hide()
+        if hasattr(self.titleBar, "maxBtn") and self.titleBar.maxBtn:
+            self.titleBar.maxBtn.hide()
+        if hasattr(self.titleBar, "closeBtn") and self.titleBar.closeBtn:
+            self.titleBar.closeBtn.setVisible(True)
+            try:
+                self.titleBar.closeBtn.clicked.disconnect()
+            except Exception:
+                pass
+            self.titleBar.closeBtn.clicked.connect(self.close)
 
         self.router = EngineerSkillRouter.get_instance()
         self._current_selected_id: Optional[str] = None
@@ -282,36 +302,65 @@ class EngineerSkillsDialog(QDialog):
         self._setup_ui()
         self._populate_skills_list()
 
+    def _resolve_pixmap(self) -> Optional[QPixmap]:
+        p = self.parent()
+        while p:
+            if hasattr(p, "background_pixmap") and p.background_pixmap and not p.background_pixmap.isNull():
+                return p.background_pixmap
+            if hasattr(p, "window") and hasattr(p.window, "background_pixmap") and p.window.background_pixmap:
+                return p.window.background_pixmap
+            p = p.parent()
+        return None
+
     def _setup_style(self):
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #0B0F19;
+        palette = extract_adaptive_palette(self._resolve_pixmap())
+        self.setStyleSheet(f"""
+            EngineerSkillsDialog#EngineerSkillsDialog {{
+                background-color: {palette['bg']};
                 color: #CBD5E1;
+                border: 1px solid {palette['border']};
+                border-radius: 14px;
                 font-family: 'Inter', 'Segoe UI', sans-serif;
-            }
-            QSplitter::handle {
+            }}
+            FluentTitleBar {{
+                background-color: {palette['bg']};
+                border-top-left-radius: 14px;
+                border-top-right-radius: 14px;
+            }}
+            FluentTitleBar QLabel {{
+                color: #F8FAFC;
+                font-family: 'Segoe UI', -apple-system, sans-serif;
+                font-weight: 600;
+                font-size: 13px;
+            }}
+            QWidget#EngineerSkillsBody {{
+                background-color: {palette['bg']};
+                border-bottom-left-radius: 14px;
+                border-bottom-right-radius: 14px;
+            }}
+            QSplitter::handle {{
                 background-color: rgba(255, 255, 255, 0.06);
-            }
-            QSplitter::handle:hover {
+            }}
+            QSplitter::handle:hover {{
                 background-color: #00F0FF;
-            }
-            ListWidget {
+            }}
+            ListWidget {{
                 background-color: rgba(15, 23, 42, 0.70);
                 border: 1px solid rgba(255, 255, 255, 0.08);
                 border-radius: 8px;
                 padding: 4px;
-            }
-            ListWidget::item {
+            }}
+            ListWidget::item {{
                 border-radius: 6px;
                 margin-bottom: 2px;
-            }
-            ListWidget::item:selected {
+            }}
+            ListWidget::item:selected {{
                 background-color: rgba(0, 240, 255, 0.14);
-            }
-            ListWidget::item:hover:!selected {
+            }}
+            ListWidget::item:hover:!selected {{
                 background-color: rgba(255, 255, 255, 0.04);
-            }
-            TableWidget {
+            }}
+            TableWidget {{
                 background-color: rgba(15, 23, 42, 0.70);
                 border: 1px solid rgba(255, 255, 255, 0.08);
                 border-radius: 8px;
@@ -320,12 +369,12 @@ class EngineerSkillsDialog(QDialog):
                 selection-background-color: rgba(0, 240, 255, 0.16);
                 selection-color: #00F0FF;
                 font-size: 12px;
-            }
-            TableWidget::item {
+            }}
+            TableWidget::item {{
                 padding: 4px 8px;
                 border-bottom: 1px solid rgba(255, 255, 255, 0.03);
-            }
-            QHeaderView::section {
+            }}
+            QHeaderView::section {{
                 background-color: rgba(18, 24, 38, 0.95);
                 color: #94A3B8;
                 font-size: 11px;
@@ -334,19 +383,27 @@ class EngineerSkillsDialog(QDialog):
                 border: none;
                 border-bottom: 1px solid rgba(255, 255, 255, 0.08);
                 border-right: 1px solid rgba(255, 255, 255, 0.04);
-            }
-            QLabel {
+            }}
+            QLabel {{
                 color: #CBD5E1;
-            }
-            QScrollArea {
+            }}
+            QScrollArea {{
                 background: transparent;
                 border: none;
-            }
+            }}
         """)
 
     def _setup_ui(self):
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(18, 16, 18, 16)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 46, 0, 0)
+        root_layout.setSpacing(0)
+
+        body_widget = QWidget(self)
+        body_widget.setObjectName("EngineerSkillsBody")
+        root_layout.addWidget(body_widget)
+
+        main_layout = QVBoxLayout(body_widget)
+        main_layout.setContentsMargins(18, 12, 18, 16)
         main_layout.setSpacing(14)
 
         # 1. Верхний заголовок
@@ -396,6 +453,7 @@ class EngineerSkillsDialog(QDialog):
         right_scroll = QScrollArea(top_splitter)
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._skills_scroll_delegate = SmoothScrollDelegate(right_scroll)
 
         right_container = QWidget()
         right_layout = QVBoxLayout(right_container)

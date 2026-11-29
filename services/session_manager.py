@@ -49,8 +49,8 @@ DEFAULT_SAMPLING_BY_MODE: Dict[str, Dict[str, Any]] = {
 }
 
 
-def get_mode_profile(mode: str = "assistant") -> Dict[str, Any]:
-    """Возвращает параметры режима (SSOT) с защитой мастер-предохранителем."""
+def get_mode_profile(mode: str = "assistant", model_name: Optional[str] = None) -> Dict[str, Any]:
+    """Возвращает параметры режима (SSOT) с защитой мастер-предохранителем и адаптивным лимитом модели."""
     from utils.config_manager import ConfigManager
     from config import HARDWARE_MAX_CONTEXT_LENGTH, MASTER_MAX_RESPONSE_TOKENS
 
@@ -74,7 +74,38 @@ def get_mode_profile(mode: str = "assistant") -> Dict[str, Any]:
             pass
 
     # Мастер-предохранитель: аппаратный потолок VRAM и длины ответа
-    profile["context_length"] = min(int(profile.get("context_length", 14336)), HARDWARE_MAX_CONTEXT_LENGTH)
+    mode_target_ctx = min(int(profile.get("context_length", 14336)), HARDWARE_MAX_CONTEXT_LENGTH)
+    profile["mode_target_context"] = mode_target_ctx
+    profile["context_length"] = mode_target_ctx
+
+    eff_model = (model_name or "").strip()
+    if not eff_model:
+        if key == "engineer":
+            eff_model = str(cfg.get("engineer_model_name") or cfg.get("engineer_model") or "").strip()
+        elif key == "roleplay":
+            eff_model = str(cfg.get("rp_model_name") or cfg.get("active_model") or "").strip()
+        else:
+            eff_model = str(cfg.get("assistant_model_name") or cfg.get("active_model") or "").strip()
+
+    if eff_model and not eff_model.lower().startswith("default"):
+        try:
+            from services.layer_budgeter import LayerBudgeter
+            resolved_p = LayerBudgeter._resolve_model_path_safe(eff_model)
+            has_override = LayerBudgeter._get_manual_context_override(eff_model, resolved_path=resolved_p) is not None
+            if has_override or (resolved_p is not None and resolved_p.is_file()):
+                model_effective_ctx = int(LayerBudgeter.get_effective_model_context(eff_model))
+                active_ctx = min(mode_target_ctx, model_effective_ctx)
+                profile["model_effective_context"] = model_effective_ctx
+                profile["context_length"] = active_ctx
+                if active_ctx < mode_target_ctx and mode_target_ctx > 0:
+                    base_hist = int(profile.get("history_tokens", 11000))
+                    scaled_hist = max(2048, int(base_hist * (active_ctx / float(mode_target_ctx))))
+                    max_hist_allowed = max(2048, active_ctx - 2560)
+                    profile["base_history_tokens"] = base_hist
+                    profile["history_tokens"] = min(scaled_hist, max_hist_allowed)
+        except Exception:
+            pass
+
     if "sampling" in profile and "max_tokens" in profile["sampling"]:
         profile["sampling"]["max_tokens"] = min(int(profile["sampling"]["max_tokens"]), MASTER_MAX_RESPONSE_TOKENS)
 

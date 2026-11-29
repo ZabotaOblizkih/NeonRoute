@@ -118,7 +118,22 @@ def resolve_forge_models_directory(forge_root: Optional[Path], launcher_path: Op
         return (custom["models_dir"] / "Stable-diffusion").resolve()
 
     if forge_root:
-        return (Path(forge_root).resolve() / "models" / "Stable-diffusion")
+        root = Path(forge_root).resolve()
+        candidates: List[Path] = []
+        if root.is_dir():
+            for sub in sorted(root.iterdir()):
+                if sub.is_dir() and (sub / "webui" / "models" / "Stable-diffusion").is_dir():
+                    candidates.append(sub / "webui" / "models" / "Stable-diffusion")
+        candidates.extend([
+            root / "webui" / "models" / "Stable-diffusion",
+            root / "models" / "Stable-diffusion",
+        ])
+        for cand in candidates:
+            if cand.is_dir():
+                return cand.resolve()
+        if (root / "webui").is_dir():
+            return (root / "webui" / "models" / "Stable-diffusion").resolve()
+        return (root / "models" / "Stable-diffusion")
 
     return (REPO_ROOT.parent / "neyroGPD" / "models" / "Stable-diffusion").resolve()
 
@@ -680,6 +695,8 @@ def check_forge_environment_ready(
             env=clean_env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )

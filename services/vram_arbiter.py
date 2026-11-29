@@ -58,6 +58,13 @@ def resolve_active_llm_target(
     if (not target_model or target_model.startswith("default")) and fallback_model:
         target_model = str(fallback_model).strip()
 
+    if target_model:
+        try:
+            from services.layer_budgeter import LayerBudgeter
+            ctx_len = int(LayerBudgeter.get_effective_model_context(target_model) or ctx_len)
+        except Exception:
+            pass
+
     return target_model, ctx_len, is_eng, is_rp
 
 

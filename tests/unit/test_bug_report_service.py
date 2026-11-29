@@ -296,3 +296,63 @@ def test_build_bug_report_payload_contains_build_hash_line(monkeypatch, tmp_path
 
     payload = build_bug_report_payload(error_summary="Test error", log_tail_lines=0)
     assert "- **Build Hash**: `1234abcd5678`" in payload.body
+
+
+def test_sanitize_text_masks_r2_presigned_url_params():
+    raw = (
+        "Redirected to https://abc.r2.cloudflarestorage.com/models/file.safetensors"
+        "?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        "&X-Amz-Credential=AKIATESTCREDENTIAL123"
+        "&X-Amz-Signature=deadbeefcafebabe9999"
+        "&X-Amz-Security-Token=secTokenXYZ"
+    )
+    cleaned = sanitize_text(raw)
+    assert "AKIATESTCREDENTIAL123" not in cleaned
+    assert "deadbeefcafebabe9999" not in cleaned
+    assert "secTokenXYZ" not in cleaned
+    assert "r2.cloudflarestorage.com/models/file.safetensors" in cleaned
+    assert "X-Amz-Signature=<REDACTED>" in cleaned
+
+
+def test_resolve_build_hash_falls_back_to_aggregate_hash(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    for attr in ("BUILD_HASH", "APP_BUILD_HASH", "GIT_COMMIT"):
+        monkeypatch.delattr(config, attr, raising=False)
+
+    (tmp_path / "release_manifest.json").write_text(
+        '{"app_version": "0.9.9.0-beta", "aggregate_hash": "deadbeef1234567890"}\n',
+        encoding="utf-8",
+    )
+    assert _resolve_build_hash() == "deadbeef1234"
+
+
+def test_collect_environment_summary_includes_integrity_and_runtime_profile(monkeypatch, tmp_path):
+    from services.integrity_service import StartupIntegrityReport
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    (logs_dir / "stderr.log").write_text("Fatal C-ext warning\n", encoding="utf-8")
+    monkeypatch.setattr(config, "LOGS_DIR", logs_dir)
+
+    fake_report = StartupIntegrityReport(
+        manifest_present=True,
+        checked_count=10,
+        mismatches=[("config.py", "aaa", "bbb")],
+    )
+    fake_cfg = {
+        "last_mode": "assistant",
+        "llm_backend": "llama_cpp",
+        "selected_model": r"C:\Users\Alice\models\qwen.gguf",
+    }
+
+    with (
+        patch("services.integrity_service.get_last_integrity_report", return_value=fake_report),
+        patch("utils.config_manager.ConfigManager.load_config", return_value=fake_cfg),
+    ):
+        payload = build_bug_report_payload(error_summary="Test", log_tail_lines=20)
+
+    assert "MISMATCH (1/10: config.py)" in payload.body
+    assert "assistant" in payload.body
+    assert "Alice" not in payload.body
+    assert "stderr.log" in payload.body
+    assert "Fatal C-ext warning" in payload.body

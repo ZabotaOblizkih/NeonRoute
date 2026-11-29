@@ -276,14 +276,6 @@ class TestTwoCircuitContextBudget:
         assert d3_over.history_limit == 24
         assert d3_over.max_tokens == 512
 
-    def test_target_context_window_resolution_by_mode(self):
-        """Проверка разрешения целевого контекста из MODE_PROFILES."""
-        assert TokenBudgetManager.get_target_context_window("assistant") == 14336
-        assert TokenBudgetManager.get_target_context_window("roleplay") == 24576
-        assert TokenBudgetManager.get_target_context_window("rp") == 24576
-        assert TokenBudgetManager.get_target_context_window("engineer") == 28672
-        assert TokenBudgetManager.get_target_context_window("engineering") == 28672
-
     def test_input_as_messages_list(self):
         """Проверка автоматической оценки токенов списка сообщений."""
         messages = [

@@ -26,7 +26,7 @@ logger = logging.getLogger("NeonRoute.BugReport")
 
 DEFAULT_BUG_REPORT_ENDPOINT = "https://neonroute-bug-reporter.neonroute-logs-2026.workers.dev"
 MAX_TITLE_CHARS = 200
-DEFAULT_MAX_BODY_CHARS = 12000
+DEFAULT_MAX_BODY_CHARS = 14000
 TRUNCATION_MARKER = "\n\n... [Отчёт усечён до лимита символов]"
 
 # Предкомпилированные регулярные выражения для санитизации чувствительных данных
@@ -43,7 +43,7 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|\bsk-[A-Za-z0-9_\-]{12,}\b"
 )
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:token|api_key|apikey|key|secret|password|auth|access_token)=)([^&\s\"']+)"
+    r"(?i)([?&](?:token|api_key|apikey|key|secret|password|auth|access_token|x-amz-signature|x-amz-credential|x-amz-security-token|signature|awsaccesskeyid)=)([^&\s\"']+)"
 )
 _BEARER_RE = re.compile(
     r"(?i)\b(authorization\s*:\s*bearer\s+)([^\s\"']+)"
@@ -198,7 +198,7 @@ def _resolve_build_hash() -> str:
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if isinstance(manifest, dict):
-                    for key in ("build_hash", "git_commit", "commit"):
+                    for key in ("build_hash", "git_commit", "commit", "aggregate_hash"):
                         short = _normalize_short_hash(manifest.get(key))
                         if short:
                             return short
@@ -249,12 +249,16 @@ def collect_environment_summary() -> Dict[str, Any]:
     summary: Dict[str, Any] = {
         "app_version": "N/A",
         "build_hash": _resolve_build_hash(),
+        "integrity": "N/A",
         "os": "N/A",
         "python": "N/A",
         "gpu": "N/A",
         "vram_total_mb": "N/A",
+        "vram_free_mb": "N/A",
         "ram_total_gb": "N/A",
         "ram_available_gb": "N/A",
+        "gpu_owner": "N/A",
+        "runtime_profile": {},
         "missing_dependencies": "N/A",
         "packages": {},
     }
@@ -285,6 +289,7 @@ def collect_environment_summary() -> Dict[str, Any]:
     try:
         gpu_name = None
         vram_mb = None
+        vram_free_mb = None
         try:
             import pynvml
 
@@ -298,6 +303,7 @@ def collect_environment_summary() -> Dict[str, Any]:
                     gpu_name = str(raw_name)
                     mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
                     vram_mb = int(mem.total // (1024 * 1024))
+                    vram_free_mb = int(mem.free // (1024 * 1024))
             finally:
                 try:
                     pynvml.nvmlShutdown()
@@ -319,6 +325,8 @@ def collect_environment_summary() -> Dict[str, Any]:
             summary["gpu"] = sanitize_text(gpu_name)
         if vram_mb is not None:
             summary["vram_total_mb"] = vram_mb
+        if vram_free_mb is not None:
+            summary["vram_free_mb"] = vram_free_mb
     except Exception:
         pass
 
@@ -357,6 +365,50 @@ def collect_environment_summary() -> Dict[str, Any]:
             except Exception:
                 pkgs[pkg_name] = "N/A"
         summary["packages"] = pkgs
+    except Exception:
+        pass
+
+    # 8. Статус целостности файлов (из последнего отчёта, без повторного сканирования диска)
+    try:
+        from services.integrity_service import get_last_integrity_report
+
+        rep = get_last_integrity_report()
+        if rep is not None:
+            if not rep.manifest_present:
+                summary["integrity"] = "NO_MANIFEST"
+            elif rep.mismatches:
+                preview = ", ".join(sanitize_text(m[0]) for m in rep.mismatches[:5])
+                summary["integrity"] = f"MISMATCH ({len(rep.mismatches)}/{rep.checked_count}: {preview})"
+            else:
+                summary["integrity"] = f"OK ({rep.checked_count} files)"
+    except Exception:
+        pass
+
+    # 9. Текущий владелец GPU (без принудительной инициализации синглтона)
+    try:
+        arb_mod = sys.modules.get("services.vram_arbiter")
+        arb_cls = getattr(arb_mod, "VRAMArbiter", None) if arb_mod is not None else None
+        arb_inst = getattr(arb_cls, "_instance", None) if arb_cls is not None else None
+        owner = getattr(arb_inst, "_current_owner", None) if arb_inst is not None else None
+        if owner is not None:
+            summary["gpu_owner"] = str(getattr(owner, "value", owner))
+    except Exception:
+        pass
+
+    # 10. Безопасный срез конфигурации (режим, LLM, Forge — без секретов и пользовательских путей)
+    try:
+        from utils.config_manager import ConfigManager
+        import config as _cfg
+
+        cfg = ConfigManager.load_config()
+        if isinstance(cfg, dict):
+            profile: Dict[str, Any] = {}
+            for key in ("last_mode", "llm_backend", "lm_studio_model", "selected_model", "selected_forge_checkpoint"):
+                val = cfg.get(key)
+                if val is not None and str(val).strip():
+                    profile[key] = sanitize_text(str(val).strip())[:120]
+            profile["forge_configured"] = bool(getattr(_cfg, "FORGE_ROOT_DIR", None))
+            summary["runtime_profile"] = profile
     except Exception:
         pass
 
@@ -406,6 +458,10 @@ def _collect_recent_logs(log_tail_lines: int) -> str:
         crash_lines = _read_tail_lines(logs_dir / "crash.log", min(log_tail_lines, 30))
         if crash_lines:
             chunks.append("### crash.log (tail)\n" + "\n".join(crash_lines))
+
+        stderr_lines = _read_tail_lines(logs_dir / "stderr.log", min(log_tail_lines, 30))
+        if stderr_lines:
+            chunks.append("### stderr.log (tail)\n" + "\n".join(stderr_lines))
     except Exception:
         pass
 
@@ -415,7 +471,7 @@ def _collect_recent_logs(log_tail_lines: int) -> str:
 def build_bug_report_payload(
     error_summary: str = "",
     traceback_text: str = "",
-    log_tail_lines: int = 50,
+    log_tail_lines: int = 80,
     max_body_chars: int = DEFAULT_MAX_BODY_CHARS,
     source: str = "manual",
 ) -> BugReportPayload:
@@ -441,10 +497,12 @@ def build_bug_report_payload(
             "## Окружение\n"
             f"- **App Version**: `{env_summary.get('app_version', 'N/A')}`\n"
             f"- **Build Hash**: `{env_summary.get('build_hash', 'N/A')}`\n"
+            f"- **Integrity**: `{env_summary.get('integrity', 'N/A')}`\n"
             f"- **OS**: `{env_summary.get('os', 'N/A')}`\n"
             f"- **Python**: `{env_summary.get('python', 'N/A')}`\n"
-            f"- **GPU**: `{env_summary.get('gpu', 'N/A')}` (VRAM: `{env_summary.get('vram_total_mb', 'N/A')}` MB)\n"
+            f"- **GPU**: `{env_summary.get('gpu', 'N/A')}` (VRAM: `{env_summary.get('vram_free_mb', 'N/A')}` free / `{env_summary.get('vram_total_mb', 'N/A')}` total MB, Owner: `{env_summary.get('gpu_owner', 'N/A')}`)\n"
             f"- **RAM**: `{env_summary.get('ram_available_gb', 'N/A')}` / `{env_summary.get('ram_total_gb', 'N/A')}` GB\n"
+            f"- **Runtime Profile**: `{env_summary.get('runtime_profile', {})}`\n"
             f"- **Missing Deps**: `{env_summary.get('missing_dependencies', 'N/A')}`\n"
             f"- **Packages**: `{env_summary.get('packages', {})}`"
         ),

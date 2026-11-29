@@ -102,10 +102,12 @@ class EngineerControllerMixin:
             # 2. Чистая загрузка назначенной модели инженера (ensure_model_loaded проверяет под _reload_lock)
             if hasattr(self, "lm_client") and hasattr(self.lm_client, "ensure_model_loaded"):
                 from services.subagent_engineer import SubagentEngineer
+                from services.layer_budgeter import LayerBudgeter
                 try:
+                    eng_ctx = LayerBudgeter.get_effective_model_context(eng_model) if eng_model else getattr(SubagentEngineer, "ENGINEER_CONTEXT_LENGTH", 28672)
                     self.lm_client.ensure_model_loaded(
                         preferred_model=eng_model,
-                        context_length=getattr(SubagentEngineer, "ENGINEER_CONTEXT_LENGTH", 28672),
+                        context_length=eng_ctx,
                         gpu_ratio=getattr(SubagentEngineer, "ENGINEER_GPU_RATIO", "1.0")
                     )
                 except Exception as e:

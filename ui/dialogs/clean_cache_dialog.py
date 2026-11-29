@@ -14,9 +14,13 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QCursor
 import json
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox,
+    QVBoxLayout, QHBoxLayout, QLabel, QCheckBox,
     QPushButton, QProgressBar, QMessageBox, QFrame, QWidget
 )
+from qframelesswindow import FramelessDialog
+from qfluentwidgets import FluentTitleBar
+
+from ui.common.palette_utils import extract_adaptive_palette
 
 from config import (
     FORGE_ROOT_DIR, HISTORY_DIR, BASE_DIR, LOGS_DIR, DATA_DIR,
@@ -325,72 +329,125 @@ class CacheCleanWorker(QThread):
         self.clean_completed.emit(total_freed, cleared_summary)
 
 
-class CleanCacheDialog(QDialog):
+class CleanCacheDialog(FramelessDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("CleanCacheDialog")
         self.setWindowTitle("Очистка кэша и временных файлов — NeonRoute")
-        self.resize(520, 420)
-        self.setMinimumWidth(460)
+        self.resize(560, 480)
+        self.setMinimumWidth(480)
 
-        # Style with Cyberpunk dark theme
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #0A0D14;
+        title_bar = FluentTitleBar(self)
+        self.setTitleBar(title_bar)
+        self.titleBar.setFixedHeight(46)
+        if hasattr(self.titleBar, "minBtn") and self.titleBar.minBtn:
+            self.titleBar.minBtn.hide()
+        if hasattr(self.titleBar, "maxBtn") and self.titleBar.maxBtn:
+            self.titleBar.maxBtn.hide()
+        if hasattr(self.titleBar, "closeBtn") and self.titleBar.closeBtn:
+            self.titleBar.closeBtn.setVisible(True)
+            try:
+                self.titleBar.closeBtn.clicked.disconnect()
+            except Exception:
+                pass
+            self.titleBar.closeBtn.clicked.connect(self.reject)
+
+        self._apply_palette()
+    def _resolve_pixmap(self):
+        p = self.parent()
+        while p:
+            if hasattr(p, "background_pixmap") and p.background_pixmap:
+                return p.background_pixmap
+            if hasattr(p, "window") and hasattr(p.window, "background_pixmap") and p.window.background_pixmap:
+                return p.window.background_pixmap
+            p = p.parent()
+        return None
+
+    def _apply_palette(self):
+        palette = extract_adaptive_palette(self._resolve_pixmap())
+        self.setStyleSheet(f"""
+            CleanCacheDialog#CleanCacheDialog {{
+                background-color: {palette['bg']};
                 color: #E2E8F0;
-                border: 1px solid #1E283D;
-            }
-            QLabel {
+                border: 1px solid {palette['border']};
+                border-radius: 14px;
+            }}
+            FluentTitleBar {{
+                background-color: {palette['bg']};
+                border-top-left-radius: 14px;
+                border-top-right-radius: 14px;
+            }}
+            FluentTitleBar QLabel {{
+                color: #F8FAFC;
+                font-family: 'Segoe UI', -apple-system, sans-serif;
+                font-weight: 600;
+                font-size: 13px;
+            }}
+            QWidget#CleanCacheBody {{
+                background-color: {palette['bg']};
+                border-bottom-left-radius: 14px;
+                border-bottom-right-radius: 14px;
+            }}
+            QFrame#CleanCacheCard {{
+                background-color: {palette['card']};
+                border: 1px solid {palette['card_border']};
+                border-radius: 10px;
+                padding: 12px;
+            }}
+            QLabel {{
                 color: #E2E8F0;
-            }
-            QCheckBox {
+                background: transparent;
+            }}
+            QCheckBox {{
                 color: #E2E8F0;
                 font-size: 13px;
                 spacing: 8px;
-            }
-            QCheckBox::indicator {
+                background: transparent;
+            }}
+            QCheckBox::indicator {{
                 width: 18px;
                 height: 18px;
                 border: 1px solid #1E3A5F;
                 border-radius: 4px;
                 background-color: #121824;
-            }
-            QCheckBox::indicator:checked {
+            }}
+            QCheckBox::indicator:checked {{
                 background-color: #00F0FF;
                 border: 1px solid #00F0FF;
                 image: none;
-            }
-            QProgressBar {
+            }}
+            QProgressBar {{
                 border: 1px solid #1E283D;
                 border-radius: 4px;
                 background-color: #121824;
                 text-align: center;
                 color: #00F0FF;
-            }
-            QProgressBar::chunk {
+            }}
+            QProgressBar::chunk {{
                 background-color: #00F0FF;
-            }
-            QPushButton {
+            }}
+            QPushButton {{
                 background-color: #162033;
                 border: 1px solid #1E3A5F;
                 color: #E2E8F0;
                 border-radius: 6px;
                 padding: 6px 16px;
                 font-weight: bold;
-            }
-            QPushButton:hover {
+            }}
+            QPushButton:hover {{
                 background-color: #1E2E4A;
                 border-color: #00F0FF;
                 color: #00F0FF;
-            }
-            QPushButton#BtnClean {
+            }}
+            QPushButton#BtnClean {{
                 background-color: #7F1D1D;
                 border: 1px solid #EF4444;
                 color: #FCA5A5;
-            }
-            QPushButton#BtnClean:hover {
+            }}
+            QPushButton#BtnClean:hover {{
                 background-color: #DC2626;
                 color: #FFFFFF;
-            }
+            }}
         """)
 
         # Define targets
@@ -431,33 +488,34 @@ class CleanCacheDialog(QDialog):
         self._start_size_scan()
 
     def _setup_ui(self):
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(20, 20, 20, 20)
-        main_layout.setSpacing(16)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 46, 0, 0)
+        root_layout.setSpacing(0)
+
+        body = QWidget(self)
+        body.setObjectName("CleanCacheBody")
+        root_layout.addWidget(body)
+
+        main_layout = QVBoxLayout(body)
+        main_layout.setContentsMargins(20, 14, 20, 18)
+        main_layout.setSpacing(14)
 
         # Header Title
-        title_lbl = QLabel("🧹 Очистка временных файлов и кэша", self)
-        title_lbl.setStyleSheet("font-size: 16px; font-weight: bold; color: #00F0FF;")
+        title_lbl = QLabel("Очистка временных файлов и кэша", body)
+        title_lbl.setStyleSheet("font-size: 17px; font-weight: 700; color: #F8FAFC;")
         main_layout.addWidget(title_lbl)
 
         desc_lbl = QLabel(
             "Выберите категории данных для безопасного удаления и освобождения места на диске.",
-            self
+            body
         )
         desc_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
         desc_lbl.setWordWrap(True)
         main_layout.addWidget(desc_lbl)
 
         # Container for Checkboxes
-        card = QFrame(self)
-        card.setStyleSheet("""
-            QFrame {
-                background-color: #101622;
-                border: 1px solid #1E283D;
-                border-radius: 8px;
-                padding: 12px;
-            }
-        """)
+        card = QFrame(body)
+        card.setObjectName("CleanCacheCard")
         card_layout = QVBoxLayout(card)
         card_layout.setSpacing(12)
 

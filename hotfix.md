@@ -1,5 +1,74 @@
 # История изменений и релизов NeonRoute
 
+## v0.9.9.1-beta (2026-11-29)
+
+> **Ключевое обновление:** фоновая загрузка и докачка моделей Civitai с авто-реконнектом, вкладка «Последние загрузки», шифрованное хранение API-ключа (Windows DPAPI), единый Fluent-интерфейс и скроллеры во всех диалогах, полная синхронизация манифеста при обновлениях и расширенная диагностика в баг-репортах.
+
+### Что добавлено
+
+- **Фоновая загрузка, докачка и вкладка «Последние загрузки» в каталоге Civitai (`ui/dialogs/civitai_catalog_dialog.py`, `ui/workers/shutdown_worker.py`):**
+  - Добавлен менеджер фоновой загрузки `CivitaiDownloadManager`: закрытие «Каталога Civitai» больше не прерывает скачивание, а при полном выходе из приложения загрузка ставится на паузу (`ShutdownWorker`) с сохранением `*.part` и закрытием активного сокета (`_close_active_io`).
+  - Добавлены пауза/докачка по HTTP `Range` (`206 Partial Content`, `416`), автоматическое переподключение при обрывах (`IncompleteRead`, `ChunkedEncodingError`, `ConnectionError`, `Timeout`), расчёт оставшегося времени (ETA) и отображение прогресса со значком паузы прямо в кнопке скачивания, а также кнопка полной отмены с удалением `*.part`.
+  - Добавлена проверка свободного места на диске (`shutil.disk_usage` с запасом 100 МБ), уведомление через `toast_success` и авторегистрация в открытом `ModelsManagerDialog` при завершении в фоне.
+  - Добавлена вкладка «Последние загрузки» (`collect_recent_civitai_downloads`, `data/civitai_downloads.json`) с реальной проверкой папок Forge и фильтрацией (`Все загрузки`, `Скачано`, `Скачивается / Недокачано`), а также фильтры архитектур `SDXL Lightning` и `SDXL Hyper`.
+  - Добавлено подключение аккаунта Civitai (`🔑 Войти` / `🔑 Подключён`) с шифрованием API-ключа через Windows DPAPI (`dpapi:<base64>`) и синхронизацией с `MainWindow.app_config`.
+- **Каскадное определение папки чекпоинтов Forge (`core/forge_locator.py`):**
+  - В `resolve_forge_models_directory()` добавлена проверка `*/webui/models/Stable-diffusion` и `webui/models/Stable-diffusion` для новых и существующих установок Forge.
+- **Единый Fluent-стиль окон и скроллеров (`ui/dialogs/`, `ui/components/`):**
+  - Окна «Модели генерации» (`models_manager_dialog.py`), «Знания инженера» (`engineer_skills_dialog.py`), «Очистка кэша и временных файлов» (`clean_cache_dialog.py`) и «Каталог Civitai» переведены на `FramelessDialog` с `FluentTitleBar` и адаптивной палитрой.
+  - Подключён `SmoothScrollDelegate` в «Логах», «Обновлениях», «Баг-репорте», «Знаниях инженера», «Моделях генерации», «Настройках текстовой модели», «Каталоге Civitai» и окне промптов предпросмотра изображений; исправлена высота строк в списке файлов `UpdatesDialog`.
+- **Обновления и диагностика баг-репортов (`services/integrity_service.py`, `config.py`, `services/bug_report_service.py`):**
+  - Реализована полная синхронизация `release_manifest.json` (включая удаление устаревших записей) при обновлении из архива и автоматическое определение более новой версии из манифеста (`resolve_effective_app_version`).
+  - В баг-репорт добавлены fallback `build_hash` на `aggregate_hash`, статус целостности файлов (`Integrity`), свободная VRAM, владелец GPU (`VRAMArbiter`), срез `runtime_profile` и хвост `logs/stderr.log`.
+
+## v0.9.9.0-beta (2026-11-28)
+
+> **Ключевое обновление:** умное адаптивное контекстное окно LLM под ваше железо с ручным ползунком и живым прогнозом VRAM, поддержка сверхлёгких 1-битных моделей Ternary-Bonsai / PrismML (`PTQ1_0`), чистый старт списка моделей генерации без захардкоженных заглушек, адаптивное автоповышение `Hires.fix` и исправление скачивания с Civitai через Cloudflare R2.
+
+### Что изменилось
+
+#### Адаптивное контекстное окно LLM и ручной контроль VRAM
+
+- **Автоматический подбор безопасного контекста под любую видеокарту:** программа теперь сама рассчитывает оптимальный размер контекстного окна для каждой текстовой модели (от 4096 до 28672 токенов с шагом 512) так, чтобы модель целиком помещалась в видеопамять без вылетов и ухода слоёв в ОЗУ. Расчёт учитывает тип KV-кэша (`f16`, `q8_0`, `q8_0_q4_0`, `q4_0`), гибридные архитектуры (`Qwen 3.5`, `Gemma 4 SWA`), пиковый буфер генерации и остаточную память после выгрузки SD Forge.
+- **Ручной ползунок контекста и живой прогноз в настройках сэмплирования:** в окне «Настройка текстовой модели (по умолчанию)...» и в настройках активного чата появился ползунок размера контекста, кнопка «Авто» и живой индикатор распределения слоёв (GPU / RAM) и расхода VRAM в реальном времени.
+- **Плавное масштабирование истории без перезапуска сервера:** переключение между режимами (Ассистент, РП, Инженер) в рамках выделенного буфера больше не перезапускает `llama-server.exe` — история диалога автоматически подстраивается под доступный лимит окна.
+
+#### Поддержка 1-битных моделей Ternary-Bonsai / PrismML (`PTQ1_0`)
+
+- **Отдельный профиль движка `PrismML` в изолированной папке `bin/prismml/`:** добавлена поддержка квантования `PTQ1_0` (например, `Ternary-Bonsai-2.5-27B-PTQ1_0`) без перезаписи стандартного `llama.cpp`. При попытке запустить такую модель программа сама предложит скачать нужный бинарник в 1 клик (также доступно в настройках движка LLM).
+- **Точный расчёт весов и гибридного attention в `LayerBudgeter`:** парсер GGUF теперь читает реальную таблицу тензоров и интервалы полного внимания (`full_attention_interval`), не учитывая линейные SSM/DeltaNet-слои в KV-кэше и позволяя загружать 27B `PTQ1_0`-модель в VRAM целиком.
+
+#### Генерация изображений, Civitai и стабильность интерфейса
+
+- **Чистый старт списка моделей генерации:** при первом запуске без настроенного профиля список моделей больше не заполняется четырьмя несуществующими моделями по умолчанию — он остаётся пустым до реального сканирования ваших чекпоинтов в SD Forge.
+- **Адаптивный `Hires.fix` (до `1.50x` для SD 1.5 и `1.35x` для SDXL FP8):** при наличии свободной видеопамяти программа автоматически повышает масштаб апскейла в быстром режиме `FAST_KEEP_VRAM` и корректно считывает `Hires upscale` из метаданных Civitai.
+- **Исправлено скачивание моделей из каталога Civitai:** в белый список CDN после редиректов добавлен официальный хранилищный домен `*.r2.cloudflarestorage.com`, а подписанные ссылки R2/S3 маскируются в логах и баг-репортах.
+- **Устранены артефакты окна после просмотра картинок и ошибки кодировки:** окно предпросмотра изображений теперь открывается как независимое модальное окно без артефактов при сворачивании/разворачивании главного окна, главное окно центрируется при старте, а все фоновые вызовы `subprocess` переведены на безопасную кодировку `UTF-8`.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Адаптивное контекстное окно и расчёт бюджета VRAM (`services/layer_budgeter.py`, `utils/config_manager.py`, `services/session_manager.py`, `services/token_budget_manager.py`, `services/context_window_builder.py`):**
+  - В `LayerBudgeter` реализован автоподбор `resolve_model_adaptive_context()` (потолки `tier_cap` по числу параметров, бинарный поиск по шагу `512` до `min(28672, native_ctx, tier_cap)` с приоритетом 100% GPU-оффлоада, учёт `FORGE_RESIDENT_CUDA_MB = 550.0` и пикового резерва `_get_eval_margin_mb`), кэширование по отпечатку железа `adaptive_ctx_hw` в `data/models_cache.json` и SSOT-резолвер `get_effective_model_context()`.
+  - Добавлен флаг `silent=True` в `detect_gpu_topology()` и `calculate_layer_offload()`, диагностическое логирование `[AdaptiveCtx]` и словарь `model_context_overrides` в `DEFAULT_SETTINGS`.
+  - В `session_manager.py`, `token_budget_manager.py`, `context_window_builder.py`, `process_manager.py`, `vram_arbiter.py`, контроллерах и `mobile_server/services/chat_service.py` внедрён сквозной проброс физического `-c` без рестарта `llama-server` при смене режимов и пропорциональное масштабирование `history_tokens` под `active_ctx = min(mode_target_ctx, model_effective_ctx)`.
+- **UI настройки контекстного окна (`ui/dialogs/model_sampling_dialog.py`, `ui/controllers/dialog_controller.py`, `ui/controllers/assistant_flow_controller.py`, `roleplay_flow_controller.py`):**
+  - В `ModelSamplingDialog` добавлены слайдер и спинбокс контекстного окна (шаг `512`), кнопка «Авто» и строка живого прогноза `lbl_ctx_forecast` (слои GPU/RAM, KV МБ, VRAM).
+  - Реализовано сохранение глобальных оверрайдов в `config.json -> model_context_overrides` и сессионных в `current_session["sampling_params"]["context_length"]` с очисткой кэша слота `clear_kv_slot_cache()` и перезапуском `llama-server` при изменении буфера.
+- **Поддержка PrismML / `PTQ1_0` и точный парсинг GGUF (`config.py`, `services/server_config.py`, `services/llama_downloader.py`, `services/process_manager.py`, `services/layer_budgeter.py`, `ui/main_window.py`, `ui/dialogs/llm_engine_settings_dialog.py`):**
+  - Добавлен каталог `CUSTOM_BIN_PRISM_DIR = LOCAL_BIN_DIR / "prismml"`, профили `SERVER_PROFILES` (`"standard"` и `"prismml"` для `PrismML-Eng/llama.cpp`) в `llama_downloader.py` и резолвер `resolve_server_profile_for_model()` в `server_config.py`.
+  - В `LayerBudgeter._parse_gguf_header()` реализовано чтение таблицы `tensor_info` и детектор `detect_required_server_profile()` (`ggml_type >= 100`, в т.ч. `143` для `PTQ1_0`), а в `estimate_kv_cache_mb()` учтён `full_attention_interval` (версия схемы кэша поднята до `5`); откалиброван Pre-flight RAM Guard (`CUDA_HOST_PINNED_RAM_MB` и `SLOT_RESTORE_HEADROOM_MB`).
+  - В `process_manager.py` добавлен сигнал `custom_server_required("prismml", model_name)` с автопредложением загрузки и перезапуском модели в `HardwareEngineMixin._on_custom_server_required()`, а в `LLMEngineSettingsDialog` добавлено управление профилем PrismML.
+- **Адаптивный `Hires.fix` и каталог пресетов (`data/model_presets_catalog.json`, `services/art_director/vram_policy.py`, `services/model_catalog_service.py`):**
+  - В `model_presets_catalog.json` для всех 7 пресетов `sd15` значение `hr_scale` повышено с `1.25` до `1.5`.
+  - В `resolve_safe_hires_scale()` реализовано безопасное автоповышение масштаба `Hires.fix` при наличии запаса VRAM в режиме `FAST_KEEP_VRAM` (до `1.50x` для SD 1.5 и до `1.35x` для SDXL FP8); в `parse_civitai_meta()` добавлен разбор `Hires upscale` и автоустановка `enable_hr = True`.
+- **Чистый старт моделей генерации, скачивание с Civitai R2, UI-фиксы и UTF-8 subprocess:**
+  - В `services/art_director_config.py`, `services/model_router.py`, `ui/models_manager_dialog.py`, `ui/models_manager/mixins.py` и `services/context_window_builder.py` удалена автоподстановка 4 захардкоженных моделей при отсутствии `data/art_director_models.json`.
+  - В `ui/dialogs/civitai_catalog_dialog.py` в белый список CDN после редиректа добавлен `*.r2.cloudflarestorage.com`, усилено безопасное логирование SSRF/ошибок без раскрытия токенов, а в `services/bug_report_service.py` добавлено маскирование R2/S3 query-параметров (`X-Amz-Signature`, `X-Amz-Credential`, `X-Amz-Security-Token`, `Signature`, `AWSAccessKeyId`).
+  - В `ui/components/bubbles/image_preview_dialog.py` окно предпросмотра переведено на `parent=None` и `Qt.WindowModality.ApplicationModal` (с сохранением `_palette_source` для адаптивной палитры), а в `ui/main_window.py` добавлено центрирование по `availableGeometry()` при инициализации.
+  - Во все вызовы `subprocess.run` / `subprocess.Popen` с `text=True` (`process_manager.py`, `lm_studio.py`, `forge_downloader.py`, `environment_doctor.py`, `workers.py`, `forge_patcher.py`, `forge_locator.py`, `create_shortcuts.py`) добавлены `encoding="utf-8", errors="replace"`.
+
 ## v0.9.8.9-beta (2026-11-26)
 
 > **Ключевое обновление:** умный каталог пресетов моделей с каскадным поиском (`GitHub -> Local -> Civitai`) и автозагрузкой недостающих эмбеддингов, встроенная система проверки целостности и выборочных обновлений из программы, отправка баг-репортов в 1 клик с маскированием личных данных, мгновенное открытие «Моделей генерации» и живая синхронизация апскейлеров/сэмплеров/планировщиков с SD WebUI Forge.

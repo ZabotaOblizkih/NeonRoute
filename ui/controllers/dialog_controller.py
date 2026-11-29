@@ -297,6 +297,30 @@ class DialogControllerMixin:
         dlg = DependencyDialog(parent=self)
         dlg.exec()
 
+    def _resolve_model_for_sampling_dialog(self, active_mode: str) -> str:
+        """Определяет имя GGUF-модели для активного режима / сессии."""
+        cfg = getattr(self, "app_config", None) or {}
+        if not cfg:
+            try:
+                from utils.config_manager import ConfigManager
+                cfg = ConfigManager.load_config()
+            except Exception:
+                cfg = {}
+
+        sess = getattr(self, "current_session", None)
+        if active_mode == "engineer":
+            m = cfg.get("engineer_model_name") or cfg.get("engineer_model")
+        elif active_mode == "roleplay":
+            char_data = (sess.get("character_data") or {}) if isinstance(sess, dict) else {}
+            m = char_data.get("character_model") or cfg.get("rp_model_name") or (sess.get("model_id") if isinstance(sess, dict) else None) or cfg.get("active_model")
+        else:
+            m = cfg.get("assistant_model_name") or (sess.get("model_id") if isinstance(sess, dict) else None) or cfg.get("active_model")
+
+        m_str = str(m or "").strip()
+        if not m_str or m_str.lower().startswith("default"):
+            m_str = str(getattr(getattr(self, "lm_client", None), "_last_loaded_model_id", "") or getattr(self, "active_lms_model", "") or "").strip()
+        return "" if m_str.lower().startswith("default") else m_str
+
     def _open_global_model_sampling_dialog(self, parent=None):
         """Opens ModelSamplingDialog for setting persistent defaults in config.json."""
         from services.session_manager import get_default_sampling_params
@@ -305,6 +329,7 @@ class DialogControllerMixin:
         is_eng = self.is_engineer_mode_active()
         active_mode = "engineer" if is_eng else self.current_mode
         current_defaults = get_default_sampling_params(active_mode)
+        target_model = self._resolve_model_for_sampling_dialog(active_mode)
 
         from ui.dialogs.model_sampling_dialog import ModelSamplingDialog
         active_modal = parent or QApplication.activeModalWidget()
@@ -314,6 +339,7 @@ class DialogControllerMixin:
             mode=self.current_mode,
             is_engineer_mode=is_eng,
             is_global_defaults=True,
+            model_name=target_model,
             parent=parent_widget
         )
         if dlg.exec():
@@ -322,6 +348,26 @@ class DialogControllerMixin:
             if not hasattr(self, "app_config") or self.app_config is None:
                 self.app_config = {}
             self.app_config[cfg_key] = new_params
+
+            if getattr(dlg, "context_changed", False) and target_model:
+                overrides = dict(self.app_config.get("model_context_overrides") or {})
+                from pathlib import Path
+                tp = Path(target_model)
+                for k_rem in list(overrides.keys()):
+                    if k_rem in (target_model, tp.name, tp.stem) or str(k_rem).lower() in (target_model.lower(), tp.name.lower(), tp.stem.lower()):
+                        overrides.pop(k_rem, None)
+                ctx_override = dlg.get_context_override()
+                if ctx_override is not None:
+                    overrides[tp.name] = int(ctx_override)
+                self.app_config["model_context_overrides"] = overrides
+
+                pm = getattr(self, "process_manager", None)
+                if pm and hasattr(pm, "clear_kv_slot_cache"):
+                    pm.clear_kv_slot_cache()
+                if pm and hasattr(pm, "is_lm_studio_running") and pm.is_lm_studio_running():
+                    if hasattr(pm, "restart_llama_server_async"):
+                        pm.restart_llama_server_async()
+
             from utils.config_manager import ConfigManager
             ConfigManager.save_config(self.app_config)
             if hasattr(self, "chat_controller"):
@@ -355,6 +401,8 @@ class DialogControllerMixin:
         if "is_dm_mode" in self.current_session:
             current_params["is_dm_mode"] = self.current_session.get("is_dm_mode", False)
         is_eng = self.is_engineer_mode_active()
+        active_mode = "engineer" if is_eng else self.current_mode
+        target_model = self._resolve_model_for_sampling_dialog(active_mode)
         from ui.dialogs.model_sampling_dialog import ModelSamplingDialog
         active_modal = parent or QApplication.activeModalWidget()
         parent_widget = active_modal if active_modal else self
@@ -363,6 +411,7 @@ class DialogControllerMixin:
             mode=self.current_mode,
             is_engineer_mode=is_eng,
             is_global_defaults=False,
+            model_name=target_model,
             parent=parent_widget
         )
         if dlg.exec():
@@ -378,6 +427,14 @@ class DialogControllerMixin:
                     f"'{self.current_session.get('id')}': temp={new_params.get('temperature')}, "
                     f"min_p={new_params.get('min_p')}, max_tok={new_params.get('max_tokens')} (is_custom={self.current_session['is_custom_sampling']})"
                 )
+
+            if getattr(dlg, "context_changed", False):
+                pm = getattr(self, "process_manager", None)
+                if pm and hasattr(pm, "clear_kv_slot_cache"):
+                    pm.clear_kv_slot_cache()
+                if pm and hasattr(pm, "is_lm_studio_running") and pm.is_lm_studio_running():
+                    if hasattr(pm, "restart_llama_server_async"):
+                        pm.restart_llama_server_async()
 
             self.statusBar().showMessage(
                 f"Параметры сессии сохранены (MaxTok: {new_params['max_tokens']}).",

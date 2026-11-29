@@ -30,6 +30,7 @@ from qfluentwidgets import (
     FluentTitleBar,
     PrimaryPushButton,
     PushButton,
+    SmoothScrollDelegate,
     SubtitleLabel,
 )
 
@@ -213,6 +214,7 @@ class BugReportDialog(FramelessDialog):
         self.body_edit = QPlainTextEdit(body_widget)
         self.body_edit.setObjectName("BugBodyEdit")
         self.body_edit.setPlainText(self._payload.body)
+        self._body_scroll_delegate = SmoothScrollDelegate(self.body_edit)
         body_layout.addWidget(self.body_edit, stretch=1)
 
         # Строка статуса

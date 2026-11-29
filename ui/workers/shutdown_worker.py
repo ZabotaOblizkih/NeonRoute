@@ -74,6 +74,14 @@ class ShutdownWorker(QThread):
         except Exception as e:
             logger.debug(f"Error cancelling active Forge download on shutdown: {e}")
 
+        # 2.7. Пауза активной фоновой загрузки Civitai (сохраняем .part для докачки)
+        try:
+            import sys
+            if "ui.dialogs.civitai_catalog_dialog" in sys.modules:
+                sys.modules["ui.dialogs.civitai_catalog_dialog"].pause_active_civitai_download(wait_ms=1500)
+        except Exception as e:
+            logger.debug(f"Error pausing active Civitai download on shutdown: {e}")
+
         # 3. Выгрузка VRAM и серверов
         try:
             import sys

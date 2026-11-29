@@ -484,6 +484,8 @@ def verify_python(py_path: str) -> bool:
             [str(py_path), "-c", "import numpy; print('OK')"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5
         )
         return res.returncode == 0 and "OK" in res.stdout
