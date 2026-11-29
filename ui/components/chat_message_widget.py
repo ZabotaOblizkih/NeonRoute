@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
+    FlowLayout,
     IconWidget,
     ToolTipFilter,
     ToolTipPosition,
@@ -63,18 +64,18 @@ class KnowledgeSourceChip(QFrame):
         c_display = f"#{c_num}" if c_num not in ("", "None", "0") else ""
 
         if self.is_memory:
-            icon = SafeFIF.INFO
+            icon = None
             badge_text = f"🧠 Память {c_display}".strip() if c_display else "🧠 Память"
             text_color = "#C084FC"
             chip_style = """
                 #KnowledgeSourceChip {
-                    background-color: rgba(168, 85, 247, 0.12);
-                    border: 1px solid rgba(168, 85, 247, 0.35);
-                    border-radius: 4px;
+                    background-color: rgba(168, 85, 247, 0.10);
+                    border: 1px solid rgba(168, 85, 247, 0.25);
+                    border-radius: 10px;
                 }
                 #KnowledgeSourceChip:hover {
-                    background-color: rgba(168, 85, 247, 0.22);
-                    border: 1px solid rgba(168, 85, 247, 0.60);
+                    background-color: rgba(168, 85, 247, 0.18);
+                    border: 1px solid rgba(168, 85, 247, 0.48);
                 }
             """
         else:
@@ -91,28 +92,31 @@ class KnowledgeSourceChip(QFrame):
             chip_style = """
                 #KnowledgeSourceChip {
                     background-color: rgba(0, 240, 255, 0.08);
-                    border: 1px solid rgba(0, 240, 255, 0.25);
-                    border-radius: 4px;
+                    border: 1px solid rgba(0, 240, 255, 0.24);
+                    border-radius: 10px;
                 }
                 #KnowledgeSourceChip:hover {
                     background-color: rgba(0, 240, 255, 0.16);
-                    border: 1px solid rgba(0, 240, 255, 0.50);
+                    border: 1px solid rgba(0, 240, 255, 0.48);
                 }
             """
 
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 2, 6, 2)
+        layout.setContentsMargins(9, 3, 10, 3)
         layout.setSpacing(5)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
-        icon_w = IconWidget(icon, self)
-        icon_w.setFixedSize(12, 12)
-        layout.addWidget(icon_w)
+        if icon is not None:
+            icon_w = IconWidget(icon, self)
+            icon_w.setFixedSize(12, 12)
+            layout.addWidget(icon_w)
 
         lbl = QLabel(badge_text, self)
         lbl.setStyleSheet(
             f"color: {text_color}; font-size: 11px; font-weight: 600; "
-            "font-family: 'Segoe UI', 'Inter', sans-serif; background: transparent;"
+            "font-family: 'Segoe UI', 'Inter', sans-serif; background: transparent; border: none;"
         )
         layout.addWidget(lbl)
 
@@ -156,25 +160,24 @@ class KnowledgeSourceChip(QFrame):
 
 class KnowledgeHUDWidget(QFrame):
     """
-    Компактный HUD-контейнер использованных источников базы знаний.
-    Стилизация: полупрозрачный фон Glassmorphism (rgba(10, 13, 20, 0.75)),
-    тонкая неоновая рамка Cyan (rgba(0, 240, 255, 0.2)), радиус скругления 6–8px.
+    Компактный HUD-контейнер использованных источников базы знаний и памяти.
+    Прозрачный контейнер без внешней рамки: капсулы источников располагаются
+    аккуратным переносимым рядом (FlowLayout) внутри бабла сообщения.
     """
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setObjectName("KnowledgeHUDContainer")
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
 
-        self.hud_layout = QHBoxLayout(self)
-        self.hud_layout.setContentsMargins(6, 4, 6, 4)
-        self.hud_layout.setSpacing(6)
-        self.hud_layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.hud_layout = FlowLayout(self, needAni=False)
+        self.hud_layout.setContentsMargins(0, 2, 0, 2)
+        self.hud_layout.setHorizontalSpacing(6)
+        self.hud_layout.setVerticalSpacing(5)
 
         self.setStyleSheet("""
             #KnowledgeHUDContainer {
-                background-color: rgba(10, 13, 20, 0.75);
-                border: 1px solid rgba(0, 240, 255, 0.20);
-                border-radius: 7px;
+                background-color: transparent;
+                border: none;
             }
         """)
         self.chips: List[KnowledgeSourceChip] = []
@@ -215,6 +218,5 @@ class KnowledgeHUDWidget(QFrame):
             self.chips.append(chip)
             self.hud_layout.addWidget(chip)
 
-        self.hud_layout.addStretch()
         self.setVisible(True)
         self.show()

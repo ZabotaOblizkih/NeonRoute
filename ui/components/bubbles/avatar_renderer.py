@@ -58,15 +58,19 @@ def is_default_avatar_path(p: Path) -> bool:
 
 
 def render_rounded_art_pixmap(source_pix: QPixmap, radius: float = 14.0) -> QPixmap:
+    """Рендерит миниатюру арта со скруглёнными углами и плавным растворением краёв в фон бабла."""
     if source_pix.isNull():
         return source_pix
 
     w = source_pix.width()
     h = source_pix.height()
-    target = QPixmap(w, h)
-    target.fill(Qt.GlobalColor.transparent)
+    if w <= 0 or h <= 0:
+        return source_pix
 
-    painter = QPainter(target)
+    image = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
@@ -75,13 +79,30 @@ def render_rounded_art_pixmap(source_pix: QPixmap, radius: float = 14.0) -> QPix
 
     painter.setClipPath(path)
     painter.drawPixmap(0, 0, source_pix)
-
     painter.setClipping(False)
-    painter.setPen(QPen(QColor(255, 255, 255, 38), 1.0))
-    painter.drawRoundedRect(QRectF(0.5, 0.5, float(w) - 1.0, float(h) - 1.0), radius, radius)
-    painter.end()
 
-    return target
+    # Плавное затухание альфа-канала по всем 4 сторонам (Edge Feathering)
+    feather = min(18.0, float(min(w, h)) * 0.14)
+    if feather > 1.0:
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.setPen(Qt.PenStyle.NoPen)
+        transparent = QColor(0, 0, 0, 0)
+        mid_alpha = QColor(0, 0, 0, 145)
+        opaque = QColor(0, 0, 0, 255)
+
+        for end_x, end_y, dim in ((float(w), 0.0, float(w)), (0.0, float(h), float(h))):
+            t = min(0.45, feather / dim)
+            grad = QLinearGradient(0.0, 0.0, end_x, end_y)
+            grad.setColorAt(0.0, transparent)
+            grad.setColorAt(t * 0.5, mid_alpha)
+            grad.setColorAt(t, opaque)
+            grad.setColorAt(1.0 - t, opaque)
+            grad.setColorAt(1.0 - t * 0.5, mid_alpha)
+            grad.setColorAt(1.0, transparent)
+            painter.fillRect(0, 0, w, h, QBrush(grad))
+
+    painter.end()
+    return QPixmap.fromImage(image)
 
 
 def get_cached_art_pixmap(image_path: Path | str, target_size: int = 380, radius: float = 14.0) -> QPixmap:
