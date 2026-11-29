@@ -1,0 +1,18 @@
+{
+  "C:\\neyroGPD\\models\\Stable-diffusion\\VXP_XL_v2_2(Hyper).safetensors": {
+    "id": "311157",
+    "name": "VXP XL (Hyper)",
+    "type": "Checkpoint",
+    "version_name": "v2.2",
+    "base_model": "SDXL Hyper",
+    "size_mb": 6616.633651733398,
+    "filename": "VXP_XL_v2_2(Hyper).safetensors",
+    "dest_path": "C:\\neyroGPD\\models\\Stable-diffusion\\VXP_XL_v2_2(Hyper).safetensors",
+    "download_url": "https://civitai.com/api/download/models/716274",
+    "sha256": "220184EF6E16703F191E79D5B7F148042D24E1C949940E0E4B3C0D9DF707279B",
+    "trained_words": [],
+    "meta": {},
+    "description": "<p><strong><span style=\"color:rgb(250, 82, 82)\">I DO NOT authorize PixAI &amp; Yodayo (and other users) to transfer this model from Civitai.</span></strong></p><p><strong><span style=\"color:rgb(250, 82, 82)\">PixAI users who wish to use this model can do it by using the uploaded one on my PixAI profile from the link below :</span></strong></p><p><a target=\"_blank\" rel=\"ugc\" href=\"https://pixai.art/@vxp/artworks/models\">https://pixai.art/@vxp/artworks/models</a></p><p>this model generates high-definition Anime-style images.<br />Great for characters and ambients.</p><p><br /><strong>via prompt you can vary the graphic style</strong>:<br />using \"<strong>ai-generated\"</strong> prompt you will obtain high detail picture.<br />omitting it and using \"<strong>anime style</strong>\" you will obtain a more simple style.</p><p>thanks to TURBO technology it takes only a few steps.</p><p></p><h3 id=\"suggested-settings:-(see-below)-xuvkz2ug8\"><strong>Suggested settings: (see below)</strong></h3><p><strong>Euler A with 5~8 steps<br />CFG 1.3 ~ 2.5 (1.3 ~ 1.5 for realistic style, 1.5 ~ 1.8 for semi realistic style, 1.8 ~ 2.5 for anime style)<br /></strong><br /><strong>Suggested prompts :</strong> \"(masterpiece:1.2), (best quality:1.2), (very aesthetic:1.2), (absurdres:1.2), (detailed background),newest,ai-generated,\"<br /><br /><strong><span style=\"color:rgb(255, 255, 255)\">add </span></strong><span style=\"color:rgb(255, 255, 255)\">\"</span><em><span style=\"color:rgb(255, 255, 255)\">intricate</span></em><span style=\"color:rgb(255, 255, 255)\">\" to enhance fine details.</span><br /><strong><span style=\"color:rgb(255, 255, 255)\">remove </span></strong><span style=\"color:rgb(255, 255, 255)\">\"</span><em><span style=\"color:rgb(255, 255, 255)\">ai-generated</span></em><span style=\"color:rgb(255, 255, 255)\">\" to have more anime style picture. </span><br /><br /><strong>Suggested negative prompts : </strong>\"nsfw, lowres, (bad), text, error, fewer, extra, missing, (worst quality), (low quality),jpeg artifacts, watermark, unfinished, displeasing, oldest, early, chromatic aberration, signature, extra digits, artistic error, username, scan, abstract, bad anatomy, bad hands, bad feet, bad hand, bad hands, bad finger, bad fingers, extra finger, extra fingers, split finger, split fingers, extra digits,\"</p>",
+    "updated_at": 1795898231.594188
+  }
+}

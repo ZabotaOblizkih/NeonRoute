@@ -139,7 +139,7 @@ ARCHETYPE_TEMPLATES = {
 
 SDXL_FORMAT_RULES = (
     "\nCRITICAL FORMAT RULES (SDXL, inside JSON `scene_prompt`):\n"
-    "1. Write 2-3 concise, natural English descriptive sentences in `scene_prompt` (no `[IMAGE_PROMPT:...]` wrapper, no `--` flags).\n"
+    "1. Write 2-3 concise, natural English descriptive sentences in `scene_prompt` (no `--` flags).\n"
     "2. Sentence order: (1) subject identity/gender, framing, attire, expression; "
     "(2) body posture, atomic hand/prop/weapon state (obey Weapon Policy); "
     "(3) setting depth, atmosphere, directional lighting, lens.\n"
@@ -149,7 +149,7 @@ SDXL_FORMAT_RULES = (
 
 SD15_FORMAT_RULES = (
     "\nCRITICAL FORMAT RULES (SD 1.5, inside JSON `scene_prompt`):\n"
-    "1. Write 14-24 concise, comma-separated English keyword tags in `scene_prompt` (no `[IMAGE_PROMPT:...]` wrapper, no `--` flags, no full sentences).\n"
+    "1. Write 14-24 concise, comma-separated English keyword tags in `scene_prompt` (no `--` flags, no full sentences).\n"
     "2. Tag order: [Subject: `1girl, solo` / `1boy, solo`] -> [Expression & gaze] -> [Attire & pose] -> "
     "[Atomic hands, held item & weapon state] -> [Environment] -> [Directional lighting & framing].\n"
     "3. Keep `scene_prompt` under ~60 words so it fits cleanly in the first SD 1.5 CLIP chunk."
@@ -571,7 +571,7 @@ class RoleplayPromptBuilder:
         format_rules = SD15_FORMAT_RULES if dialect == "tags" else SDXL_FORMAT_RULES
 
         ex_prompt = CINEMA_EXAMPLES[arch_key].get(st, CINEMA_EXAMPLES[arch_key]["dialogue"])
-        scene_ar = "--ar wide" if st in ("action", "exploration") else "--ar portrait"
+        ar_val = "wide" if st in ("action", "exploration") else "portrait"
 
         style_block = ""
         if model_hint and str(model_hint).strip():
@@ -579,11 +579,11 @@ class RoleplayPromptBuilder:
 
         footer = (
             f"\n\nOutput Format:\n"
-            f"Output STRICTLY AND ONLY the generation tag on a single line:\n"
-            f"Format: [IMAGE_PROMPT: <prompt> [--neg <excluded items>] {scene_ar} --model {target_model_id}]\n"
-            f"Negation: If scene excludes or character removed weapons/armor/clothes, append --neg <unwanted items> before {scene_ar}.\n\n"
+            f"Return ONLY a valid JSON object matching the schema (no markdown fences).\n"
+            f"Set `aspect_ratio` to \"{ar_val}\" and `suggested_model` to \"{target_model_id}\".\n"
+            f"If the scene excludes or the character removed weapons/armor/clothes, list those unwanted items in `negative_prompt`.\n\n"
             f"Example:\n"
-            f"[IMAGE_PROMPT: {ex_prompt} {scene_ar} --model {target_model_id}]"
+            f"{ex_prompt}"
         )
 
         return CINEMATIC_DIRECTIVE_HEADERS[st] + style_block + format_rules + footer

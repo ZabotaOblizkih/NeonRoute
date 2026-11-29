@@ -711,12 +711,12 @@ class RoleplayFlowControllerMixin:
 
         if resolve_prompt_dialect(arch, style_desc) == "phrases":
             payload_lines.append(
-                "CRITICAL: Output ONLY the descriptive prompt inside [IMAGE_PROMPT: ...]. "
-                "Do NOT write conversational filler or prose outside the brackets."
+                "CRITICAL: Write ONLY the descriptive prompt inside JSON `scene_prompt`. "
+                "Do NOT write conversational filler or prose outside JSON."
             )
         else:
             payload_lines.append(
-                "CRITICAL: Output ONLY comma-separated tags inside [IMAGE_PROMPT: ...]. "
+                "CRITICAL: Write ONLY comma-separated tags inside JSON `scene_prompt`. "
                 "Do NOT write prose or paragraphs."
             )
 
@@ -790,6 +790,7 @@ class RoleplayFlowControllerMixin:
         parsed_json = parse_structured_art_response(raw_text_clean)
         if parsed_json is not None:
             sp = str(parsed_json.get("scene_prompt") or "").strip()
+            sp = re.sub(r',?\s*\[IMAGE_PROMPT:[^\]]*(?:\]|$)', '', sp, flags=re.IGNORECASE).strip(' ,')
             fp = parsed_json.get("face_prompt")
             hp = parsed_json.get("hands_prompt")
             ar = parsed_json.get("aspect_ratio") or "portrait"

@@ -20,6 +20,12 @@
 - **Обновления и диагностика баг-репортов (`services/integrity_service.py`, `config.py`, `services/bug_report_service.py`):**
   - Реализована полная синхронизация `release_manifest.json` (включая удаление устаревших записей) при обновлении из архива и автоматическое определение более новой версии из манифеста (`resolve_effective_app_version`).
   - В баг-репорт добавлены fallback `build_hash` на `aggregate_hash`, статус целостности файлов (`Integrity`), свободная VRAM, владелец GPU (`VRAMArbiter`), срез `runtime_profile` и хвост `logs/stderr.log`.
+- **Полировка UI и генерации иллюстраций в РП-чате:**
+  - **Окно «Знания Эларии» (`ui/dialogs/knowledge_manager_dialog.py`):** исправлен порядок инициализации `FluentTitleBar` (`46px`, скрыты `minBtn`/`maxBtn`, штатный `closeBtn` справа), убраны лишний левый крестик и дублирующая кнопка закрытия, подключена адаптивная палитра (`extract_adaptive_palette`) и скругление `14px`.
+  - **Капсулы источников в баблах (`ui/components/chat_message_widget.py`):** `KnowledgeHUDWidget` переведён на прозрачный `FlowLayout` без внешней рамки; `KnowledgeSourceChip` оформлен как капсула (`border-radius: 10px`) без дублирующей иконки у памяти (`🧠 Память #N`) и с векторной иконкой для документов.
+  - **Плавные края миниатюр арта (`ui/components/bubbles/avatar_renderer.py`):** в `render_rounded_art_pixmap()` убрана жёсткая 1px-рамка и добавлено мягкое затухание альфа-канала по всем четырём краям (`CompositionMode_DestinationIn`).
+  - **Выравнивание верхней шапки главного окна (`ui/main_window.py`, `ui/components/sidebar_widget.py`, `ui/components/chat_header_widget.py`):** высота `FluentTitleBar` уменьшена с `48` до `32` px, а верхние отступы сайдбара «ДИАЛОГИ» и шапки чата выровнены (`6px`) без лесенки.
+  - **Чистый JSON-промптинг сцен в РП-чате (`services/roleplay_prompt_builder.py`, `services/roleplay_flow_controller.py`):** из `get_cinematic_scene_directive()` и `_generate_ephemeral_rp_art_prompt()` убраны инструкции, примеры и запреты `[IMAGE_PROMPT: ...]`, конфликтовавшие с `ART_DIRECTOR_RP_SCENE_JSON_SCHEMA`, и добавлена защитная очистка хвоста `[IMAGE_PROMPT: ...]` при разборе `scene_prompt`.
 
 ## v0.9.9.0-beta (2026-11-28)
 

@@ -357,7 +357,7 @@ class MainWindow(
 
         # 0. Custom Fluent TitleBar with Windows 11 Snap Layouts
         title_bar = FluentTitleBar(self)
-        title_bar.setFixedHeight(48)
+        title_bar.setFixedHeight(32)
         title_bar.setTitle("")
         if hasattr(title_bar, "titleLabel") and title_bar.titleLabel:
             title_bar.titleLabel.setVisible(False)

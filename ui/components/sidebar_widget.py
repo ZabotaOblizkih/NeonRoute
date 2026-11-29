@@ -45,7 +45,7 @@ class SidebarWidget(QFrame):
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setContentsMargins(14, 6, 14, 14)
         layout.setSpacing(14)
 
         # Brand Header removed for clean minimalist layout

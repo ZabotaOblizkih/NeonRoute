@@ -164,7 +164,7 @@ def test_cinematic_directive_sd15_default():
     assert "CRITICAL FORMAT RULES (SD 1.5" in directive
     assert "keyword tags in `scene_prompt`" in directive
     assert "1girl/1boy" not in directive
-    assert "[IMAGE_PROMPT: 1girl, solo, amber eyes" in directive
+    assert "Example:\n1girl, solo, amber eyes" in directive
 
 
 def test_cinematic_directive_sdxl():
@@ -172,8 +172,8 @@ def test_cinematic_directive_sdxl():
     directive = RoleplayPromptBuilder.get_cinematic_scene_directive("dialogue", "test_model", architecture="sdxl")
     assert "CRITICAL FORMAT RULES (SDXL" in directive
     assert "obsolete quality tags" in directive
-    assert "[IMAGE_PROMPT: medium waist-up portrait" in directive
-    assert "[IMAGE_PROMPT: 1girl, solo" not in directive
+    assert "Example:\nmedium waist-up portrait" in directive
+    assert "1girl, solo" not in directive
     assert "1girl/1boy" not in directive
 
 
@@ -184,12 +184,12 @@ def test_cinematic_directive_backward_compatibility():
         d_sd15 = RoleplayPromptBuilder.get_cinematic_scene_directive(scene, "test_model", architecture="sd15")
         assert d_sd15 and len(d_sd15) > 0
         assert "1girl/1boy" not in d_sd15
-        assert "--model test_model" in d_sd15
+        assert '"test_model"' in d_sd15
 
         d_sdxl = RoleplayPromptBuilder.get_cinematic_scene_directive(scene, "test_model", architecture="sdxl")
         assert d_sdxl and len(d_sdxl) > 0
         assert "1girl/1boy" not in d_sdxl
-        assert "--model test_model" in d_sdxl
+        assert '"test_model"' in d_sdxl
 
 
 def test_roleplay_flow_ephemeral_art_prompt_architecture_dispatch(monkeypatch):
@@ -223,7 +223,7 @@ def test_roleplay_flow_ephemeral_art_prompt_architecture_dispatch(monkeypatch):
     assert "CRITICAL FORMAT RULES (SDXL" in sys_xl
     assert "1girl/1boy" not in sys_xl
     assert "Generate a concise descriptive visual prompt (2-3 sentences) for this RP scene:" in user_xl
-    assert "Output ONLY the descriptive prompt inside [IMAGE_PROMPT: ...]" in user_xl
+    assert "Write ONLY the descriptive prompt inside JSON `scene_prompt`" in user_xl
     assert "Do NOT write prose or paragraphs" not in user_xl
 
     # 2. SD15 ветка
@@ -236,7 +236,7 @@ def test_roleplay_flow_ephemeral_art_prompt_architecture_dispatch(monkeypatch):
     assert "CRITICAL FORMAT RULES (SD 1.5" in sys_15
     assert "1girl/1boy" not in sys_15
     assert "Generate concise, comma-separated Danbooru tags for this RP scene:" in user_15
-    assert "CRITICAL: Output ONLY comma-separated tags inside [IMAGE_PROMPT: ...]. Do NOT write prose or paragraphs." in user_15
+    assert "CRITICAL: Write ONLY comma-separated tags inside JSON `scene_prompt`" in user_15
 
 
 def test_intimate_directive_has_no_weapons_or_armor():

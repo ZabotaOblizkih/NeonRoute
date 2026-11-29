@@ -102,7 +102,7 @@ class ChatHeaderWidget(QFrame):
 
     def _setup_ui(self):
         header_layout = QHBoxLayout(self)
-        header_layout.setContentsMargins(16, 8, 16, 8)
+        header_layout.setContentsMargins(16, 6, 16, 6)
         header_layout.setSpacing(12)
 
         # 1. Avatar (interactive: LMB lightbox, RMB context menu)
