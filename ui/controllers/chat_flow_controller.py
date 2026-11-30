@@ -15,6 +15,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional, List, Dict, Any, Union, Callable
 
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, QPoint, QRect, QSize, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QWidget, QMessageBox, QApplication, QFileDialog
@@ -1090,6 +1091,12 @@ class ChatFlowControllerMixin:
         if not getattr(self, "is_busy", False) or getattr(self, "_is_switching_session", False):
             return
 
+        # Защита от Use-After-Free, если бабл был удален в C++
+        turn_bubble = getattr(self, "_turn_bubble", None)
+        if turn_bubble is not None and isinstance(turn_bubble, QWidget) and sip.isdeleted(turn_bubble):
+            self._turn_bubble = None
+            self._current_streaming_widget = None
+
         # Создаем бабл только тогда, когда пришел первый видимый печатный символ
         if getattr(self, "_turn_bubble", None) is None:
             if not chunk.strip():
@@ -1142,29 +1149,30 @@ class ChatFlowControllerMixin:
                 print(f"[DIAG_THINK][2. STREAM FIRST CHUNKS] First chunk received: {repr(chunk)}")
             events = self._thought_stream_parser.feed(chunk)
             for ev_type, ev_data in events:
-                if ev_type == "start_think":
-                    if self._turn_bubble and hasattr(self._turn_bubble, "get_or_create_thought_spoiler"):
-                        self._turn_bubble.get_or_create_thought_spoiler()
-                elif ev_type == "thought_chunk":
-                    if self._turn_bubble and hasattr(self._turn_bubble, "append_thought_chunk"):
-                        self._turn_bubble.append_thought_chunk(ev_data)
-                elif ev_type == "reset_normal":
-                    self._stream_token_buffer = ""
-                    if self._turn_bubble and hasattr(self._turn_bubble, "set_text"):
-                        try:
+                try:
+                    if ev_type == "start_think":
+                        if self._turn_bubble and hasattr(self._turn_bubble, "get_or_create_thought_spoiler"):
+                            self._turn_bubble.get_or_create_thought_spoiler()
+                    elif ev_type == "thought_chunk":
+                        if self._turn_bubble and hasattr(self._turn_bubble, "append_thought_chunk"):
+                            self._turn_bubble.append_thought_chunk(ev_data)
+                    elif ev_type == "reset_normal":
+                        self._stream_token_buffer = ""
+                        if self._turn_bubble and hasattr(self._turn_bubble, "set_text"):
                             self._turn_bubble.set_text("")
-                        except Exception:
-                            pass
-                elif ev_type == "end_think":
-                    if self._turn_bubble and hasattr(self._turn_bubble, "finalize_thought"):
-                        dur = getattr(self._thought_stream_parser, "duration", 0.0)
-                        tc = getattr(self._thought_stream_parser, "token_count", 0)
-                        self._turn_bubble.finalize_thought(dur, tc)
-                elif ev_type == "normal_chunk":
-                    if ev_data:
-                        if not hasattr(self, "_stream_token_buffer"):
-                            self._stream_token_buffer = ""
-                        self._stream_token_buffer += ev_data
+                    elif ev_type == "end_think":
+                        if self._turn_bubble and hasattr(self._turn_bubble, "finalize_thought"):
+                            dur = getattr(self._thought_stream_parser, "duration", 0.0)
+                            tc = getattr(self._thought_stream_parser, "token_count", 0)
+                            self._turn_bubble.finalize_thought(dur, tc)
+                    elif ev_type == "normal_chunk":
+                        if ev_data:
+                            if not hasattr(self, "_stream_token_buffer"):
+                                self._stream_token_buffer = ""
+                            self._stream_token_buffer += ev_data
+                except (RuntimeError, AttributeError):
+                    self._turn_bubble = None
+                    self._current_streaming_widget = None
         else:
             # Накопление токенов в буфер
             if not hasattr(self, "_stream_token_buffer"):

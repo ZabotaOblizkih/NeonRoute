@@ -99,6 +99,11 @@ class SessionControllerMixin:
 
         # 1. Если удаляется активная сессия, останавливаем активные задачи очереди и переключаем UI
         is_active_session = bool(self.current_session and self.current_session.get("id") == session_id)
+        logger.info(
+            f"[UI.SessionDelete] Confirmed: is_active={is_active_session}, "
+            f"is_busy={bool(getattr(self, 'is_busy', False))}, "
+            f"had_turn_bubble={getattr(self, '_turn_bubble', None) is not None}"
+        )
         if is_active_session:
             if getattr(self, "is_busy", False):
                 self.task_queue.abort_current()

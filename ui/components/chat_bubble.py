@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Optional, List, Union, Any, Dict
 
 from config import WORKSPACE_DIR
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, pyqtSignal, QRect, QRectF, QUrl, QTimer, QSize, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup
 from PyQt6.QtGui import (
     QTextOption,
@@ -825,15 +826,25 @@ class ChatMessageWidget(QWidget):
 
     def get_or_create_thought_spoiler(self):
         """Возвращает существующий или создает ThoughtSpoilerWidget над текстовым блоком."""
-        if getattr(self, "thought_spoiler", None) is None:
+        if sip.isdeleted(self):
+            return None
+        existing = getattr(self, "thought_spoiler", None)
+        if existing is not None and sip.isdeleted(existing):
+            self.thought_spoiler = None
+            existing = None
+        if existing is None:
+            container = getattr(self, "bubble_container", None)
+            if container is None or sip.isdeleted(container):
+                return None
             from ui.components.thought_spoiler_widget import ThoughtSpoilerWidget
-            self.thought_spoiler = ThoughtSpoilerWidget(self.bubble_container)
+            self.thought_spoiler = ThoughtSpoilerWidget(container)
             if self._thought_style is not None and hasattr(self.thought_spoiler, "apply_style"):
                 self.thought_spoiler.apply_style(self._thought_style)
             self.thought_spoiler.toggled.connect(self._on_thought_spoiler_toggled)
-            if hasattr(self, "bubble_layout"):
-                if getattr(self, "knowledge_hud", None):
-                    idx = self.bubble_layout.indexOf(self.knowledge_hud)
+            if hasattr(self, "bubble_layout") and self.bubble_layout is not None and not sip.isdeleted(self.bubble_layout):
+                kh = getattr(self, "knowledge_hud", None)
+                if kh is not None and not sip.isdeleted(kh):
+                    idx = self.bubble_layout.indexOf(kh)
                     self.bubble_layout.insertWidget(idx + 1, self.thought_spoiler)
                 else:
                     self.bubble_layout.insertWidget(1, self.thought_spoiler)
@@ -844,6 +855,8 @@ class ChatMessageWidget(QWidget):
     def append_thought_chunk(self, chunk: str):
         """Дописывает чанк токенов в спойлер мыслей и показывает его."""
         spoiler = self.get_or_create_thought_spoiler()
+        if spoiler is None or sip.isdeleted(spoiler):
+            return
         if not spoiler.isVisible():
             spoiler.setVisible(True)
             spoiler.show()
@@ -852,27 +865,37 @@ class ChatMessageWidget(QWidget):
 
     def finalize_thought(self, duration_sec: float = 0.0, token_count: Union[int, str] = 0):
         """Фиксирует метрики мыслей и сворачивает спойлер."""
+        if sip.isdeleted(self):
+            return
         if isinstance(token_count, str) and not token_count.isdigit():
             spoiler = self.get_or_create_thought_spoiler()
+            if spoiler is None or sip.isdeleted(spoiler):
+                return
             spoiler.set_thought_data(token_count, duration_sec)
             self._refresh_layout()
             return
 
-        if getattr(self, "thought_spoiler", None) is not None:
-            self.thought_spoiler.finalize_thought(duration_sec, token_count)
+        spoiler = getattr(self, "thought_spoiler", None)
+        if spoiler is not None and not sip.isdeleted(spoiler):
+            spoiler.finalize_thought(duration_sec, token_count)
             self._refresh_layout()
 
     def set_thought_data(self, text: str, duration: float = 0.0, token_count: int = 0):
         """Устанавливает готовый блок мыслей (из истории или после завершения генерации)."""
+        if sip.isdeleted(self):
+            return
         clean = str(text or "").strip()
         if not clean:
-            if getattr(self, "thought_spoiler", None) is not None:
-                self.thought_spoiler.setVisible(False)
-                self.thought_spoiler.hide()
+            spoiler = getattr(self, "thought_spoiler", None)
+            if spoiler is not None and not sip.isdeleted(spoiler):
+                spoiler.setVisible(False)
+                spoiler.hide()
                 self._refresh_layout()
             return
 
         spoiler = self.get_or_create_thought_spoiler()
+        if spoiler is None or sip.isdeleted(spoiler):
+            return
         self.thought_data = {
             "content": clean,
             "duration": float(duration),

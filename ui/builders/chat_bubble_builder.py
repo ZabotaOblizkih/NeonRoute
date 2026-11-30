@@ -247,6 +247,13 @@ class ChatBubbleBuilderMixin:
         Предотвращает появление плавающих окон-призраков (HWND leak в Windows DWM) за счет
         сохранения иерархии родителей до момента уничтожения в deleteLater().
         """
+        had_turn_bubble = getattr(self, "_turn_bubble", None) is not None
+        is_busy = bool(getattr(self, "is_busy", False))
+        if had_turn_bubble or is_busy:
+            logger.info(f"[UI.ClearChat] Clearing chat widgets (is_busy={is_busy}, had_turn_bubble={had_turn_bubble})")
+        self._turn_bubble = None
+        self._current_streaming_widget = None
+
         if hasattr(self, "_remove_greeting_cycler_chip"):
             self._remove_greeting_cycler_chip()
         if hasattr(self, "_remove_typing_loader"):
@@ -412,6 +419,17 @@ class ChatBubbleBuilderMixin:
             self.statusBar().showMessage("Предыдущий запрос пользователя не найден.", 4000)
 
     def _on_message_delete_requested(self, widget: ChatMessageWidget):
+        is_busy = bool(getattr(self, "is_busy", False))
+        is_turn_bubble = widget is getattr(self, "_turn_bubble", None)
+        if is_busy:
+            logger.info(
+                f"[UI.MessageDelete] Blocked: is_busy=True, is_user={getattr(widget, 'is_user', None)}, "
+                f"is_turn_bubble={is_turn_bubble}"
+            )
+            if hasattr(self, "statusBar") and self.statusBar():
+                self.statusBar().showMessage("Дождитесь завершения текущей задачи перед удалением сообщения.", 4000)
+            return
+
         if widget.is_user:
             confirm_msg = "Удалить ваше сообщение и связанный с ним ответ (откат диалога)?"
         else:
@@ -522,6 +540,23 @@ class ChatBubbleBuilderMixin:
         self.statusBar().showMessage("Сообщение удалено.", 3000)
 
     def _remove_message_widget(self, widget: QWidget):
+        is_turn_bubble = widget is getattr(self, "_turn_bubble", None)
+        is_streaming_widget = widget is getattr(self, "_current_streaming_widget", None)
+        logger.info(
+            f"[UI.MessageDelete] Removed widget: is_user={getattr(widget, 'is_user', None)}, "
+            f"is_turn_bubble={is_turn_bubble}, is_busy={bool(getattr(self, 'is_busy', False))}"
+        )
+        if is_turn_bubble:
+            self._turn_bubble = None
+            if hasattr(self, "_stream_flush_timer") and self._stream_flush_timer is not None:
+                try:
+                    if self._stream_flush_timer.isActive():
+                        self._stream_flush_timer.stop()
+                except Exception:
+                    pass
+        if is_streaming_widget:
+            self._current_streaming_widget = None
+
         if hasattr(widget, "audio_widget") and widget.audio_widget:
             widget.audio_widget.cleanup()
         self.chat_layout.removeWidget(widget)
