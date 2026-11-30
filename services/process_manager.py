@@ -992,6 +992,127 @@ class ProcessManager(QObject):
 
         return False
 
+    def _is_same_llama_server_running(
+        self,
+        model_identifier: Optional[str] = None,
+        context_length: Optional[int] = None,
+        gpu_layers: Optional[int] = None,
+    ) -> bool:
+        """Проверяет, запущен ли уже живой llama-server с эквивалентной моделью, контекстом и параметрами движка."""
+        running_proc = getattr(self, "_llama_process", None)
+        if running_proc is None or running_proc.poll() is not None:
+            return False
+        if getattr(self, "_server_state", None) != ServerState.READY:
+            return False
+        running_model_raw = getattr(self, "_current_running_model_path", None)
+        if not running_model_raw:
+            return False
+
+        try:
+            ini_cfg = ServerConfigResolver.load_ini()
+            port = int(ini_cfg.get("port", 1234))
+            if int(getattr(self, "_current_running_port", 0) or 0) != port:
+                return False
+
+            target_id = model_identifier or (getattr(self.lm_client, "_last_loaded_model_id", None) if getattr(self, "lm_client", None) else None)
+            if not target_id:
+                from utils.config_manager import ConfigManager
+                cfg_json = ConfigManager.load_config()
+                target_id = cfg_json.get("assistant_model_name") or cfg_json.get("active_model")
+
+            model_path = ServerConfigResolver.resolve_model_path(target_id)
+            if not model_path:
+                return False
+
+            try:
+                same_model = Path(running_model_raw).resolve() == Path(model_path).resolve()
+            except OSError:
+                same_model = str(running_model_raw) == str(model_path)
+            if not same_model:
+                return False
+
+            if context_length:
+                effective_ctx = int(context_length)
+            else:
+                try:
+                    from services.layer_budgeter import LayerBudgeter
+                    effective_ctx = int(LayerBudgeter.get_effective_model_context(model_path))
+                except Exception:
+                    effective_ctx = int(ini_cfg.get("default_context", 14336) or 14336)
+
+            running_ctx = int(getattr(self, "_current_running_ctx", 0) or 0)
+            if running_ctx < effective_ctx:
+                return False
+
+            from utils.config_manager import ConfigManager
+            app_cfg = ConfigManager.load_config()
+            ctk, ctv = resolve_kv_cache_types(
+                raw_type=app_cfg.get("kv_cache_type"),
+                cache_type_k=ini_cfg.get("cache_type_k"),
+                cache_type_v=ini_cfg.get("cache_type_v"),
+            )
+            fa_enabled = app_cfg.get("flash_attention_enabled")
+            if fa_enabled is None:
+                fa_enabled = (ini_cfg.get("flash_attn", "on") == "on")
+            fa_str = "on" if fa_enabled else "off"
+            if fa_str == "off" and (ctk != "f16" or ctv != "f16"):
+                ctk, ctv = "f16", "f16"
+
+            if getattr(self, "_current_running_ctk", None) != str(ctk) or getattr(self, "_current_running_ctv", None) != str(ctv):
+                return False
+            if getattr(self, "_current_running_fa", None) != str(fa_str):
+                return False
+
+            is_manual_override = (
+                gpu_layers is not None
+                and str(gpu_layers).strip().lower() != "auto"
+                and gpu_layers != 99
+            )
+            if is_manual_override:
+                try:
+                    if int(getattr(self, "_current_running_ngl", -1) or -1) != int(gpu_layers):
+                        return False
+                except (ValueError, TypeError):
+                    return False
+
+            from services.layer_budgeter import LayerBudgeter
+            try:
+                gguf_meta = LayerBudgeter.parse_gguf_metadata(model_path)
+            except Exception:
+                gguf_meta = {}
+            mtp_cfg_enabled = bool(app_cfg.get("mtp_enabled", True))
+            try:
+                mtp_draft_max = max(1, min(8, int(app_cfg.get("mtp_draft_max", 3) or 3)))
+            except (ValueError, TypeError):
+                mtp_draft_max = 3
+            has_mtp_model = bool(gguf_meta.get("has_mtp", False))
+            mtp_fallback_disabled = (getattr(self, "_mtp_disabled_fallback_model", None) == str(model_path))
+            expected_mtp = False
+            if has_mtp_model and mtp_cfg_enabled and not mtp_fallback_disabled:
+                server_profile = ServerConfigResolver.resolve_server_profile_for_model(model_path)
+                server_exe = ServerConfigResolver.resolve_server_exe(model_path=model_path, server_profile=server_profile)
+                if server_exe:
+                    cuda_dir = ServerConfigResolver.resolve_cuda_dir(server_exe)
+                    expected_mtp = bool(ServerConfigResolver.resolve_mtp_args(server_exe, cuda_dir, draft_max=mtp_draft_max))
+
+            if bool(getattr(self, "_current_running_mtp", False)) != expected_mtp:
+                return False
+            if expected_mtp and int(getattr(self, "_current_running_mtp_draft_max", 0) or 0) != int(mtp_draft_max):
+                return False
+
+            if getattr(self, "lm_client", None):
+                self.lm_client._is_model_unloaded = False
+                self.lm_client._last_loaded_model_id = Path(model_path).stem
+                self.lm_client._current_loaded_ctx = running_ctx
+            logger.info(
+                f"[ProcessManager] Идемпотентный пропуск перезапуска: llama-server уже активен с "
+                f"'{Path(model_path).stem}' (CTX={running_ctx}, KV={ctk}/{ctv}, FA={fa_str})."
+            )
+            return True
+        except Exception as err:
+            logger.debug(f"[ProcessManager] Пропуск идемпотентной проверки: {err}")
+            return False
+
     def start_llama_server_sync(
         self,
         model_identifier: Optional[str] = None,
@@ -999,10 +1120,11 @@ class ProcessManager(QObject):
         gpu_layers: Optional[int] = None,
         is_restore: bool = False,
         skip_kv_restore: bool = False,
+        force_restart: bool = False,
     ) -> bool:
         """
         Synchronously launches headless llama-server.exe:
-        - Kills any previous running instance under _process_lock
+        - Kills any previous running instance under _process_lock (unless idempotent skip applies)
         - Sets state to RESTORING (if is_restore) or STARTING
         - Reads settings from server_config.ini via ServerConfigResolver
         - Resolves binary, model path, CUDA dll dir, and mmproj
@@ -1020,6 +1142,19 @@ class ProcessManager(QObject):
             self.required_server_profile = None
             self._last_attempted_ngl = None
             self._last_attempted_mtp = False
+
+            if (
+                not is_restore
+                and not skip_kv_restore
+                and not force_restart
+                and not getattr(self, "_force_cuda_no_pinned", False)
+                and self._is_same_llama_server_running(
+                    model_identifier=model_identifier,
+                    context_length=context_length,
+                    gpu_layers=gpu_layers,
+                )
+            ):
+                return True
 
             # 1. Grab current running server's ngl for hysteresis before killing
             was_running = (self._llama_process is not None and self._llama_process.poll() is None)
@@ -1535,7 +1670,7 @@ class ProcessManager(QObject):
                     target_model = ConfigManager.load_config().get("active_model")
                 except Exception:
                     pass
-            ok = self.start_llama_server_sync(model_identifier=target_model)
+            ok = self.start_llama_server_sync(model_identifier=target_model, force_restart=True)
             if ok:
                 self.action_completed.emit("lms_restart", True, "LLM сервер успешно перезапущен.")
             else:

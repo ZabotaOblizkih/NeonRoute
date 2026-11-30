@@ -326,6 +326,33 @@ class LMStudioClient(QObject):
                     return f"{cur_stem} (fallback для '{label}')"
         return label
 
+    @staticmethod
+    def _resolve_target_context(
+        model_name: Optional[str],
+        context_length: Optional[int],
+        m_key: str,
+        app_cfg: Dict[str, Any],
+        def_ctx: int,
+        has_pm_headless: bool,
+        current_ctx: int = 0,
+        use_current_when_no_pm: bool = False,
+    ) -> int:
+        """Единый резолвер целевого контекста: явный параметр -> SSOT LayerBudgeter (headless) -> конфиг режима."""
+        if context_length:
+            return int(context_length)
+        if not has_pm_headless and use_current_when_no_pm and current_ctx > 0:
+            return int(current_ctx)
+        if has_pm_headless and model_name:
+            try:
+                from services.layer_budgeter import LayerBudgeter
+                resolved_p = LayerBudgeter._resolve_model_path_safe(model_name)
+                has_manual = LayerBudgeter._get_manual_context_override(model_name, resolved_path=resolved_p) is not None
+                if has_manual or (resolved_p is not None and resolved_p.is_file()):
+                    return int(LayerBudgeter.get_effective_model_context(model_name))
+            except Exception:
+                pass
+        return int(app_cfg.get(f"context_length_{m_key}", def_ctx))
+
     def ensure_model_loaded(self, preferred_model: Optional[str] = None, context_length: Optional[int] = None, gpu_ratio: Optional[str] = None, **kwargs) -> bool:
         """
         Гарантирует загрузку строго одной модели в VRAM с заданными параметрами контекста и GPU ratio.
@@ -357,10 +384,15 @@ class LMStudioClient(QObject):
             m_key = "engineer" if kwargs.get("is_engineer") else ("roleplay" if kwargs.get("is_roleplay") else "assistant")
             def_ctx = MODE_PROFILES.get(m_key, {}).get("context_length", 14336)
 
-            if context_length:
-                target_ctx = int(context_length)
-            else:
-                target_ctx = int(app_cfg.get(f"context_length_{m_key}", def_ctx))
+            has_pm_headless = bool(self.process_manager and hasattr(self.process_manager, "has_headless_server") and self.process_manager.has_headless_server())
+            target_ctx = self._resolve_target_context(
+                model_name=model_name,
+                context_length=context_length,
+                m_key=m_key,
+                app_cfg=app_cfg,
+                def_ctx=def_ctx,
+                has_pm_headless=has_pm_headless,
+            )
             target_ctx = min(target_ctx, HARDWARE_MAX_CONTEXT_LENGTH)
             target_gpu = str(gpu_ratio) if gpu_ratio is not None else "1.0"
 
@@ -368,8 +400,11 @@ class LMStudioClient(QObject):
             current_gpu = getattr(self, "_current_loaded_gpu", "1.0")
 
             # Защита от частых перезагрузок (Reload Loop):
-            # Если модель уже выгружена (_is_model_unloaded=True), не тратим 2.4с на ConnectTimeout к закрытому порту 1234
-            is_healthy = False if getattr(self, "_is_model_unloaded", False) else self.check_health()[0]
+            # Если модель уже выгружена (_is_model_unloaded=True) или сервер прямо сейчас стартует,
+            # не тратим 1.2-2.4с на ConnectTimeout к закрытому порту 1234.
+            pm_state = getattr(self.process_manager, "server_state", None) if self.process_manager else None
+            pm_starting = str(getattr(pm_state, "value", pm_state)).lower() in ("starting", "restoring")
+            is_healthy = False if (getattr(self, "_is_model_unloaded", False) or pm_starting) else self.check_health()[0]
             if is_healthy and self.is_model_loaded(model_name):
                 # Проверяем достаточность загруженного контекста как для headless, так и для standalone LM Studio
                 raw_loaded_ctx = getattr(self, "_current_loaded_ctx", 0)
@@ -627,12 +662,16 @@ class LMStudioClient(QObject):
             def_ctx = MODE_PROFILES.get(m_key, {}).get("context_length", 14336)
 
             has_pm_headless = bool(self.process_manager and hasattr(self.process_manager, "has_headless_server") and self.process_manager.has_headless_server())
-            if context_length:
-                target_ctx = int(context_length)
-            elif not has_pm_headless and current_ctx > 0:
-                target_ctx = int(current_ctx)
-            else:
-                target_ctx = int(app_cfg.get(f"context_length_{m_key}", def_ctx))
+            target_ctx = self._resolve_target_context(
+                model_name=target_m,
+                context_length=context_length,
+                m_key=m_key,
+                app_cfg=app_cfg,
+                def_ctx=def_ctx,
+                has_pm_headless=has_pm_headless,
+                current_ctx=current_ctx,
+                use_current_when_no_pm=True,
+            )
             target_ctx = min(target_ctx, HARDWARE_MAX_CONTEXT_LENGTH)
             target_gpu = str(gpu_ratio) if gpu_ratio is not None else "1.0"
 

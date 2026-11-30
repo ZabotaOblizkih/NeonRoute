@@ -9,7 +9,10 @@ Provides:
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Union
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QRectF
+from PyQt6.QtGui import (
+    QPainter, QPainterPath, QColor, QLinearGradient, QBrush, QPen, QImage
+)
 from PyQt6.QtWidgets import (
     QWidget, QFrame, QHBoxLayout, QLabel, QLayout, QSizePolicy
 )
@@ -51,6 +54,8 @@ class KnowledgeSourceChip(QFrame):
         self.snippet = snippet or ""
         self.score = float(score)
         self.is_memory = is_memory
+        self._hovered = False
+        self._base_rgb = (168, 85, 247) if self.is_memory else (0, 240, 255)
 
         # Вычисление номера чанка
         cid_str = str(chunk_id) if chunk_id is not None else "0"
@@ -69,13 +74,9 @@ class KnowledgeSourceChip(QFrame):
             text_color = "#C084FC"
             chip_style = """
                 #KnowledgeSourceChip {
-                    background-color: rgba(168, 85, 247, 0.10);
-                    border: 1px solid rgba(168, 85, 247, 0.25);
+                    background-color: rgba(168, 85, 247, 0.0);
+                    border: none;
                     border-radius: 10px;
-                }
-                #KnowledgeSourceChip:hover {
-                    background-color: rgba(168, 85, 247, 0.18);
-                    border: 1px solid rgba(168, 85, 247, 0.48);
                 }
             """
         else:
@@ -91,13 +92,9 @@ class KnowledgeSourceChip(QFrame):
             text_color = "#38BDF8"
             chip_style = """
                 #KnowledgeSourceChip {
-                    background-color: rgba(0, 240, 255, 0.08);
-                    border: 1px solid rgba(0, 240, 255, 0.24);
+                    background-color: rgba(0, 240, 255, 0.0);
+                    border: none;
                     border-radius: 10px;
-                }
-                #KnowledgeSourceChip:hover {
-                    background-color: rgba(0, 240, 255, 0.16);
-                    border: 1px solid rgba(0, 240, 255, 0.48);
                 }
             """
 
@@ -146,6 +143,71 @@ class KnowledgeSourceChip(QFrame):
             )
         self.setToolTip(self.tooltip_text)
         self.installEventFilter(ToolTipFilter(self, showDelay=150, position=ToolTipPosition.TOP))
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        """Рисует мягкую капсулу с плавным растворением краёв в фон бабла (Edge Feathering)."""
+        w = self.width()
+        h = self.height()
+        if w <= 2 or h <= 2:
+            return
+
+        r, g, b = self._base_rgb
+        fill_alpha = 56 if self._hovered else 36
+
+        img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        radius = min(11.0, h / 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), radius, radius)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(r, g, b, fill_alpha)))
+        p.drawPath(path)
+
+        if self._hovered:
+            p.setPen(QPen(QColor(r, g, b, 85), 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+
+        # Плавное затухание краёв по горизонтали и вертикали
+        feather_x = min(12.0, w * 0.18)
+        feather_y = min(6.0, h * 0.28)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        p.setPen(Qt.PenStyle.NoPen)
+        transparent = QColor(0, 0, 0, 0)
+        mid_alpha = QColor(0, 0, 0, 155)
+        opaque = QColor(0, 0, 0, 255)
+
+        for end_x, end_y, dim, feather in ((float(w), 0.0, float(w), feather_x), (0.0, float(h), float(h), feather_y)):
+            if feather > 1.0 and dim > 0:
+                t = min(0.45, feather / dim)
+                grad = QLinearGradient(0.0, 0.0, end_x, end_y)
+                grad.setColorAt(0.0, transparent)
+                grad.setColorAt(t * 0.5, mid_alpha)
+                grad.setColorAt(t, opaque)
+                grad.setColorAt(1.0 - t, opaque)
+                grad.setColorAt(1.0 - t * 0.5, mid_alpha)
+                grad.setColorAt(1.0, transparent)
+                p.fillRect(0, 0, w, h, QBrush(grad))
+        p.end()
+
+        painter = QPainter(self)
+        painter.drawImage(0, 0, img)
+        painter.end()
 
     def mousePressEvent(self, event):
         """Безопасная обработка клика по чипу: показывает тултип/цитату без попытки открыть несуществующий файл."""
