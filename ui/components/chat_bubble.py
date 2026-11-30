@@ -16,7 +16,7 @@ import subprocess
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Union, Any, Dict
+from typing import Optional, List, Union, Any, Dict, Tuple
 
 from config import WORKSPACE_DIR
 from PyQt6 import sip
@@ -43,6 +43,7 @@ logger = logging.getLogger("NeonRoute.ChatBubble")
 
 from ui.components.audio_player import AudioPlayerWidget
 from ui.components.file_card import FileCardWidget
+from ui.components.code_block_widget import CodeBlockWidget, split_markdown_code_segments
 from utils.markdown_table_parser import contains_markdown_table
 
 class SelectableTextBrowser(QTextBrowser):
@@ -175,6 +176,9 @@ class ChatMessageWidget(QWidget):
         self.bubble_container: Optional[QFrame] = None
         self.avatar_lbl: Optional[QLabel] = None
         self.text_browser: Optional[SelectableTextBrowser] = None
+        self._content_container: Optional[QWidget] = None
+        self._content_layout: Optional[QVBoxLayout] = None
+        self._segment_widgets: List[Tuple[str, QWidget]] = []
         self.art_proposal_chip: Optional[QPushButton] = None
         self.art_placeholder: Optional[CyberpunkArtPlaceholderWidget] = None
         self.footer_container: Optional[QWidget] = None
@@ -288,46 +292,8 @@ class ChatMessageWidget(QWidget):
         )
 
         if self.raw_text and not is_art_caption:
-            self.text_browser = SelectableTextBrowser(self.bubble_container)
-            self.text_browser.setReadOnly(True)
-            self.text_browser.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-            self.text_browser.setOpenExternalLinks(False)
-            self.text_browser.setOpenLinks(False)
-            self.text_browser.anchorClicked.connect(self._on_anchor_clicked)
-            self.text_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.text_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.text_browser.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse |
-                Qt.TextInteractionFlag.TextSelectableByKeyboard |
-                Qt.TextInteractionFlag.LinksAccessibleByMouse |
-                Qt.TextInteractionFlag.LinksAccessibleByKeyboard
-            )
-            self.text_browser.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            self.text_browser.customContextMenuRequested.connect(self._show_context_menu)
-
-            font = QFont("Inter", self.font_size)
-            font.setFamilies(["Inter", "Segoe UI", "sans-serif"])
-            self.text_browser.setFont(font)
-            if self.text_browser.document():
-                self.text_browser.document().setDefaultFont(font)
-
-            text_color = "#FCA5A5" if self.is_error else ("#FFFFFF" if self.is_user else "#F1F5F9")
-            self.text_browser.setStyleSheet(f"""
-                QTextBrowser {{
-                    background-color: transparent;
-                    color: {text_color};
-                    border: none;
-                    font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
-                    font-size: {self.font_size}px;
-                    line-height: 1.18;
-                    selection-background-color: #00F0FF;
-                    selection-color: #000000;
-                }}
-            """)
             initial_text = self.translated_text if (self.is_showing_translation and self.translated_text) else self.raw_text
-            html_content = self._markdown_to_html(initial_text)
-            self.text_browser.setHtml(html_content)
-            bubble_layout.addWidget(self.text_browser)
+            self._render_segmented_content(initial_text)
             self._adjust_text_height()
 
 
@@ -564,6 +530,123 @@ class ChatMessageWidget(QWidget):
 
         self._update_bubble_geometry()
 
+    def _apply_text_browser_style(self, browser: SelectableTextBrowser):
+        font = QFont("Inter", self.font_size)
+        font.setFamilies(["Inter", "Segoe UI", "sans-serif"])
+        browser.setFont(font)
+        if browser.document():
+            browser.document().setDefaultFont(font)
+        text_color = "#FCA5A5" if self.is_error else ("#FFFFFF" if self.is_user else "#F1F5F9")
+        browser.setStyleSheet(f"""
+            QTextBrowser {{
+                background-color: transparent;
+                color: {text_color};
+                border: none;
+                font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+                font-size: {self.font_size}px;
+                line-height: 1.18;
+                selection-background-color: #00F0FF;
+                selection-color: #000000;
+            }}
+        """)
+
+    def _create_text_browser(self, parent: QWidget) -> SelectableTextBrowser:
+        browser = SelectableTextBrowser(parent)
+        browser.setReadOnly(True)
+        browser.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        browser.setOpenExternalLinks(False)
+        browser.setOpenLinks(False)
+        browser.anchorClicked.connect(self._on_anchor_clicked)
+        browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        browser.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse |
+            Qt.TextInteractionFlag.TextSelectableByKeyboard |
+            Qt.TextInteractionFlag.LinksAccessibleByMouse |
+            Qt.TextInteractionFlag.LinksAccessibleByKeyboard
+        )
+        browser.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        browser.customContextMenuRequested.connect(self._show_context_menu)
+        self._apply_text_browser_style(browser)
+        return browser
+
+    def _ensure_content_container(self):
+        if self._content_container is not None or not getattr(self, "bubble_container", None):
+            return
+        self._content_container = QWidget(self.bubble_container)
+        self._content_container.setObjectName("BubbleContentContainer")
+        self._content_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self._content_container.setStyleSheet("background: transparent; border: none;")
+        self._content_layout = QVBoxLayout(self._content_container)
+        self._content_layout.setContentsMargins(0, 0, 0, 0)
+        self._content_layout.setSpacing(6)
+        layout_ref = getattr(self, "bubble_layout", None) or self.bubble_container.layout()
+        if layout_ref:
+            # Контент ответа всегда монтируется под заголовок (индекс 1)
+            layout_ref.insertWidget(1, self._content_container)
+
+    def _clear_segment_widgets(self):
+        for _, w in self._segment_widgets:
+            try:
+                if self._content_layout:
+                    self._content_layout.removeWidget(w)
+                w.hide()
+                w.deleteLater()
+            except Exception:
+                pass
+        self._segment_widgets = []
+        self.text_browser = None
+
+    def _render_segmented_content(self, text: str):
+        """Рендерит текст и блоки кода в виде последовательности нативных сегментов."""
+        self._ensure_content_container()
+        if self._content_container is None or self._content_layout is None:
+            return
+
+        segments = split_markdown_code_segments(text or "")
+        if not segments:
+            self._clear_segment_widgets()
+            self._content_container.setVisible(False)
+            return
+
+        self._content_container.setVisible(True)
+        existing_kinds = [k for k, _ in self._segment_widgets]
+        new_kinds = [k for k, _, _ in segments]
+
+        # Быстрый инкрементальный путь для стриминга (без пересоздания виджетов)
+        if len(segments) >= len(self._segment_widgets) and existing_kinds == new_kinds[:len(existing_kinds)]:
+            if self._segment_widgets:
+                last_idx = len(self._segment_widgets) - 1
+                prev_kind, prev_w = self._segment_widgets[last_idx]
+                _, seg_lang, seg_body = segments[last_idx]
+                if prev_kind == "text":
+                    prev_w.setHtml(self._markdown_to_html(seg_body))
+                else:
+                    prev_w.set_code(seg_body, seg_lang)
+
+            for idx in range(len(self._segment_widgets), len(segments)):
+                seg_kind, seg_lang, seg_body = segments[idx]
+                if seg_kind == "text":
+                    w = self._create_text_browser(self._content_container)
+                    w.setHtml(self._markdown_to_html(seg_body))
+                else:
+                    w = CodeBlockWidget(seg_body, seg_lang, font_size=self.font_size, parent=self._content_container)
+                self._content_layout.addWidget(w)
+                self._segment_widgets.append((seg_kind, w))
+        else:
+            self._clear_segment_widgets()
+            for seg_kind, seg_lang, seg_body in segments:
+                if seg_kind == "text":
+                    w = self._create_text_browser(self._content_container)
+                    w.setHtml(self._markdown_to_html(seg_body))
+                else:
+                    w = CodeBlockWidget(seg_body, seg_lang, font_size=self.font_size, parent=self._content_container)
+                self._content_layout.addWidget(w)
+                self._segment_widgets.append((seg_kind, w))
+
+        # Поддержка совместимости: self.text_browser указывает на первый текстовый сегмент
+        self.text_browser = next((w for k, w in self._segment_widgets if k == "text"), None)
+
     def append_stream_chunk(self, chunk: str):
         """Плавное добавление потокового токена в видимый бабл без лагов перерисовки."""
         if getattr(self, "footer_container", None) and self.footer_container.isVisible():
@@ -573,50 +656,8 @@ class ChatMessageWidget(QWidget):
         self.raw_text += chunk
         self.original_text += chunk
 
-        if not self.text_browser and self.bubble_container:
-            self.text_browser = SelectableTextBrowser(self.bubble_container)
-            self.text_browser.setReadOnly(True)
-            self.text_browser.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-            self.text_browser.setOpenExternalLinks(False)
-            self.text_browser.setOpenLinks(False)
-            self.text_browser.anchorClicked.connect(self._on_anchor_clicked)
-            self.text_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.text_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.text_browser.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse |
-                Qt.TextInteractionFlag.TextSelectableByKeyboard |
-                Qt.TextInteractionFlag.LinksAccessibleByMouse |
-                Qt.TextInteractionFlag.LinksAccessibleByKeyboard
-            )
-            self.text_browser.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            self.text_browser.customContextMenuRequested.connect(self._show_context_menu)
-
-            font = QFont("Inter", self.font_size)
-            font.setFamilies(["Inter", "Segoe UI", "sans-serif"])
-            self.text_browser.setFont(font)
-            if self.text_browser.document():
-                self.text_browser.document().setDefaultFont(font)
-
-            text_color = "#FCA5A5" if self.is_error else ("#FFFFFF" if self.is_user else "#F1F5F9")
-            self.text_browser.setStyleSheet(f"""
-                QTextBrowser {{
-                    background-color: transparent;
-                    color: {text_color};
-                    border: none;
-                    font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
-                    font-size: {self.font_size}px;
-                    line-height: 1.18;
-                    selection-background-color: #00F0FF;
-                    selection-color: #000000;
-                }}
-            """)
-            layout_ref = getattr(self, "bubble_layout", None) or (self.bubble_container.layout() if self.bubble_container else None)
-            if layout_ref:
-                # Текст ответа всегда монтируется на первую позицию под заголовок (индекс 1)
-                layout_ref.insertWidget(1, self.text_browser)
-
-        if self.text_browser:
-            self.text_browser.setHtml(self._markdown_to_html(self.raw_text))
+        if self.bubble_container:
+            self._render_segmented_content(self.raw_text)
             self._update_bubble_geometry()
             self._adjust_text_height()
 
@@ -757,18 +798,20 @@ class ChatMessageWidget(QWidget):
             return
         self._is_resizing_geometry = True
         try:
-            if not hasattr(self, "text_browser") or not self.text_browser:
+            segment_widgets = getattr(self, "_segment_widgets", None) or []
+            if not segment_widgets and (not hasattr(self, "text_browser") or not self.text_browser):
                 return
 
             if not self.raw_text or not self.raw_text.strip():
-                self.text_browser.setFixedHeight(0)
-                self.text_browser.setVisible(False)
+                if self._content_container:
+                    self._content_container.setVisible(False)
+                if self.text_browser:
+                    self.text_browser.setFixedHeight(0)
+                    self.text_browser.setVisible(False)
                 return
-            else:
-                self.text_browser.setVisible(True)
 
-            doc = self.text_browser.document()
-            doc.setDocumentMargin(6)
+            if self._content_container:
+                self._content_container.setVisible(True)
 
             target_w = 0
             if self.bubble_container:
@@ -791,14 +834,24 @@ class ChatMessageWidget(QWidget):
             # Квантование ширины документа шагом не менее 16px
             target_w = (target_w // 16) * 16
 
-            # АРХИТЕКТУРНОЕ ИСПРАВЛЕНИЕ: Абсолютная точность ширины документа
-            if target_w > 80:
-                doc.setTextWidth(target_w)
-
-            ideal_h = int(doc.documentLayout().documentSize().height())
-            final_h = max(ideal_h + 12, 24)
-            if abs(self.text_browser.height() - final_h) > 4:
-                self.text_browser.setFixedHeight(final_h)
+            targets = segment_widgets if segment_widgets else [("text", self.text_browser)]
+            for seg_kind, w in targets:
+                if w is None or sip.isdeleted(w):
+                    continue
+                if seg_kind == "text":
+                    w.setVisible(True)
+                    doc = w.document()
+                    doc.setDocumentMargin(6)
+                    if target_w > 80:
+                        doc.setTextWidth(target_w)
+                    ideal_h = int(doc.documentLayout().documentSize().height())
+                    final_h = max(ideal_h + 12, 24)
+                    if abs(w.height() - final_h) > 4:
+                        w.setFixedHeight(final_h)
+                else:
+                    w.setVisible(True)
+                    if hasattr(w, "adjust_height"):
+                        w.adjust_height(max(120, target_w - 16) if target_w > 80 else None)
         finally:
             self._is_resizing_geometry = False
 
@@ -1077,72 +1130,25 @@ class ChatMessageWidget(QWidget):
         current = self.translated_text if (self.is_showing_translation and self.translated_text) else self.original_text
         self.raw_text = current
 
-        if not getattr(self, "text_browser", None) and getattr(self, "bubble_container", None):
-            self.text_browser = SelectableTextBrowser(self.bubble_container)
-            self.text_browser.setReadOnly(True)
-            self.text_browser.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-            self.text_browser.setOpenExternalLinks(False)
-            self.text_browser.setOpenLinks(False)
-            self.text_browser.anchorClicked.connect(self._on_anchor_clicked)
-            self.text_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.text_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.text_browser.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse |
-                Qt.TextInteractionFlag.TextSelectableByKeyboard |
-                Qt.TextInteractionFlag.LinksAccessibleByMouse |
-                Qt.TextInteractionFlag.LinksAccessibleByKeyboard
-            )
-            self.text_browser.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            self.text_browser.customContextMenuRequested.connect(self._show_context_menu)
-
-            font = QFont("Inter", self.font_size)
-            font.setFamilies(["Inter", "Segoe UI", "sans-serif"])
-            self.text_browser.setFont(font)
-            if self.text_browser.document():
-                self.text_browser.document().setDefaultFont(font)
-
-            text_color = "#FCA5A5" if self.is_error else ("#FFFFFF" if self.is_user else "#F1F5F9")
-            self.text_browser.setStyleSheet(f"""
-                QTextBrowser {{
-                    background-color: transparent;
-                    color: {text_color};
-                    border: none;
-                    font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
-                    font-size: {self.font_size}px;
-                    line-height: 1.18;
-                    selection-background-color: #00F0FF;
-                    selection-color: #000000;
-                }}
-            """)
-            if self.bubble_container.layout():
-                self.bubble_container.layout().insertWidget(1, self.text_browser)
-
-        if self.text_browser:
-            self.text_browser.setHtml(self._markdown_to_html(current))
+        if getattr(self, "bubble_container", None):
+            self._render_segmented_content(current)
             self._update_bubble_geometry()
             self._adjust_text_height()
 
     def set_font_size(self, size: int):
         self.font_size = size
-        if hasattr(self, "text_browser") and self.text_browser:
-            font = QFont("Inter", size)
-            font.setFamilies(["Inter", "Segoe UI", "sans-serif"])
-            self.text_browser.setFont(font)
-            if self.text_browser.document():
-                self.text_browser.document().setDefaultFont(font)
-            text_color = "#FCA5A5" if self.is_error else ("#FFFFFF" if self.is_user else "#F1F5F9")
-            self.text_browser.setStyleSheet(f"""
-                QTextBrowser {{
-                    background-color: transparent;
-                    color: {text_color};
-                    border: none;
-                    font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
-                    font-size: {size}px;
-                    line-height: 1.18;
-                    selection-background-color: #00F0FF;
-                    selection-color: #000000;
-                }}
-            """)
+        segment_widgets = getattr(self, "_segment_widgets", None) or []
+        if segment_widgets:
+            for seg_kind, w in segment_widgets:
+                if w is None or sip.isdeleted(w):
+                    continue
+                if seg_kind == "text":
+                    self._apply_text_browser_style(w)
+                elif hasattr(w, "set_font_size"):
+                    w.set_font_size(size)
+            self._adjust_text_height()
+        elif hasattr(self, "text_browser") and self.text_browser:
+            self._apply_text_browser_style(self.text_browser)
             self._adjust_text_height()
 
     def attach_audio(self, audio_path: Path):
@@ -1448,6 +1454,16 @@ class ChatMessageWidget(QWidget):
             layout.addWidget(spoiler)
         return spoiler
 
+    @staticmethod
+    def _format_http_link(raw_url: str) -> str:
+        """Оформляет HTTP(S)-ссылку, оставляя хвостовую пунктуацию за пределами <a>."""
+        m_trail = re.search(r'((?:&(?:#x27|#39|quot|amp|lt|gt);|[,.;:!?])+)$', raw_url)
+        trail = m_trail.group(1) if m_trail else ""
+        clean_url = raw_url[:-len(trail)] if trail else raw_url
+        if not re.match(r'^https?://[^\s]+', clean_url):
+            return raw_url
+        return f'<a href="{clean_url}" style="color:#60A5FA; text-decoration:underline;">{clean_url}</a>{trail}'
+
     def _markdown_to_html(self, text: str) -> str:
         if not text:
             return ""
@@ -1462,23 +1478,39 @@ class ChatMessageWidget(QWidget):
         from utils.markdown_table_parser import parse_markdown_tables_to_qt_html
         escaped = parse_markdown_tables_to_qt_html(escaped)
 
-        escaped = re.sub(r'`([^`]+)`', r"<code style='background-color:#141C2B; color:#38BDF8; padding:1px 4px; border-radius:4px; font-family:Consolas;'>\1</code>", escaped)
+        def inline_code_sub(match):
+            inner = match.group(1)
+            if re.fullmatch(r'https?://[^\s<>\[\]\"\'\)]+', inner.strip()):
+                return self._format_http_link(inner.strip())
+            return f"<code style='background-color:#141D2F; color:#7DD3FC; font-size:0.92em; font-family:\"Cascadia Code\",\"JetBrains Mono\",Consolas,monospace;'>&#8239;{inner}&#8239;</code>"
+
+        escaped = re.sub(r'`([^`]+)`', inline_code_sub, escaped)
 
         def path_link_sub(match):
             raw_path = match.group(1)
             raw_path = re.sub(r'(&(?:#x27|#39|quot|amp|lt|gt);|[,.;:!?\"\'])*$', '', raw_path)
             norm_path = raw_path.replace('\\', '/')
-            return f'<a href="file:///{norm_path}" style="color:#00F0FF; text-decoration:none;" title="Открыть в проводнике">{raw_path}</a>'
+            return f'<a href="file:///{norm_path}" style="color:#60A5FA; text-decoration:none;" title="Открыть в проводнике">{raw_path}</a>'
 
-        escaped = re.sub(r'(?<!href=[\"\']file:///)((?:[a-zA-Z]:[\\/]|(?:workspace[\\/]))[^\s<>\[\]\"\'\)\(&;]+)', path_link_sub, escaped)
+        escaped = re.sub(
+            r'<a\b[^>]*>.*?</a>|(?<![a-zA-Z0-9_])((?:[a-zA-Z]:[\\/]|(?:workspace[\\/]))[^\s<>\[\]\"\'\)\(&;]+)',
+            lambda m: m.group(0) if m.group(1) is None else path_link_sub(m),
+            escaped,
+        )
+        escaped = re.sub(
+            r'<a\b[^>]*>.*?</a>|(https?://[^\s<>\[\]\"\'\)]+)',
+            lambda m: m.group(0) if m.group(1) is None else self._format_http_link(m.group(1)),
+            escaped,
+        )
 
         escaped = re.sub(r'\*\*(.*?)\*\*', r"<strong>\1</strong>", escaped)
         escaped = re.sub(r'\*([^*]+)\*', r"<em style='color:#A78BFA;'>*\1*</em>", escaped)
 
-        escaped = re.sub(r'^### (.*)$', r"<h3 style='color:#38BDF8; margin-top:4px; margin-bottom:2px;'>\1</h3>", escaped, flags=re.MULTILINE)
-        escaped = re.sub(r'^## (.*)$', r"<h2 style='color:#00F0FF; margin-top:5px; margin-bottom:2px;'>\1</h2>", escaped, flags=re.MULTILINE)
-        escaped = re.sub(r'^# (.*)$', r"<h1 style='color:#F8FAFC; margin-top:6px; margin-bottom:3px;'>\1</h1>", escaped, flags=re.MULTILINE)
+        escaped = re.sub(r'^### (.*)$', r"<h3 style='color:#93C5FD; font-size:1.03em; font-weight:600; margin-top:4px; margin-bottom:2px;'>\1</h3>", escaped, flags=re.MULTILINE)
+        escaped = re.sub(r'^## (.*)$', r"<h2 style='color:#F1F5F9; font-size:1.1em; font-weight:600; margin-top:6px; margin-bottom:2px;'>\1</h2>", escaped, flags=re.MULTILINE)
+        escaped = re.sub(r'^# (.*)$', r"<h1 style='color:#F8FAFC; font-size:1.2em; font-weight:700; margin-top:6px; margin-bottom:3px;'>\1</h1>", escaped, flags=re.MULTILINE)
 
+        escaped = re.sub(r'</h([123])>\n+', r'</h\1>', escaped)
         escaped = escaped.replace('\n', '<br>')
         return f"""<div style="font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: break-word; word-break: break-word; margin: 0; padding: 0;">{escaped}</div>"""
 

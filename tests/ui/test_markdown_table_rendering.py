@@ -69,16 +69,21 @@ def test_ignore_tables_in_code_blocks(qapp):
 | :--- | ---: |
 | Data 1 | Data 2 |
 """
-    w = ChatMessageWidget(sender="Элария", text=text_with_code, is_user=False)
-    raw_html = w.text_browser.toHtml()
+    from ui.components.chat_bubble import SelectableTextBrowser
+    from ui.components.code_block_widget import CodeBlockWidget
 
-    # Внутри документа должен быть только один реальный тег <table
-    table_matches = re.findall(r"<table\b", raw_html, re.IGNORECASE)
+    w = ChatMessageWidget(sender="Элария", text=text_with_code, is_user=False)
+    all_text_html = "\n".join(tb.toHtml() for tb in w.findChildren(SelectableTextBrowser))
+    code_widgets = w.findChildren(CodeBlockWidget)
+
+    # Внутри текстовых сегментов должен быть только один реальный тег <table
+    table_matches = re.findall(r"<table\b", all_text_html, re.IGNORECASE)
     assert len(table_matches) == 1
 
     # В кодовом блоке сохраняются сырые пайпы
-    assert "Code Col 1" in raw_html
-    assert "val 1" in raw_html
+    assert len(code_widgets) == 1
+    assert "Code Col 1" in code_widgets[0]._code
+    assert "val 1" in code_widgets[0]._code
 
 
 def test_no_br_tags_inside_table(qapp):

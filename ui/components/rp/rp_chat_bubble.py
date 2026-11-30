@@ -111,23 +111,39 @@ class RPChatMessageWidget(ChatMessageWidget):
         from utils.markdown_table_parser import parse_markdown_tables_to_qt_html
         escaped = parse_markdown_tables_to_qt_html(escaped)
 
-        escaped = re.sub(r'`([^`]+)`', r"<code style='background-color:#141C2B; color:#38BDF8; padding:1px 4px; border-radius:4px; font-family:Consolas;'>\1</code>", escaped)
+        def inline_code_sub(match):
+            inner = match.group(1)
+            if re.fullmatch(r'https?://[^\s<>\[\]\"\'\)]+', inner.strip()):
+                return self._format_http_link(inner.strip())
+            return f"<code style='background-color:#141D2F; color:#7DD3FC; font-size:0.92em; font-family:\"Cascadia Code\",\"JetBrains Mono\",Consolas,monospace;'>&#8239;{inner}&#8239;</code>"
+
+        escaped = re.sub(r'`([^`]+)`', inline_code_sub, escaped)
 
         def path_link_sub(match):
             raw_path = match.group(1)
             raw_path = re.sub(r'(&(?:#x27|#39|quot|amp|lt|gt);|[,.;:!?\"\'])*$', '', raw_path)
             norm_path = raw_path.replace('\\', '/')
-            return f'<a href="file:///{norm_path}" style="color:#00F0FF; text-decoration:none;" title="Открыть в проводнике">{raw_path}</a>'
+            return f'<a href="file:///{norm_path}" style="color:#60A5FA; text-decoration:none;" title="Открыть в проводнике">{raw_path}</a>'
 
-        escaped = FILE_PATH_RE.sub(path_link_sub, escaped)
+        escaped = re.sub(
+            r'<a\b[^>]*>.*?</a>|(?<![a-zA-Z0-9_])((?:[a-zA-Z]:[\\/]|(?:workspace[\\/]))[^\s<>\[\]\"\'\)\(&;]+)',
+            lambda m: m.group(0) if m.group(1) is None else path_link_sub(m),
+            escaped,
+        )
+        escaped = re.sub(
+            r'<a\b[^>]*>.*?</a>|(https?://[^\s<>\[\]\"\'\)]+)',
+            lambda m: m.group(0) if m.group(1) is None else self._format_http_link(m.group(1)),
+            escaped,
+        )
 
         escaped = re.sub(r'\*\*(.*?)\*\*', r"<strong>\1</strong>", escaped)
         escaped = re.sub(r'\*([^*]+)\*', r"<em style='color:#A78BFA;'>*\1*</em>", escaped)
 
-        escaped = re.sub(r'^### (.*)$', r"<h3 style='color:#38BDF8; margin-top:4px; margin-bottom:2px;'>\1</h3>", escaped, flags=re.MULTILINE)
-        escaped = re.sub(r'^## (.*)$', r"<h2 style='color:#00F0FF; margin-top:5px; margin-bottom:2px;'>\1</h2>", escaped, flags=re.MULTILINE)
-        escaped = re.sub(r'^# (.*)$', r"<h1 style='color:#F8FAFC; margin-top:6px; margin-bottom:3px;'>\1</h1>", escaped, flags=re.MULTILINE)
+        escaped = re.sub(r'^### (.*)$', r"<h3 style='color:#93C5FD; font-size:1.03em; font-weight:600; margin-top:4px; margin-bottom:2px;'>\1</h3>", escaped, flags=re.MULTILINE)
+        escaped = re.sub(r'^## (.*)$', r"<h2 style='color:#F1F5F9; font-size:1.1em; font-weight:600; margin-top:6px; margin-bottom:2px;'>\1</h2>", escaped, flags=re.MULTILINE)
+        escaped = re.sub(r'^# (.*)$', r"<h1 style='color:#F8FAFC; font-size:1.2em; font-weight:700; margin-top:6px; margin-bottom:3px;'>\1</h1>", escaped, flags=re.MULTILINE)
 
+        escaped = re.sub(r'</h([123])>\n+', r'</h\1>', escaped)
         escaped = escaped.replace('\n', '<br>')
         return f"""<div style="font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: break-word; word-break: break-word; margin: 0; padding: 0;">{escaped}</div>"""
 
@@ -145,8 +161,8 @@ class RPChatMessageWidget(ChatMessageWidget):
             return
 
         # Обновляем основной текст чистым текстом без тегов
-        if self.text_browser and bundle.clean_text != initial_text:
-            self.text_browser.setHtml(self._markdown_to_html(bundle.clean_text))
+        if bundle.clean_text != initial_text:
+            self._render_segmented_content(bundle.clean_text)
             self._adjust_text_height()
 
         # 2. RPG Status HUD & Meters
@@ -166,48 +182,8 @@ class RPChatMessageWidget(ChatMessageWidget):
         self.raw_text = current
         bundle = RPGContentParser.parse(current)
 
-        if not getattr(self, "text_browser", None) and getattr(self, "bubble_container", None):
-            self.text_browser = SelectableTextBrowser(self.bubble_container)
-            self.text_browser.setReadOnly(True)
-            self.text_browser.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-            self.text_browser.setOpenExternalLinks(False)
-            self.text_browser.setOpenLinks(False)
-            self.text_browser.anchorClicked.connect(self._on_anchor_clicked)
-            self.text_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.text_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.text_browser.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse |
-                Qt.TextInteractionFlag.TextSelectableByKeyboard |
-                Qt.TextInteractionFlag.LinksAccessibleByMouse |
-                Qt.TextInteractionFlag.LinksAccessibleByKeyboard
-            )
-            self.text_browser.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            self.text_browser.customContextMenuRequested.connect(self._show_context_menu)
-
-            font = QFont("Inter", self.font_size)
-            font.setFamilies(["Inter", "Segoe UI", "sans-serif"])
-            self.text_browser.setFont(font)
-            if self.text_browser.document():
-                self.text_browser.document().setDefaultFont(font)
-
-            text_color = "#FCA5A5" if self.is_error else ("#FFFFFF" if self.is_user else "#F1F5F9")
-            self.text_browser.setStyleSheet(f"""
-                QTextBrowser {{
-                    background-color: transparent;
-                    color: {text_color};
-                    border: none;
-                    font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
-                    font-size: {self.font_size}px;
-                    line-height: 1.18;
-                    selection-background-color: #00F0FF;
-                    selection-color: #000000;
-                }}
-            """)
-            if self.bubble_container.layout():
-                self.bubble_container.layout().insertWidget(1, self.text_browser)
-
-        if self.text_browser:
-            self.text_browser.setHtml(self._markdown_to_html(bundle.clean_text))
+        if getattr(self, "bubble_container", None):
+            self._render_segmented_content(bundle.clean_text)
             self._update_bubble_geometry()
             self._adjust_text_height()
 
