@@ -95,8 +95,11 @@ class SettingsDialog(FramelessDialog):
     ROUTE_HELP = "help"
 
     def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent=parent)
+        # Изолируем owner HWND от MainWindow (как в ImagePreviewDialog), чтобы
+        # FramelessDialog не ломал DWM-композицию главного окна при сворачивании.
+        super().__init__(parent=None)
         self.window = parent
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setWindowTitle("Параметры и настройки")
         self.resize(920, 640)
         self.setMinimumSize(780, 520)
@@ -116,7 +119,7 @@ class SettingsDialog(FramelessDialog):
                 self.titleBar.closeBtn.clicked.disconnect()
             except Exception:
                 pass
-            self.titleBar.closeBtn.clicked.connect(self.close)
+            self.titleBar.closeBtn.clicked.connect(self.reject)
 
         # 2. Мягкая и гармоничная эстетика Fluent Soft Slate / Dark Mica с адаптивной палитрой
         self.setObjectName("SettingsDialog")
@@ -321,18 +324,41 @@ class SettingsDialog(FramelessDialog):
         # Актуализируем адаптивную палитру при показе
         self.update_adaptive_palette()
 
-        if self.parent():
-            try:
-                parent_geom = self.parent().geometry()
-                x = parent_geom.x() + (parent_geom.width() - self.width()) // 2
-                y = parent_geom.y() + (parent_geom.height() - self.height()) // 2
-                self.move(max(20, x), max(20, y))
-            except Exception:
-                pass
+        if not getattr(self, "_shown_once", False):
+            self._shown_once = True
+            ref_win = self.window
+            if ref_win is not None:
+                try:
+                    parent_geom = ref_win.geometry()
+                    x = parent_geom.x() + (parent_geom.width() - self.width()) // 2
+                    y = parent_geom.y() + (parent_geom.height() - self.height()) // 2
+                    self.move(max(20, x), max(20, y))
+                except Exception:
+                    pass
+            else:
+                from PyQt6.QtWidgets import QApplication
+                screen = self.screen() or QApplication.primaryScreen()
+                if screen:
+                    avail = screen.availableGeometry()
+                    geo = self.frameGeometry()
+                    geo.moveCenter(avail.center())
+                    self.move(geo.topLeft())
+
+    def reject(self):
+        from PyQt6.QtWidgets import QApplication
+        while QApplication.overrideCursor() is not None:
+            QApplication.restoreOverrideCursor()
+        super().reject()
+
+    def accept(self):
+        from PyQt6.QtWidgets import QApplication
+        while QApplication.overrideCursor() is not None:
+            QApplication.restoreOverrideCursor()
+        super().accept()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
-            self.close()
+            self.reject()
             event.accept()
         else:
             super().keyPressEvent(event)

@@ -1,5 +1,29 @@
 # История изменений и релизов NeonRoute
 
+## Hotfix: Изоляция owner HWND в SettingsDialog, Edge Feathering плашек источников и обновление шрифтов (2026-12-01)
+
+> **Ключевое обновление:** устранён баг с визуальным смещением главного окна вверх-влево при сворачивании/разворачивании после открытия окна настроек `SettingsDialog`, добавлено плавное растворение краёв (`Edge Feathering`) для всех плашек источников в чате (`KnowledgeSourceChip`), а основной шрифт интерфейса в баблах и поле ввода переведён на современный нативный стек `Segoe UI Variable Text`.
+
+### Что изменилось
+
+- **Устранение DWM-сдвига главного окна после `SettingsDialog`:** окно настроек теперь открывается по единому безопасному паттерну `ImagePreviewDialog` (`super().__init__(parent=None)` + `Qt.WindowModality.ApplicationModal` с отдельной ссылкой на `MainWindow`). Изоляция Win32 owner HWND (`GWLP_HWNDPARENT`) исключила рассинхрон композиции DWM/Mica у `FramelessMainWindow` при последующих циклах сворачивания и разворачивания.
+- **Плавные края у плашек памяти и документов (`KnowledgeSourceChip`):** убрана жёсткая QSS-рамка `1px solid`, вместо неё добавлена кастомная отрисовка в `paintEvent` с горизонтальным и вертикальным затуханием альфа-канала (`CompositionMode_DestinationIn`) в покое и мягким проявлением контура при наведении.
+- **Современный стек шрифтов (`Segoe UI Variable Text`):** основной шрифт в баблах сообщений (`ChatMessageWidget`, `RPChatMessageWidget`) и поле ввода (`ChatInputBox`) переведён с отсутствовавшего в системе `Inter` (откатывавшегося на старый `Segoe UI`) на нативный шрифт Windows 11 `Segoe UI Variable Text` с fallback на `Segoe UI, sans-serif`.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Изоляция модального цикла `SettingsDialog` (`ui/dialogs/settings_dialog.py`, `ui/controllers/dialog_controller.py`):**
+  - В `SettingsDialog.__init__` вызов `super().__init__(parent=parent)` заменён на `super().__init__(parent=None)` с `self.window = parent` и `setWindowModality(Qt.WindowModality.ApplicationModal)`, кнопка закрытия переведена на `self.reject`.
+  - В `showEvent` добавлено однократное центрирование (`_shown_once`) относительно `self.window` (или `availableGeometry()`), добавлены `reject()` / `accept()` и очистка `restoreOverrideCursor()` / `unsetCursor()` в `finally` блока `_open_settings_dialog()`.
+- **Капсулы источников знаний (`ui/components/chat_message_widget.py`):**
+  - В `KnowledgeSourceChip` добавлены `enterEvent()`, `leaveEvent()` и `paintEvent()` с `Edge Feathering` для обоих типов чипов (`is_memory=True` и документов БЗ).
+- **Типографика чата (`ui/components/chat_bubble.py`, `ui/components/rp/rp_chat_bubble.py`, `ui/components/input_box.py`):**
+  - Обновлены `QFont` и QSS/HTML `font-family` на `'Segoe UI Variable Text', 'Segoe UI', sans-serif`.
+- **Верификация (`tests/`):**
+  - `tests/ui/test_settings_dialog.py` (`14 passed`), `tests/ui/test_memory_hud_chip.py` + `tests/unit/test_code_block_widget.py` + `tests/unit/test_chat_cleanup.py` + `tests/ui/test_markdown_table_rendering.py` (`21 passed`).
+
 ## Hotfix: Нативные карточки кода с копированием, сегментированный рендер и полировка Markdown в баблах (2026-12-01)
 
 > **Ключевое обновление:** блоки кода (`Python`, `PowerShell`, `Bash`, `JSON` и др.) в сообщениях чата теперь рендерятся как нативные тёмные карточки `CodeBlockWidget` со скруглёнными краями в стиле баблов и картинок, подсветкой синтаксиса и аккуратной иконкой копирования в правом верхнем углу. Улучшено оформление инлайн-кода, заголовков и HTTP(S)-ссылок без конфликта с парсером локальных путей.

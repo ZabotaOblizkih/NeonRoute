@@ -274,7 +274,7 @@ class ChatMessageWidget(QWidget):
             name_color = "#818CF8"
 
         name_lbl = QLabel(self.sender, self.bubble_container)
-        name_lbl.setStyleSheet(f"color: {name_color}; font-family: 'Inter', 'Segoe UI', sans-serif; font-weight: bold; font-size: 12px; background: transparent;")
+        name_lbl.setStyleSheet(f"color: {name_color}; font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; font-weight: bold; font-size: 12px; background: transparent;")
         header_layout.addWidget(name_lbl)
         header_layout.addStretch()
 
@@ -531,8 +531,8 @@ class ChatMessageWidget(QWidget):
         self._update_bubble_geometry()
 
     def _apply_text_browser_style(self, browser: SelectableTextBrowser):
-        font = QFont("Inter", self.font_size)
-        font.setFamilies(["Inter", "Segoe UI", "sans-serif"])
+        font = QFont("Segoe UI Variable Text", self.font_size)
+        font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "sans-serif"])
         browser.setFont(font)
         if browser.document():
             browser.document().setDefaultFont(font)
@@ -542,7 +542,7 @@ class ChatMessageWidget(QWidget):
                 background-color: transparent;
                 color: {text_color};
                 border: none;
-                font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+                font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
                 font-size: {self.font_size}px;
                 line-height: 1.18;
                 selection-background-color: #00F0FF;
@@ -1512,7 +1512,7 @@ class ChatMessageWidget(QWidget):
 
         escaped = re.sub(r'</h([123])>\n+', r'</h\1>', escaped)
         escaped = escaped.replace('\n', '<br>')
-        return f"""<div style="font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: break-word; word-break: break-word; margin: 0; padding: 0;">{escaped}</div>"""
+        return f"""<div style="font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: break-word; word-break: break-word; margin: 0; padding: 0;">{escaped}</div>"""
 
     def update_font_size(self, font_size: int):
         self.set_font_size(font_size)

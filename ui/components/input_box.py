@@ -77,7 +77,8 @@ class ChatInputBox(QTextEdit):
         self.setCursorWidth(2)
 
         # Synchronize programmatic font and document font with UI font metrics
-        ui_font = QFont("Segoe UI", 10)
+        ui_font = QFont("Segoe UI Variable Text", 10)
+        ui_font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "sans-serif"])
         self.setFont(ui_font)
         self.document().setDefaultFont(ui_font)
 
@@ -98,7 +99,7 @@ class ChatInputBox(QTextEdit):
                 color: #F8FAFC;
                 border: none;
                 border-radius: 11px;
-                font-family: 'Segoe UI', sans-serif;
+                font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
                 font-size: 14px;
                 outline: none;
             }

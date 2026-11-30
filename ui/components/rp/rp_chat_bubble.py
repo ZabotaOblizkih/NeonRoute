@@ -145,7 +145,7 @@ class RPChatMessageWidget(ChatMessageWidget):
 
         escaped = re.sub(r'</h([123])>\n+', r'</h\1>', escaped)
         escaped = escaped.replace('\n', '<br>')
-        return f"""<div style="font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: break-word; word-break: break-word; margin: 0; padding: 0;">{escaped}</div>"""
+        return f"""<div style="font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: break-word; word-break: break-word; margin: 0; padding: 0;">{escaped}</div>"""
 
     def _setup_rp_widgets(self):
         """Парсит и монтирует начальные RPG-виджеты при инициализации бабла."""

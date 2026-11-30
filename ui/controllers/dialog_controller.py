@@ -560,6 +560,11 @@ class DialogControllerMixin:
             self._active_settings_dialog = None
             if dialog:
                 dialog.deleteLater()
+            from PyQt6.QtWidgets import QApplication
+            while QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
+            if hasattr(self, "unsetCursor"):
+                self.unsetCursor()
 
         if open_gallery_after and hasattr(self, "_open_characters_gallery_dialog"):
             self._open_characters_gallery_dialog()
