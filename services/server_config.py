@@ -536,11 +536,29 @@ class ServerConfigResolver:
         if default_model and default_model != model_identifier:
             resolved_default = ServerConfigResolver.resolve_model_path(default_model)
             if resolved_default is not None:
+                if model_identifier and str(model_identifier).strip():
+                    logger.warning(
+                        f"[ServerConfig] Модель '{model_identifier}' не найдена на диске. "
+                        f"Обращение к другой модели (default_model из server_config.ini): '{resolved_default.name}'."
+                    )
                 return resolved_default
 
         # Fallback 2: first discovered model
         if discovered:
-            return next(iter(discovered.values()))
+            fallback_path = next(iter(discovered.values()))
+            if model_identifier and str(model_identifier).strip():
+                logger.warning(
+                    f"[ServerConfig] Модель '{model_identifier}' не найдена на диске. "
+                    f"Обращение к другой модели (первая доступная): '{fallback_path.name}'."
+                )
+            else:
+                logger.info(
+                    f"[ServerConfig] Модель не указана, выбрана первая доступная модель: '{fallback_path.name}'."
+                )
+            return fallback_path
+
+        if model_identifier and str(model_identifier).strip():
+            logger.warning(f"[ServerConfig] Модель '{model_identifier}' не найдена, доступных .gguf моделей на диске нет.")
 
         return None
 

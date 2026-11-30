@@ -315,6 +315,17 @@ class LMStudioClient(QObject):
         """Выгрузка текущей модели из VRAM (обратная совместимость)."""
         return self.unload_models_cli()
 
+    def _format_active_model_label(self, requested_model: str) -> str:
+        """Возвращает имя фактически запущенной модели (без I/O) с пометкой fallback при расхождении."""
+        label = str(requested_model or "")
+        if self.process_manager is not None:
+            cur_path = getattr(self.process_manager, "current_model_path", None)
+            if cur_path:
+                cur_stem = Path(cur_path).stem
+                if cur_stem and cur_stem.lower() != label.strip().lower():
+                    return f"{cur_stem} (fallback для '{label}')"
+        return label
+
     def ensure_model_loaded(self, preferred_model: Optional[str] = None, context_length: Optional[int] = None, gpu_ratio: Optional[str] = None, **kwargs) -> bool:
         """
         Гарантирует загрузку строго одной модели в VRAM с заданными параметрами контекста и GPU ratio.
@@ -489,7 +500,8 @@ class LMStudioClient(QObject):
                 else:
                     layers_str = str(actual_ngl)
 
-                logger.info(f"[LMStudio] Headless модель '{model_name}' готова к работе ({target_ctx // 1024}K, GPU layers: {layers_str}).")
+                actual_model_label = self._format_active_model_label(model_name)
+                logger.info(f"[LMStudio] Headless модель '{actual_model_label}' готова к работе ({target_ctx // 1024}K, GPU layers: {layers_str}).")
                 return True
 
             # Legacy путь через subprocess lms load
@@ -639,10 +651,11 @@ class LMStudioClient(QObject):
 
         active_model_id = target_m
         self._last_loaded_model_id = active_model_id
+        logged_model_label = self._format_active_model_label(active_model_id)
         t_start = time.time()
         first_token_time = None
         tokens_count = 0
-        logger.info(f"Sending chat completion to LM Studio for '{active_model_id}' (stream={stream}) {_get_vram_telemetry_str()}...")
+        logger.info(f"Sending chat completion to LM Studio for '{logged_model_label}' (stream={stream}) {_get_vram_telemetry_str()}...")
 
         from services.session_manager import SessionManager
         from services.context_window_builder import ContextWindowBuilder
@@ -738,7 +751,7 @@ class LMStudioClient(QObject):
             payload["xtc_threshold"] = float(kwargs["xtc_threshold"])
 
         logger.info(
-            f"[LMS-PARAMS] model='{active_model_id}', temp={payload.get('temperature')}, "
+            f"[LMS-PARAMS] model='{logged_model_label}', temp={payload.get('temperature')}, "
             f"top_p={payload.get('top_p')}, min_p={payload.get('min_p')}, "
             f"rep_pen={payload.get('repetition_penalty')}, dry_mult={payload.get('dry_multiplier')}, "
             f"xtc_p={payload.get('xtc_probability')}, xtc_t={payload.get('xtc_threshold')}, "
