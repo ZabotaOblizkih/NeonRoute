@@ -240,7 +240,8 @@ NeonRoute/
 │   ├── integrity_service.py             # SSOT периметра целостности, SHA-256/aggregate_hash, Stage+Restart обновления, откат в 1 клик
 │   ├── knowledge_manager.py             # Менеджер базы знаний: [RAG-Trace], Context Stitching, has_document_anaphora, registry.json
 │   ├── knowledge_watcher.py             # QFileSystemWatcher сателлит с дебаунсом 2.0 с
-│   ├── layer_budgeter.py                # Топологический аудитор GPU, парсер GGUF и калькулятор слоев NGL
+│   ├── layer_budgeter.py                # Топологический аудитор GPU, парсер GGUF и калькулятор слоев NGL (thread-safe кэш)
+│   ├── llm_catalog_service.py           # Каскадный резолвер сэмплинга LLM (HF BFS, fallback-профили, Quant Guard, санитайзер)
 │   ├── lm_studio.py                     # Клиент LLM (Keep-Alive, SSE, reasoning_content, default filter, HTTP 400 guard)
 │   ├── macro_engine.py                  # Парсер макросов {{user}}, {{char}}, {{random: ...}}, {{roll: XdY+Z}}
 │   ├── markdown_chunker.py              # Структурный нарезчик Markdown с защитой целостности кодовых блоков
@@ -361,7 +362,7 @@ NeonRoute/
 │   │   ├── local_lora_dialog.py         # Менеджер локальных LoRA моделей с превью весов
 │   │   ├── media_gallery_dialog.py      # Галерея сгенерированных изображений сессии
 │   │   ├── mobile_server_dialog.py      # QR-код и управление мобильным сервером (FramelessDialog, FluentTitleBar)
-│   │   ├── model_sampling_dialog.py     # Тюнинг параметров сэмплирования (temp, min_p, DRY, XTC, spinbox sync)
+│   │   ├── model_sampling_dialog.py     # Тюнинг и автонастройка сэмплирования (temp, min_p, DRY, XTC, n_ctx, spinbox sync)
 │   │   ├── new_chat_dialog.py           # Мастер создания нового диалога с выбором режима
 │   │   ├── prompt_viewer_dialog.py      # Инспектор сырых токенов и скомпилированного системного промпта
 │   │   ├── settings_dialog.py           # Глобальные параметры интерфейса и тем оформления
@@ -414,6 +415,7 @@ NeonRoute/
 │       ├── __init__.py                  # Инициализация пакета workers
 │       ├── bug_report_worker.py         # Фоновый QThread отправки отчёта об ошибке на Cloudflare Worker
 │       ├── integrity_worker.py          # Фоновая warn-only проверка целостности, проверка обновлений, staging и откат
+│       ├── llm_sampling_worker.py       # Фоновый QThread (parent=None) каскадной автонастройки сэмплинга LLM
 │       ├── model_discovery_worker.py    # Фоновое сканирование установленных моделей
 │       ├── shutdown_worker.py           # Грациозная остановка внешних рантаймов
 │       └── tool_execution_worker.py     # Выполнение инструментов песочницы в рабочем потоке
@@ -534,6 +536,7 @@ NeonRoute/
         ├── test_kv_slots.py             # Сохранение/восстановление KV-слотов и защита от аномалий
         ├── test_layer_budgeter.py       # Калькулятор слоёв GGUF, топология VRAM, MTP и RAM Guard
         ├── test_llama_downloader.py     # Авто-загрузчик llama-server (CUDA/Vulkan/CPU), Range-докачка
+        ├── test_llm_catalog_service.py  # Каскадная автонастройка сэмплинга LLM, HF BFS, Quant Guard и санитайзер
         ├── test_lm_studio.py            # SSE reasoning_content, обрывы ChunkedEncodingError/ReadTimeout, HTTP 400
         ├── test_logging_hygiene.py      # Гигиена pythonw.exe, stdout/stderr, crash.log и threading.excepthook
         ├── test_markdown_sanitization.py# Санитизация Markdown и защита от инъекций
@@ -1395,6 +1398,7 @@ classDiagram
    - Реализован миксин `SpinBoxGeometrySyncMixin` (автоматическая синхронизация при `resizeEvent`, `showEvent`, `changeEvent`) и универсальный фильтр событий `SpinBoxGeometryEventFilter(QObject)` для подключения к готовым виджетам без глубокого рефакторинга наследования.
    - Унифицированное поведение внедрено во все критические спинбоксы: `ModelSamplingDialog` (параметры сэмплирования и контекстного окна LLM) и `ui/models_manager/widgets.py` (параметры инференса Forge).
    - В `ModelSamplingDialog` (`ui/dialogs/model_sampling_dialog.py`) встроен регулятор контекстного окна (`SamplingSlider` + `SamplingSpinBox` с шагом `512`, кнопка сброса на **«Авто»**, живой прогноз слоёв GPU/RAM и VRAM через `LayerBudgeter.calculate_layer_offload(..., silent=True)`): в глобальном режиме (`_open_global_model_sampling_dialog`) ручной оверрайд сохраняется в `config.json -> model_context_overrides`, в сессионном режиме ПКМ (`_open_model_sampling_dialog`) — в `current_session["sampling_params"]`; при изменении контекста вызываются `clear_kv_slot_cache()` и `restart_llama_server_async()`.
+   - В `ModelSamplingDialog` интегрирована каскадная автонастройка под связку `(mode, model_key)` (кнопка `btn_autofill` «✨ Автонастройка» + фоновый воркер `LLMSamplingAutoFillWorker(QThread)` с `parent=None`, Инвариант 8): сервис `services/llm_catalog_service.py` (`resolve_llm_sampling_preset`) объединяет локальные метаданные GGUF (архитектуру и `tensor_types`, потокозащищённый кэш `LayerBudgeter._models_cache_lock`), поиск в HuggingFace API с BFS по `cardData.base_model` (общий бюджет `7.0s`, fast-fail при сетевых таймаутах, TTL-кэш `600s`), архитектурно-теговый fallback (`reasoning`, `rp-merge`, `mistral`, `gemma`, `qwen`, `yandex-alice`, `generic`), Quant Guard для экстремальных квантов (`PTQ1_0`/`IQ1`/`IQ2`/`Q2_K`/`ggml_type >= 100`) и строгую санитизацию `SAMPLING_PARAM_BOUNDS` с уведомлением через `show_toast`. Единый SSOT-резолвинг в рантайме (`SessionManager.get_effective_sampling_params`) соблюдает каскад `MODE_PROFILES -> default_sampling_{mode} -> model_sampling_overrides -> session["sampling_params"] (при is_custom_sampling=True) -> request_overrides` во всех контроллерах Desktop UI и `mobile_server`.
 
 ### 5.8. Безопасность превью изображений и гигиена курсоров
 

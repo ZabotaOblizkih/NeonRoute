@@ -13,6 +13,7 @@ import struct
 import io
 import logging
 import ctypes
+import threading
 from pathlib import Path
 from typing import Tuple, Dict, Any, Optional, Union, BinaryIO
 
@@ -43,6 +44,7 @@ class LayerBudgeter:
     """
 
     OS_HEADROOM_RAM_MB: float = 1500.0
+    _models_cache_lock = threading.RLock()
     CUDA_HOST_PINNED_RAM_MB: float = 400.0
     SLOT_RESTORE_HEADROOM_MB: float = 600.0
     # Резидентный CUDA-контекст SD Forge в VRAM после выгрузки чекпоинта (~526-550 МБ на 8 ГБ картах)
@@ -324,28 +326,37 @@ class LayerBudgeter:
     # -------------------------------------------------------------------------
     @classmethod
     def _read_models_cache(cls) -> Dict[str, Any]:
-        """Безопасное чтение data/models_cache.json."""
-        if not MODELS_CACHE_PATH.exists():
-            return {}
-        try:
-            with open(MODELS_CACHE_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, dict) else {}
-        except Exception as e:
-            logger.warning(f"[LayerBudgeter] Ошибка чтения models_cache.json: {e}")
-            return {}
+        """Безопасное потокозащищённое чтение data/models_cache.json."""
+        with cls._models_cache_lock:
+            if not MODELS_CACHE_PATH.exists():
+                return {}
+            try:
+                with open(MODELS_CACHE_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    return data if isinstance(data, dict) else {}
+            except Exception as e:
+                logger.warning(f"[LayerBudgeter] Ошибка чтения models_cache.json: {e}")
+                return {}
 
     @classmethod
     def _write_models_cache(cls, cache: Dict[str, Any]) -> None:
-        """Безопасная запись data/models_cache.json."""
-        try:
-            MODELS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = MODELS_CACHE_PATH.with_suffix(".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(cache, f, ensure_ascii=False, indent=2)
-            tmp_path.replace(MODELS_CACHE_PATH)
-        except Exception as e:
-            logger.warning(f"[LayerBudgeter] Ошибка сохранения models_cache.json: {e}")
+        """Безопасная потокозащищённая атомарная запись data/models_cache.json."""
+        with cls._models_cache_lock:
+            tmp_path = MODELS_CACHE_PATH.with_name(
+                f"{MODELS_CACHE_PATH.stem}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                MODELS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(cache, f, ensure_ascii=False, indent=2)
+                tmp_path.replace(MODELS_CACHE_PATH)
+            except Exception as e:
+                logger.warning(f"[LayerBudgeter] Ошибка сохранения models_cache.json: {e}")
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except Exception:
+                    pass
 
     @classmethod
     def _parse_gguf_header(cls, source: Union[bytes, bytearray, BinaryIO]) -> Dict[str, Any]:
@@ -903,8 +914,10 @@ class LayerBudgeter:
         result["server_profile"] = cls.detect_required_server_profile(p, gguf_meta=result)
 
         # 3. Сохранение в кэш
-        cache[cache_key] = result
-        cls._write_models_cache(cache)
+        with cls._models_cache_lock:
+            fresh_cache = cls._read_models_cache()
+            fresh_cache[cache_key] = result
+            cls._write_models_cache(fresh_cache)
 
         return result
 
@@ -1722,14 +1735,15 @@ class LayerBudgeter:
                 rp = p.resolve()
                 st = rp.stat()
                 cache_key = f"{str(rp)}::{st.st_mtime}::{st.st_size}"
-                cache = cls._read_models_cache()
-                entry = cache.get(cache_key)
-                if not isinstance(entry, dict):
-                    entry = dict(meta)
-                entry["recommended_ctx"] = int(recommended_ctx)
-                entry["adaptive_ctx_hw"] = fingerprint
-                cache[cache_key] = entry
-                cls._write_models_cache(cache)
+                with cls._models_cache_lock:
+                    cache = cls._read_models_cache()
+                    entry = cache.get(cache_key)
+                    if not isinstance(entry, dict):
+                        entry = dict(meta)
+                    entry["recommended_ctx"] = int(recommended_ctx)
+                    entry["adaptive_ctx_hw"] = fingerprint
+                    cache[cache_key] = entry
+                    cls._write_models_cache(cache)
             except Exception as e:
                 logger.debug(f"[LayerBudgeter] Ошибка обновления recommended_ctx в кэше: {e}")
 

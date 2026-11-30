@@ -120,20 +120,24 @@ def build_chat_context_and_params(
             mode=target_mode.value,
         )
 
-    sampling_params = dict(profile.get("sampling", {}))
-    if isinstance(session.get("sampling_params"), dict):
-        sampling_params.update(session["sampling_params"])
-    if sampling_overrides and isinstance(sampling_overrides, dict):
-        sampling_params.update(sampling_overrides)
-
     # Determine active model identifier for reasoning detection and effective thinking resolution
     model_id = active_model_name
+    cfg = None
     if not isinstance(model_id, str) or not model_id.strip():
         try:
             cfg = ConfigManager.load_config()
             model_id = cfg.get("assistant_model_name") or cfg.get("active_model") or ""
         except Exception:
             model_id = ""
+
+    from services.session_manager import get_effective_sampling_params
+    sampling_params = get_effective_sampling_params(
+        mode=target_mode.value,
+        model_name=model_id,
+        session=session,
+        request_overrides=sampling_overrides if isinstance(sampling_overrides, dict) else None,
+        app_config=cfg,
+    )
 
     # Match desktop AssistantFlow adaptation for thinking models (DeepSeek-R1, Qwen3, QwQ, Gemma4)
     if target_mode == AppMode.ASSISTANT:

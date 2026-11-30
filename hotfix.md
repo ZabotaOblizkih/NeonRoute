@@ -1,5 +1,33 @@
 # История изменений и релизов NeonRoute
 
+## Hotfix: Автонастройка параметров сэмплирования моделей GGUF (2026-11-30)
+
+> **Ключевое обновление:** добавлена каскадная автонастройка параметров сэмплирования LLM и контекстного окна `n_ctx` под связку `(режим, модель GGUF)` по нажатию кнопки **«✨ Автонастройка»** в диалоге настроек сэмплирования, с единым потокобезопасным хранением пресетов по моделям (`model_sampling_overrides`), защитой от некорректных значений из внешних конфигов и быстрым сетевым fallback.
+
+### Что изменилось
+
+- **Кнопка «✨ Автонастройка» в параметрах сэмплирования:** в диалоге настройки модели (как для глобальных настроек режима, так и для отдельного чата) появилась кнопка автоподбора параметров. Поиск выполняется в фоне без блокировки интерфейса, а источник подобранного пресета отображается под заголовком.
+- **Умный каскад подбора (HuggingFace + локальный GGUF + Quant Guard):** система считывает архитектуру и типы тензоров из GGUF, при наличии сети ищет оригинальный конфиг модели на HuggingFace (с обходом графа базовых моделей `base_model`, быстрым отказом при сетевых таймаутах и кэшированием), а в офлайне подбирает профиль по семейству модели (`Qwen`, `Gemma`, `Mistral`, `Reasoning`, `RP-Merge`, `Yandex-Alice`). Для экстремально сжатых квантов (`PTQ1_0`, `IQ1`, `IQ2`, `Q2_K`) автоматически включается защитный Quant Guard, а в режиме «⚡ Инженер» сохраняется жёсткая блокировка `DRY = 0.00` и `XTC = 0.00`.
+- **Персональные пресеты по моделям и единый приоритет в рантайме:** настройки для конкретной связки `(режим, модель)` сохраняются в `config.json -> model_sampling_overrides` потокобезопасно, а все ветки генерации (Desktop UI, Ролевой чат, Инженер и Mobile Gateway) теперь используют единую цепочку приоритетов: `базовый профиль → глобальные дефолты режима → пресет модели → индивидуальные настройки чата → per-request оверрайд`.
+- **Валидация, санитизация и понятные уведомления:** при обнаружении `NaN`, `inf`, нечисловых значений или выхода параметров за допустимые границы они автоматически корректируются до безопасных значений с выводом предупреждающей плашки, а подробное диагностическое логирование фиксирует этапы подбора и причины сбоев.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Сервис каталога и санитайзер (`services/llm_catalog_service.py`):**
+  - Реализован `resolve_llm_sampling_preset(model_path_or_name, mode, *, allow_network=True)` (0 импортов `PyQt6`) с BFS-поиском по HuggingFace API (`_HF_TIMEOUT_SEC = 2.5`, общий бюджет `_HF_TOTAL_BUDGET_SEC = 7.0`, fast-fail при `URLError`/`TimeoutError`, TTL-кэш `_HF_BFS_CACHE = 600s`), fallback-профилями и расчётом адаптивного `context_length` через `LayerBudgeter.resolve_model_adaptive_context()`.
+  - Добавлены `SAMPLING_PARAM_BOUNDS` и `_sanitize_sampling_params()` с возвратом `has_invalid_values` и `invalid_fields`, а также диагностическое логирование `[LLMCatalog]`.
+- **Хранение пресетов, единый резолвер и потокобезопасность (`utils/config_manager.py`, `services/session_manager.py`, `services/layer_budgeter.py`):**
+  - В `DEFAULT_SETTINGS` добавлен `model_sampling_overrides: {}`; в `ConfigManager` реализованы атомарные методы `get_model_sampling_override()`, `set_model_sampling_override()`, `remove_model_sampling_override()`, `update_settings_atomic()` под `RLock`.
+  - В `services/session_manager.py` добавлен SSOT-резолвер `get_effective_sampling_params()` с санитизацией некорректных оверрайдов; на него переведены `assistant_flow_controller.py`, `roleplay_flow_controller.py` (исправлен порядок инициализации `is_custom`/`sampling`), `chat_flow_controller.py`, `subagent_engineer.py` и `mobile_server/services/chat_service.py`.
+  - В `LayerBudgeter` добавлен `threading.RLock()` (`_models_cache_lock`) и уникальные временные файлы для `_read_models_cache()` / `_write_models_cache()`.
+- **Фоновый воркер и интеграция в диалог (`ui/workers/llm_sampling_worker.py`, `ui/dialogs/model_sampling_dialog.py`, `ui/controllers/dialog_controller.py`):**
+  - Реализован `LLMSamplingAutoFillWorker(QThread)` с `parent=None`, `abort()`, замером времени и логированием трассировки (`exc_info=True`).
+  - В `ModelSamplingDialog` добавлены `btn_autofill`, `lbl_autofill_source`, обновление контролов под `blockSignals(True)` с вызовом `sync_spinbox_lineedit_geometry()`, предупреждающие плашки через `show_toast()` при битых/неполных параметрах и корректная очистка воркера при закрытии.
+- **Верификация (`tests/`):**
+  - Добавлены `tests/unit/test_llm_catalog_service.py` (BFS, фильтрация форков, Quant Guard, fast-fail/кэш, битый `generation_config.json`, санитизация `get_effective_sampling_params`) и расширены `tests/ui/test_model_sampling_dialog.py`, `tests/unit/test_adaptive_context.py` (`36 passed`).
+
 ## Hotfix: Защита песочницы, миграции SQLite, устойчивость сессий и усиление тестового контура (2026-11-29)
 
 > **Ключевое обновление:** закрыты 5 дефектов надёжности, выявленных в ходе аудита тестового контура (обходы `SandboxGuard` через системный `Temp` и подстроку `pytest-`, отсутствие миграции колонки `status` в старой таблице `reminders`, возврат не-`dict` структур из `SessionManager.load_session()` и необработанное исключение в `LocalIntegrityWorker.run()`), а также усилен и ускорен набор автотестов (`1100 passed`, время прогона снижено со `145.24s` до `85.72s`).

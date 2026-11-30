@@ -116,6 +116,84 @@ def get_default_sampling_params(mode: str = "assistant") -> Dict[str, Any]:
     return dict(get_mode_profile(mode).get("sampling", {}))
 
 
+def get_effective_sampling_params(
+    mode: str = "assistant",
+    model_name: str = "",
+    session: Optional[Dict[str, Any]] = None,
+    request_overrides: Optional[Dict[str, Any]] = None,
+    app_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Единый SSOT-резолвер параметров сэмплинга.
+    Строгий порядок наложения (снизу вверх):
+      1. MODE_PROFILES[mode]["sampling"]
+      2. app_config[f"default_sampling_{mode}"]
+      3. app_config["model_sampling_overrides"][f"{mode}::{model_key}"]
+      4. session["sampling_params"] (только если session["is_custom_sampling"] is True)
+      5. request_overrides
+    """
+    import copy
+    from utils.config_manager import ConfigManager
+    from config import MASTER_MAX_RESPONSE_TOKENS
+
+    norm = (mode or "assistant").lower().strip()
+    key = "engineer" if norm.startswith("eng") else ("roleplay" if norm == "roleplay" else "assistant")
+
+    cfg = app_config if isinstance(app_config, dict) else ConfigManager.load_config()
+    eff_model = str(model_name or "").strip()
+    if not eff_model and isinstance(session, dict):
+        eff_model = str(session.get("model_id") or "").strip()
+    if not eff_model:
+        if key == "engineer":
+            eff_model = str(cfg.get("engineer_model_name") or cfg.get("engineer_model") or "").strip()
+        elif key == "roleplay":
+            eff_model = str(cfg.get("rp_model_name") or cfg.get("active_model") or "").strip()
+        else:
+            eff_model = str(cfg.get("assistant_model_name") or cfg.get("active_model") or "").strip()
+    if eff_model.lower().startswith("default"):
+        eff_model = ""
+
+    # 1. Базовый профиль режима
+    base_defaults = copy.deepcopy(MODE_PROFILES.get(key, MODE_PROFILES["assistant"]).get("sampling", {}))
+    params = dict(base_defaults)
+
+    # 2. Глобальные дефолты режима из config.json
+    cfg_defaults = cfg.get(f"default_sampling_{key}")
+    if isinstance(cfg_defaults, dict):
+        params.update(cfg_defaults)
+
+    # 3. Персональный оверрайд под связку (mode, model_key)
+    if eff_model:
+        model_ovr = ConfigManager.get_model_sampling_override(key, eff_model, cfg=cfg)
+        if isinstance(model_ovr, dict):
+            params.update(model_ovr)
+
+    # 4. Сессионный оверрайд (только при явном is_custom_sampling=True)
+    if isinstance(session, dict) and bool(session.get("is_custom_sampling", False)):
+        sess_params = session.get("sampling_params")
+        if isinstance(sess_params, dict):
+            params.update(sess_params)
+
+    # 5. Точечный per-request оверрайд
+    if isinstance(request_overrides, dict):
+        params.update(request_overrides)
+
+    from services.llm_catalog_service import _sanitize_sampling_params
+    params, invalid_fields = _sanitize_sampling_params(params, base_defaults)
+    if invalid_fields:
+        logger.warning(f"[SessionManager] Санитизированы некорректные параметры сэмплинга ({key}): {invalid_fields}")
+    if params.get("context_length") is None:
+        params.pop("context_length", None)
+
+    if "max_tokens" in params and params["max_tokens"] is not None:
+        try:
+            params["max_tokens"] = min(int(params["max_tokens"]), MASTER_MAX_RESPONSE_TOKENS)
+        except (ValueError, TypeError):
+            pass
+
+    return params
+
+
 class SessionManager:
     _instance: Optional['SessionManager'] = None
     _current_session: Optional[Dict[str, Any]] = None
@@ -1191,4 +1269,5 @@ __all__ = [
     "ContextWindowBuilder",
     "get_mode_profile",
     "get_default_sampling_params",
+    "get_effective_sampling_params",
 ]

@@ -323,13 +323,13 @@ class DialogControllerMixin:
 
     def _open_global_model_sampling_dialog(self, parent=None):
         """Opens ModelSamplingDialog for setting persistent defaults in config.json."""
-        from services.session_manager import get_default_sampling_params
+        from services.session_manager import get_effective_sampling_params
         from utils.config_manager import ConfigManager
 
         is_eng = self.is_engineer_mode_active()
         active_mode = "engineer" if is_eng else self.current_mode
-        current_defaults = get_default_sampling_params(active_mode)
         target_model = self._resolve_model_for_sampling_dialog(active_mode)
+        current_defaults = get_effective_sampling_params(active_mode, model_name=target_model)
 
         from ui.dialogs.model_sampling_dialog import ModelSamplingDialog
         active_modal = parent or QApplication.activeModalWidget()
@@ -345,21 +345,29 @@ class DialogControllerMixin:
         if dlg.exec():
             new_params = dlg.get_sampling_params()
             cfg_key = f"default_sampling_{active_mode}"
-            if not hasattr(self, "app_config") or self.app_config is None:
-                self.app_config = {}
-            self.app_config[cfg_key] = new_params
+            was_reset = bool(getattr(dlg, "was_reset_to_defaults", False))
+
+            if target_model:
+                if was_reset:
+                    ConfigManager.remove_model_sampling_override(active_mode, target_model)
+                else:
+                    ConfigManager.set_model_sampling_override(active_mode, target_model, new_params)
+            else:
+                ConfigManager.update_setting(cfg_key, new_params)
 
             if getattr(dlg, "context_changed", False) and target_model:
-                overrides = dict(self.app_config.get("model_context_overrides") or {})
                 from pathlib import Path
                 tp = Path(target_model)
-                for k_rem in list(overrides.keys()):
-                    if k_rem in (target_model, tp.name, tp.stem) or str(k_rem).lower() in (target_model.lower(), tp.name.lower(), tp.stem.lower()):
-                        overrides.pop(k_rem, None)
-                ctx_override = dlg.get_context_override()
-                if ctx_override is not None:
-                    overrides[tp.name] = int(ctx_override)
-                self.app_config["model_context_overrides"] = overrides
+                with ConfigManager._lock:
+                    fresh_cfg = ConfigManager.load_config()
+                    overrides = dict(fresh_cfg.get("model_context_overrides") or {})
+                    for k_rem in list(overrides.keys()):
+                        if k_rem in (target_model, tp.name, tp.stem) or str(k_rem).lower() in (target_model.lower(), tp.name.lower(), tp.stem.lower()):
+                            overrides.pop(k_rem, None)
+                    ctx_override = dlg.get_context_override()
+                    if ctx_override is not None:
+                        overrides[tp.name] = int(ctx_override)
+                    ConfigManager.update_setting("model_context_overrides", overrides)
 
                 pm = getattr(self, "process_manager", None)
                 if pm and hasattr(pm, "clear_kv_slot_cache"):
@@ -368,12 +376,11 @@ class DialogControllerMixin:
                     if hasattr(pm, "restart_llama_server_async"):
                         pm.restart_llama_server_async()
 
-            from utils.config_manager import ConfigManager
-            ConfigManager.save_config(self.app_config)
+            self.app_config = ConfigManager.load_config()
             if hasattr(self, "chat_controller"):
                 self.chat_controller.update_config(self.app_config)
             logger.info(
-                f"[ConfigManager] [GLOBAL-DEFAULT] Обновлены дефолты для '{cfg_key}' в config.json: "
+                f"[ConfigManager] [GLOBAL-DEFAULT] Обновлены дефолты для '{cfg_key}' (model='{target_model}') в config.json: "
                 f"temp={new_params.get('temperature')}, min_p={new_params.get('min_p')}, max_tok={new_params.get('max_tokens')}"
             )
 

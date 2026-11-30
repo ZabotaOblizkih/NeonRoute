@@ -68,6 +68,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "context_length_assistant": 14336,
     "context_length_engineer": 28672,
     "model_context_overrides": {},
+    "model_sampling_overrides": {},
 
     # 3. Default Sampling Presets (Ограничены мастер-предохранителем 4K)
     "default_sampling_roleplay": {
@@ -189,4 +190,121 @@ class ConfigManager:
             cfg = cls.load_config()
             cfg[key] = value
             cls.save_config(cfg)
+            return cfg
+
+    @classmethod
+    def update_settings_atomic(cls, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Атомарно обновляет несколько ключей верхнего уровня в config.json внутри RLock."""
+        with cls._lock:
+            cfg = cls.load_config()
+            for k, v in (updates or {}).items():
+                cfg[k] = v
+            cls.save_config(cfg)
+            return cfg
+
+    @staticmethod
+    def _normalize_sampling_mode(mode: str) -> str:
+        norm = str(mode or "assistant").strip().lower()
+        if norm.startswith("eng"):
+            return "engineer"
+        if norm == "roleplay":
+            return "roleplay"
+        return "assistant"
+
+    @classmethod
+    def _matching_sampling_override_keys(cls, overrides: Dict[str, Any], mode: str, model_path_or_name: str) -> list:
+        norm_mode = cls._normalize_sampling_mode(mode)
+        raw = str(model_path_or_name or "").strip()
+        if not raw or not isinstance(overrides, dict):
+            return []
+        tp = Path(raw)
+        targets = {raw.lower(), tp.name.lower(), tp.stem.lower()}
+        matched = []
+        prefix = f"{norm_mode}::"
+        for k in list(overrides.keys()):
+            ks = str(k)
+            if not ks.lower().startswith(prefix):
+                continue
+            model_part = ks[len(prefix):].strip()
+            mp = Path(model_part)
+            if model_part.lower() in targets or mp.name.lower() in targets or mp.stem.lower() in targets:
+                matched.append(k)
+        return matched
+
+    @classmethod
+    def get_model_sampling_override(
+        cls,
+        mode: str,
+        model_path_or_name: str,
+        cfg: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Возвращает сохранённый оверрайд сэмплинга для (mode, model) или None."""
+        raw = str(model_path_or_name or "").strip()
+        if not raw:
+            return None
+        norm_mode = cls._normalize_sampling_mode(mode)
+        data = cfg if isinstance(cfg, dict) else cls.load_config()
+        overrides = data.get("model_sampling_overrides")
+        if not isinstance(overrides, dict) or not overrides:
+            return None
+
+        tp = Path(raw)
+        exact_candidates = [
+            f"{norm_mode}::{tp.name}",
+            f"{norm_mode}::{raw}",
+            f"{norm_mode}::{tp.stem}",
+        ]
+        for ck in exact_candidates:
+            val = overrides.get(ck)
+            if isinstance(val, dict):
+                return dict(val)
+
+        # Case-insensitive fallback по .name и .stem
+        for mk in cls._matching_sampling_override_keys(overrides, norm_mode, raw):
+            val = overrides.get(mk)
+            if isinstance(val, dict):
+                return dict(val)
+        return None
+
+    @classmethod
+    def set_model_sampling_override(
+        cls,
+        mode: str,
+        model_path_or_name: str,
+        params: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Атомарно сохраняет оверрайд сэмплинга для (mode, Path(model).name), удаляя дубликаты."""
+        raw = str(model_path_or_name or "").strip()
+        if not raw:
+            return cls.load_config()
+        norm_mode = cls._normalize_sampling_mode(mode)
+        canon_name = Path(raw).name
+        canon_key = f"{norm_mode}::{canon_name}"
+        with cls._lock:
+            cfg = cls.load_config()
+            overrides = dict(cfg.get("model_sampling_overrides") or {})
+            for dup_k in cls._matching_sampling_override_keys(overrides, norm_mode, raw):
+                overrides.pop(dup_k, None)
+            overrides[canon_key] = dict(params or {})
+            cfg["model_sampling_overrides"] = overrides
+            cls.save_config(cfg)
+            return cfg
+
+    @classmethod
+    def remove_model_sampling_override(cls, mode: str, model_path_or_name: str) -> Dict[str, Any]:
+        """Атомарно удаляет оверрайд сэмплинга для (mode, model) из config.json."""
+        raw = str(model_path_or_name or "").strip()
+        if not raw:
+            return cls.load_config()
+        norm_mode = cls._normalize_sampling_mode(mode)
+        with cls._lock:
+            cfg = cls.load_config()
+            overrides = dict(cfg.get("model_sampling_overrides") or {})
+            removed = False
+            for dup_k in cls._matching_sampling_override_keys(overrides, norm_mode, raw):
+                overrides.pop(dup_k, None)
+                removed = True
+            if removed:
+                cfg["model_sampling_overrides"] = overrides
+                cls.save_config(cfg)
             return cfg

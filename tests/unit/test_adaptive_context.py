@@ -398,6 +398,59 @@ def test_model_sampling_dialog_context_slider_global_and_session(tmp_path, monke
     dlg_sess.close()
 
 
+def test_sampling_override_priority_cascade(isolate_cache_and_config, monkeypatch):
+    """Проверяет цепочку приоритетов: session(custom) > model_sampling_overrides > default_sampling > MODE_PROFILES."""
+    from utils.config_manager import ConfigManager
+    from services.session_manager import get_effective_sampling_params
+
+    fake_cfg = isolate_cache_and_config["cfg"]
+    monkeypatch.setattr(
+        ConfigManager,
+        "save_config",
+        classmethod(lambda cls, data: fake_cfg.clear() or fake_cfg.update(data)),
+    )
+
+    # 1. Базовый MODE_PROFILES + default_sampling
+    ConfigManager.update_setting("default_sampling_assistant", {"temperature": 0.65, "max_tokens": 1024})
+    p1 = get_effective_sampling_params("assistant", model_name="my-model.gguf")
+    assert p1["temperature"] == 0.65
+
+    # 2. model_sampling_overrides перекрывает default_sampling
+    ConfigManager.set_model_sampling_override("assistant", "C:\\models\\my-model.gguf", {"temperature": 0.45})
+    p2 = get_effective_sampling_params("assistant", model_name="my-model.gguf")
+    assert p2["temperature"] == 0.45
+
+    # 3. Сессия с is_custom_sampling=False НЕ перекрывает model_sampling_overrides
+    p3 = get_effective_sampling_params(
+        "assistant",
+        model_name="my-model.gguf",
+        session={"is_custom_sampling": False, "sampling_params": {"temperature": 1.30}},
+    )
+    assert p3["temperature"] == 0.45
+
+    # 4. Сессия с is_custom_sampling=True перекрывает model_sampling_overrides
+    p4 = get_effective_sampling_params(
+        "assistant",
+        model_name="my-model.gguf",
+        session={"is_custom_sampling": True, "sampling_params": {"temperature": 1.30}},
+    )
+    assert p4["temperature"] == 1.30
+
+    # 5. request_overrides перекрывает всё
+    p5 = get_effective_sampling_params(
+        "assistant",
+        model_name="my-model.gguf",
+        session={"is_custom_sampling": True, "sampling_params": {"temperature": 1.30}},
+        request_overrides={"temperature": 0.40},
+    )
+    assert p5["temperature"] == 0.40
+
+    # 6. Сброс удаляет model_sampling_overrides и возвращает к default_sampling
+    ConfigManager.remove_model_sampling_override("assistant", "my-model.gguf")
+    p6 = get_effective_sampling_params("assistant", model_name="my-model.gguf")
+    assert p6["temperature"] == 0.65
+
+
 def test_post_forge_resident_vram_keeps_zero_cpu_layers(tmp_path, monkeypatch):
     """Калибровка учитывает резидентный CUDA-контекст Forge (~550 МБ) и не допускает уезда слоев на CPU."""
     m = _build_minimal_gguf(

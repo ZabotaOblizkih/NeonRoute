@@ -350,15 +350,17 @@ class SubagentEngineer:
 
         # (Удалена мёртвая функция _get_compact_assistant_code)
 
-        from services.session_manager import SessionManager, get_default_sampling_params
+        from services.session_manager import SessionManager, get_effective_sampling_params
 
         active_sid = getattr(SandboxManager, "get_active_session_id", lambda: None)()
         sess = SessionManager.load_session(active_sid) if active_sid else None
 
-        if sess and isinstance(sess.get("sampling_params"), dict) and "temperature" in sess["sampling_params"]:
-            raw_temp = float(sess["sampling_params"]["temperature"])
-        else:
-            raw_temp = float(get_default_sampling_params("engineer").get("temperature", 0.70))
+        eff_eng = get_effective_sampling_params(
+            mode="engineer",
+            model_name=target_model or "",
+            session=sess,
+        )
+        raw_temp = float(eff_eng.get("temperature", 0.70))
 
         # Предохранитель только от поломки токенизатора при экстремальных значениях
         architect_temp = max(0.05, min(1.50, raw_temp))

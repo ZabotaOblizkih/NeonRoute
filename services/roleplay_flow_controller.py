@@ -214,10 +214,13 @@ class RoleplayFlowControllerMixin:
 
         # Параметры сэмплинга ролевого режима (SSOT с защитой мастер-предохранителем)
         from config import MASTER_MAX_RESPONSE_TOKENS
-        from services.session_manager import get_mode_profile
+        from services.session_manager import get_mode_profile, get_effective_sampling_params
 
-        mode_profile = get_mode_profile("roleplay") or {}
+        mode_profile = get_mode_profile("roleplay", model_name=model_name) or {}
         profile_sampling = mode_profile.get("sampling", {})
+        sampling = (self.current_session.get("sampling_params") or {}) if self.current_session else {}
+        is_custom = bool(self.current_session.get("is_custom_sampling", False)) if self.current_session else False
+
         target_ctx_len = int(mode_profile.get("context_length", 24576))
         if is_custom and sampling.get("context_length"):
             try:
@@ -231,26 +234,24 @@ class RoleplayFlowControllerMixin:
             except Exception:
                 pass
 
-        sampling = (self.current_session.get("sampling_params") or {}) if self.current_session else {}
-        is_custom = bool(self.current_session.get("is_custom_sampling", False)) if self.current_session else False
-        cfg_defaults = getattr(self, "app_config", {}).get("default_sampling_roleplay", {})
-
-        if is_custom and "temperature" in sampling:
-            temp = float(sampling.get("temperature", cfg_defaults.get("temperature", 1.10)))
-            min_p = float(sampling.get("min_p", cfg_defaults.get("min_p", 0.05)))
-            rep_pen = float(sampling.get("repeat_penalty", cfg_defaults.get("repeat_penalty", 1.02)))
-        else:
-            temp = float(cfg_defaults.get("temperature", profile_sampling.get("temperature", 1.10)))
-            min_p = float(cfg_defaults.get("min_p", profile_sampling.get("min_p", 0.05)))
-            rep_pen = float(cfg_defaults.get("repeat_penalty", profile_sampling.get("repeat_penalty", 1.02)))
-        top_p_val = sampling.get("top_p", cfg_defaults.get("top_p", profile_sampling.get("top_p", 0.95)))
+        _app_cfg = getattr(self, "app_config", None) if isinstance(getattr(self, "app_config", None), dict) else None
+        eff_sampling = get_effective_sampling_params(
+            mode="roleplay",
+            model_name=model_name or "",
+            session=self.current_session,
+            app_config=_app_cfg,
+        )
+        temp = float(eff_sampling.get("temperature", 1.10))
+        min_p = float(eff_sampling.get("min_p", 0.05))
+        rep_pen = float(eff_sampling.get("repeat_penalty", 1.02))
+        top_p_val = eff_sampling.get("top_p", 0.95)
         top_p = float(top_p_val) if top_p_val is not None else 0.95
-        dry_mult = float(sampling.get("dry_multiplier", cfg_defaults.get("dry_multiplier", profile_sampling.get("dry_multiplier", 0.80))))
-        xtc_prob = float(sampling.get("xtc_probability", cfg_defaults.get("xtc_probability", profile_sampling.get("xtc_probability", 0.30))))
-        xtc_thresh = float(sampling.get("xtc_threshold", cfg_defaults.get("xtc_threshold", profile_sampling.get("xtc_threshold", 0.10))))
+        dry_mult = float(eff_sampling.get("dry_multiplier", 0.80))
+        xtc_prob = float(eff_sampling.get("xtc_probability", 0.30))
+        xtc_thresh = float(eff_sampling.get("xtc_threshold", 0.10))
 
         default_max_tok = int(profile_sampling.get("max_tokens", 4096))
-        raw_user_max = sampling.get("max_tokens", cfg_defaults.get("max_tokens", default_max_tok))
+        raw_user_max = eff_sampling.get("max_tokens", default_max_tok)
         try:
             target_max_tokens = max(128, min(int(raw_user_max or default_max_tok), MASTER_MAX_RESPONSE_TOKENS))
         except (ValueError, TypeError):

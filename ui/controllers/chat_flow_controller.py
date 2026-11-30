@@ -913,41 +913,34 @@ class ChatFlowControllerMixin:
 
         current_session = self.current_session if getattr(self, "current_session", None) else {}
 
-        # 1. Свежие глобальные настройки
-        global_sampling = self.app_config.get("llm_sampling", {})
-        # 2. Индивидуальные параметры текущей сессии/персонажа (если переопределены)
-        session_sampling = current_session.get("sampling_overrides", {})
-        if not session_sampling:
-            if is_roleplay and getattr(self, "active_character", None):
-                session_sampling = getattr(self.active_character, "sampling_overrides", {}) or getattr(self.active_character, "sampling_params", {}) or {}
-            elif current_session.get("is_custom_sampling", False):
-                session_sampling = current_session.get("sampling_params", {})
-        # 3. Итоговый рабочий словарь (сессия приоритетнее глобальных)
-        effective_sampling = {**global_sampling, **session_sampling}
+        from services.session_manager import get_effective_sampling_params
+        mode_str = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
+        _app_cfg = getattr(self, "app_config", None) if isinstance(getattr(self, "app_config", None), dict) else None
 
-        cfg_key = "default_sampling_engineer" if is_eng else f"default_sampling_{self.current_mode}"
-        cfg_defaults = getattr(self, "app_config", {}).get(cfg_key, {})
-        if is_eng and not cfg_defaults:
-            cfg_defaults = getattr(self, "app_config", {}).get("default_sampling_engineering", {})
+        extra_req_overrides: Dict[str, Any] = {}
+        if isinstance(current_session.get("sampling_overrides"), dict):
+            extra_req_overrides.update(current_session["sampling_overrides"])
+        elif is_roleplay and getattr(self, "active_character", None):
+            char_ovr = getattr(self.active_character, "sampling_overrides", {}) or getattr(self.active_character, "sampling_params", {}) or {}
+            if isinstance(char_ovr, dict):
+                extra_req_overrides.update(char_ovr)
 
-        prof_sampling = mode_profile.get("sampling", {})
-        default_temp = cfg_defaults.get("temperature", prof_sampling.get("temperature", 0.70))
-        default_min_p = cfg_defaults.get("min_p", prof_sampling.get("min_p", 0.05))
-        default_rep_pen = cfg_defaults.get("repeat_penalty", prof_sampling.get("repeat_penalty", 1.05))
-        default_max_tok = cfg_defaults.get("max_tokens", prof_sampling.get("max_tokens", 1024))
-        default_top_p = cfg_defaults.get("top_p", prof_sampling.get("top_p", 0.95))
-        default_dry = 0.00 if is_eng else cfg_defaults.get("dry_multiplier", prof_sampling.get("dry_multiplier", 0.80))
-        default_xtc_prob = 0.00 if is_eng else cfg_defaults.get("xtc_probability", prof_sampling.get("xtc_probability", 0.30 if self.current_mode == "roleplay" else 0.20))
-        default_xtc_thresh = cfg_defaults.get("xtc_threshold", prof_sampling.get("xtc_threshold", 0.10))
+        effective_sampling = get_effective_sampling_params(
+            mode=mode_str,
+            model_name=model_name or "",
+            session=current_session,
+            request_overrides=extra_req_overrides or None,
+            app_config=_app_cfg,
+        )
 
-        temp = float(effective_sampling.get("temperature", default_temp))
-        min_p = float(effective_sampling.get("min_p", default_min_p))
-        rep_pen = float(effective_sampling.get("repeat_penalty", effective_sampling.get("repetition_penalty", default_rep_pen)))
-        top_p_val = effective_sampling.get("top_p", default_top_p)
+        temp = float(effective_sampling.get("temperature", 0.70))
+        min_p = float(effective_sampling.get("min_p", 0.05))
+        rep_pen = float(effective_sampling.get("repeat_penalty", effective_sampling.get("repetition_penalty", 1.05)))
+        top_p_val = effective_sampling.get("top_p", 0.95)
         top_p = float(top_p_val) if top_p_val is not None else 0.95
-        dry_mult = 0.00 if is_eng else float(effective_sampling.get("dry_multiplier", default_dry))
-        xtc_prob = 0.00 if is_eng else float(effective_sampling.get("xtc_probability", default_xtc_prob))
-        xtc_thresh = float(effective_sampling.get("xtc_threshold", default_xtc_thresh))
+        dry_mult = 0.00 if is_eng else float(effective_sampling.get("dry_multiplier", 0.80))
+        xtc_prob = 0.00 if is_eng else float(effective_sampling.get("xtc_probability", 0.30 if self.current_mode == "roleplay" else 0.20))
+        xtc_thresh = float(effective_sampling.get("xtc_threshold", 0.10))
 
         has_custom_max_tok = ("max_tokens" in effective_sampling)
         user_max_tokens = effective_sampling.get("max_tokens")

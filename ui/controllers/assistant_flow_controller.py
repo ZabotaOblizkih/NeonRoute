@@ -320,46 +320,33 @@ class AssistantFlowControllerMixin:
         active_p = SessionManager.get_active_user_persona(is_roleplay=False, session_persona_id=sess_persona_id)
         effective_user_name = active_p.get("name") or "Пользователь"
 
-        # ── ДВУХУРОВНЕВЫЙ СЭМПЛИНГ С ЗАЩИТОЙ ОТ МУТАЦИЙ РЕЖИМОВ ──
+        # ── КАСКАДНЫЙ SSOT-СЭМПЛИНГ С ЗАЩИТОЙ ОТ МУТАЦИЙ РЕЖИМОВ ──
+        from services.session_manager import get_effective_sampling_params
         sampling = (self.current_session.get("sampling_params") or {}) if self.current_session else {}
         is_custom = bool(self.current_session.get("is_custom_sampling", False)) if self.current_session else False
+        _app_cfg = getattr(self, "app_config", {}) if isinstance(getattr(self, "app_config", None), dict) else {}
 
-        cfg_defaults = getattr(self, "app_config", {}).get("default_sampling_assistant", {})
-        prof_sampling = mode_profile.get("sampling", {})
-
-        default_temp = cfg_defaults.get("temperature", prof_sampling.get("temperature", 0.70))
-        default_min_p = cfg_defaults.get("min_p", prof_sampling.get("min_p", 0.05))
-        default_top_p = cfg_defaults.get("top_p", prof_sampling.get("top_p", 0.95))
-        default_rep_pen = cfg_defaults.get("repeat_penalty", prof_sampling.get("repeat_penalty", 1.05))
-        default_max_tok = cfg_defaults.get("max_tokens", prof_sampling.get("max_tokens", 1024))
-        default_dry = cfg_defaults.get("dry_multiplier", prof_sampling.get("dry_multiplier", 0.80))
-        default_xtc_prob = cfg_defaults.get("xtc_probability", prof_sampling.get("xtc_probability", 0.20))
-        default_xtc_thresh = cfg_defaults.get("xtc_threshold", prof_sampling.get("xtc_threshold", 0.10))
-
+        eff_sampling = get_effective_sampling_params(
+            mode="assistant",
+            model_name=model_name or "",
+            session=self.current_session,
+            app_config=_app_cfg,
+        )
+        temp = float(eff_sampling.get("temperature", 0.70))
+        min_p = float(eff_sampling.get("min_p", 0.05))
+        top_p = float(eff_sampling.get("top_p", 0.95))
+        rep_pen = float(eff_sampling.get("repeat_penalty", 1.05))
+        user_max_tokens = eff_sampling.get("max_tokens", 1024)
+        dry_mult = float(eff_sampling.get("dry_multiplier", 0.80))
+        xtc_prob = float(eff_sampling.get("xtc_probability", 0.20))
+        xtc_thresh = float(eff_sampling.get("xtc_threshold", 0.10))
         if is_custom and "temperature" in sampling:
-            temp = float(sampling.get("temperature", default_temp))
-            min_p = float(sampling.get("min_p", default_min_p))
-            top_p = float(sampling.get("top_p", default_top_p))
-            rep_pen = float(sampling.get("repeat_penalty", default_rep_pen))
-            user_max_tokens = sampling.get("max_tokens", default_max_tok)
-            dry_mult = float(sampling.get("dry_multiplier", default_dry))
-            xtc_prob = float(sampling.get("xtc_probability", default_xtc_prob))
-            xtc_thresh = float(sampling.get("xtc_threshold", default_xtc_thresh))
             source_tag = f"Кастомный чат (PKM) [ID: {curr_sess_id}]"
         else:
-            temp = float(default_temp)
-            min_p = float(default_min_p)
-            top_p = float(default_top_p)
-            rep_pen = float(default_rep_pen)
-            user_max_tokens = default_max_tok
-            dry_mult = float(default_dry)
-            xtc_prob = float(default_xtc_prob)
-            xtc_thresh = float(default_xtc_thresh)
-            source_tag = "Глобальный дефолт config.json (или профиль режима)"
+            source_tag = "Каскадный профиль (model_sampling_overrides / config.json / MODE_PROFILES)"
 
         _model_lower = str(model_name or "").lower()
         _is_thinking_model = any(m in _model_lower for m in THINKING_MODEL_KEYWORDS)
-        _app_cfg = getattr(self, "app_config", {}) if isinstance(getattr(self, "app_config", None), dict) else {}
         _thinking_mode = str(_app_cfg.get("thinking_mode", "auto")).lower()
         _is_thinking_active = _is_thinking_model or (_thinking_mode == "on")
         if _is_thinking_active and not is_custom:

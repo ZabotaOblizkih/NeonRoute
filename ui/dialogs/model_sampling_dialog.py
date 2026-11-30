@@ -5,6 +5,7 @@ Temperature, Min-P, Top-P, Repetition Penalty, DRY, XTC, and Max Tokens.
 Refactored to Windows 11 Fluent Design (FramelessDialog, FluentTitleBar, Adaptive Palette).
 """
 
+import logging
 from typing import Dict, Any, Optional
 from PyQt6.QtCore import Qt, QEvent
 from PyQt6.QtGui import QColor, QMouseEvent, QPixmap, QCursor
@@ -36,6 +37,8 @@ from ui.common.spinbox_utils import (
     SamplingSpinBox,
     sync_spinbox_lineedit_geometry,
 )
+
+logger = logging.getLogger("NeonRoute.ModelSamplingDialog")
 
 
 class SamplingSlider(Slider):
@@ -146,6 +149,8 @@ class ModelSamplingDialog(FramelessDialog):
         self._resolved_model_path = None
         self._hw_snapshot: Dict[str, Any] = {}
         self._initial_effective_ctx = 14336
+        self._autofill_worker = None
+        self._context_changed_by_autofill = False
         self._init_context_hardware_info()
 
         title_prefix = "🎛️ Глобальные параметры по умолчанию" if is_global_defaults else "⚙️ Настройки модели"
@@ -361,7 +366,9 @@ class ModelSamplingDialog(FramelessDialog):
         body_layout.setContentsMargins(20, 14, 20, 16)
         body_layout.setSpacing(12)
 
-        # Header Title & Subtitle
+        # Header Title, Autofill Button & Subtitle
+        header_top_row = QHBoxLayout()
+        header_top_row.setSpacing(8)
         header_box = QVBoxLayout()
         header_box.setSpacing(3)
         mode_desc = "🎭 Ролевой чат" if self.mode == "roleplay" else ("⚡ Инженер" if self.is_engineer_mode else "💬 Ассистент")
@@ -378,7 +385,26 @@ class ModelSamplingDialog(FramelessDialog):
         self.lbl_sub = QLabel(sub_msg, body_widget)
         self.lbl_sub.setObjectName("header_sub")
         header_box.addWidget(self.lbl_sub)
-        body_layout.addLayout(header_box)
+
+        self.lbl_autofill_source = QLabel("", body_widget)
+        self.lbl_autofill_source.setObjectName("lbl_autofill_source")
+        self.lbl_autofill_source.setStyleSheet("font-size: 11px; color: #38BDF8; font-weight: 500;")
+        self.lbl_autofill_source.setWordWrap(True)
+        self.lbl_autofill_source.setVisible(False)
+        header_box.addWidget(self.lbl_autofill_source)
+
+        self.btn_autofill = PushButton("✨ Автонастройка", body_widget)
+        self.btn_autofill.setObjectName("btn_autofill")
+        self.btn_autofill.setFixedHeight(32)
+        if not self.model_name:
+            self.btn_autofill.setEnabled(False)
+            self.btn_autofill.setToolTip("Выберите локальную модель для автонастройки параметров")
+        else:
+            self.btn_autofill.setToolTip("Подобрать оптимальные параметры сэмплинга и контекста под модель и режим")
+
+        header_top_row.addLayout(header_box, 1)
+        header_top_row.addWidget(self.btn_autofill, 0, Qt.AlignmentFlag.AlignTop)
+        body_layout.addLayout(header_top_row)
 
         sep = QFrame(body_widget)
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -830,6 +856,7 @@ class ModelSamplingDialog(FramelessDialog):
         self.slider_ctx.sliderMoved.connect(self._on_ctx_slider_changed)
         self.spin_ctx.valueChanged.connect(self._on_ctx_spin_changed)
         self.btn_ctx_auto.clicked.connect(self._on_ctx_auto_clicked)
+        self.btn_autofill.clicked.connect(self._on_autofill_clicked)
 
     def _on_user_input_changed(self):
         if not getattr(self, "_is_resetting", False):
@@ -1050,7 +1077,13 @@ class ModelSamplingDialog(FramelessDialog):
         self._is_resetting = True
         try:
             active_mode = "engineer" if self.is_engineer_mode else self.mode
-            defaults = get_default_sampling_params(active_mode)
+            if self.is_global_defaults:
+                import copy
+                from config import MODE_PROFILES
+                defaults = copy.deepcopy(MODE_PROFILES.get(active_mode, MODE_PROFILES["assistant"]).get("sampling", {}))
+            else:
+                from services.session_manager import get_effective_sampling_params
+                defaults = get_effective_sampling_params(active_mode, model_name=self.model_name)
 
             if self.is_engineer_mode:
                 self.spin_temp.setValue(defaults["temperature"])
@@ -1085,9 +1118,14 @@ class ModelSamplingDialog(FramelessDialog):
             self.slider_max_tokens.setValue(defaults["max_tokens"])
 
             self.is_context_auto = True
+            self._context_changed_by_autofill = False
             rec = max(4096, min(self._max_ctx_limit, int(self._recommended_ctx)))
             self._set_ctx_widgets(rec)
             self._update_ctx_forecast(rec)
+
+            if hasattr(self, "lbl_autofill_source"):
+                self.lbl_autofill_source.clear()
+                self.lbl_autofill_source.setVisible(False)
 
             self.current_params["top_p"] = top_p_def
         finally:
@@ -1125,11 +1163,227 @@ class ModelSamplingDialog(FramelessDialog):
 
     @property
     def context_changed(self) -> bool:
-        """True, если пользователь изменил значение контекста или режим Авто/Ручной."""
+        """True, если пользователь или автонастройка изменили значение контекста или режим Авто/Ручной."""
         return (
-            int(self.spin_ctx.value()) != int(getattr(self, "_initial_effective_ctx", 0))
+            bool(getattr(self, "_context_changed_by_autofill", False))
+            or int(self.spin_ctx.value()) != int(getattr(self, "_initial_effective_ctx", 0))
             or bool(self.is_context_auto) != bool(getattr(self, "_initial_is_context_auto", True))
         )
+
+    def _cleanup_autofill_worker(self) -> None:
+        worker = getattr(self, "_autofill_worker", None)
+        if worker is not None:
+            logger.debug("[SamplingAutoFill] Прерывание активного воркера при закрытии/сбросе диалога")
+            try:
+                if hasattr(worker, "abort"):
+                    worker.abort()
+                for sig_name in ("preset_ready", "error_occurred"):
+                    sig = getattr(worker, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            self._autofill_worker = None
+
+    def _on_autofill_clicked(self) -> None:
+        if not self.model_name:
+            return
+        self._cleanup_autofill_worker()
+        active_mode = "engineer" if self.is_engineer_mode else self.mode
+        logger.info(
+            f"[SamplingAutoFill] Запрос автонастройки: model='{self.model_name}', "
+            f"mode='{active_mode}', is_global={self.is_global_defaults}"
+        )
+        self.btn_autofill.setEnabled(False)
+        self.btn_autofill.setText("Поиск...")
+
+        from ui.workers.llm_sampling_worker import LLMSamplingAutoFillWorker
+        worker = LLMSamplingAutoFillWorker(self.model_name, mode=active_mode)
+        worker.preset_ready.connect(self._on_autofill_ready)
+        worker.error_occurred.connect(self._on_autofill_error)
+        worker.finished.connect(worker.deleteLater)
+        self._autofill_worker = worker
+        worker.start()
+
+    def _on_autofill_ready(self, result: Dict[str, Any]) -> None:
+        self._autofill_worker = None
+        if hasattr(self, "btn_autofill"):
+            self.btn_autofill.setEnabled(bool(self.model_name))
+            self.btn_autofill.setText("✨ Автонастройка")
+
+        if not isinstance(result, dict):
+            return
+        params = result.get("params")
+        source = str(result.get("source") or "").strip()
+        required_keys = (
+            "temperature",
+            "min_p",
+            "top_p",
+            "repeat_penalty",
+            "dry_multiplier",
+            "xtc_probability",
+            "xtc_threshold",
+        )
+        if not isinstance(params, dict) or not all(k in params for k in required_keys):
+            logger.warning(f"[SamplingAutoFill] Некорректный или неполный набор параметров: {result!r}")
+            if hasattr(self, "lbl_autofill_source"):
+                self.lbl_autofill_source.setText("Ошибка: некорректные параметры автонастройки")
+                self.lbl_autofill_source.setVisible(True)
+            try:
+                from ui.common.toast_helper import show_toast
+                show_toast(
+                    self,
+                    "Некорректные параметры",
+                    "Обнаружено некорректное значение в параметрах автонастройки. Попробуйте ещё раз.",
+                    kind="warning",
+                )
+            except Exception:
+                pass
+            return
+
+        has_invalid = bool(result.get("has_invalid_values", False))
+        from services.llm_catalog_service import _sanitize_sampling_params
+        fallback_safe = {
+            "temperature": self.spin_temp.value(),
+            "min_p": self.spin_min_p.value(),
+            "top_p": self.spin_top_p.value(),
+            "repeat_penalty": self.spin_rep_pen.value(),
+            "dry_multiplier": self.spin_dry.value(),
+            "xtc_probability": self.spin_xtc_prob.value(),
+            "xtc_threshold": self.spin_xtc_thresh.value(),
+        }
+        params, dialog_invalid = _sanitize_sampling_params(params, fallback_safe)
+        if dialog_invalid:
+            has_invalid = True
+
+        widgets_to_block = [
+            self.spin_temp, self.slider_temp,
+            self.spin_min_p, self.slider_min_p,
+            self.spin_top_p, self.slider_top_p,
+            self.spin_rep_pen, self.slider_rep_pen,
+            self.spin_dry, self.slider_dry,
+            self.spin_xtc_prob, self.slider_xtc_prob,
+            self.spin_xtc_thresh, self.slider_xtc_thresh,
+            self.spin_ctx, self.slider_ctx,
+        ]
+        for w in widgets_to_block:
+            w.blockSignals(True)
+        try:
+            if "temperature" in params and params["temperature"] is not None:
+                val = float(params["temperature"])
+                self.spin_temp.setValue(val)
+                self.slider_temp.setValue(int(round(val * 100)))
+            if "min_p" in params and params["min_p"] is not None:
+                val = float(params["min_p"])
+                self.spin_min_p.setValue(val)
+                self.slider_min_p.setValue(int(round(val * 100)))
+            if "top_p" in params and params["top_p"] is not None:
+                val = float(params["top_p"])
+                self.spin_top_p.setValue(val)
+                self.slider_top_p.setValue(int(round(val * 100)))
+            if "repeat_penalty" in params and params["repeat_penalty"] is not None:
+                val = float(params["repeat_penalty"])
+                self.spin_rep_pen.setValue(val)
+                self.slider_rep_pen.setValue(int(round(val * 100)))
+
+            if self.is_engineer_mode:
+                self.spin_dry.setValue(0.00)
+                self.slider_dry.setValue(0)
+                self.spin_xtc_prob.setValue(0.00)
+                self.slider_xtc_prob.setValue(0)
+            else:
+                if "dry_multiplier" in params and params["dry_multiplier"] is not None:
+                    val = float(params["dry_multiplier"])
+                    self.spin_dry.setValue(val)
+                    self.slider_dry.setValue(int(round(val * 100)))
+                if "xtc_probability" in params and params["xtc_probability"] is not None:
+                    val = float(params["xtc_probability"])
+                    self.spin_xtc_prob.setValue(val)
+                    self.slider_xtc_prob.setValue(int(round(val * 100)))
+
+            if "xtc_threshold" in params and params["xtc_threshold"] is not None:
+                val = float(params["xtc_threshold"])
+                self.spin_xtc_thresh.setValue(val)
+                self.slider_xtc_thresh.setValue(int(round(val * 100)))
+
+            rec_ctx = params.get("context_length")
+            if rec_ctx is not None:
+                try:
+                    raw_ctx = int(rec_ctx)
+                    snapped_ctx = round(raw_ctx / 512) * 512
+                    snapped_ctx = max(4096, min(self._max_ctx_limit, snapped_ctx))
+                    if snapped_ctx != int(self.spin_ctx.value()):
+                        self.spin_ctx.setValue(snapped_ctx)
+                        self.slider_ctx.setValue(snapped_ctx)
+                        self.is_context_auto = False
+                        self._context_changed_by_autofill = True
+                        self._update_ctx_forecast(snapped_ctx)
+                except (TypeError, ValueError):
+                    pass
+        finally:
+            for w in widgets_to_block:
+                w.blockSignals(False)
+
+        for sb in (
+            self.spin_temp, self.spin_min_p, self.spin_top_p,
+            self.spin_rep_pen, self.spin_dry, self.spin_xtc_prob,
+            self.spin_xtc_thresh, self.spin_ctx,
+        ):
+            sync_spinbox_lineedit_geometry(sb)
+
+        self.was_reset_to_defaults = False
+        if hasattr(self, "lbl_autofill_source"):
+            if has_invalid:
+                src_text = f"Источник: {source} (скорректировано)" if source else "Источник: параметры скорректированы"
+            else:
+                src_text = f"Источник: {source}" if source else ""
+            self.lbl_autofill_source.setText(src_text)
+            self.lbl_autofill_source.setVisible(bool(src_text))
+
+        logger.info(
+            f"[SamplingAutoFill] Применено ({source or 'N/A'}, quant_guard={result.get('quant_guard_applied', False)}, has_invalid={has_invalid}): "
+            f"temp={self.spin_temp.value():.2f}, min_p={self.spin_min_p.value():.2f}, "
+            f"top_p={self.spin_top_p.value():.2f}, rep={self.spin_rep_pen.value():.2f}, "
+            f"dry={self.spin_dry.value():.2f}, xtc={self.spin_xtc_prob.value():.2f}, "
+            f"n_ctx={self.spin_ctx.value()} (ctx_changed={self.context_changed})"
+        )
+
+        try:
+            from ui.common.toast_helper import show_toast
+            if has_invalid:
+                show_toast(
+                    self,
+                    "Параметры скорректированы",
+                    "Обнаружено некорректное значение в профиле модели — параметры скорректированы до безопасных. При необходимости попробуйте ещё раз.",
+                    kind="warning",
+                )
+            else:
+                show_toast(self, "Автонастройка применена", source or "Параметры обновлены", kind="success")
+        except Exception as exc:
+            logger.warning(f"[SamplingAutoFill] Ошибка показа toast: {exc}", exc_info=True)
+
+    def _on_autofill_error(self, err: str) -> None:
+        self._autofill_worker = None
+        logger.warning(f"[SamplingAutoFill] Ошибка воркера автонастройки: {err}")
+        if hasattr(self, "btn_autofill"):
+            self.btn_autofill.setEnabled(bool(self.model_name))
+            self.btn_autofill.setText("✨ Автонастройка")
+        try:
+            from ui.common.toast_helper import show_toast
+            show_toast(self, "Ошибка автонастройки", str(err or "Не удалось подобрать параметры"), kind="warning")
+        except Exception as exc:
+            logger.warning(f"[SamplingAutoFill] Ошибка показа toast об ошибке: {exc}", exc_info=True)
+
+    def reject(self):
+        self._cleanup_autofill_worker()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._cleanup_autofill_worker()
+        super().closeEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:

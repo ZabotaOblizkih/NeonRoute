@@ -320,3 +320,135 @@ def test_dialog_controller_open_model_sampling_dialog_no_name_error(qapp, monkey
 
     win.deleteLater()
 
+
+def test_model_sampling_dialog_autofill_worker_and_ctx_update(qapp, sample_params, monkeypatch):
+    """Проверяет клик по btn_autofill с моком воркера, blockSignals, обновление n_ctx и context_changed."""
+    dlg = ModelSamplingDialog(
+        current_params=sample_params,
+        mode="roleplay",
+        is_engineer_mode=False,
+        is_global_defaults=False,
+        model_name="TestModel-8B-Q4_K_M.gguf",
+    )
+    assert hasattr(dlg, "btn_autofill")
+    assert dlg.btn_autofill.isEnabled() is True
+
+    class FakeWorker:
+        def __init__(self, model_path_or_name, mode="assistant", allow_network=True):
+            self.preset_ready = MagicMock()
+            self.error_occurred = MagicMock()
+            self.finished = MagicMock()
+
+        def abort(self):
+            pass
+
+        def deleteLater(self):
+            pass
+
+        def start(self):
+            # Имитируем успешный возврат пресета из фонового воркера
+            dlg._on_autofill_ready({
+                "params": {
+                    "temperature": 0.92,
+                    "min_p": 0.07,
+                    "top_p": 0.90,
+                    "repeat_penalty": 1.04,
+                    "dry_multiplier": 0.75,
+                    "xtc_probability": 0.10,
+                    "xtc_threshold": 0.10,
+                    "context_length": 16384,
+                },
+                "source": "HF: org/TestModel-8B",
+                "quant_guard_applied": False,
+            })
+
+    monkeypatch.setattr("ui.workers.llm_sampling_worker.LLMSamplingAutoFillWorker", FakeWorker)
+    dlg.btn_autofill.click()
+
+    assert abs(dlg.spin_temp.value() - 0.92) < 0.001
+    assert abs(dlg.spin_min_p.value() - 0.07) < 0.001
+    assert abs(dlg.spin_dry.value() - 0.75) < 0.001
+    assert abs(dlg.spin_xtc_prob.value() - 0.10) < 0.001
+    assert dlg.spin_ctx.value() == 16384
+    assert dlg.is_context_auto is False
+    assert dlg.context_changed is True
+    assert "HF: org/TestModel-8B" in dlg.lbl_autofill_source.text()
+    dlg.deleteLater()
+
+
+def test_model_sampling_dialog_autofill_respects_engineer_locks(qapp, sample_params):
+    """Проверяет, что автонастройка в режиме Инженера сохраняет блокировку DRY и XTC на 0.00."""
+    dlg = ModelSamplingDialog(
+        current_params=sample_params,
+        mode="engineer",
+        is_engineer_mode=True,
+        is_global_defaults=False,
+        model_name="Qwen2.5-Coder-7B.gguf",
+    )
+    dlg._on_autofill_ready({
+        "params": {
+            "temperature": 0.25,
+            "min_p": 0.00,
+            "top_p": 0.95,
+            "repeat_penalty": 1.00,
+            "dry_multiplier": 0.80,
+            "xtc_probability": 0.30,
+            "xtc_threshold": 0.10,
+        },
+        "source": "Профиль: Qwen",
+        "quant_guard_applied": False,
+    })
+    assert abs(dlg.spin_temp.value() - 0.25) < 0.001
+    assert dlg.spin_dry.value() == 0.00
+    assert dlg.spin_xtc_prob.value() == 0.00
+    dlg.deleteLater()
+
+
+def test_model_sampling_dialog_autofill_invalid_and_corrupted_toasts(qapp, sample_params, monkeypatch):
+    """Проверяет показ warning-плашки show_toast при битых/неполных параметрах автонастройки."""
+    toast_calls = []
+    monkeypatch.setattr(
+        "ui.common.toast_helper.show_toast",
+        lambda parent, title, content="", kind="info", **kw: toast_calls.append((title, content, kind)),
+    )
+
+    dlg = ModelSamplingDialog(
+        current_params=sample_params,
+        mode="assistant",
+        is_engineer_mode=False,
+        is_global_defaults=False,
+        model_name="TestModel-8B.gguf",
+    )
+
+    # 1. Неполный/битый словарь params -> ползунки не меняются, показывается плашка
+    orig_temp = dlg.spin_temp.value()
+    dlg._on_autofill_ready({"params": {"temperature": 1.5}, "source": "HF: broken"})
+    assert abs(dlg.spin_temp.value() - orig_temp) < 0.001
+    assert len(toast_calls) == 1
+    assert toast_calls[0][2] == "warning"
+    assert "некорректное значение" in toast_calls[0][1].lower()
+    assert "попробуйте ещё раз" in toast_calls[0][1].lower()
+
+    # 2. has_invalid_values=True -> безопасные значения применяются, показывается warning-плашка
+    toast_calls.clear()
+    dlg._on_autofill_ready({
+        "params": {
+            "temperature": 9.99,  # вне диапазона -> санитизируется к 2.00
+            "min_p": 0.05,
+            "top_p": 0.95,
+            "repeat_penalty": 1.05,
+            "dry_multiplier": 0.00,
+            "xtc_probability": 0.00,
+            "xtc_threshold": 0.10,
+        },
+        "source": "HF: org/Broken",
+        "has_invalid_values": True,
+    })
+    assert 0.10 <= dlg.spin_temp.value() <= 2.00
+    assert len(toast_calls) == 1
+    assert toast_calls[0][2] == "warning"
+    assert "некорректное значение" in toast_calls[0][1].lower()
+    assert "попробуйте ещё раз" in toast_calls[0][1].lower()
+    assert "скорректировано" in dlg.lbl_autofill_source.text().lower()
+    dlg.deleteLater()
+
