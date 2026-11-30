@@ -440,6 +440,20 @@ class LMStudioClient(QObject):
                     gpu_layers=ngl
                 )
 
+                # Приоритетный MTP fallback без снижения NGL
+                is_mtp_err = bool(getattr(self.process_manager, "is_mtp_startup_error", False) is True)
+                if not ok and is_mtp_err:
+                    setattr(self.process_manager, "_mtp_disabled_fallback_model", str(m_path))
+                    logger.warning(
+                        f"[LMStudio] [MTP] Ошибка старта '{model_name}' с draft-mtp -> "
+                        f"повторный запуск без MTP (NGL={ngl})"
+                    )
+                    ok = self.process_manager.start_llama_server_sync(
+                        model_identifier=model_name,
+                        context_length=target_ctx,
+                        gpu_layers=ngl
+                    )
+
                 # Безопасный OOM step-down снаружи _process_lock
                 is_vram_oom = bool(getattr(self.process_manager, "is_vram_oom_failure", False) is True)
                 is_host_oom = bool(getattr(self.process_manager, "is_host_ram_oom_failure", False) is True)
@@ -863,6 +877,8 @@ class LMStudioClient(QObject):
             completion_tokens = 0
             cache_n = 0
             prompt_n = 0
+            draft_n = 0
+            draft_n_accepted = 0
             finish_reason = "unknown"
 
             if stream:
@@ -915,6 +931,10 @@ class LMStudioClient(QObject):
                                         cache_n = int(timings_obj.get("cache_n") or 0)
                                     if "prompt_n" in timings_obj:
                                         prompt_n = int(timings_obj.get("prompt_n") or 0)
+                                    if "draft_n" in timings_obj:
+                                        draft_n = int(timings_obj.get("draft_n") or 0)
+                                    if "draft_n_accepted" in timings_obj:
+                                        draft_n_accepted = int(timings_obj.get("draft_n_accepted") or 0)
 
                                 choices = chunk.get("choices", [])
                                 if not choices:
@@ -1043,6 +1063,10 @@ class LMStudioClient(QObject):
                         cache_n = int(timings.get("cache_n") or 0)
                     if "prompt_n" in timings:
                         prompt_n = int(timings.get("prompt_n") or 0)
+                    if "draft_n" in timings:
+                        draft_n = int(timings.get("draft_n") or 0)
+                    if "draft_n_accepted" in timings:
+                        draft_n_accepted = int(timings.get("draft_n_accepted") or 0)
                     if completion_tokens > 0:
                         tokens_count = completion_tokens
                 except Exception:
@@ -1059,12 +1083,17 @@ class LMStudioClient(QObject):
             gen_duration = max(0.05, t_total - ttft_val)
             tok_per_sec = (tokens_count / gen_duration) if tokens_count > 0 else (len(content) / 3.5 / gen_duration)
             
+            mtp_telemetry_str = ""
+            if draft_n > 0:
+                mtp_pct = round(draft_n_accepted * 100 / draft_n)
+                mtp_telemetry_str = f"MTP: {draft_n_accepted}/{draft_n} ({mtp_pct}%) "
+
             logger.info(
                 f"[LMS-TELEMETRY] Готово: {len(content)} симв, ~{tokens_count} токенов за {t_total:.2f} с "
                 f"(TTFT: {ttft_val:.2f} с, Генерация: {gen_duration:.2f} с | Скорость: {tok_per_sec:.1f} tok/s) "
                 f"finish_reason={finish_reason}, prompt_tokens={prompt_tokens} "
                 f"(KV hit: {cache_n} tok, eval: {prompt_n} tok) "
-                f"{_get_vram_telemetry_str()}"
+                f"{mtp_telemetry_str}{_get_vram_telemetry_str()}"
             )
 
             if emit_signal:

@@ -1,5 +1,28 @@
 # История изменений и релизов NeonRoute
 
+## Hotfix: Идемпотентный запуск llama-server, SSOT контекста и MTP fallback (2026-12-01)
+
+> **Ключевое обновление:** устранена гонка потоков при холодном старте и лишняя перезагрузка `llama-server` на первом запросе пользователя, а также восстановлен приоритетный fallback и телеметрия для MTP (`draft-mtp`) в `LMStudioClient`.
+
+### Что изменилось
+
+- **Устранение двойного/тройного перезапуска `llama-server` на старте:** в `LMStudioClient.ensure_model_loaded()` и `chat_completion()` при отсутствии явного `context_length` в headless-режиме целевой контекст теперь определяется через единый SSOT-резолвер `LayerBudgeter.get_effective_model_context()`, а не через статичный дефолт профиля режима (`14336`).
+- **Идемпотентность запуска и защита от гонки (`ProcessManager` + `LMStudioClient`):** `LMStudioClient.ensure_model_loaded()` больше не выполняет преждевременный `check_health()` с таймаутом 1.2–2.4 с, если сервер уже находится в состоянии `STARTING` / `RESTORING`, а `ProcessManager.start_llama_server_sync()` под `_process_lock` проверяет эквивалентность уже запущенного `READY`-процесса и пропускает избыточное убийство и рестарт сервера.
+- **MTP fallback и телеметрия `draft_n`:** при ошибке старта с `--spec-type draft-mtp` (`is_mtp_startup_error`) `LMStudioClient.ensure_model_loaded()` приоритетно повторяет запуск без MTP (не урезая `NGL`), а `chat_completion()` извлекает `draft_n` / `draft_n_accepted` из `timings` и выводит процент принятых токенов в `[LMS-TELEMETRY]`.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **SSOT-контекст, защита от `STARTING` и MTP (`services/lm_studio.py`):**
+  - Добавлен `_resolve_target_context()` для унификации выбора `target_ctx` в `ensure_model_loaded()` и `chat_completion()`.
+  - Добавлен пропуск `check_health()` при `server_state` в `("starting", "restoring")`.
+  - В `ensure_model_loaded()` добавлена ветка `is_mtp_startup_error` с установкой `_mtp_disabled_fallback_model`, предупреждением `[MTP] Ошибка старта` и повторным запуском без MTP; в `chat_completion()` добавлен парсинг `draft_n` / `draft_n_accepted` для stream и non-stream ответов.
+- **Идемпотентный guard (`services/process_manager.py`):**
+  - Добавлен `_is_same_llama_server_running()`, сверяющий модель, достаточность `CTX` (`running_ctx >= effective_ctx`), `KV-cache`, `Flash Attention`, `MTP`, порт и ручной `NGL`; добавлен флаг `force_restart=True` в `restart_llama_server_async()`.
+- **Верификация (`tests/`):**
+  - Добавлен `tests/unit/test_llama_startup_idempotency.py` (`5 passed`); полный прогон `pytest -q`: **1131 passed, 1 xfailed**.
+
 ## Hotfix: Изоляция owner HWND в SettingsDialog, Edge Feathering плашек источников и обновление шрифтов (2026-12-01)
 
 > **Ключевое обновление:** устранён баг с визуальным смещением главного окна вверх-влево при сворачивании/разворачивании после открытия окна настроек `SettingsDialog`, добавлено плавное растворение краёв (`Edge Feathering`) для всех плашек источников в чате (`KnowledgeSourceChip`), а основной шрифт интерфейса в баблах и поле ввода переведён на современный нативный стек `Segoe UI Variable Text`.

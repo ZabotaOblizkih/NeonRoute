@@ -4,7 +4,7 @@
 > **Целевая платформа**: Windows 10/11 x64, Python 3.10+, PyQt6, QFramelessWindow, QFluentWidgets, FastAPI (Mobile Gateway)  
 > **Аппаратный профиль**: 8 ГБ VRAM (NVIDIA GeForce RTX 4060 / RTX 5050 Laptop GPU / 16 ГБ RAM)  
 > **Метрики кодовой базы**: 358 файлов Python (включая 112 тестовых модулей в `tests/`), ~135 000 строк кода  
-> **Статус верификации**: 1100 passed, 1 xfailed (документированный краевой кейс `README.md` в `test_readme_user_edge_cases_smoke.py`), ~86 с на полном прогоне `pytest -q` (100% Pass Rate)
+> **Статус верификации**: 1131 passed, 1 xfailed (документированный краевой кейс `README.md` в `test_readme_user_edge_cases_smoke.py`), ~128 с на полном прогоне `pytest -q` (100% Pass Rate)
 
 ---
 
@@ -613,6 +613,10 @@ NeonRoute поддерживает двойной контур инференс�
      - В `services/lm_studio.py` (`chat_completion`) реализован превентивный разбор SSE-чанков на наличие поля `"error"`, возвращаемого сервером при ошибках аллокации (`got exception: bad allocation`), с немедленным возбуждением `RuntimeError`.
      - При обрыве стрима (`0 tokens`) или OOM (`bad allocation`, `out of memory`, `cudamalloc failed`) сбрасывается конечное состояние клиента (`_is_model_unloaded = True`, `_last_loaded_model_id = None`), взводится флаг `ProcessManager.is_oom_failure = True` и сохраняется `last_error`.
      - При аварийном завершении процесса `llama-server` в рантайме (`rc != 0` из состояния `READY` или `STARTING`) `ProcessManager._stream_llama_stdout()` вызывает `_extract_llama_startup_error()` с распознаванием маркеров OOM (включая `"bad allocation"`), выставляет флаг `is_oom_failure = True` и переводит сервер в `ServerState.ERROR`. При последующем запросе `ensure_model_loaded()` это инициирует автоматический откат слоев (`base_layers - 4`) с сохранением работоспособности сервиса.
+   - **Идемпотентность старта, SSOT контекста и MTP fallback (`LMStudioClient`, `ProcessManager`)**:
+     - В `LMStudioClient._resolve_target_context()` выбор `target_ctx` при отсутствии явного `context_length` в headless-режиме унифицирован через SSOT `LayerBudgeter.get_effective_model_context()`, что исключает расхождение между фоновым стартом (`_run_lms_start` / `[ModeSwitch]`) и первым запросом пользователя.
+     - При состоянии `ServerState.STARTING` / `ServerState.RESTORING` в `ensure_model_loaded()` пропускается преждевременный `check_health()`, а в `ProcessManager.start_llama_server_sync()` под `_process_lock` выполняется идемпотентная проверка `_is_same_llama_server_running()` (сверка модели, `running_ctx >= effective_ctx`, `KV`, `FA`, `MTP`, порта и ручного `NGL`; принудительный `restart_llama_server_async()` передает `force_restart=True`).
+     - При ошибке старта MTP (`is_mtp_startup_error`) `ensure_model_loaded()` приоритетно выставляет `_mtp_disabled_fallback_model` и перезапускает сервер без `--spec-type draft-mtp` без урезания `NGL`; в `chat_completion()` парсятся поля `timings.draft_n` / `timings.draft_n_accepted` с выводом коэффициента принятия в `[LMS-TELEMETRY]`.
 2. **LM Studio CLI (`lms`) и REST API (Резервный контур)**:
    - Взаимодействие через CLI-команды `lms server start` / `lms server stop` и постоянное HTTP Keep-Alive соединение на порту 1234.
    - **Стриминг токенов рассуждений (DeepSeek-R1 `reasoning_content`)**: парсер SSE-потока в `services/lm_studio.py` детектирует поле `delta.reasoning_content` наряду с традиционным полем `delta.content`, направляя цепочку рассуждений в `ThoughtStreamParser` с буфером до 16K токенов.
