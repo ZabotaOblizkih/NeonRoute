@@ -164,6 +164,10 @@ def build_chat_context_and_params(
         ),
     )
     sampling_params["enable_thinking"] = enable_thinking
+    if target_mode == AppMode.ROLEPLAY and enable_thinking:
+        is_custom_sampling = bool(isinstance(session, dict) and session.get("is_custom_sampling"))
+        if not is_custom_sampling and not (isinstance(sampling_overrides, dict) and "xtc_probability" in sampling_overrides):
+            sampling_params["xtc_probability"] = 0.0
 
     if target_mode == AppMode.ASSISTANT and routed_skill in IMAGE_GENERATION_SKILLS:
         sampling_params["temperature"] = 0.4

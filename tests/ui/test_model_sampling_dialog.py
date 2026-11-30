@@ -452,3 +452,114 @@ def test_model_sampling_dialog_autofill_invalid_and_corrupted_toasts(qapp, sampl
     assert "скорректировано" in dlg.lbl_autofill_source.text().lower()
     dlg.deleteLater()
 
+
+def test_model_sampling_dialog_ignores_stale_worker_after_reset_or_manual_edit(qapp, sample_params, monkeypatch):
+    """Опоздавший сигнал preset_ready после btn_reset или ручного сдвига слайдера игнорируется."""
+    captured_callbacks = []
+
+    class DelayedWorker:
+        def __init__(self, model_path_or_name, mode="assistant", allow_network=True):
+            self.preset_ready = MagicMock()
+            self.error_occurred = MagicMock()
+            self.finished = MagicMock()
+            self.preset_ready.connect.side_effect = lambda cb: captured_callbacks.append(cb)
+
+        def abort(self):
+            pass
+
+        def deleteLater(self):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr("ui.workers.llm_sampling_worker.LLMSamplingAutoFillWorker", DelayedWorker)
+
+    dlg = ModelSamplingDialog(
+        current_params=sample_params,
+        mode="assistant",
+        is_engineer_mode=False,
+        is_global_defaults=False,
+        model_name="TestModel-8B.gguf",
+    )
+
+    # 1. Запускаем автонастройку, но до прихода ответа двигаем слайдер вручную
+    dlg.btn_autofill.click()
+    assert dlg.btn_autofill.isEnabled() is False
+    dlg.slider_temp.setValue(145)
+    assert dlg.btn_autofill.isEnabled() is True
+    assert abs(dlg.spin_temp.value() - 1.45) < 0.001
+
+    # Прилетает опоздавший preset_ready от первого запроса — должен быть проигнорирован
+    captured_callbacks[-1]({
+        "params": {
+            "temperature": 0.30,
+            "min_p": 0.05,
+            "top_p": 0.90,
+            "repeat_penalty": 1.05,
+            "dry_multiplier": 0.00,
+            "xtc_probability": 0.00,
+            "xtc_threshold": 0.10,
+        },
+        "source": "HF: stale",
+    })
+    assert abs(dlg.spin_temp.value() - 1.45) < 0.001
+
+    # 2. Запускаем снова и нажимаем btn_reset до ответа воркера
+    dlg.btn_autofill.click()
+    dlg.btn_reset.click()
+    assert dlg.btn_autofill.isEnabled() is True
+    temp_after_reset = dlg.spin_temp.value()
+
+    captured_callbacks[-1]({
+        "params": {
+            "temperature": 1.80,
+            "min_p": 0.05,
+            "top_p": 0.90,
+            "repeat_penalty": 1.05,
+            "dry_multiplier": 0.00,
+            "xtc_probability": 0.00,
+            "xtc_threshold": 0.10,
+        },
+        "source": "HF: stale-after-reset",
+    })
+    assert abs(dlg.spin_temp.value() - temp_after_reset) < 0.001
+    dlg.deleteLater()
+
+
+def test_model_sampling_dialog_global_reset_preserves_default_sampling_mode(qapp, sample_params, monkeypatch):
+    """В глобальном режиме btn_reset сбрасывает к MODE_PROFILES + default_sampling_{mode}, игнорируя model_sampling_overrides."""
+    from utils.config_manager import ConfigManager
+
+    fake_cfg = {
+        "default_sampling_assistant": {
+            "temperature": 0.55,
+            "min_p": 0.08,
+            "top_p": 0.92,
+            "repeat_penalty": 1.07,
+            "dry_multiplier": 0.25,
+            "xtc_probability": 0.00,
+            "xtc_threshold": 0.10,
+            "max_tokens": 2048,
+        },
+        "model_sampling_overrides": {
+            "assistant::TestModel-8B.gguf": {"temperature": 1.40}
+        },
+    }
+    monkeypatch.setattr(ConfigManager, "load_config", classmethod(lambda cls: dict(fake_cfg)))
+
+    dlg = ModelSamplingDialog(
+        current_params={**sample_params, "temperature": 1.40},
+        mode="assistant",
+        is_engineer_mode=False,
+        is_global_defaults=True,
+        model_name="TestModel-8B.gguf",
+    )
+    dlg.btn_reset.click()
+
+    assert abs(dlg.spin_temp.value() - 0.55) < 0.001
+    assert abs(dlg.spin_min_p.value() - 0.08) < 0.001
+    assert abs(dlg.spin_dry.value() - 0.25) < 0.001
+    assert dlg.spin_max_tokens.value() == 2048
+    dlg.deleteLater()
+

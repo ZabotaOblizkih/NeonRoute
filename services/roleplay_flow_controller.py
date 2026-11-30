@@ -264,6 +264,8 @@ class RoleplayFlowControllerMixin:
             active_skill=None,
             explicit_override=None
         )
+        if enable_thinking and not is_custom:
+            xtc_prob = 0.0
 
         llm_kwargs = {
             "user_prompt": _req,

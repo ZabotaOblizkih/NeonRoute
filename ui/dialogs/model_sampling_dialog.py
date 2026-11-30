@@ -150,6 +150,7 @@ class ModelSamplingDialog(FramelessDialog):
         self._hw_snapshot: Dict[str, Any] = {}
         self._initial_effective_ctx = 14336
         self._autofill_worker = None
+        self._autofill_request_id: int = 0
         self._context_changed_by_autofill = False
         self._init_context_hardware_info()
 
@@ -861,6 +862,12 @@ class ModelSamplingDialog(FramelessDialog):
     def _on_user_input_changed(self):
         if not getattr(self, "_is_resetting", False):
             self.was_reset_to_defaults = False
+            self._autofill_request_id = getattr(self, "_autofill_request_id", 0) + 1
+            if getattr(self, "_autofill_worker", None) is not None:
+                self._cleanup_autofill_worker()
+                if hasattr(self, "btn_autofill"):
+                    self.btn_autofill.setEnabled(bool(self.model_name))
+                    self.btn_autofill.setText("✨ Автонастройка")
 
     def _on_temp_slider_changed(self, val: int):
         self._on_user_input_changed()
@@ -1075,12 +1082,21 @@ class ModelSamplingDialog(FramelessDialog):
 
     def _reset_defaults(self):
         self._is_resetting = True
+        self._autofill_request_id = getattr(self, "_autofill_request_id", 0) + 1
+        self._cleanup_autofill_worker()
+        if hasattr(self, "btn_autofill"):
+            self.btn_autofill.setEnabled(bool(self.model_name))
+            self.btn_autofill.setText("✨ Автонастройка")
         try:
             active_mode = "engineer" if self.is_engineer_mode else self.mode
             if self.is_global_defaults:
                 import copy
                 from config import MODE_PROFILES
+                from utils.config_manager import ConfigManager
                 defaults = copy.deepcopy(MODE_PROFILES.get(active_mode, MODE_PROFILES["assistant"]).get("sampling", {}))
+                cfg_defaults = ConfigManager.load_config().get(f"default_sampling_{active_mode}")
+                if isinstance(cfg_defaults, dict):
+                    defaults.update(cfg_defaults)
             else:
                 from services.session_manager import get_effective_sampling_params
                 defaults = get_effective_sampling_params(active_mode, model_name=self.model_name)
@@ -1192,23 +1208,31 @@ class ModelSamplingDialog(FramelessDialog):
         if not self.model_name:
             return
         self._cleanup_autofill_worker()
+        self._autofill_request_id = getattr(self, "_autofill_request_id", 0) + 1
+        req_id = self._autofill_request_id
         active_mode = "engineer" if self.is_engineer_mode else self.mode
         logger.info(
             f"[SamplingAutoFill] Запрос автонастройки: model='{self.model_name}', "
-            f"mode='{active_mode}', is_global={self.is_global_defaults}"
+            f"mode='{active_mode}', is_global={self.is_global_defaults}, req_id={req_id}"
         )
         self.btn_autofill.setEnabled(False)
         self.btn_autofill.setText("Поиск...")
 
         from ui.workers.llm_sampling_worker import LLMSamplingAutoFillWorker
         worker = LLMSamplingAutoFillWorker(self.model_name, mode=active_mode)
-        worker.preset_ready.connect(self._on_autofill_ready)
-        worker.error_occurred.connect(self._on_autofill_error)
+        worker.preset_ready.connect(lambda res, rid=req_id: self._on_autofill_ready(res, request_id=rid))
+        worker.error_occurred.connect(lambda err, rid=req_id: self._on_autofill_error(err, request_id=rid))
         worker.finished.connect(worker.deleteLater)
         self._autofill_worker = worker
         worker.start()
 
-    def _on_autofill_ready(self, result: Dict[str, Any]) -> None:
+    def _on_autofill_ready(self, result: Dict[str, Any], request_id: Optional[int] = None) -> None:
+        if request_id is not None and request_id != getattr(self, "_autofill_request_id", 0):
+            logger.debug(
+                f"[SamplingAutoFill] Игнорирован устаревший ответ воркера "
+                f"(req_id={request_id}, current={getattr(self, '_autofill_request_id', 0)})"
+            )
+            return
         self._autofill_worker = None
         if hasattr(self, "btn_autofill"):
             self.btn_autofill.setEnabled(bool(self.model_name))
@@ -1365,7 +1389,13 @@ class ModelSamplingDialog(FramelessDialog):
         except Exception as exc:
             logger.warning(f"[SamplingAutoFill] Ошибка показа toast: {exc}", exc_info=True)
 
-    def _on_autofill_error(self, err: str) -> None:
+    def _on_autofill_error(self, err: str, request_id: Optional[int] = None) -> None:
+        if request_id is not None and request_id != getattr(self, "_autofill_request_id", 0):
+            logger.debug(
+                f"[SamplingAutoFill] Игнорирована устаревшая ошибка воркера "
+                f"(req_id={request_id}, current={getattr(self, '_autofill_request_id', 0)})"
+            )
+            return
         self._autofill_worker = None
         logger.warning(f"[SamplingAutoFill] Ошибка воркера автонастройки: {err}")
         if hasattr(self, "btn_autofill"):
