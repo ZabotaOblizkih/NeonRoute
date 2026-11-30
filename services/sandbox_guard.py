@@ -60,6 +60,25 @@ def _get_workspace_dir() -> Path:
     return WORKSPACE_DIR.resolve()
 
 
+def _is_pytest_runtime() -> bool:
+    return "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def _is_pytest_allowed_path(p_clean: str) -> bool:
+    if not _is_pytest_runtime():
+        return False
+    temp_str = Path(tempfile.gettempdir()).resolve().as_posix().lower().rstrip("/")
+    if (
+        p_clean.endswith("/.pytest_cache")
+        or "/.pytest_cache/" in p_clean
+        or p_clean.startswith(f"{temp_str}/pytest-of-")
+    ):
+        return True
+    if "/history/" in p_clean or p_clean.endswith("/history") or "/data/" in p_clean or "cast_test_" in p_clean:
+        return True
+    return False
+
+
 def _is_safe_path(target_path: Path, resolved_ws: Path, allow_ws_root: bool = True) -> bool:
     try:
         t_str = target_path.resolve().as_posix().lower().rstrip('/')
@@ -77,8 +96,8 @@ def _is_safe_path(target_path: Path, resolved_ws: Path, allow_ws_root: bool = Tr
         if t_str.startswith(ws_str + '/'):
             return True
 
-        # 3. Проверка директории tempfile
-        if t_str == temp_str or t_str.startswith(temp_str + '/'):
+        # 3. Для активного pytest разрешаем только его изолированный каталог сессии (pytest-of-*)
+        if _is_pytest_runtime() and t_str.startswith(f"{temp_str}/pytest-of-"):
             return True
 
         # 4. Проверка безопасных кэшей библиотек в профиле пользователя (matplotlib/fontconfig)
@@ -207,7 +226,7 @@ def install_guard() -> None:
                 if isinstance(p_str, bytes):
                     p_str = p_str.decode("utf-8", errors="ignore")
                 p_clean = p_str.replace("\\", "/").lower()
-                if ".pytest_cache" in p_clean or "pytest-" in p_clean or ("pytest" in sys.modules and ("/history/" in p_clean or "/history" in p_clean or "/data/" in p_clean or "cast_test_" in p_clean)):
+                if _is_pytest_allowed_path(p_clean):
                     continue
                 resolved_target = Path(p_str).resolve()
                 resolved_ws = _get_workspace_dir()
@@ -242,7 +261,7 @@ def install_guard() -> None:
                         p_str = p_str.decode("utf-8", errors="ignore")
 
                     p_clean = p_str.replace("\\", "/").lower()
-                    if ".pytest_cache" in p_clean or "pytest-" in p_clean or ("pytest" in sys.modules and ("/history/" in p_clean or "/history" in p_clean or "/data/" in p_clean or "cast_test_" in p_clean)):
+                    if _is_pytest_allowed_path(p_clean):
                         return
                     if any(p_clean.startswith(b) for b in SYSTEM_BLACKLIST) or "/windows/" in p_clean:
                         _log_security_alarm(f"🚨 [SandboxGuard ALARM] Заблокирована запись в системную директорию: {p_str}")

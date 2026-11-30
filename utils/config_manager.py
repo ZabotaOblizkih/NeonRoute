@@ -127,7 +127,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "hardware_autotune_done": False,
     "kv_cache_type": "q8_0",             # Допустимые: "q8_0", "q4_0", "f16"
     "flash_attention_enabled": True,
-    "thinking_mode": "auto"              # Допустимые: "auto", "on", "off"
+    "thinking_mode": "auto",             # Допустимые: "auto", "on", "off"
+    "mtp_enabled": True,                 # Включать ли встроенный Multi-Token Prediction (--spec-type draft-mtp)
+    "mtp_draft_max": 3                   # Глубина предсказания MTP (--spec-draft-n-max)
 }
 
 

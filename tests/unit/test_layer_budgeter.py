@@ -687,3 +687,4 @@ class TestAnalyticalBudgetAndGGUFStreaming:
         assert kv_hybrid < kv_full
         assert abs((kv_full / kv_hybrid) - 4.0) < 0.15
 
+

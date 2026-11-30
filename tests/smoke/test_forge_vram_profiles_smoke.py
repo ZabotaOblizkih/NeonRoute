@@ -707,11 +707,22 @@ def test_forge_vae_tiling_isolated_contract_and_options_emulation(tmp_path):
         resp.text = json.dumps(resp.json.return_value)
         return resp
 
+    import time
     fc = ForgeClient(base_url="http://127.0.0.1:7860")
     fc._cached_scripts = {"txt2img": ["never oom integrated"], "img2img": []}
+    fc._last_vram_wait_ts = time.time()
     assert fc._never_oom_vae_active is False
 
+    ok_aux_resp = MagicMock()
+    ok_aux_resp.status_code = 200
+    ok_aux_resp.json.return_value = []
+    ok_aux_resp.text = "[]"
+
     with patch("requests.Session.post", side_effect=mock_post_handler), \
+         patch("requests.post", return_value=ok_aux_resp), \
+         patch("requests.get", return_value=ok_aux_resp), \
+         patch("services.forge_client.time.sleep", lambda *a, **kw: None), \
+         patch("services.layer_budgeter.LayerBudgeter.get_current_used_vram_mb", return_value=0.0), \
          patch.object(fc, "is_server_ready", return_value=True):
         # ---------------------------------------------------------------------
         # Сценарий 1: Генерация с want_vae_tiling = True (например, профиль 2 ГБ)

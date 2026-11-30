@@ -752,6 +752,11 @@ class SessionManager:
                     data = json.load(f)
                 if isinstance(data, dict) and "id" in data:
                     SessionManager._save_session_to_sqlite(data, file_mtime=disk_mtime)
+            if data is not None and not isinstance(data, dict):
+                logger.warning(
+                    f"Corrupted session structure in '{session_id}': expected dict, got {type(data).__name__}"
+                )
+                return None
             if data and isinstance(data, dict):
                 if "chat_history" in data and isinstance(data["chat_history"], list):
                     for m in data["chat_history"]:

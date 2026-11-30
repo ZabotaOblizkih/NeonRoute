@@ -296,6 +296,9 @@ class MemoryDB:
                     );
                     """
                 )
+                rem_cols = {row["name"] for row in conn.execute("PRAGMA table_info(reminders);").fetchall()}
+                if "status" not in rem_cols:
+                    conn.execute("ALTER TABLE reminders ADD COLUMN status TEXT DEFAULT 'pending';")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_reminders_status_time ON reminders(status, remind_at);")
                 conn.execute(
                     """

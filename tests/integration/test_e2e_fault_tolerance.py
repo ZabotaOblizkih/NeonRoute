@@ -51,27 +51,101 @@ def mock_kv_dir(tmp_path, monkeypatch):
 
 def test_e2e_text_image_failure_text_recovery_cycle(qapp, tmp_path, monkeypatch):
     """
-    Сквозной сценарий:
-    1. Текстовый запрос через TaskQueueWorker -> VRAM переходит под LLM, ответ записан в сессию.
-    2. Запрос на генерацию арта -> VRAM переходит под DIFFUSION (выгрузка LLM),
-       Forge /sdapi/v1/txt2img падает по таймауту/ошибке сокета.
+    Сквозной сценарий с реальными LMStudioClient и ForgeClient (мок только HTTP-транспорта):
+    1. Текстовый запрос через TaskQueueWorker -> реальный LMStudioClient получает SSE-ответ,
+       VRAM переходит под LLM, ответ записан в сессию.
+    2. Запрос на генерацию арта -> VRAM переходит под DIFFUSION (реальная выгрузка LLM),
+       реальный ForgeClient получает ReadTimeout на /sdapi/v1/txt2img.
     3. Очередь не зависает, эмитит task_failed и разблокирует выполнение.
-    4. Следующий текстовый запрос в этой же сессии переводит VRAM обратно в LLM
-       и успешно отрабатывает.
-    Инварианты:
-    - TaskQueueWorker не завис и завершил все задачи.
-    - VRAMArbiter._current_owner вернулся в GPUOwner.LLM.
-    - Сессия сохранила контекст обоих текстовых запросов.
-    - forge_client выгружен при возврате к LLM.
+    4. Следующий текстовый запрос в тот же LMStudioClient переводит VRAM обратно в LLM
+       (с реальной выгрузкой Forge: _checkpoint_unloaded=True), перезагружает LLM
+       (_is_model_unloaded=False) и успешно отрабатывает.
     """
-    mock_lm = MagicMock()
-    mock_lm._is_model_unloaded = False
-    mock_forge = MagicMock()
-    mock_forge._checkpoint_unloaded = False
-    mock_forge.is_server_ready.return_value = True
+    import socket
+    import subprocess
+    from contextlib import nullcontext
+    from services.forge_client import ForgeClient
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    monkeypatch.setattr("services.layer_budgeter.LayerBudgeter.get_current_used_vram_mb", lambda: 0.0)
+    monkeypatch.setattr("services.forge_client.OUTPUTS_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(args=a[0] if a else [], returncode=0, stdout="", stderr=""),
+    )
+
+    LMStudioClient._instance = None
+    ForgeClient._instance = None
+    lm_client = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+    lm_client.process_manager = None
+    lm_client._is_aborted = False
+    lm_client._is_model_unloaded = False
+    lm_client._last_loaded_model_id = "test-llm-model"
+    lm_client._current_loaded_ctx = 8192
+
+    forge_client = ForgeClient(base_url="http://127.0.0.1:7860")
+    forge_client._last_vram_wait_ts = time.time()
+    forge_client._checkpoint_unloaded = True
+
+    llm_turn_counter = {"n": 0}
+    txt2img_calls = {"n": 0}
+
+    def _make_resp(status_code=200, json_data=None, text="", sse_lines=None):
+        r = MagicMock(spec=requests.Response)
+        r.status_code = status_code
+        payload_bytes = json.dumps(json_data or {}).encode("utf-8")
+        r.content = payload_bytes
+        r.text = text or payload_bytes.decode("utf-8")
+        r.json.return_value = json_data if json_data is not None else {}
+        r.iter_lines.return_value = sse_lines or []
+        return r
+
+    def _transport_get(url, *args, **kwargs):
+        if "/v1/models" in url:
+            return _make_resp(200, {"data": [{"id": "test-llm-model"}]})
+        if "/sdapi/v1/progress" in url:
+            return _make_resp(200, {"progress": 0.0, "state": {}})
+        if "/sdapi/v1/sd-models" in url:
+            return _make_resp(200, [{"title": "test_sdxl.safetensors"}])
+        return _make_resp(200, {})
+
+    def _transport_post(url, *args, **kwargs):
+        if "/v1/chat/completions" in url:
+            llm_turn_counter["n"] += 1
+            text_out = (
+                "Сейчас подготовлю изображение города."
+                if llm_turn_counter["n"] == 1
+                else "Неоновый город мерцал огнями в темноте."
+            )
+            sse = [
+                f'data: {json.dumps({"choices": [{"delta": {"content": text_out}}]})}'.encode("utf-8"),
+                b"data: [DONE]",
+            ]
+            return _make_resp(200, sse_lines=sse)
+        if "/api/v0/model/unload" in url:
+            return _make_resp(200, {})
+        if "/sdapi/v1/txt2img" in url:
+            txt2img_calls["n"] += 1
+            raise requests.exceptions.ReadTimeout("Forge /sdapi/v1/txt2img connection timed out after 120s")
+        if "/sdapi/v1/unload-checkpoint" in url:
+            return _make_resp(200, {})
+        if "/sdapi/v1/free-vram" in url:
+            return _make_resp(200, {})
+        if "/sdapi/v1/reload-checkpoint" in url:
+            return _make_resp(200, {})
+        if "/sdapi/v1/options" in url:
+            return _make_resp(200, {})
+        return _make_resp(200, {})
+
+    monkeypatch.setattr("requests.get", _transport_get)
+    monkeypatch.setattr("requests.post", _transport_post)
+    monkeypatch.setattr("requests.Session.get", lambda self, url, *a, **kw: _transport_get(url, *a, **kw))
+    monkeypatch.setattr("requests.Session.post", lambda self, url, *a, **kw: _transport_post(url, *a, **kw))
 
     arbiter = VRAMArbiter.get_instance()
-    arbiter.set_clients(mock_lm, mock_forge)
+    arbiter.set_clients(lm_client, forge_client)
     arbiter._current_owner = GPUOwner.NONE
 
     worker = TaskQueueWorker()
@@ -85,77 +159,93 @@ def test_e2e_text_image_failure_text_recovery_cycle(qapp, tmp_path, monkeypatch)
     session = {
         "id": "e2e_sess_1",
         "title": "Тестовый диалог отказоустойчивости",
-        "messages": []
+        "messages": [],
     }
 
     def do_text_turn_1():
-        session["messages"].append({"role": "user", "content": "Привет! Нарисуй неоновый город."})
-        session["messages"].append({"role": "assistant", "content": "Сейчас подготовлю изображение города..."})
-        return {"status": "ok", "content": "text_1_done"}
+        user_msg = "Привет! Нарисуй неоновый город."
+        session["messages"].append({"role": "user", "content": user_msg})
+        reply = lm_client.chat_completion(
+            messages=list(session["messages"]),
+            model="test-llm-model",
+            stream=True,
+            emit_signal=False,
+        )
+        session["messages"].append({"role": "assistant", "content": reply})
+        return {"status": "ok", "content": reply}
 
     def do_art_turn_crash():
-        # Симулируем падение Forge по таймауту на /sdapi/v1/txt2img
-        raise requests.exceptions.Timeout("Forge /sdapi/v1/txt2img connection timed out after 60s")
+        return forge_client.text_to_image(prompt="neon city", steps=10, width=512, height=512)
 
     def do_text_turn_2():
-        session["messages"].append({"role": "user", "content": "Картинка не получилась, тогда опиши город словами."})
-        session["messages"].append({"role": "assistant", "content": "Неоновый город мерцал огнями в темноте..."})
-        return {"status": "ok", "content": "text_2_done"}
+        user_msg = "Картинка не получилась, тогда опиши город словами."
+        session["messages"].append({"role": "user", "content": user_msg})
+        reply = lm_client.chat_completion(
+            messages=list(session["messages"]),
+            model="test-llm-model",
+            stream=True,
+            emit_signal=False,
+        )
+        session["messages"].append({"role": "assistant", "content": reply})
+        return {"status": "ok", "content": reply}
 
     try:
-        with patch("services.layer_budgeter.LayerBudgeter.get_current_used_vram_mb", return_value=0.0):
-            # Шаг 1: Первый текстовый запрос
-            t1 = InferenceTask("text_turn_1", "llm", do_text_turn_1)
-            worker.enqueue(t1)
+        # Шаг 1: Первый текстовый запрос через реальный LMStudioClient
+        t1 = InferenceTask("text_turn_1", "llm", do_text_turn_1)
+        worker.enqueue(t1)
 
-            t_start = time.time()
-            while len(finished_tasks) < 1 and time.time() - t_start < 3.0:
-                qapp.processEvents()
-                time.sleep(0.01)
+        t_start = time.time()
+        while len(finished_tasks) < 1 and time.time() - t_start < 5.0:
+            qapp.processEvents()
+            time.sleep(0.01)
 
-            assert len(finished_tasks) == 1
-            assert arbiter._current_owner == GPUOwner.LLM
+        assert len(finished_tasks) == 1
+        assert arbiter._current_owner == GPUOwner.LLM
+        assert lm_client._is_model_unloaded is False
+        assert "Сейчас подготовлю изображение города." in finished_tasks[0][1]["content"]
 
-            # Шаг 2: Арт-запрос с аварией Forge
-            t2 = InferenceTask("art_turn_crash", "image", do_art_turn_crash)
-            worker.enqueue(t2)
+        # Шаг 2: Арт-запрос с реальным ReadTimeout в ForgeClient
+        t2 = InferenceTask("art_turn_crash", "image", do_art_turn_crash)
+        worker.enqueue(t2)
 
-            t_start = time.time()
-            while len(failed_tasks) < 1 and time.time() - t_start < 3.0:
-                qapp.processEvents()
-                time.sleep(0.01)
+        t_start = time.time()
+        while len(failed_tasks) < 1 and time.time() - t_start < 5.0:
+            qapp.processEvents()
+            time.sleep(0.01)
 
-            assert len(failed_tasks) == 1
-            assert "Forge /sdapi/v1/txt2img connection timed out" in failed_tasks[0][1]
-            # Во время выполнения арта владелец VRAM переключился на DIFFUSION
-            assert arbiter._current_owner == GPUOwner.DIFFUSION
-            assert mock_lm.unload_models_cli.called
+        assert len(failed_tasks) == 1
+        assert txt2img_calls["n"] >= 1
+        assert "timed out" in failed_tasks[0][1].lower()
+        assert arbiter._current_owner == GPUOwner.DIFFUSION
+        assert lm_client._is_model_unloaded is True
+        # В finally() text_to_image ForgeClient гарантированно сбрасывает чекпоинт и закрывает HTTP-сессию
+        assert forge_client._checkpoint_unloaded is True
+        assert forge_client._current_session is None
 
-            # Шаг 3: Следующий текстовый запрос после аварии
-            t3 = InferenceTask("text_turn_2", "llm", do_text_turn_2)
-            worker.enqueue(t3)
+        # Шаг 3: Следующий текстовый запрос в тот же LMStudioClient после аварии Forge
+        t3 = InferenceTask("text_turn_2", "llm", do_text_turn_2)
+        worker.enqueue(t3)
 
-            t_start = time.time()
-            while len(finished_tasks) < 2 and time.time() - t_start < 3.0:
-                qapp.processEvents()
-                time.sleep(0.01)
+        t_start = time.time()
+        while len(finished_tasks) < 2 and time.time() - t_start < 5.0:
+            qapp.processEvents()
+            time.sleep(0.01)
 
-            assert len(finished_tasks) == 2
-            # Владелец VRAM штатно вернулся к LLM
-            assert arbiter._current_owner == GPUOwner.LLM
-            assert mock_forge.unload_checkpoint.called or mock_forge.free_vram.called
+        assert len(finished_tasks) == 2
+        assert arbiter._current_owner == GPUOwner.LLM
+        assert forge_client._checkpoint_unloaded is True
+        assert forge_client._has_loaded_model_in_vram is False
+        assert lm_client._is_model_unloaded is False
+        assert "Неоновый город мерцал огнями в темноте." in finished_tasks[1][1]["content"]
 
-            # Проверка целостности очереди и сессии
-            assert worker.has_pending_tasks(("llm", "image")) is False
-            assert len(session["messages"]) == 4
-            assert session["messages"][0]["role"] == "user"
-            assert session["messages"][1]["role"] == "assistant"
-            assert session["messages"][2]["role"] == "user"
-            assert session["messages"][3]["role"] == "assistant"
-
+        assert worker.has_pending_tasks(("llm", "image")) is False
+        assert len(session["messages"]) == 4
+        assert [m["role"] for m in session["messages"]] == ["user", "assistant", "user", "assistant"]
     finally:
         worker.stop()
         worker.wait(1500)
+        LMStudioClient._instance = None
+        ForgeClient._instance = None
 
 
 # =============================================================================
@@ -164,81 +254,115 @@ def test_e2e_text_image_failure_text_recovery_cycle(qapp, tmp_path, monkeypatch)
 
 def test_e2e_sse_stream_disconnect_mid_think_and_next_turn_recovery(tmp_path, monkeypatch):
     """
-    Сквозной сценарий:
-    1. Модель начинает генерировать блок мыслей <think>...\n
-    2. Соединение внезапно обрывается без закрывающего </think> и без [DONE].
-    3. ThoughtStreamParser корректно финализирует состояние без зависаний.
-    4. Реплика ассистента сохраняется в историю сессии.
-    5. При формировании следующего хода ContextWindowBuilder:
-       - Не роняет альтернацию ролей Jinja (подставляет безопасную заглушку при пустом ответе).
-       - Не допускает незакрытых висячих тегов <think> в нормальном тексте.
-       - Успешно строит контекстное окно для следующего обращения пользователя.
+    Сквозной сценарий через реальный LMStudioClient:
+    1. Первый стриминговый запрос получает 2 SSE-чанка внутри <think>, затем
+       requests.Response.iter_lines() выбрасывает ChunkedEncodingError.
+    2. Уже принятые до обрыва чанки не теряются, response.close() вызывается,
+       ThoughtStreamParser корректно финализирует незакрытый <think>.
+    3. ContextWindowBuilder строит валидную историю для следующего хода.
+    4. Следующий стриминговый запрос через тот же LMStudioClient проходит чисто,
+       без хвостов <think> от оборванного прошлого хода.
     """
-    # 1. Потоковый парсер мыслей
-    parser = ThoughtStreamParser()
+    LMStudioClient._instance = None
+    lm_client = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+    lm_client.process_manager = None
+    lm_client._is_aborted = False
+    lm_client._is_model_unloaded = False
+    lm_client._last_loaded_model_id = "test-model"
+    lm_client._current_loaded_ctx = 8192
 
-    # Модель присылает чанки мыслей
-    chunk1 = "Привет! <think>\nРазмышляю над квантованием модели и структурой слоев..."
-    chunk2 = "\nПроверяю параметры kv-cache q8_0 и q4_0..."
-    events1 = parser.feed(chunk1)
-    events2 = parser.feed(chunk2)
+    def _broken_iter_lines(*args, **kwargs):
+        yield b'data: {"choices": [{"delta": {"reasoning_content": "\xd0\x90\xd0\xbd\xd0\xb0\xd0\xbb\xd0\xb8\xd0\xb7\xd0\xb8\xd1\x80\xd1\x83\xd1\x8e \xd1\x81\xd0\xbb\xd0\xbe\xd0\xb8..."}}]}'
+        yield b'data: {"choices": [{"delta": {"reasoning_content": " \xd0\xbf\xd1\x80\xd0\xbe\xd0\xb2\xd0\xb5\xd1\x80\xd1\x8f\xd1\x8e kv-cache"}}]}'
+        raise requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead(0 bytes read)")
 
-    assert parser.state == ThinkParserState.IN_THINK
-    assert "Размышляю над квантованием" in parser.thought_text
+    resp_broken = MagicMock(spec=requests.Response)
+    resp_broken.status_code = 200
+    resp_broken.iter_lines.side_effect = _broken_iter_lines
 
-    # Сервер внезапно закрыл сокет прямо внутри <think>
-    final_events = parser.finalize()
-    assert parser.state == ThinkParserState.THINK_FINISHED
-    assert any(evt[0] == "end_think" for evt in final_events)
-
-    thought_meta = parser.get_thought_data()
-    assert thought_meta is not None
-    assert "Размышляю над квантованием" in thought_meta["content"]
-    assert thought_meta["duration"] >= 0.0
-
-    # 2. Сохранение хода в сессию
-    history = [
-        {"role": "user", "content": "Объясни устройство квантования."},
-        {"role": "assistant", "content": parser.normal_text, "thought": thought_meta},
-        {"role": "user", "content": "Ты прервался, продолжи ответ."}
+    resp_clean = MagicMock(spec=requests.Response)
+    resp_clean.status_code = 200
+    resp_clean.iter_lines.return_value = [
+        b'data: {"choices": [{"delta": {"content": "\xd0\xa7\xd0\xb8\xd1\x81\xd1\x82\xd1\x8b\xd0\xb9 \xd0\xbe\xd1\x82\xd0\xb2\xd0\xb5\xd1\x82 \xd0\xb1\xd0\xb5\xd0\xb7 \xd1\x85\xd0\xb2\xd0\xbe\xd1\x81\xd1\x82\xd0\xbe\xd0\xb2."}}]}',
+        b"data: [DONE]",
     ]
 
-    # Проверка сериализации/десериализации сессии в JSON
-    sess_file = tmp_path / "chat_interrupted_session.json"
-    sess_file.write_text(json.dumps({"messages": history}, ensure_ascii=False), encoding="utf-8")
-    loaded_sess = json.loads(sess_file.read_text(encoding="utf-8"))
-    assert len(loaded_sess["messages"]) == 3
+    models_resp = MagicMock(spec=requests.Response)
+    models_resp.status_code = 200
+    models_resp.json.return_value = {"data": [{"id": "test-model"}]}
 
-    # 3. Сборка следующего контекстного окна для LLM через ContextWindowBuilder
-    prepared_msgs = ContextWindowBuilder.prepare_history_for_llm(
-        history=history,
-        mode="assistant",
-        enable_reasoning=False
-    )
+    call_idx = {"n": 0}
 
-    # Проверка инвариантов альтернации ролей
-    assert len(prepared_msgs) == 3
-    assert prepared_msgs[0]["role"] == "user"
-    assert prepared_msgs[1]["role"] == "assistant"
-    assert prepared_msgs[2]["role"] == "user"
+    def _session_post(self, url, *args, **kwargs):
+        call_idx["n"] += 1
+        return resp_broken if call_idx["n"] == 1 else resp_clean
 
-    # В assistant content должен быть чистый текст или дефолтная заглушка альтернации
-    asst_content = prepared_msgs[1]["content"]
-    assert asst_content.strip() != ""
-    assert "<think>" not in asst_content
-    assert "</think>" not in asst_content
+    monkeypatch.setattr("requests.get", lambda *a, **kw: models_resp)
+    monkeypatch.setattr("requests.Session.get", lambda self, *a, **kw: models_resp)
+    monkeypatch.setattr("requests.Session.post", _session_post)
 
-    # В режиме engineer с сохранением CoT мысли должны быть корректно закрыты
-    prepared_eng = ContextWindowBuilder.prepare_history_for_llm(
-        history=history,
-        mode="engineer",
-        enable_reasoning=True,
-        keep_last_cot=True
-    )
-    assert len(prepared_eng) == 3
-    eng_asst_content = prepared_eng[1]["content"]
-    assert "<think>" in eng_asst_content
-    assert "</think>" in eng_asst_content
+    parser = ThoughtStreamParser()
+
+    try:
+        # 1. Ход 1: реальный LMStudioClient получает обрыв ChunkedEncodingError посреди <think>
+        with pytest.raises(requests.exceptions.ChunkedEncodingError):
+            lm_client.chat_completion(
+                messages=[{"role": "user", "content": "Объясни устройство квантования."}],
+                model="test-model",
+                stream=True,
+                emit_signal=False,
+                chunk_callback=parser.feed,
+            )
+
+        # Сокет должен быть закрыт даже при обрыве стрима
+        resp_broken.close.assert_called()
+
+        # Уже принятые до обрыва чанки сохранены в парсере
+        assert parser.state == ThinkParserState.IN_THINK
+        assert "Анализирую слои" in parser.thought_text
+        assert "kv-cache" in parser.thought_text
+
+        final_events = parser.finalize()
+        assert parser.state == ThinkParserState.THINK_FINISHED
+        assert any(evt[0] == "end_think" for evt in final_events)
+        thought_meta = parser.get_thought_data()
+        assert thought_meta is not None
+        assert "Анализирую слои" in thought_meta["content"]
+
+        # 2. Сохранение прерванного хода и сборка следующего контекста
+        history = [
+            {"role": "user", "content": "Объясни устройство квантования."},
+            {"role": "assistant", "content": parser.normal_text, "thought": thought_meta},
+            {"role": "user", "content": "Ты прервался, продолжи ответ."},
+        ]
+        sess_file = tmp_path / "chat_interrupted_session.json"
+        sess_file.write_text(json.dumps({"messages": history}, ensure_ascii=False), encoding="utf-8")
+        loaded_sess = json.loads(sess_file.read_text(encoding="utf-8"))
+        assert len(loaded_sess["messages"]) == 3
+
+        prepared_msgs = ContextWindowBuilder.prepare_history_for_llm(
+            history=history,
+            mode="assistant",
+            enable_reasoning=False,
+        )
+        assert [m["role"] for m in prepared_msgs] == ["user", "assistant", "user"]
+        assert prepared_msgs[1]["content"].strip() != ""
+        assert "<think>" not in prepared_msgs[1]["content"]
+        assert "</think>" not in prepared_msgs[1]["content"]
+
+        # 3. Ход 2 через тот же LMStudioClient: должен пройти чисто без хвостов <think>
+        turn2_result = lm_client.chat_completion(
+            messages=prepared_msgs,
+            model="test-model",
+            stream=True,
+            emit_signal=False,
+        )
+        resp_clean.close.assert_called()
+        assert turn2_result == "Чистый ответ без хвостов."
+        assert "<think>" not in turn2_result
+        assert "</think>" not in turn2_result
+    finally:
+        LMStudioClient._instance = None
 
 
 # =============================================================================

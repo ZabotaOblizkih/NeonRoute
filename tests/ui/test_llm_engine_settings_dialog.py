@@ -91,6 +91,14 @@ def test_llm_engine_dialog_initialization(qapp, dummy_window):
     assert dialog.switch_fa.offText == "ВЫКЛ"
     assert dialog.current_thinking in ("auto", "on", "off")
 
+    # Проверка прокрутки и компактного размера окна
+    from PyQt6.QtWidgets import QScrollArea
+    assert hasattr(dialog, "scroll_area")
+    assert isinstance(dialog.scroll_area, QScrollArea)
+    assert dialog.scroll_area.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert dialog.width() <= 540
+    assert dialog.height() <= 680
+
     dialog.deleteLater()
 
 

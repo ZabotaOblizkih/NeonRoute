@@ -3,8 +3,8 @@
 > **Версия системы**: NeonRoute v0.9.8-beta  
 > **Целевая платформа**: Windows 10/11 x64, Python 3.10+, PyQt6, QFramelessWindow, QFluentWidgets, FastAPI (Mobile Gateway)  
 > **Аппаратный профиль**: 8 ГБ VRAM (NVIDIA GeForce RTX 4060 / RTX 5050 Laptop GPU / 16 ГБ RAM)  
-> **Метрики кодовой базы**: 335 файлов Python, ~132 500 строк кода  
-> **Статус верификации**: 956 тестов собрано и пройдено (100% Pass Rate на полном прогоне `pytest -q`)
+> **Метрики кодовой базы**: 358 файлов Python (включая 112 тестовых модулей в `tests/`), ~135 000 строк кода  
+> **Статус верификации**: 1100 passed, 1 xfailed (документированный краевой кейс `README.md` в `test_readme_user_edge_cases_smoke.py`), ~86 с на полном прогоне `pytest -q` (100% Pass Rate)
 
 ---
 
@@ -438,79 +438,128 @@ NeonRoute/
 │   ├── apply_hotfix.bat                 # Пакетный лаунчер в 1 клик с поиском рантайма Python и chcp 65001
 │   └── hotfix_llama_v098.py             # Скрипт бэкапа, патчинга кода, докачки CUDA DLL и проверки устройств
 │
-└── tests/                               # Пирамида тестирования (838 тестов, 100% Pass Rate)
-    ├── conftest.py                      # Airgap-фикстуры (_apply_airgap_paths, check_sandbox_state_leak)
-    ├── test_chat.py                     # Тестирование чат-эндпоинтов мобильного шлюза
-    ├── test_engineer_task_card.py       # Карточка задач инженера и отображение логов
-    ├── test_fp8_conversion_safety.py    # Безопасность FP8 квантования и парсинга тензоров
-    ├── test_gallery_directives_pipeline.py # Директивы галерейного арта SD 1.5 vs SDXL, thigh-up, HAND ANCHOR, --neg
-    ├── test_layer_budgeter.py           # Тесты калькулятора слоев GGUF, топологии VRAM и RAM Guard
-    ├── test_main_window_baseline.py     # 14 характеризационных тестов MainWindow: жизненный цикл, FSM, шина событий
-    ├── test_mobile_server_gateway.py    # Комплексный аудит эндпоинтов мобильного шлюза (REST, SSE, media)
-    ├── test_prompt_and_anchor_dialogs.py# Тестирование диалогов просмотра промптов и системных якорей
-    ├── test_tavern_parser.py            # Парсинг Tavern V1/V2/CCv3, Chub PNG chunk и лорбуков
-    ├── test_thought_stream_parser.py    # Потоковый FSM разбор мыслей <think>, reasoning_content, 16K buffer
-    ├── test_three_anchors_context_eviction.py # Вытеснение середины контекста при сохранении трех якорей
-    ├── test_token_budget_manager.py     # Токенизация BPE, двухконтурная модель и светофор
+└── tests/                               # Пирамида тестирования (112 модулей, 1100 passed, 1 xfailed, ~86 с)
+    ├── conftest.py                      # Airgap-фикстуры (_apply_airgap_paths, fast_test_guards, check_sandbox_state_leak)
     │
-    ├── integration/                     # 2 сьюта интеграционных тестов безопасности и арбитража (9 тестов)
-    │   ├── test_sandbox_security.py     # Безопасность песочницы: запрет импортов, path traversal, тайм-ауты
+    ├── integration/                     # 5 сьютов интеграционных тестов безопасности, шлюза, TDD и отказоустойчивости
+    │   ├── test_e2e_fault_tolerance.py  # Сквозная отказоустойчивость с реальными LMStudioClient/ForgeClient и обрывами SSE
+    │   ├── test_engineer_tdd_pipeline.py# Интеграция CodeFirstTDDPipeline: Red->Green, лимит зацикливания, защита путей
+    │   ├── test_mobile_server_gateway.py# Комплексный аудит эндпоинтов мобильного шлюза (REST, SSE, media, системные снимки)
+    │   ├── test_sandbox_security.py     # Периметр SandboxGuard: изоляция Temp, обход pytest-, симлинки, тайм-ауты, хуки
     │   └── test_vram_arbitrage_flow.py  # Сквозное переключение VRAMArbiter между LLM и Diffusion, идемпотентность выгрузок
     │
-    ├── smoke/                           # 20 сьютов сквозного смоук-тестирования компонентов (106 тестов)
+    ├── smoke/                           # 16 сьютов сквозного смоук-тестирования компонентов и профилей
     │   ├── __init__.py                  # Инициализация пакета smoke
-    │   ├── test_adetailer_prompt_passthrough_smoke.py # Проброс основного позитива/негатива в слоты ADetailer и UI без полей промптов
-    │   ├── test_art_pipeline_smoke.py   # Сквозной смоук-тест конвейера Арт-директора и Forge
+    │   ├── conftest.py                  # Изоляция смоук-сьюта (smoke_isolation_guard, assert_diag)
+    │   ├── test_adetailer_prompt_passthrough_smoke.py # Проброс основного позитива/негатива в слоты ADetailer
+    │   ├── test_art_vram_e2e_smoke.py   # Сквозной смоук-тест конвейера Арт-директора и VRAM-политики
+    │   ├── test_assistant_e2e_smoke.py  # Сквозной смоук-тест 6 фаз режима Ассистента
     │   ├── test_clean_pc_startup_smoke.py # Холодный старт на чистом ПК без Forge (отсутствие модальных блокировок)
+    │   ├── test_core_lifecycle_e2e_smoke.py # Жизненный цикл ядра, MainWindow и фоновых сервисов
     │   ├── test_dialog_sync_smoke.py    # Синхронизация при закрытии ModelsManagerDialog через reject()
-    │   ├── test_forge_baseline.py       # Базовые пути Forge, аргументы запуска, фильтрация процессов
-    │   ├── test_forge_edge_cases.py     # Краевые случаи: пробелы/кавычки, битый INI, directory-trap
-    │   ├── test_forge_settings_dialog_smoke.py # Создание, ленивый импорт, мгновенный автосейв тумблеров (FP8, ad-no-huggingface) и жизненный цикл патча в ForgeSettingsDialog
-    │   ├── test_forge_vram_profiles_smoke.py # Матрица профилей памяти (2–12 ГБ VRAM x 3 класса моделей), 4 ГБ RAM Guard
-    │   ├── test_isolated_core_smoke.py  # Изолированное тестирование SessionManager и ContextBuilder
+    │   ├── test_engineer_e2e_smoke.py   # Жизненный цикл субагента «Инженер» (Архитектор -> TDD -> Fix)
+    │   ├── test_forge_patcher_and_env_smoke.py # Базовые пути, окружение и патчинг SD WebUI Forge
+    │   ├── test_forge_settings_dialog_smoke.py # Ленивый импорт, автосейв и патч в ForgeSettingsDialog
+    │   ├── test_forge_vram_profiles_smoke.py # Матрица профилей памяти (2–12 ГБ VRAM), 4 ГБ RAM Guard, VAE tiling
     │   ├── test_layer_budgeter_profiles_smoke.py # Смоук-тестирование NGL профилей Layer Budgeter (2–16 ГБ VRAM)
-    │   ├── test_release_pipeline_smoke.py # Проверка контрактов batch-файлов, изоляции runtime и интеграции загрузчика llama-server
-    │   ├── test_rp_art_pipeline_smoke.py# Смоук-тест конвейера арта в ролевом режиме (SD 1.5 / SDXL)
-    │   ├── test_rp_card_and_ui_smoke.py # Смоук-тест карточек персонажей, каста и UI-баблов
-    │   ├── test_rp_pipeline_smoke.py    # Сквозной пайплайн ролевого хода с контролем гигиены промпта
-    │   ├── test_smoke_assistant_6phases_pipeline.py # 6 фаз конвейера Ассистента и галерейный single-pass
-    │   ├── test_smoke_mainwindow_lifecycle.py # Zero-Freeze Startup Guard, старт окна < 1000 мс
-    │   ├── test_smoke_subagent_engineer.py # Жизненный цикл субагента «Инженер» (Архитектор -> TDD -> Fix)
-    │   ├── test_smoke_tool_engine.py    # Выполнение инструментов песочницы и санитизация путей
-    │   ├── test_sqlite_sessions_and_leak_guard_smoke.py # SQLite WAL сессии и защита от утечек данных
-    │   └── test_three_modes_deep_smoke.py # Глубокие контрактные смоук-тесты трех режимов (AST, RAG, RPG)
+    │   ├── test_mtp_pipeline_smoke.py   # Смоук-тест MTP-моделей (nextn, CLI-зонд, KV-слоты, fallback и телеметрия)
+    │   ├── test_readme_user_edge_cases_smoke.py # Краевые сценарии из README.md (включая 1 документированный xfail)
+    │   ├── test_release_pipeline_smoke.py # Контракты batch-файлов, изоляция runtime и сборка релиза
+    │   ├── test_roleplay_e2e_smoke.py   # Сквозной пайплайн ролевого хода, карточек и арта сцены
+    │   └── test_user_personas_journey_smoke.py # Сквозные пользовательские сценарии под разные профили ПК
     │
-    └── unit/                            # 68 сьютов изолированных модульных тестов (626 тестов)
-        ├── test_adetailer_dialog.py     # Настройки ADetailer без полей промптов, флаги шагов/окна и сквозной проброс промпта
+    ├── ui/                              # 31 сьют PyQt6 offscreen-тестов диалогов, виджетов, контроллеров и воркеров
+    │   ├── test_adetailer_dialog.py     # Настройки ADetailer без полей промптов, флаги шагов/окна
+    │   ├── test_background_dialog.py    # Выбор/сброс обоев и адаптивная палитра
+    │   ├── test_bubble_thought_geometry.py # Геометрия спойлеров мыслей в баблах чата
+    │   ├── test_characters_gallery_dialog.py # Галерея персонажей, фильтры, карточки и DNA-конструктор
+    │   ├── test_controllers_contracts.py# Контракты UI-контроллеров (HeaderState, ChatSearch, TaskLifecycle)
+    │   ├── test_default_avatars.py      # Разрешение и фоллбэк штатных аватаров
+    │   ├── test_default_background.py   # Разрешение штатного фона и рендеринг
+    │   ├── test_dependency_dialog.py    # Диалог диагностики окружения и зависимостей
+    │   ├── test_dialogs_smoke.py        # Сводный смоук простых FramelessDialog (About, Help, ImagePreview)
+    │   ├── test_engineer_task_card.py   # Карточка задач инженера и двойные спойлеры мыслей
+    │   ├── test_gguf_catalog_dialog.py  # Каталог GGUF, поиск HF и фоновая загрузка
+    │   ├── test_hardware_engine.py      # Аппаратный движок и переключение профилей в UI
+    │   ├── test_llm_engine_settings_dialog.py # Настройки движка llama-server (MTP, KV-кэш, FlashAttn)
+    │   ├── test_log_console.py          # Консоль логов и фильтрация уровней
+    │   ├── test_main_window_baseline.py # Характеризационные тесты MainWindow: жизненный цикл, FSM, шина событий
+    │   ├── test_markdown_table_rendering.py # Рендеринг Markdown-таблиц в баблах
+    │   ├── test_media_gallery_dialog.py # Галерея медиафайлов сессии
+    │   ├── test_memory_hud_chip.py      # Капсула источников памяти KnowledgeHUDWidget
+    │   ├── test_mobile_server_dialog.py # Жизненный цикл MobileServerDialog, QR, смена IP, остановка сервера
+    │   ├── test_mode_model_settings_dialog.py # Выбор моделей по режимам
+    │   ├── test_model_sampling_dialog.py# Параметры сэмплирования по режимам
+    │   ├── test_models_manager_dialog.py# Сквозные тесты ModelsManagerDialog: CRUD, пресеты, спинбоксы, воркеры
+    │   ├── test_prompt_and_anchor_dialogs.py # Диалоги просмотра промптов и системных якорей
+    │   ├── test_settings_dialog.py      # Окно настроек (Система, Оформление, Диалоги, Справка)
+    │   ├── test_spinbox_geometry.py     # Синхронизация геометрии QLineEdit в спинбоксах
+    │   ├── test_splash_screen.py        # SmoothSplashScreen, pump_animation(), fade_out_and_close() и subprocess
+    │   ├── test_toast_helper.py         # Маршрутизация show_toast, шорткаты, таймауты, fallback parent
+    │   ├── test_user_settings_dialog.py # Настройки пользователя и персоны
+    │   ├── test_wallpaper_hidpi.py      # HiDPI-рендеринг обоев
+    │   ├── test_window_state_layout.py  # Сохранение/восстановление геометрии и сплиттера окна
+    │   └── test_workers_contracts.py    # Контракты QThread-воркеров (Integrity, BugReport, ModelDiscovery, ToolExecution)
+    │
+    └── unit/                            # 60 сьютов изолированных модульных тестов
+        ├── test_about_dialog.py         # Вспомогательная логика окна «О программе»
+        ├── test_adaptive_context.py     # Матрица адаптивного контекста 6 конфигураций ПК RTX/AMD x 3 модели
+        ├── test_art_director_geometry_resolution.py # Разрешение геометрии и бакетов холста
         ├── test_asset_validator.py      # Динамический каскад корня Forge, чекпоинтов, LoRA, ADetailer и ESRGAN
-        ├── test_build_release_versioning.py # Интерактивное управление версией, валидация формата, ведение hotfix.md и откат
-        ├── test_forge_patch_ignored.py  # Игнорирование предложений патча по путям, normcase и DEFAULT_SETTINGS
-        ├── test_gpu_detection_fallback.py # Реестровый детектор GPU Windows для AMD/Intel/iGPU и безопасный оффлоад NGL=0
-        ├── test_llama_downloader.py     # Авто-загрузчик llama-server (CUDA/Vulkan/CPU), Range-докачка, валидация cudart/cublas DLL и --list-devices
-        ├── test_logging_hygiene.py      # Гигиена pythonw.exe, перенаправление stdout/stderr, crash.log и threading.excepthook
-        ├── test_mobile_server_dialog.py # Жизненный цикл MobileServerDialog, QR, смена IP, остановка сервера
-        ├── test_model_catalog_service.py# Изолированные тесты каталога моделей: нормализация, canonical_key, parse_civitai_meta, каскадный резолвер и build_model_catalog
-        ├── test_models_manager_dialog.py# Сквозные тесты ModelsManagerDialog: CRUD, пресеты, спинбоксы, воркеры, target_row, частичные профили и [AutoFill:<id>] логирование
-        ├── test_seamless_onboarding_and_models.py # Бесшовный авто-подбор .gguf моделей и умный однократный онбординг Forge
-        ├── test_spinbox_geometry.py     # Синхронизация геометрии QLineEdit в спинбоксах, предотвращение 1px сжатия
         ├── test_assistant_flow.py       # Резолвинг температур и диспетчеризация арт-прохода
+        ├── test_bug_report_service.py   # Формирование и отправка баг-репортов
+        ├── test_build_release_versioning.py # Версионирование, валидация формата, ведение hotfix.md и откат
+        ├── test_chat.py                 # Чат-эндпоинты и базовая логика диалога
+        ├── test_chat_cleanup.py         # Очистка и удаление чатов
+        ├── test_civitai_catalog_sync.py # Синхронизация каталога Civitai, фильтры и докачка
+        ├── test_config_manager_corruption.py # Устойчивость ConfigManager к битым JSON, 0-байтным файлам и атомарность
         ├── test_core_services.py        # Модульные тесты базовых утилит (AST, парсеры, песочница)
         ├── test_deferred_rag_execution.py # Отложенная сборка контекста (Deferred RAG), 0 мс UI-блока
-        ├── test_forge_client.py         # 50+ тестов: Watchdog, deepcopy payload, 1.5s poller, reload fix, 404 free-vram fallback
+        ├── test_embedding_service.py    # Сервис эмбеддингов и загрузка моделей
+        ├── test_forge_client.py         # Watchdog, deepcopy payload, 1.5s poller, reload fix, 404 free-vram fallback
         ├── test_forge_custom_paths.py   # Парсинг --models-dir, --ckpt-dir, пробелов, кавычек, симлинков
+        ├── test_forge_downloader.py     # Автоустановка Forge, DreamShaper 8 и ADetailer
         ├── test_forge_handshake.py      # Двухфакторная проверка: L4 TCP сокет + L7 HTTP handshake
-        ├── test_forge_locator.py        # 18 тестов: 5 уровней каскада локатора, INI, get_clean_forge_env, find_forge_python, check_forge_environment_ready
-        ├── test_forge_patcher.py        # Инспекция статусов, бэкап в .neonroute_backup, автопатч, откат, webui-user.bat
-        ├── test_forge_vram_policy.py    # 28 тестов: 3-уровневая политика VRAM, RAM-гард --pin-shared-memory, TTL-кэш бюджета, автоинжекция --skip-install
-        ├── test_gallery_model_routing_sync.py # Синхронизация шапки Forge (Авто/Ручной) и сохранение routing_description
+        ├── test_forge_locator.py        # 5 уровней каскада локатора, INI, get_clean_forge_env, find_forge_python
+        ├── test_forge_patch_ignored.py  # Игнорирование предложений патча по путям, normcase и DEFAULT_SETTINGS
+        ├── test_forge_patcher.py        # Инспекция статусов, бэкап в .neonroute_backup, автопатч, откат
+        ├── test_forge_vram_policy.py    # 3-уровневая политика VRAM, RAM-гард, TTL-кэш бюджета, --skip-install
+        ├── test_fp8_conversion_safety.py# Безопасность FP8 квантования и парсинга тензоров
+        ├── test_gallery_directives_pipeline.py # Директивы галерейного арта SD 1.5 vs SDXL, HAND ANCHOR, --neg
+        ├── test_gallery_model_routing_sync.py # Синхронизация шапки Forge (Авто/Ручной) и routing_description
+        ├── test_gallery_session_start.py# Старт сессии из галереи персонажей
+        ├── test_gpu_detection_fallback.py # Реестровый детектор GPU Windows для AMD/Intel/iGPU и оффлоад NGL=0
         ├── test_hybrid_fastembed_rag.py # FastEmbed ONNX, BM25 TF, стоп-слова, непрерывность чанков
-        ├── test_lm_studio.py            # 30+ тестов: SSE reasoning_content, default filter, HTTP 400 guard
+        ├── test_integrity_and_updates.py# Контроль целостности, 3-way анализ и Stage + Restart
+        ├── test_kv_slots.py             # Сохранение/восстановление KV-слотов и защита от аномалий
+        ├── test_layer_budgeter.py       # Калькулятор слоёв GGUF, топология VRAM, MTP и RAM Guard
+        ├── test_llama_downloader.py     # Авто-загрузчик llama-server (CUDA/Vulkan/CPU), Range-докачка
+        ├── test_lm_studio.py            # SSE reasoning_content, обрывы ChunkedEncodingError/ReadTimeout, HTTP 400
+        ├── test_logging_hygiene.py      # Гигиена pythonw.exe, stdout/stderr, crash.log и threading.excepthook
+        ├── test_markdown_sanitization.py# Санитизация Markdown и защита от инъекций
+        ├── test_memory_db_migrations.py # Идемпотентная миграция схемы SQLite (PRAGMA table_info + ALTER TABLE)
+        ├── test_memory_db_normalization_and_syntax.py # L2-нормализация, косинусная метрика и дедупликация
+        ├── test_memory_extractor_reasoning.py # Экстрактор фактов и фильтрация рассуждений
+        ├── test_memory_smart_forget_and_passive_prompt.py # Умное удаление фактов и <PassiveMemory>
+        ├── test_message_delete_role_alternation.py # Сохранение альтернации ролей при удалении сообщений
+        ├── test_model_catalog_service.py# Каталог моделей: canonical_key, parse_civitai_meta, build_model_catalog
         ├── test_path_normalization.py   # Проверка CWD-независимости и исключения хардкода диска C:
-        ├── test_self_portrait_routing.py# Протокол --self, parse_image_prompt_flags, защита от ложных срабатываний «себя»
-        ├── test_server_mmap_args.py     # Динамический выбор флагов mmap (--load-mode vs --no-mmap), кэш и сборка cmd в ProcessManager
-        ├── test_sticky_knowledge_anaphora_e2e.py # Сквозная проверка сброса липких документов и анафорического контекста
-        ├── test_thinking_tokens_and_anti_loop.py # Валидация токенов размышлений, защита Sliding CoT, анти-луп
-        ├── test_toast_helper.py         # Маршрутизация show_toast, шорткаты, таймауты, fallback parent
+        ├── test_seamless_onboarding_and_models.py # Авто-подбор .gguf моделей и однократный онбординг Forge
+        ├── test_self_portrait_routing.py# Протокол --self, parse_image_prompt_flags
+        ├── test_server_mmap_args.py     # Динамический выбор флагов mmap (--load-mode vs --no-mmap)
+        ├── test_services_coverage_gap.py# Дополнительное покрытие сервисного слоя
+        ├── test_session_manager_corruption.py # Устойчивость SessionManager к битым/0-байтным/не-dict файлам сессий
+        ├── test_skill_prompt_sync.py    # Синхронизация промптов и скиллов
+        ├── test_static_prefix_anchoring.py # Побитовая стабильность системного префикса (KV-cache hit)
+        ├── test_sticky_knowledge_anaphora_e2e.py # Сброс липких документов и анафорического контекста
+        ├── test_system_monitoring.py    # HealthChecker и SystemMonitor на системных границах (socket/NVML/psutil)
+        ├── test_tavern_parser.py        # Парсинг Tavern V1/V2/CCv3, Chub PNG chunk и лорбуков
+        ├── test_thinking_tokens_and_anti_loop.py # Токены размышлений, Sliding CoT, анти-луп
+        ├── test_thought_stream_parser.py# Потоковый FSM разбор мыслей <think>, reasoning_content, 16K buffer
+        ├── test_three_anchors_context_eviction.py # Вытеснение середины контекста при сохранении трёх якорей
+        ├── test_token_budget_manager.py # Токенизация BPE, двухконтурная модель и светофор
+        ├── test_tool_engine.py          # Парсинг <<TOOL:...>>, preflight-линтинг и диспетчеризация ToolEngine
+        ├── test_tool_loop_persistence_audit.py # Персистентность цикла инструментов в истории
         ├── test_vram_guard.py           # Защита от VRAM Thrashing при оффлайн Forge
         └── test_win32_job.py            # Windows Job Objects: Singleton, fallback на Linux, Popen handle
 ```
@@ -1390,6 +1439,7 @@ classDiagram
 2. **Быстрое файловое зеркало (`Zero-Fsync JSON Mirror`)**:
    - Файлы `history/chat_<id>.json` и `outputs/sessions/<id>/session.json` обновляются через атомарный `os.replace` без вызова `os.fsync`, сохраняя совместимость с мобильным шлюзом `mobile_server` и внешним экспортом.
    - При внешнем редактировании файла JSON `load_session()` детектирует изменение `st_mtime` и автоматически обновляет данные в SQLite WAL.
+   - При загрузке из JSON-зеркала или SQLite `load_session()` выполняет строгую проверку `isinstance(data, dict)` (с логированием предупреждения и возвратом `None` при повреждённой структуре).
 3. **Оптимизация долговременной векторной памяти LanceDB**:
    - Векторные таблицы фактов (`facts`) и ролевых воспоминаний (`rp_memories`) периодически оптимизируются через вызов `table.optimize()`, устраняющий фрагментацию файлов и устаревшие версии строк без деградации скорости семантического поиска.
 
@@ -1522,7 +1572,7 @@ flowchart TD
    - Таблица `user_memory`: первичный ключ `id`, текстовый факт `fact`, категория `category`, временная метка `created_at`.
    - Таблица `rp_memories`: эпизодические воспоминания ролевого режима с привязкой к имени персонажа `character_name` и контексту сцены.
    - Таблица `memory_sync_meta`: состояние синхронизации индексов.
-   - **Управление дескрипторами соединений**: доступ к SQLite строго инкапсулирован через генератор-контекст `@contextlib.contextmanager def _get_connection(self)`. В блоке `finally` гарантирован вызов `conn.close()`, что исключает утечки дескрипторов файлов и ошибки `[WinError 32]` при очистке временных баз данных в тестах и на платформе Windows.
+   - **Управление дескрипторами соединений и миграция схемы**: доступ к SQLite строго инкапсулирован через генератор-контекст `@contextlib.contextmanager def _get_connection(self)`. В блоке `finally` гарантирован вызов `conn.close()`, что исключает утечки дескрипторов файлов и ошибки `[WinError 32]` при очистке временных баз данных в тестах и на платформе Windows. При инициализации `MemoryDB._init_db()` выполняется идемпотентная проверка схемы через `PRAGMA table_info(...)` с автомиграцией недостающих колонок (включая `ALTER TABLE reminders ADD COLUMN status TEXT DEFAULT 'pending'`).
 2. **Векторный индекс (`data/lancedb/`, LanceDB)**:
    - Таблицы `facts` и `rp_memories` со схемой Apache Arrow (PyArrow): `id` (int64), `vector` (FixedSizeList 384 float32), `fact` (string), `category` (string), `created_at` (float64).
    - Векторы хранятся в колоночном формате Lance с оптимизацией фрагментов через `table.optimize()`.
@@ -1734,10 +1784,10 @@ flowchart TD
 
 | Контур | Модулей | Область покрытия |
 | :--- | :---: | :--- |
-| **`tests/smoke/`** | 16 | Быстрые сквозные смоук-тесты: контракт синхронизации закрытия диалога моделей (`test_dialog_sync_smoke.py`), единый сьют РП-чата (`test_roleplay_e2e_smoke.py`), гигиена batch-файлов, проброс ADetailer, матрица профилей VRAM/RAM Forge, Layer Budgeter, жизненный цикл MainWindow, холодный старт на чистом ПК без Forge (`test_clean_pc_startup_smoke.py`), реактивный жизненный цикл `ForgeSettingsDialog` |
-| **`tests/unit/`** | 69 | Изолированное модульное тестирование: адаптивный контекст и матрица 6 ПК RTX/AMD × 3 модели (`test_adaptive_context.py`), жизненный цикл `MobileServerDialog`, синхронизация геометрии QLineEdit в спинбоксах, динамический каскад ассетов и моделей Forge, гигиена `pythonw.exe` и `crash.log`, загрузчик Forge, `ModelsManagerDialog`, 3-слойный ADetailer и Structured JSON, 5-уровневый локатор Forge, адаптивная политика VRAM, `ForgeClient`, `llama-server`, `MemoryDB`, FastEmbed ONNX, Deferred RAG |
-| **`tests/integration/`** | 3 | Сквозные тесты периметра безопасности песочницы (`test_sandbox_security.py`), отказоустойчивости e2e (`test_e2e_fault_tolerance.py`) и сквозного арбитража видеопамяти (`test_vram_arbitrage_flow.py`) |
-| **`tests/` (root)** | 12 | Интеграционные, регрессионные и характеризационные тесты: базовые контракты MainWindow, Token Budget Manager, Tavern Parser, Thought Stream Parser, Layer Budgeter, Three Anchors, FP8 Safety, Gallery Directives, Mobile Server Gateway, Prompt & Anchor Viewer, Chat Flow & Gallery Override (`test_chat.py`) |
+| **`tests/smoke/`** | 16 | Быстрые сквозные смоук-тесты: контракт синхронизации закрытия диалога моделей (`test_dialog_sync_smoke.py`), единый сьют РП-чата (`test_roleplay_e2e_smoke.py`), гигиена batch-файлов, проброс ADetailer, матрица профилей VRAM/RAM Forge, Layer Budgeter, MTP-пайплайн, холодный старт на чистом ПК без Forge (`test_clean_pc_startup_smoke.py`), краевые кейсы `README.md` (1 документированный `xfail`) |
+| **`tests/ui/`** | 31 | Offscreen PyQt6-тестирование диалогов, виджетов, контроллеров и фоновых `QThread`-воркеров (`test_workers_contracts.py`), контракты `MainWindow`, `ModelsManagerDialog`, `SettingsDialog`, `SplashScreen`, геометрия спинбоксов и баблов, HiDPI-обои |
+| **`tests/unit/`** | 60 | Изолированное модульное тестирование: адаптивный контекст и матрица 6 ПК RTX/AMD × 3 модели (`test_adaptive_context.py`), `ToolEngine` (`test_tool_engine.py`), устойчивость `ConfigManager` и `SessionManager` к битым JSON, миграции `MemoryDB`, `HealthChecker` и `SystemMonitor` на системных границах, `LMStudioClient` (SSE-обрывы `ChunkedEncodingError`/`ReadTimeout`), `ForgeClient`, `LayerBudgeter`, `ForgeLocator`, FastEmbed ONNX, Deferred RAG |
+| **`tests/integration/`** | 5 | Сквозные интеграционные тесты: периметр `SandboxGuard` (`test_sandbox_security.py`), двухфазный `CodeFirstTDDPipeline` (`test_engineer_tdd_pipeline.py`), отказоустойчивость с реальными клиентами (`test_e2e_fault_tolerance.py`), Mobile Gateway (`test_mobile_server_gateway.py`) и арбитраж видеопамяти (`test_vram_arbitrage_flow.py`) |
 
 ### 7.2. Правила верификации для ИИ-агента
 
@@ -1878,6 +1928,9 @@ $$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text
    - Запрет пустых функций и методов-заглушек (`pass`, `...`, чистый docstring) для рабочего кода, исключая разрешенные хуки жизненного цикла (`on_*`, `noop*`, `__init__`).
    - Проверка соответствия архитектурному контракту `interface_spec` с автоматическим переключением между режимами Hard Contract (для TDD с внешним `verification_script`) и Structural Blueprint (для монолитных GUI/CLI/игр).
 
+4. **Периметр изоляции песочницы (`services/sandbox_guard.py`)**:
+   - В `_is_safe_path()` и аудит-хуках (`open`, `os.remove`, `os.unlink`, `os.replace`, `shutil.rmtree`) разрешается исключительно активный `workspace` (с учётом `allow_ws_root`), а при активном `pytest` (`_is_pytest_runtime()`) — только изолированный каталог сессии `pytest-of-*` и `.pytest_cache`. Произвольный доступ к системному `Temp` (`tempfile.gettempdir()`) и обход по подстроке `"pytest-"` в имени файла/каталога строго заблокированы.
+
 ### 8.5. Двусторонний Code-First TDD-конвейер (`CodeFirstTDDPipeline`)
 
 Для задач чистой бизнес-логики и алгоритмов (`pure_logic_tdd`) развернут 15-шаговый итерационный конвейер:
@@ -1966,7 +2019,7 @@ $$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text
    - После успешного прохождения всех этапов сборки и тестов `build_release.bat` запрашивает `[Y/N]` на публикацию в GitHub Releases (`ZabotaOblizkih/NeonRoute`) через `--publish-only` с авторизацией через `git credential fill`, удалением одноимённых ассетов и загрузкой ZIP + `release_manifest.json`.
 
 3. **Фоновая проверка при старте и контроль версий (Warn-Only)**:
-   - `LocalIntegrityWorker` (`QThread`, `parent=None`) запускается через `QTimer.singleShot` уже после `startup_ready` и не входит в `StartupBarrier`, не задерживая скрытие splash-экрана.
+   - `LocalIntegrityWorker` (`QThread`, `parent=None`) запускается через `QTimer.singleShot` уже после `startup_ready` и не входит в `StartupBarrier`, не задерживая скрытие splash-экрана. Тело `LocalIntegrityWorker.run()` обёрнуто в защитный контур `try ... except Exception` с `logger.exception(...)` и безопасной эмиссией `check_completed.emit(None)` при сбоях.
    - В `config.py` сохраняется исходная константа `CODE_APP_VERSION` (до наложения версии из манифеста). `verify_local_integrity()` проверяет как хэши файлов, так и совпадение `CODE_APP_VERSION` с `release_manifest.json["app_version"]` (`version_mismatch`), логируя статус с указанием версий и `aggregate_hash` без прерывания запуска приложения.
 
 4. **Обновление в 1 клик, Stage + Restart и откат к предыдущей версии (`UpdatesDialog`)**:

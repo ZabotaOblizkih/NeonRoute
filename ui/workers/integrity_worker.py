@@ -37,8 +37,12 @@ class LocalIntegrityWorker(QThread):
         self._base_dir = Path(base_dir)
 
     def run(self) -> None:
-        report = verify_local_integrity(self._base_dir, log_warnings=True)
-        self.check_completed.emit(report)
+        try:
+            report = verify_local_integrity(self._base_dir, log_warnings=True)
+            self.check_completed.emit(report)
+        except Exception:
+            logger.exception("[IntegrityWorker] Ошибка локальной проверки целостности при старте")
+            self.check_completed.emit(None)
 
 
 class RemoteUpdateCheckWorker(QThread):

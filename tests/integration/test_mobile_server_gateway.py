@@ -95,14 +95,37 @@ def test_vram_arbiter_release_all_resets_owner():
     mock_forge.free_vram.assert_called_once()
 
 
-def test_health_and_system_public_snapshots():
-    hc = HealthChecker()
-    with patch.object(hc, "_perform_health_checks", return_value={"lm_ok": True, "forge_ok": False, "tts_ok": False}):
-        assert hc.get_health_snapshot()["lm_ok"] is True
+def test_health_and_system_public_snapshots(monkeypatch):
+    """Проверяет публичные get_health_snapshot / get_hardware_snapshot с моками только системных границ."""
+    class FakeSocket:
+        def settimeout(self, t):
+            pass
 
+        def connect_ex(self, addr):
+            return 0 if addr[1] == 1234 else 10061
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("utils.health_checker.socket.socket", lambda *a, **kw: FakeSocket())
+    hc = HealthChecker()
+    health_snap = hc.get_health_snapshot()
+    assert health_snap["lm_ok"] is True
+    assert health_snap["forge_ok"] is False
+    assert health_snap["tts_ok"] is False
+
+    fake_mem = SimpleNamespace(used=4 * (1024 ** 3), total=16 * (1024 ** 3), percent=25.0)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: fake_mem)
+    monkeypatch.setattr(
+        "utils.system_monitor._detect_windows_gpu_via_registry",
+        lambda: {"gpu_name": "Mock GPU", "vram_total_mb": 8192, "vendor": "nvidia"},
+    )
     sm = SystemMonitor()
-    with patch.object(sm, "_poll_hardware", return_value={"vram_used_mb": 100, "ram_used_mb": 4096.0}):
-        assert sm.get_hardware_snapshot()["ram_used_mb"] == 4096.0
+    sm.nvml_initialized = False
+    sm.gpu_handle = None
+    hw_snap = sm.get_hardware_snapshot()
+    assert hw_snap["ram_used_mb"] == 4096.0
+    assert hw_snap["ram_percent"] == 25.0
 
 
 def test_system_status_and_unload_vram_endpoints():

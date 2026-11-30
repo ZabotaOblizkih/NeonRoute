@@ -166,10 +166,13 @@ class ProcessManager(QObject):
         self.last_error: str = ""
         self.is_vram_oom_failure: bool = False
         self.is_host_ram_oom_failure: bool = False
+        self.is_mtp_startup_error: bool = False
         self.is_custom_server_required: bool = False
         self.required_server_profile: Optional[str] = None
         self._force_cuda_no_pinned: bool = False
         self._last_attempted_ngl: Optional[int] = None
+        self._last_attempted_mtp: bool = False
+        self._mtp_disabled_fallback_model: Optional[str] = None
         self._current_running_ngl: Optional[int] = None
         self._current_total_layers: Optional[int] = None
         self._evicted_for_forge_ngl: Optional[int] = None
@@ -179,6 +182,8 @@ class ProcessManager(QObject):
         self._current_running_ctk: Optional[str] = None
         self._current_running_ctv: Optional[str] = None
         self._current_running_fa: Optional[str] = None
+        self._current_running_mtp: bool = False
+        self._current_running_mtp_draft_max: int = 0
         self._current_running_port: Optional[int] = None
 
         # Зачистка остатков KV-слотов после аварийного закрытия
@@ -601,6 +606,8 @@ class ProcessManager(QObject):
                 "kv_cache_type_k": str(ctk),
                 "kv_cache_type_v": str(ctv),
                 "flash_attn": str(fa),
+                "mtp_enabled": bool(getattr(self, "_current_running_mtp", False)),
+                "mtp_draft_max": int(getattr(self, "_current_running_mtp_draft_max", 0) or 0),
             }
 
             t0 = time.time()
@@ -663,7 +670,7 @@ class ProcessManager(QObject):
 
         # Сверка метаданных с актуальными expected_meta
         mismatch_reasons = []
-        for key in ("model_path", "model_mtime", "context_length", "gpu_layers", "kv_cache_type_k", "kv_cache_type_v", "flash_attn"):
+        for key in ("model_path", "model_mtime", "context_length", "gpu_layers", "kv_cache_type_k", "kv_cache_type_v", "flash_attn", "mtp_enabled", "mtp_draft_max"):
             saved_val = saved_meta.get(key)
             exp_val = expected_meta.get(key)
             if key == "model_mtime":
@@ -683,6 +690,17 @@ class ProcessManager(QObject):
                     e_ngl = int(exp_val) if exp_val is not None else None
                     if s_ngl is None or e_ngl is None or s_ngl != e_ngl:
                         mismatch_reasons.append(f"{key}: saved={saved_val} != expected={exp_val}")
+                except (ValueError, TypeError):
+                    mismatch_reasons.append(f"{key}: parse error")
+            elif key == "mtp_enabled":
+                if bool(saved_val) != bool(exp_val):
+                    mismatch_reasons.append(f"{key}: saved={bool(saved_val)} != expected={bool(exp_val)}")
+            elif key == "mtp_draft_max":
+                try:
+                    s_dm = int(saved_val or 0)
+                    e_dm = int(exp_val or 0)
+                    if s_dm != e_dm:
+                        mismatch_reasons.append(f"{key}: saved={s_dm} != expected={e_dm}")
                 except (ValueError, TypeError):
                     mismatch_reasons.append(f"{key}: parse error")
             else:
@@ -727,7 +745,14 @@ class ProcessManager(QObject):
             from services.layer_budgeter import LayerBudgeter
             exp_ctx = int(expected_meta.get("context_length", 8192))
             eff_k = str(expected_meta.get("kv_cache_type_k", "q8_0"))
-            expected_kv_mb = LayerBudgeter.estimate_kv_cache_mb(exp_ctx, cache_type=eff_k)
+            exp_model = expected_meta.get("model_path")
+            exp_gguf_meta = LayerBudgeter.parse_gguf_metadata(exp_model) if exp_model else None
+            expected_kv_mb = LayerBudgeter.estimate_kv_cache_mb(
+                exp_ctx,
+                cache_type=eff_k,
+                gguf_meta=exp_gguf_meta,
+                mtp_enabled=bool(expected_meta.get("mtp_enabled", False)),
+            )
         except Exception:
             expected_kv_mb = 500.0
 
@@ -880,6 +905,12 @@ class ProcessManager(QObject):
             or any(marker in ln.lower() for ln in lines)
             for marker in ("invalid ggml type", "unknown tensor type", "failed to read tensor info")
         )
+        mtp_err_markers = ("draft-mtp", "--spec-type", "--spec-draft-n-max", "speculative decoding")
+        if any(
+            m in (parsed_message or "").lower() or any(m in ln.lower() for ln in lines)
+            for m in mtp_err_markers
+        ):
+            self.is_mtp_startup_error = True
         if is_custom_tensor_err:
             self.is_custom_server_required = True
             self.required_server_profile = "prismml"
@@ -982,9 +1013,13 @@ class ProcessManager(QObject):
         with self._process_lock:
             self.last_error = ""
             self.is_oom_failure = False
+            self.is_vram_oom_failure = False
+            self.is_host_ram_oom_failure = False
+            self.is_mtp_startup_error = False
             self.is_custom_server_required = False
             self.required_server_profile = None
             self._last_attempted_ngl = None
+            self._last_attempted_mtp = False
 
             # 1. Grab current running server's ngl for hysteresis before killing
             was_running = (self._llama_process is not None and self._llama_process.poll() is None)
@@ -1126,6 +1161,45 @@ class ProcessManager(QObject):
 
                 eff_kv_profile = f"{ctk}_{ctv}" if ctk != ctv else ctk
 
+                # Определение MTP (Multi-Token Prediction) из метаданных GGUF и настроек
+                from services.layer_budgeter import LayerBudgeter
+                try:
+                    gguf_meta = LayerBudgeter.parse_gguf_metadata(model_path)
+                except Exception:
+                    gguf_meta = {}
+                cuda_dir = ServerConfigResolver.resolve_cuda_dir(server_exe)
+
+                mtp_cfg_enabled = bool(app_cfg.get("mtp_enabled", True))
+                try:
+                    mtp_draft_max = max(1, min(8, int(app_cfg.get("mtp_draft_max", 3) or 3)))
+                except (ValueError, TypeError):
+                    mtp_draft_max = 3
+
+                has_mtp_model = bool(gguf_meta.get("has_mtp", False))
+                mtp_fallback_disabled = (getattr(self, "_mtp_disabled_fallback_model", None) == str(model_path))
+                mtp_args: List[str] = []
+                mtp_active = False
+                if has_mtp_model and mtp_cfg_enabled and not mtp_fallback_disabled:
+                    mtp_args = ServerConfigResolver.resolve_mtp_args(server_exe, cuda_dir, draft_max=mtp_draft_max)
+                    if mtp_args:
+                        mtp_active = True
+                        logger.info(
+                            f"[MTP] Активирован draft-mtp для '{Path(model_path).name}' "
+                            f"(nextn={gguf_meta.get('nextn_predict_layers', 0)}, draft_n_max={mtp_draft_max}, "
+                            f"KV={ctk}/{ctv}, FA={fa_str})."
+                        )
+                        if int(gguf_meta.get("full_attention_interval") or 0) > 1 and ("q4_0" in (ctk, ctv)):
+                            logger.warning(
+                                f"[MTP] Гибридная архитектура (full_attention_interval={gguf_meta.get('full_attention_interval')}) "
+                                f"с MTP и KV={ctk}/{ctv}: при артефактах генерации переключите KV на q8_0 или отключите MTP."
+                            )
+                elif has_mtp_model and not mtp_cfg_enabled:
+                    logger.info(f"[MTP] Модель '{Path(model_path).name}' поддерживает MTP, но он отключен в настройках.")
+                elif has_mtp_model and mtp_fallback_disabled:
+                    logger.warning(f"[MTP] Для '{Path(model_path).name}' действует fallback без MTP после предыдущего сбоя.")
+
+                self._last_attempted_mtp = mtp_active
+
                 # Динамический расчет слоев через LayerBudgeter
                 audit_data: Dict[str, Any] = {}
                 if current_running_ngl is None and getattr(self, "_evicted_for_forge_ngl", None) is not None:
@@ -1208,6 +1282,8 @@ class ProcessManager(QObject):
                         is_arbiter_managed=True,
                         fragmentation_margin_mb=frag_margin,
                         ubatch_size=ubatch_size,
+                        mtp_enabled=mtp_active,
+                        mtp_draft_max=mtp_draft_max,
                     )
 
                     if not can_run:
@@ -1244,8 +1320,6 @@ class ProcessManager(QObject):
                     "--host", str(host),
                 ]
 
-                cuda_dir = ServerConfigResolver.resolve_cuda_dir(server_exe)
-
                 is_hybrid = effective_ngl < audit_data.get("total_layers", 99)
                 if ini_cfg.get("no_mmap", True) or is_hybrid:
                     has_mmap_flag = any(
@@ -1255,6 +1329,9 @@ class ProcessManager(QObject):
                     )
                     if not has_mmap_flag:
                         cmd.extend(ServerConfigResolver.resolve_mmap_disable_args(server_exe, cuda_dir))
+
+                if mtp_active and mtp_args:
+                    cmd.extend(mtp_args)
 
                 mmproj = ServerConfigResolver.resolve_mmproj_for_model(model_path)
                 if mmproj:
@@ -1296,7 +1373,7 @@ class ProcessManager(QObject):
                 startupinfo, flags = _get_win32_hidden_process_flags(create_new_group=True)
                 try:
                     logger.info(
-                        "[ProcessManager] Запуск llama-server: model=%s | NGL=%s/%s | CTX=%s | batch=%s | ubatch=%s | FA=%s | KV=%s/%s | slots=%s",
+                        "[ProcessManager] Запуск llama-server: model=%s | NGL=%s/%s | CTX=%s | batch=%s | ubatch=%s | FA=%s | KV=%s/%s | slots=%s | MTP=%s",
                         Path(model_path).name,
                         effective_ngl,
                         total_model_layers or 99,
@@ -1307,6 +1384,7 @@ class ProcessManager(QObject):
                         ctk,
                         ctv,
                         ini_cfg.get("parallel_slots", 1),
+                        f"on(n={mtp_draft_max})" if mtp_active else "off",
                     )
                     self._llama_process = subprocess.Popen(
                         cmd,
@@ -1394,6 +1472,8 @@ class ProcessManager(QObject):
                     self._current_running_ctk = str(ctk)
                     self._current_running_ctv = str(ctv)
                     self._current_running_fa = str(fa_str)
+                    self._current_running_mtp = bool(mtp_active)
+                    self._current_running_mtp_draft_max = int(mtp_draft_max) if mtp_active else 0
                     self._current_running_port = int(port)
                     self.last_error = None
 
@@ -1415,6 +1495,8 @@ class ProcessManager(QObject):
                         "kv_cache_type_k": str(ctk),
                         "kv_cache_type_v": str(ctv),
                         "flash_attn": str(fa_str),
+                        "mtp_enabled": bool(mtp_active),
+                        "mtp_draft_max": int(mtp_draft_max) if mtp_active else 0,
                     }
                     if skip_kv_restore:
                         logger.info("[ProcessManager] Восстановление KV-слота пропущено (skip_kv_restore=True). Кэш очищен.")

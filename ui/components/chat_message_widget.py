@@ -187,8 +187,8 @@ class KnowledgeHUDWidget(QFrame):
         """Монтирует чипы для переданных источников либо скрывает контейнер при их отсутствии."""
         while self.hud_layout.count():
             item = self.hud_layout.takeAt(0)
-            w = item.widget()
-            if w:
+            w = item.widget() if hasattr(item, "widget") else item
+            if w is not None:
                 w.deleteLater()
         self.chips.clear()
 

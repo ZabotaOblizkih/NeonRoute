@@ -837,5 +837,89 @@ class TestAuditRegressionCases:
         finally:
             lms_client.set_process_manager(None)
 
+    @pytest.mark.parametrize(
+        "exc_cls,exc_msg",
+        [
+            (requests.exceptions.ChunkedEncodingError, "Connection broken: IncompleteRead(0 bytes read)"),
+            (requests.exceptions.ReadTimeout, "HTTPConnectionPool: Read timed out while streaming"),
+        ],
+    )
+    def test_sse_stream_mid_iter_lines_disconnect_closes_response_and_preserves_partial_chunks(
+        self, lms_client, monkeypatch, exc_cls, exc_msg
+    ):
+        def _failing_iter_lines(*args, **kwargs):
+            yield b'data: {"choices": [{"delta": {"reasoning_content": "Step 1"}}]}'
+            yield b'data: {"choices": [{"delta": {"content": "Partial answer"}}]}'
+            raise exc_cls(exc_msg)
+
+        mock_resp = MagicMock(spec=requests.Response)
+        mock_resp.status_code = 200
+        mock_resp.iter_lines.side_effect = _failing_iter_lines
+
+        lms_client._persistent_session = MagicMock()
+        lms_client._persistent_session.post.return_value = mock_resp
+        monkeypatch.setattr(lms_client, "is_model_loaded", lambda m=None: True)
+
+        received_callbacks = []
+        streamed_signals = []
+        errors_emitted = []
+        lms_client.token_streamed.connect(lambda t: streamed_signals.append(t))
+        lms_client.error_occurred.connect(lambda msg: errors_emitted.append(msg))
+
+        with pytest.raises(exc_cls):
+            lms_client.chat_completion(
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+                chunk_callback=lambda piece: received_callbacks.append(piece),
+            )
+
+        mock_resp.close.assert_called()
+        assert received_callbacks == ["<think>", "Step 1", "</think>", "Partial answer"]
+        assert streamed_signals == ["<think>", "Step 1", "</think>", "Partial answer"]
+        assert any(exc_msg in err for err in errors_emitted)
+        assert lms_client._current_session is None
+        assert lms_client._active_response is None
+
+    def test_sse_stream_next_request_recovers_after_mid_stream_disconnect(self, lms_client, monkeypatch):
+        def _broken_iter_lines(*args, **kwargs):
+            yield b'data: {"choices": [{"delta": {"reasoning_content": "Interrupted thought"}}]}'
+            raise requests.exceptions.ChunkedEncodingError("IncompleteRead")
+
+        resp_broken = MagicMock(spec=requests.Response)
+        resp_broken.status_code = 200
+        resp_broken.iter_lines.side_effect = _broken_iter_lines
+
+        resp_ok = MagicMock(spec=requests.Response)
+        resp_ok.status_code = 200
+        resp_ok.iter_lines.return_value = [
+            b'data: {"choices": [{"delta": {"content": "Clean recovery"}}]}',
+            b"data: [DONE]",
+        ]
+
+        lms_client._persistent_session = MagicMock()
+        lms_client._persistent_session.post.side_effect = [resp_broken, resp_ok]
+        monkeypatch.setattr(lms_client, "is_model_loaded", lambda m=None: True)
+
+        with pytest.raises(requests.exceptions.ChunkedEncodingError):
+            lms_client.chat_completion(
+                model="test-model",
+                messages=[{"role": "user", "content": "turn 1"}],
+                stream=True,
+                emit_signal=False,
+            )
+        resp_broken.close.assert_called()
+
+        res = lms_client.chat_completion(
+            model="test-model",
+            messages=[{"role": "user", "content": "turn 2"}],
+            stream=True,
+            emit_signal=False,
+        )
+        resp_ok.close.assert_called()
+        assert res == "Clean recovery"
+        assert "<think>" not in res
+        assert "</think>" not in res
+
 
 

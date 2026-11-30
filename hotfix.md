@@ -1,5 +1,61 @@
 # История изменений и релизов NeonRoute
 
+## Hotfix: Защита песочницы, миграции SQLite, устойчивость сессий и усиление тестового контура (2026-11-29)
+
+> **Ключевое обновление:** закрыты 5 дефектов надёжности, выявленных в ходе аудита тестового контура (обходы `SandboxGuard` через системный `Temp` и подстроку `pytest-`, отсутствие миграции колонки `status` в старой таблице `reminders`, возврат не-`dict` структур из `SessionManager.load_session()` и необработанное исключение в `LocalIntegrityWorker.run()`), а также усилен и ускорен набор автотестов (`1100 passed`, время прогона снижено со `145.24s` до `85.72s`).
+
+### Что изменилось
+
+- **Ужесточена изоляция песочницы (`SandboxGuard`):** убрано безусловное разрешение на весь системный `Temp` (`tempfile.gettempdir()`) и наивный пропуск файлов по подстроке `pytest-` в пути — доступ к сторонним временным каталогам и файлам вида `pytest-*.txt` вне `workspace` теперь жёстко блокируется.
+- **Автомиграция старой базы памяти (`MemoryDB`):** при открытии устаревшего файла `memory.db` без колонки `status` в таблице `reminders` недостающая колонка добавляется автоматически через `ALTER TABLE` без потери существующих записей.
+- **Защита загрузки повреждённых сессий (`SessionManager`):** при чтении битого файла сессии, содержащего валидный JSON-список или иной не-словарь, `load_session()` теперь безопасно возвращает `None` с предупреждением в лог вместо передачи сырого списка в UI.
+- **Безопасный старт проверки целостности (`LocalIntegrityWorker`):** поток стартовой проверки целостности перехватывает исключения внутри `run()` и штатно завершается в режиме Warn-Only.
+- **Усиление и ускорение тестового контура:** «картонные» моки клиентов в E2E-тестах заменены на реальные `LMStudioClient`, `ForgeClient`, `HealthChecker` и `SystemMonitor` с имитацией сбоев только на транспортных/системных границах, добавлены контрактные тесты для `ToolEngine`, `CodeFirstTDDPipeline`, `ui/workers/*`, битых JSON и обрывов SSE (`ChunkedEncodingError` / `ReadTimeout`), а смоук-тест `test_forge_vae_tiling_isolated_contract_and_options_emulation` ускорен с `38.99s` до `0.52s`.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Безопасность песочницы (`services/sandbox_guard.py`):**
+  - Добавлены `_is_pytest_runtime()` и `_is_pytest_allowed_path()`; в `_is_safe_path()` убран безусловный допуск всего `tempfile.gettempdir()`, для активного `pytest` разрешён только изолированный каталог сессии `pytest-of-*`.
+  - В аудит-хуках `open`, `os.remove`, `os.unlink`, `os.rmdir`, `os.rename`, `os.replace`, `shutil.rmtree` проверка подстроки `"pytest-"` заменена на `_is_pytest_allowed_path()`.
+- **Миграция SQLite и устойчивость сессий (`services/memory_db.py`, `services/session_manager.py`):**
+  - В `MemoryDB._init_db()` перед созданием индекса `idx_reminders_status_time` добавлена идемпотентная проверка `PRAGMA table_info(reminders)` с миграцией `ALTER TABLE reminders ADD COLUMN status TEXT DEFAULT 'pending'`.
+  - В `SessionManager.load_session()` добавлена валидация `isinstance(data, dict)` перед дальнейшей обработкой данных из JSON-зеркала или SQLite.
+- **Отказоустойчивость UI-воркера (`ui/workers/integrity_worker.py`):**
+  - `LocalIntegrityWorker.run()` обёрнут в `try ... except Exception` с `logger.exception(...)` и эмиссией `check_completed.emit(None)`.
+- **Тестовый контур (`tests/`):**
+  - Обновлены: `tests/integration/test_e2e_fault_tolerance.py`, `tests/unit/test_lm_studio.py`, `tests/integration/test_sandbox_security.py`, `tests/integration/test_mobile_server_gateway.py`, `tests/ui/test_splash_screen.py`, `tests/ui/test_engineer_task_card.py` (удалён UTF-8 BOM), `tests/smoke/test_forge_vram_profiles_smoke.py`.
+  - Добавлены: `tests/unit/test_tool_engine.py`, `tests/integration/test_engineer_tdd_pipeline.py`, `tests/unit/test_config_manager_corruption.py`, `tests/unit/test_session_manager_corruption.py`, `tests/unit/test_memory_db_migrations.py`, `tests/unit/test_system_monitoring.py`, `tests/ui/test_workers_contracts.py`.
+  - Итоговый прогон `pytest -p no:cacheprovider -q`: `1100 passed, 1 xfailed` за `85.72s`.
+
+## Hotfix: Поддержка MTP-моделей (Multi-Token Prediction) (2026-11-29)
+
+> **Ключевое обновление:** нативная поддержка GGUF-моделей со встроенными головами предсказания нескольких токенов (`--spec-type draft-mtp`), автоматический расчёт их бюджета в VRAM/KV-кэше, безопасный откат при нехватке памяти или несовместимости бинарника и прозрачная телеметрия `[MTP]` для диагностики и баг-репортов.
+
+### Что изменилось
+
+- **Автоматическое распознавание MTP-моделей и расчёт VRAM:** при загрузке GGUF-модели программа сама определяет наличие встроенных `nextn`-слоёв, учитывает их вес и дополнительный KV-кэш в расчёте слоёв GPU и адаптивного контекста, не искажая распределение основного ствола модели.
+- **Переключатель MTP и выбор глубины в настройках движка LLM:** в окне «Настройки движка LLM (llama-server)» появилась карточка «Ускорение генерации MTP (draft-mtp)» с тумблером включения и выбором шага предсказания (`Шаг 2 / 3 / 4`). При изменении параметров `llama-server` мягко перезапускается.
+- **Умный fallback и защита от сбоев:** перед запуском программа проверяет, поддерживает ли текущий `llama-server.exe` флаги `--spec-type draft-mtp`. Если при старте с MTP возникает ошибка несовместимости или нехватки VRAM, система сначала перезапускает модель без MTP, сохраняя 100% слоёв на GPU, и только при повторной нехватке памяти снижает `NGL`.
+- **Защита KV-слотов и телеметрия в логах:** при переключении MTP старые дампы KV-слотов после выгрузки под SD Forge корректно инвалидируются, а в логи и баг-репорты пишутся подробные события `[MTP]` и процент принятых draft-токенов в `[LMS-TELEMETRY]`.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Парсинг GGUF и бюджетирование VRAM (`services/layer_budgeter.py`):**
+  - В `_parse_gguf_header()` тензоры `*.nextn.*` и `nextn.*` отделены от `blocks_bytes` в `mtp_bytes`; в `parse_gguf_metadata()` извлекаются `nextn_predict_layers`, `mtp_weight_mb` и `has_mtp` (с логированием `[MTP]`), а `CURRENT_CACHE_SCHEMA_VERSION` повышена до `6`.
+  - В `estimate_kv_cache_mb()` и `calculate_layer_offload()` добавлен учёт `nextn_predict_layers`, `mtp_weight_mb` и буфера логитов под `draft_n_max`; в `_get_hardware_fingerprint()` добавлены `mtp_enabled` и `mtp_draft_max` для автоматической инвалидации `adaptive_ctx_hw`.
+- **Зондирование CLI и оркестрация запуска (`services/server_config.py`, `services/process_manager.py`):**
+  - В `ServerConfigResolver` выделен общий `_probe_server_help()` и добавлен `resolve_mtp_args()` с кэшем `_MTP_SUPPORT_CACHE` и клампингом `draft_max` (`1..8`).
+  - В `ProcessManager.start_llama_server_sync()` добавлены инжекция `--spec-type draft-mtp --spec-draft-n-max <N>`, предупреждение для гибридных моделей (`full_attention_interval > 1`) с `q4_0` KV, учёт `mtp_enabled` / `mtp_draft_max` в `slot_metadata.json` (`_save_kv_slot_for_eviction`, `_restore_kv_slot_after_start`) и распознавание ошибок MTP в `_extract_llama_startup_error()` (`is_mtp_startup_error`).
+- **Fallback, телеметрия и настройки UI (`services/lm_studio.py`, `utils/config_manager.py`, `ui/dialogs/llm_engine_settings_dialog.py`):**
+  - В `LMStudioClient.ensure_model_loaded()` реализован приоритетный fallback на запуск без MTP (через `_mtp_disabled_fallback_model`) до урезания `NGL`; в `chat_completion()` добавлено извлечение `timings.draft_n` и `timings.draft_n_accepted` с выводом в `[LMS-TELEMETRY]`.
+  - В `DEFAULT_SETTINGS` добавлены `mtp_enabled` (`True`) и `mtp_draft_max` (`3`); в `LLMEngineSettingsDialog` добавлена карточка `mtpFrame` (`switch_mtp`, `combo_mtp_draft`).
+- **Верификация (`tests/smoke/test_mtp_pipeline_smoke.py`):**
+  - Добавлен изолированный смок-тест `TestMTPPipelineSmoke` (парсинг `nextn`, бюджет VRAM/fingerprint, CLI-зонд, сборка `cmd`, инвалидация KV-слота, fallback и телеметрия). Прогон релевантных unit/smoke-наборов: `161 passed`; `tests/ui/test_llm_engine_settings_dialog.py`: `9 passed`.
+
 ## v0.9.9.1-beta (2026-11-29)
 
 > **Ключевое обновление:** фоновая загрузка и докачка моделей Civitai с авто-реконнектом, вкладка «Последние загрузки» и шифрование API-ключа через Windows DPAPI, атомарный апдейтер `Stage + Restart` с откатом к предыдущей версии в 1 клик, единый Fluent-интерфейс и плавные скроллеры во всех диалогах, а также расширенная диагностика баг-репортов.

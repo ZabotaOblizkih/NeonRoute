@@ -112,3 +112,32 @@ def test_knowledge_source_chip_regular_document_styling_and_click(qapp):
     )
     chip.mousePressEvent(event)
 
+
+def test_knowledge_hud_widget_set_sources_repeated_updates(qapp):
+    """Повторный вызов KnowledgeHUDWidget.set_sources() с FlowLayout не падает на takeAt(0)."""
+    from ui.components.chat_message_widget import KnowledgeHUDWidget
+
+    hud = KnowledgeHUDWidget()
+    try:
+        hud.set_sources([
+            {"filename": "🧠 Долговременная память", "chunk_id": "#1", "snippet": "Факт 1", "score": 0.9, "is_memory": True}
+        ])
+        assert len(hud.chips) == 1
+        assert hud.hud_layout.count() == 1
+
+        # Повторное обновление с другими источниками должно корректно удалить старый чип
+        hud.set_sources([
+            {"filename": "doc_a.md", "chunk_id": "#2", "snippet": "Цитата А", "score": 0.8},
+            {"filename": "doc_b.md", "chunk_id": "#3", "snippet": "Цитата Б", "score": 0.7},
+        ])
+        assert len(hud.chips) == 2
+        assert hud.hud_layout.count() == 2
+
+        # Очистка пустым списком скрывает HUD без ошибок
+        hud.set_sources([])
+        assert len(hud.chips) == 0
+        assert hud.hud_layout.count() == 0
+        assert hud.isVisible() is False
+    finally:
+        hud.deleteLater()
+

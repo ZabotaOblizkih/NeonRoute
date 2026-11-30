@@ -33,7 +33,7 @@ from services.server_config import resolve_kv_cache_types
 
 logger = logging.getLogger("NeonRoute.LayerBudgeter")
 MODELS_CACHE_PATH = DATA_DIR / "models_cache.json"
-CURRENT_CACHE_SCHEMA_VERSION = 5
+CURRENT_CACHE_SCHEMA_VERSION = 6
 
 
 class LayerBudgeter:
@@ -494,12 +494,17 @@ class LayerBudgeter:
                 tensors.sort(key=lambda item: item[0])
                 base_bytes = 0
                 blocks_bytes = 0
+                mtp_bytes = 0
+                has_mtp_tensors = False
                 tensor_types_set = set()
                 for idx, (t_off, t_name, t_type) in enumerate(tensors):
                     tensor_types_set.add(int(t_type))
                     next_off = tensors[idx + 1][0] if idx + 1 < len(tensors) else total_data_bytes
                     t_size = max(0, next_off - t_off)
-                    if t_name.startswith("blk."):
+                    if ".nextn." in t_name or t_name.startswith("nextn."):
+                        mtp_bytes += t_size
+                        has_mtp_tensors = True
+                    elif t_name.startswith("blk."):
                         blocks_bytes += t_size
                     else:
                         base_bytes += t_size
@@ -507,6 +512,8 @@ class LayerBudgeter:
                 if base_bytes > 0 and blocks_bytes > 0:
                     metadata["__tensor_base_bytes__"] = base_bytes
                     metadata["__tensor_blocks_bytes__"] = blocks_bytes
+                metadata["__tensor_mtp_bytes__"] = mtp_bytes
+                metadata["__has_mtp_tensors__"] = has_mtp_tensors
                 metadata["__tensor_types__"] = sorted(tensor_types_set)
             except Exception as tensor_err:
                 logger.debug(f"[LayerBudgeter] Пропуск чтения tensor_info GGUF: {tensor_err}")
@@ -550,6 +557,9 @@ class LayerBudgeter:
                 "value_length_swa": None,
                 "vocab_size": 0,
                 "params_billions": None,
+                "mtp_weight_mb": 0.0,
+                "nextn_predict_layers": 0,
+                "has_mtp": False,
             }
 
         stat = p.stat()
@@ -570,6 +580,7 @@ class LayerBudgeter:
                 and "vocab_size" in cached_data
                 and cached_data.get("vocab_size") is not None
                 and "params_billions" in cached_data
+                and "has_mtp" in cached_data
             ):
                 return dict(cached_data)
 
@@ -593,6 +604,9 @@ class LayerBudgeter:
 
         base_overhead_mb: Optional[float] = None
         blocks_weight_mb: Optional[float] = None
+        mtp_weight_mb: float = 0.0
+        nextn_predict_layers: int = 0
+        has_mtp: bool = False
         tensor_types: list = []
 
         try:
@@ -601,9 +615,22 @@ class LayerBudgeter:
             if isinstance(kv.get("__tensor_base_bytes__"), int) and isinstance(kv.get("__tensor_blocks_bytes__"), int):
                 base_overhead_mb = round(kv["__tensor_base_bytes__"] / (1024.0 * 1024.0), 2)
                 blocks_weight_mb = round(kv["__tensor_blocks_bytes__"] / (1024.0 * 1024.0), 2)
+            if isinstance(kv.get("__tensor_mtp_bytes__"), int) and kv["__tensor_mtp_bytes__"] > 0:
+                mtp_weight_mb = round(kv["__tensor_mtp_bytes__"] / (1024.0 * 1024.0), 2)
             if isinstance(kv.get("__tensor_types__"), list):
                 tensor_types = [int(x) for x in kv["__tensor_types__"]]
             architecture = str(kv.get("general.architecture", "llama")).lower()
+
+            # MTP (Multi-Token Prediction) metadata
+            raw_nextn = kv.get(f"{architecture}.nextn_predict_layers")
+            if raw_nextn is None:
+                for k, v in kv.items():
+                    if k.endswith(".nextn_predict_layers") and isinstance(v, (int, float)):
+                        raw_nextn = v
+                        break
+            if isinstance(raw_nextn, (int, float)) and int(raw_nextn) > 0:
+                nextn_predict_layers = int(raw_nextn)
+            has_mtp = bool(nextn_predict_layers > 0 or kv.get("__has_mtp_tensors__", False))
 
             # Ищем block_count: {arch}.block_count или любой *.block_count
             if f"{architecture}.block_count" in kv:
@@ -864,7 +891,15 @@ class LayerBudgeter:
             "value_length_swa": value_length_swa,
             "vocab_size": vocab_size,
             "params_billions": params_billions,
+            "mtp_weight_mb": mtp_weight_mb,
+            "nextn_predict_layers": nextn_predict_layers,
+            "has_mtp": has_mtp,
         }
+        if has_mtp:
+            logger.info(
+                f"[MTP] Обнаружена MTP-модель '{p.name}': arch={architecture}, "
+                f"nextn_predict_layers={nextn_predict_layers}, mtp_weight={mtp_weight_mb} MB"
+            )
         result["server_profile"] = cls.detect_required_server_profile(p, gguf_meta=result)
 
         # 3. Сохранение в кэш
@@ -912,7 +947,8 @@ class LayerBudgeter:
         cls,
         context_length: int,
         cache_type: str = "q8_0",
-        gguf_meta: Optional[Dict[str, Any]] = None
+        gguf_meta: Optional[Dict[str, Any]] = None,
+        mtp_enabled: bool = False,
     ) -> int:
         """
         Расчет объема буфера KV-кэша под Llama/Qwen/Gemma.
@@ -952,6 +988,7 @@ class LayerBudgeter:
         total_layers = int(gguf_meta.get("total_layers") or 0)
         pattern = gguf_meta.get("sliding_window_pattern")
         full_attn_interval = int(gguf_meta.get("full_attention_interval") or 0)
+        nextn_layers = int(gguf_meta.get("nextn_predict_layers") or 0) if (mtp_enabled and gguf_meta.get("has_mtp")) else 0
 
         # Head count KV (scalar and layers)
         raw_hkv_layers = gguf_meta.get("head_count_kv_layers")
@@ -1037,6 +1074,12 @@ class LayerBudgeter:
 
                 total_kv_bytes += layer_ctx * h_i * (k_dim * type_bytes_k + v_dim * type_bytes_v)
 
+            if nextn_layers > 0:
+                eff_h_nextn = hkv_scalar if hkv_scalar > 0 else (hkv_layers[-1] if hkv_layers else 0.0)
+                k_dim_nextn = k_len if k_len > 0 else k_len_swa
+                v_dim_nextn = v_len if v_len > 0 else v_len_swa
+                total_kv_bytes += nextn_layers * ctx * eff_h_nextn * (k_dim_nextn * type_bytes_k + v_dim_nextn * type_bytes_v)
+
             raw_mb = total_kv_bytes / (1024.0 * 1024.0)
             return int(math.ceil(raw_mb * 1.15))
 
@@ -1055,10 +1098,12 @@ class LayerBudgeter:
 
         if sliding_window <= 0 or total_layers <= 0:
             raw_mb = (ctx * kb_per_token) / 1024.0
+            if nextn_layers > 0 and total_layers > 0:
+                raw_mb += (nextn_layers / float(total_layers)) * raw_mb
             return int(math.ceil(raw_mb * 1.15))
 
         token_mb_per_layer = (kb_per_token / 32.0) / 1024.0
-        raw_mb = effective_layer_tokens * token_mb_per_layer
+        raw_mb = (effective_layer_tokens + nextn_layers * ctx) * token_mb_per_layer
         return int(math.ceil(raw_mb * 1.15))
 
     # -------------------------------------------------------------------------
@@ -1078,6 +1123,8 @@ class LayerBudgeter:
         fragmentation_margin_mb: int = 0,
         ubatch_size: int = DEFAULT_LLAMA_UBATCH_SIZE,
         silent: bool = False,
+        mtp_enabled: Optional[bool] = None,
+        mtp_draft_max: Optional[int] = None,
     ) -> Tuple[int, bool, str, Dict[str, Any]]:
         """
         1) Опрашивает detect_gpu_topology() и берет Total_VRAM из system_monitor (или NVML).
@@ -1152,13 +1199,43 @@ class LayerBudgeter:
             blocks_weight_mb = model_size_mb * 0.80
         layer_weight_mb = blocks_weight_mb / float(total_layers)
 
+        if mtp_enabled is None or mtp_draft_max is None:
+            try:
+                from utils.config_manager import ConfigManager
+                _cfg = ConfigManager.load_config()
+                if mtp_enabled is None:
+                    mtp_enabled = bool(_cfg.get("mtp_enabled", True))
+                if mtp_draft_max is None:
+                    mtp_draft_max = int(_cfg.get("mtp_draft_max", 3) or 3)
+            except Exception:
+                if mtp_enabled is None:
+                    mtp_enabled = True
+                if mtp_draft_max is None:
+                    mtp_draft_max = 3
+
+        has_mtp = bool(meta.get("has_mtp", False))
+        mtp_weight_mb = float(meta.get("mtp_weight_mb") or 0.0)
+        nextn_predict_layers = int(meta.get("nextn_predict_layers") or 0)
+        effective_mtp = bool(mtp_enabled and has_mtp)
+        eff_draft_max = max(1, int(mtp_draft_max or 3))
+
+        if effective_mtp and mtp_weight_mb > 0:
+            base_overhead_mb += mtp_weight_mb
+
         # 3. Расчет Usable VRAM с учетом арбитража, занятости, буфера вычислений и SWA KV-кэша
         effective_cache_type = cache_type or "q8_0"
         ctk, ctv = resolve_kv_cache_types(effective_cache_type)
-        kv_cache_mb = cls.estimate_kv_cache_mb(target_context, cache_type=effective_cache_type, gguf_meta=meta)
+        kv_cache_mb = cls.estimate_kv_cache_mb(
+            target_context,
+            cache_type=effective_cache_type,
+            gguf_meta=meta,
+            mtp_enabled=effective_mtp,
+        )
 
         eff_ubatch = max(1, int(ubatch_size if ubatch_size is not None else DEFAULT_LLAMA_UBATCH_SIZE))
         logits_mb = int(math.ceil((eff_ubatch * vocab_size * 4) / (1024.0 * 1024.0))) if vocab_size > 0 else 0
+        if effective_mtp and vocab_size > 0:
+            logits_mb += int(math.ceil((eff_draft_max * vocab_size * 4) / (1024.0 * 1024.0)))
         base_graph_mb = 100 if model_size_mb < 5000 else 140
 
         if total_vram <= 512:
@@ -1323,6 +1400,10 @@ class LayerBudgeter:
                 "cpu_weights_mb": round(cpu_weights_mb, 2),
                 "available_ram_mb": round(available_ram_mb, 2),
                 "usable_ram_mb": round(usable_ram_mb, 2),
+                "has_mtp": has_mtp,
+                "mtp_active": effective_mtp,
+                "mtp_weight_mb": mtp_weight_mb,
+                "nextn_predict_layers": nextn_predict_layers,
                 "can_run": False,
                 "reason": reason,
             }
@@ -1368,6 +1449,10 @@ class LayerBudgeter:
             "cpu_weights_mb": round(cpu_weights_mb, 2),
             "available_ram_mb": round(available_ram_mb, 2),
             "usable_ram_mb": round(usable_ram_mb, 2),
+            "has_mtp": has_mtp,
+            "mtp_active": effective_mtp,
+            "mtp_weight_mb": mtp_weight_mb,
+            "nextn_predict_layers": nextn_predict_layers,
             "can_run": True,
             "reason": "Безопасный CPU-режим: видеокарта не обнаружена или VRAM <= 512 МБ (ngl=0)" if total_vram <= 512 else reason,
         }
@@ -1395,6 +1480,13 @@ class LayerBudgeter:
         else:
             kv_str = f"KV({kv_mb})"
 
+        mtp_str = ""
+        if audit_data.get("has_mtp"):
+            mtp_str = (
+                f" | MTP={'ON' if audit_data.get('mtp_active') else 'OFF'} "
+                f"(nextn={audit_data.get('nextn_predict_layers', 0)}, {audit_data.get('mtp_weight_mb', 0.0)} MB)"
+            )
+
         report = (
             f"\n[LayerBudgeter Diagnostic Passport]\n"
             f"  ├── 1. Топология GPU: {topo_str} | Резерв ОС: {audit_data.get('os_reserve_mb')} MB "
@@ -1408,7 +1500,7 @@ class LayerBudgeter:
             f"=> Usable VRAM = {audit_data.get('usable_vram_mb')} MB\n"
             f"  ├── 3. Анатомия модели: Размер={audit_data.get('model_size_mb')} MB | Всего слоев={audit_data.get('total_layers')} | "
             f"Base Overhead={audit_data.get('base_overhead_mb')} MB | Вес слоя={audit_data.get('layer_weight_mb')} MB | "
-            f"Vocab={audit_data.get('vocab_size', 0)} | ubatch={audit_data.get('ubatch_size', DEFAULT_LLAMA_UBATCH_SIZE)} (Logits={audit_data.get('logits_buffer_mb', 0)} MB)\n"
+            f"Vocab={audit_data.get('vocab_size', 0)} | ubatch={audit_data.get('ubatch_size', DEFAULT_LLAMA_UBATCH_SIZE)} (Logits={audit_data.get('logits_buffer_mb', 0)} MB){mtp_str}\n"
             f"  ├── 4. Доступно под блоки: {audit_data.get('available_for_blocks_mb')} MB | "
             f"RAM: CPU слои={audit_data.get('cpu_weights_mb', 0.0)} MB | Свободно RAM={audit_data.get('available_ram_mb', 0.0)} MB\n"
             f"  └── 5. Вердикт оффлоада: NGL = {audit_data.get('final_ngl')} | "
@@ -1465,11 +1557,17 @@ class LayerBudgeter:
     def _get_hardware_fingerprint(cls, cache_type: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
         """Собирает текущий отпечаток железа и эффективный тип KV-кэша."""
         eff_cache_type = cache_type
-        if not eff_cache_type:
-            try:
-                from utils.config_manager import ConfigManager
-                eff_cache_type = str(ConfigManager.load_config().get("kv_cache_type") or "q8_0")
-            except Exception:
+        mtp_enabled = True
+        mtp_draft_max = 3
+        try:
+            from utils.config_manager import ConfigManager
+            _cfg = ConfigManager.load_config()
+            if not eff_cache_type:
+                eff_cache_type = str(_cfg.get("kv_cache_type") or "q8_0")
+            mtp_enabled = bool(_cfg.get("mtp_enabled", True))
+            mtp_draft_max = int(_cfg.get("mtp_draft_max", 3) or 3)
+        except Exception:
+            if not eff_cache_type:
                 eff_cache_type = "q8_0"
 
         _, os_reserve_mb = cls.detect_gpu_topology(silent=True)
@@ -1492,6 +1590,8 @@ class LayerBudgeter:
             "os_reserve_mb": int(os_reserve_mb),
             "forge_resident_mb": int(cls.FORGE_RESIDENT_CUDA_MB),
             "eval_margin_v1": 2,
+            "mtp_enabled": bool(mtp_enabled),
+            "mtp_draft_max": int(mtp_draft_max) if mtp_enabled else 0,
         }
         return fingerprint, str(eff_cache_type)
 

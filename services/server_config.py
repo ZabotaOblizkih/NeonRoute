@@ -23,6 +23,7 @@ from config import DEFAULT_LLAMA_UBATCH_SIZE, DEFAULT_LLAMA_BATCH_SIZE
 logger = logging.getLogger("NeonRoute.ServerConfig")
 
 _MMAP_ARGS_CACHE: Dict[str, List[str]] = {}
+_MTP_SUPPORT_CACHE: Dict[str, bool] = {}
 
 
 def _normalize_kv_type(val: Optional[str], default: str = "q8_0") -> str:
@@ -609,30 +610,21 @@ class ServerConfigResolver:
         return None
 
     @staticmethod
-    def resolve_mmap_disable_args(
+    def _probe_server_help(
         server_exe: Optional[Path | str] = None,
-        cuda_dir: Optional[Path | str] = None
-    ) -> List[str]:
-        """
-        Determines the appropriate CLI arguments to disable mmap for the resolved llama-server binary.
-        Modern llama.cpp (post-deprecation) removed --no-mmap and requires '--load-mode none'.
-        Legacy builds only support '--no-mmap'.
-        """
-        default_args = ["--load-mode", "none"]
+        cuda_dir: Optional[Path | str] = None,
+    ) -> Tuple[str, str]:
+        """Runs `llama-server --help` and returns (normalized_exe_key, help_text)."""
         if not server_exe:
-            return list(default_args)
-
+            return ("", "")
         exe_path = Path(server_exe)
         try:
             norm_key = str(exe_path.resolve()).lower()
         except Exception:
             norm_key = str(exe_path).lower()
 
-        if norm_key in _MMAP_ARGS_CACHE:
-            return list(_MMAP_ARGS_CACHE[norm_key])
-
         if not exe_path.is_file():
-            return list(default_args)
+            return (norm_key, "")
 
         try:
             parent_dir = str(exe_path.parent.resolve())
@@ -656,22 +648,85 @@ class ServerConfigResolver:
                 creationflags=flags,
             )
             help_text = (proc.stdout or "") + (proc.stderr or "")
-            if not help_text.strip():
-                return list(default_args)
-
-            if "--load-mode" in help_text:
-                result = ["--load-mode", "none"]
-            elif "--no-mmap" in help_text:
-                result = ["--no-mmap"]
-            else:
-                result = default_args
-
-            _MMAP_ARGS_CACHE[norm_key] = result
-            return list(result)
-
+            return (norm_key, help_text)
         except Exception as e:
             logger.debug(f"[ServerConfigResolver] Failed to probe llama-server --help: {e}")
+            return (norm_key, "")
+
+    @staticmethod
+    def resolve_mmap_disable_args(
+        server_exe: Optional[Path | str] = None,
+        cuda_dir: Optional[Path | str] = None
+    ) -> List[str]:
+        """
+        Determines the appropriate CLI arguments to disable mmap for the resolved llama-server binary.
+        Modern llama.cpp (post-deprecation) removed --no-mmap and requires '--load-mode none'.
+        Legacy builds only support '--no-mmap'.
+        """
+        default_args = ["--load-mode", "none"]
+        if not server_exe:
             return list(default_args)
+
+        exe_path = Path(server_exe)
+        try:
+            norm_key = str(exe_path.resolve()).lower()
+        except Exception:
+            norm_key = str(exe_path).lower()
+
+        if norm_key in _MMAP_ARGS_CACHE:
+            return list(_MMAP_ARGS_CACHE[norm_key])
+
+        norm_key, help_text = ServerConfigResolver._probe_server_help(server_exe, cuda_dir)
+        if not help_text.strip():
+            return list(default_args)
+
+        if "--load-mode" in help_text:
+            result = ["--load-mode", "none"]
+        elif "--no-mmap" in help_text:
+            result = ["--no-mmap"]
+        else:
+            result = default_args
+
+        _MMAP_ARGS_CACHE[norm_key] = result
+        return list(result)
+
+    @staticmethod
+    def resolve_mtp_args(
+        server_exe: Optional[Path | str] = None,
+        cuda_dir: Optional[Path | str] = None,
+        draft_max: int = 3,
+    ) -> List[str]:
+        """
+        Probes llama-server --help for native MTP speculative decoding support
+        (--spec-type draft-mtp and --spec-draft-n-max). Returns CLI args or [] if unsupported.
+        """
+        if not server_exe:
+            return []
+
+        exe_path = Path(server_exe)
+        try:
+            norm_key = str(exe_path.resolve()).lower()
+        except Exception:
+            norm_key = str(exe_path).lower()
+
+        supported = _MTP_SUPPORT_CACHE.get(norm_key)
+        if supported is None:
+            norm_key, help_text = ServerConfigResolver._probe_server_help(server_exe, cuda_dir)
+            if not help_text.strip():
+                return []
+            supported = ("--spec-type" in help_text and "draft-mtp" in help_text)
+            _MTP_SUPPORT_CACHE[norm_key] = supported
+            if not supported:
+                logger.warning(
+                    f"[MTP] Бинарник '{exe_path.name}' не поддерживает '--spec-type draft-mtp'. "
+                    f"Обновите llama-server через Настройки движка LLM."
+                )
+
+        if not supported:
+            return []
+
+        eff_draft = max(1, min(8, int(draft_max or 3)))
+        return ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(eff_draft)]
 
 
 if __name__ == "__main__":

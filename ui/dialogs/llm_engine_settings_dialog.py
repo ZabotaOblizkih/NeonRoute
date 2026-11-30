@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QWidget,
     QFrame,
     QFileDialog,
+    QScrollArea,
 )
 from qframelesswindow import FramelessDialog
 from qfluentwidgets import (
@@ -33,6 +34,7 @@ from qfluentwidgets import (
     FluentIcon as FIF,
     IconWidget,
     FluentTitleBar,
+    SmoothScrollDelegate,
 )
 
 import config
@@ -133,8 +135,8 @@ class LLMEngineSettingsDialog(FramelessDialog):
         self._parent_ref = parent
         self.setWindowTitle("Настройки движка LLM (llama-server) — NeonRoute")
         self.setObjectName("LLMEngineSettingsDialog")
-        self.resize(600, 720)
-        self.setMinimumSize(540, 640)
+        self.resize(520, 660)
+        self.setMinimumSize(460, 520)
         self.setModal(True)
 
         # 1. Custom Fluent TitleBar с [X] в правом верхнем углу
@@ -208,6 +210,10 @@ class LLMEngineSettingsDialog(FramelessDialog):
             #LLMEngineBodyWidget QWidget {{
                 background-color: transparent;
             }}
+            #LLMEngineSettingsDialog QScrollArea {{
+                background-color: transparent;
+                border: none;
+            }}
             QLabel#dialogTitle {{
                 color: {palette['group_title']};
                 font-family: 'Segoe UI', -apple-system, sans-serif;
@@ -252,6 +258,15 @@ class LLMEngineSettingsDialog(FramelessDialog):
                 border-radius: 10px;
             }}
             QFrame#thinkingFrame:hover {{
+                background-color: {palette['card_hover']};
+                border-color: {palette['accent']};
+            }}
+            QFrame#mtpFrame {{
+                background-color: {palette['card']};
+                border: 1px solid {palette['card_border']};
+                border-radius: 10px;
+            }}
+            QFrame#mtpFrame:hover {{
                 background-color: {palette['card_hover']};
                 border-color: {palette['accent']};
             }}
@@ -358,6 +373,13 @@ class LLMEngineSettingsDialog(FramelessDialog):
         self.current_thinking = str(self.app_cfg.get("thinking_mode", "auto")).lower()
         if self.current_thinking not in ("auto", "on", "off"):
             self.current_thinking = "auto"
+        self.current_mtp = bool(self.app_cfg.get("mtp_enabled", True))
+        try:
+            self.current_mtp_draft_max = max(1, min(8, int(self.app_cfg.get("mtp_draft_max", 3) or 3)))
+        except (ValueError, TypeError):
+            self.current_mtp_draft_max = 3
+        self._initial_mtp = self.current_mtp
+        self._initial_mtp_draft_max = self.current_mtp_draft_max
 
     def _init_ui(self):
         root_layout = QVBoxLayout(self)
@@ -367,7 +389,7 @@ class LLMEngineSettingsDialog(FramelessDialog):
         self.body_widget = QWidget(self)
         self.body_widget.setObjectName("LLMEngineBodyWidget")
         main_layout = QVBoxLayout(self.body_widget)
-        main_layout.setContentsMargins(24, 14, 24, 20)
+        main_layout.setContentsMargins(20, 14, 20, 16)
         main_layout.setSpacing(12)
 
         # 1. Заголовок диалога
@@ -398,8 +420,19 @@ class LLMEngineSettingsDialog(FramelessDialog):
         sep.setFixedHeight(1)
         main_layout.addWidget(sep)
 
+        # Прокручиваемая область с карточками параметров
+        self.scroll_area = QScrollArea(self.body_widget)
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_delegate = SmoothScrollDelegate(self.scroll_area)
+
+        scroll_content = QWidget()
+        scroll_layout = QVBoxLayout(scroll_content)
+        scroll_layout.setContentsMargins(0, 4, 10, 4)
+        scroll_layout.setSpacing(10)
+
         # 2. Карточка аппаратного статуса GPU
-        self.hw_card = QFrame(self.body_widget)
+        self.hw_card = QFrame(scroll_content)
         self.hw_card.setObjectName("hwCard")
         hw_layout = QHBoxLayout(self.hw_card)
         hw_layout.setContentsMargins(16, 12, 16, 12)
@@ -444,19 +477,20 @@ class LLMEngineSettingsDialog(FramelessDialog):
             if not self.hw_profile.get("cpu_avx2", True):
                 status_text += " • CPU без AVX2 (режим совместимости)"
 
+        hw_title.setWordWrap(True)
         hw_title.setStyleSheet("font-weight: bold; color: #E2E8F0;")
         hw_text_layout.addWidget(hw_title)
 
         hw_desc = CaptionLabel(status_text, self.hw_card)
+        hw_desc.setWordWrap(True)
         hw_desc.setStyleSheet(f"color: {status_color};")
         hw_text_layout.addWidget(hw_desc)
 
-        hw_layout.addLayout(hw_text_layout)
-        hw_layout.addStretch()
-        main_layout.addWidget(self.hw_card)
+        hw_layout.addLayout(hw_text_layout, 1)
+        scroll_layout.addWidget(self.hw_card)
 
         # 3. Карточка «Движок llama-server и папка моделей»
-        self.engine_card = QFrame(self.body_widget)
+        self.engine_card = QFrame(scroll_content)
         self.engine_card.setObjectName("engineCard")
         engine_layout = QVBoxLayout(self.engine_card)
         engine_layout.setContentsMargins(16, 12, 16, 12)
@@ -470,11 +504,11 @@ class LLMEngineSettingsDialog(FramelessDialog):
         row_server.addWidget(server_icon)
 
         self.lbl_server_status = BodyLabel("", self.engine_card)
+        self.lbl_server_status.setWordWrap(True)
         self.lbl_server_status.setStyleSheet("font-weight: 600;")
-        row_server.addWidget(self.lbl_server_status)
-        row_server.addStretch()
+        row_server.addWidget(self.lbl_server_status, 1)
 
-        self.btn_download_server = PushButton(FIF.DOWNLOAD, "Скачать / обновить llama-server", self.engine_card)
+        self.btn_download_server = PushButton(FIF.DOWNLOAD, "Скачать / обновить", self.engine_card)
         self.btn_download_server.clicked.connect(self._on_download_server_clicked)
         row_server.addWidget(self.btn_download_server)
         engine_layout.addLayout(row_server)
@@ -487,11 +521,11 @@ class LLMEngineSettingsDialog(FramelessDialog):
         row_prism.addWidget(prism_icon)
 
         self.lbl_prism_status = BodyLabel("", self.engine_card)
+        self.lbl_prism_status.setWordWrap(True)
         self.lbl_prism_status.setStyleSheet("font-weight: 600;")
-        row_prism.addWidget(self.lbl_prism_status)
-        row_prism.addStretch()
+        row_prism.addWidget(self.lbl_prism_status, 1)
 
-        self.btn_download_prism_server = PushButton(FIF.DOWNLOAD, "Скачать / обновить PrismML (PTQ1_0)", self.engine_card)
+        self.btn_download_prism_server = PushButton(FIF.DOWNLOAD, "Скачать / обновить", self.engine_card)
         self.btn_download_prism_server.clicked.connect(self._on_download_prism_server_clicked)
         row_prism.addWidget(self.btn_download_prism_server)
         engine_layout.addLayout(row_prism)
@@ -517,32 +551,32 @@ class LLMEngineSettingsDialog(FramelessDialog):
         models_vbox.addWidget(models_title)
 
         self.lbl_models_path = CaptionLabel("", self.engine_card)
+        self.lbl_models_path.setWordWrap(True)
         self.lbl_models_path.setStyleSheet("color: #CBD5E1; font-weight: 500; font-size: 11px;")
         models_vbox.addWidget(self.lbl_models_path)
-        row_models.addLayout(models_vbox)
-        row_models.addStretch()
+        row_models.addLayout(models_vbox, 1)
 
         self.btn_browse_models = PushButton(FIF.FOLDER, "Обзор...", self.engine_card)
         self.btn_browse_models.clicked.connect(self._on_browse_models_clicked)
         row_models.addWidget(self.btn_browse_models)
         engine_layout.addLayout(row_models)
 
-        main_layout.addWidget(self.engine_card)
+        scroll_layout.addWidget(self.engine_card)
 
         # 3. Блок выбора квантования KV-кэша
-        kv_section_label = BodyLabel("Тип буфера KV-кэша (контекста):", self.body_widget)
+        kv_section_label = BodyLabel("Тип буфера KV-кэша (контекста):", scroll_content)
         kv_section_label.setProperty("class", "section_label")
         kv_section_label.setStyleSheet("font-weight: 600; color: #CBD5E1;")
-        main_layout.addWidget(kv_section_label)
+        scroll_layout.addWidget(kv_section_label)
 
-        self.kv_combo = ComboBox(self.body_widget)
+        self.kv_combo = ComboBox(scroll_content)
         for _, label in self.KV_OPTIONS:
             self.kv_combo.addItem(label)
         self.kv_combo.currentIndexChanged.connect(self._on_kv_selection_changed)
-        main_layout.addWidget(self.kv_combo)
+        scroll_layout.addWidget(self.kv_combo)
 
         # 4. Реактивная карточка-подсказка
-        self.hint_card = QFrame(self.body_widget)
+        self.hint_card = QFrame(scroll_content)
         self.hint_card.setObjectName("hintCard")
         hint_layout = QVBoxLayout(self.hint_card)
         hint_layout.setContentsMargins(16, 14, 16, 14)
@@ -566,10 +600,10 @@ class LLMEngineSettingsDialog(FramelessDialog):
         self.hint_side_lbl.setStyleSheet("font-size: 11px; line-height: 1.4;")
         hint_layout.addWidget(self.hint_side_lbl)
 
-        main_layout.addWidget(self.hint_card)
+        scroll_layout.addWidget(self.hint_card)
 
         # 5. Переключатель Flash Attention
-        self.fa_frame = QFrame(self.body_widget)
+        self.fa_frame = QFrame(scroll_content)
         self.fa_frame.setObjectName("faFrame")
         fa_layout = QHBoxLayout(self.fa_frame)
         fa_layout.setContentsMargins(14, 10, 14, 10)
@@ -578,14 +612,15 @@ class LLMEngineSettingsDialog(FramelessDialog):
         fa_text_layout = QVBoxLayout()
         fa_text_layout.setSpacing(2)
         fa_title = BodyLabel("Аппаратное ускорение Flash Attention (-fa on)", self.fa_frame)
+        fa_title.setWordWrap(True)
         fa_title.setStyleSheet("font-weight: 600; color: #E2E8F0;")
         fa_text_layout.addWidget(fa_title)
 
         fa_desc = CaptionLabel("Выполняет расчет внимания через быстрые SRAM-тензорные ядра чипа.", self.fa_frame)
+        fa_desc.setWordWrap(True)
         fa_desc.setStyleSheet("color: #94A3B8; font-size: 11px;")
         fa_text_layout.addWidget(fa_desc)
-        fa_layout.addLayout(fa_text_layout)
-        fa_layout.addStretch()
+        fa_layout.addLayout(fa_text_layout, 1)
 
         self.switch_fa = SwitchButton(self.fa_frame)
         self.switch_fa.setOnText("ВКЛ")
@@ -596,10 +631,10 @@ class LLMEngineSettingsDialog(FramelessDialog):
         )
         self.switch_fa.checkedChanged.connect(self._on_fa_checked_changed)
         fa_layout.addWidget(self.switch_fa)
-        main_layout.addWidget(self.fa_frame)
+        scroll_layout.addWidget(self.fa_frame)
 
         # 6. Карточка «Режим размышлений (Thinking)»
-        self.thinking_frame = QFrame(self.body_widget)
+        self.thinking_frame = QFrame(scroll_content)
         self.thinking_frame.setObjectName("thinkingFrame")
         th_layout = QVBoxLayout(self.thinking_frame)
         th_layout.setContentsMargins(14, 10, 14, 10)
@@ -609,9 +644,9 @@ class LLMEngineSettingsDialog(FramelessDialog):
         th_header.setSpacing(12)
 
         th_title = BodyLabel("Режим размышлений (Thinking / Reasoning)", self.thinking_frame)
+        th_title.setWordWrap(True)
         th_title.setStyleSheet("font-weight: 600; color: #E2E8F0;")
-        th_header.addWidget(th_title)
-        th_header.addStretch()
+        th_header.addWidget(th_title, 1)
 
         self.segmented_thinking = SegmentedWidget(self.thinking_frame)
         self.segmented_thinking.addItem("auto", "Авто")
@@ -626,9 +661,54 @@ class LLMEngineSettingsDialog(FramelessDialog):
         self.lbl_thinking_hint.setStyleSheet("color: #94A3B8; font-size: 11px; line-height: 1.3;")
         th_layout.addWidget(self.lbl_thinking_hint)
 
-        main_layout.addWidget(self.thinking_frame)
+        scroll_layout.addWidget(self.thinking_frame)
 
-        main_layout.addStretch()
+        # 6.5 Карточка «Multi-Token Prediction (MTP)»
+        self.mtp_frame = QFrame(scroll_content)
+        self.mtp_frame.setObjectName("mtpFrame")
+        mtp_layout = QVBoxLayout(self.mtp_frame)
+        mtp_layout.setContentsMargins(14, 10, 14, 10)
+        mtp_layout.setSpacing(6)
+
+        mtp_header = QHBoxLayout()
+        mtp_header.setSpacing(12)
+
+        mtp_text_layout = QVBoxLayout()
+        mtp_text_layout.setSpacing(2)
+        mtp_title = BodyLabel("Ускорение генерации MTP (draft-mtp)", self.mtp_frame)
+        mtp_title.setWordWrap(True)
+        mtp_title.setStyleSheet("font-weight: 600; color: #E2E8F0;")
+        mtp_text_layout.addWidget(mtp_title)
+
+        mtp_desc = CaptionLabel(
+            "Включает встроенные головы предсказания (--spec-type draft-mtp) для совместимых GGUF. "
+            "В RP при высокой температуре и DRY/XTC ускорение минимально.",
+            self.mtp_frame,
+        )
+        mtp_desc.setWordWrap(True)
+        mtp_desc.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        mtp_text_layout.addWidget(mtp_desc)
+        mtp_header.addLayout(mtp_text_layout, 1)
+
+        self.combo_mtp_draft = ComboBox(self.mtp_frame)
+        for n_val in (2, 3, 4):
+            self.combo_mtp_draft.addItem(f"Шаг {n_val}", userData=n_val)
+        self.combo_mtp_draft.setFixedWidth(96)
+        self.combo_mtp_draft.setToolTip("Максимальное число draft-токенов за шаг (--spec-draft-n-max)")
+        mtp_header.addWidget(self.combo_mtp_draft)
+
+        self.switch_mtp = SwitchButton(self.mtp_frame)
+        self.switch_mtp.setOnText("ВКЛ")
+        self.switch_mtp.setOffText("ВЫКЛ")
+        self.switch_mtp.checkedChanged.connect(self._on_mtp_checked_changed)
+        mtp_header.addWidget(self.switch_mtp)
+
+        mtp_layout.addLayout(mtp_header)
+        scroll_layout.addWidget(self.mtp_frame)
+
+        scroll_layout.addStretch()
+        self.scroll_area.setWidget(scroll_content)
+        main_layout.addWidget(self.scroll_area, 1)
 
         # 7. Кнопки управления (Сохранить и перезапустить / Отмена)
         btn_layout = QHBoxLayout()
@@ -665,8 +745,22 @@ class LLMEngineSettingsDialog(FramelessDialog):
             # Thinking Mode Segmented
             self.segmented_thinking.setCurrentItem(self.current_thinking)
             self._on_thinking_selection_changed(self.current_thinking)
+
+            # MTP Switch & Draft Depth
+            self.switch_mtp.setChecked(self.current_mtp)
+            draft_idx = 1  # default 3
+            for i in range(self.combo_mtp_draft.count()):
+                if self.combo_mtp_draft.itemData(i) == self.current_mtp_draft_max:
+                    draft_idx = i
+                    break
+            self.combo_mtp_draft.setCurrentIndex(draft_idx)
+            self.combo_mtp_draft.setEnabled(self.current_mtp)
         finally:
             self._is_syncing = False
+
+    def _on_mtp_checked_changed(self, is_checked: bool):
+        """Слот переключения MTP."""
+        self.combo_mtp_draft.setEnabled(bool(is_checked))
 
     def _on_thinking_selection_changed(self, route_key: str):
         """Слот изменения выбранного режима размышлений."""
@@ -735,15 +829,23 @@ class LLMEngineSettingsDialog(FramelessDialog):
         selected_kv = self.KV_OPTIONS[selected_idx][0] if 0 <= selected_idx < len(self.KV_OPTIONS) else "q8_0"
         fa_enabled = self.switch_fa.isChecked()
         selected_thinking = self.segmented_thinking.currentRouteKey() or self.current_thinking
+        mtp_enabled = self.switch_mtp.isChecked()
+        mtp_draft_max = self.combo_mtp_draft.currentData() or 3
 
         kv_changed = (selected_kv != getattr(self, "_initial_kv", self.current_kv))
         fa_changed = (fa_enabled != getattr(self, "_initial_fa", self.current_fa))
+        mtp_changed = (
+            mtp_enabled != getattr(self, "_initial_mtp", self.current_mtp)
+            or (mtp_enabled and mtp_draft_max != getattr(self, "_initial_mtp_draft_max", self.current_mtp_draft_max))
+        )
 
         try:
             cfg = ConfigManager.load_config()
             cfg["kv_cache_type"] = selected_kv
             cfg["flash_attention_enabled"] = fa_enabled
             cfg["thinking_mode"] = selected_thinking
+            cfg["mtp_enabled"] = mtp_enabled
+            cfg["mtp_draft_max"] = int(mtp_draft_max)
             ConfigManager.save_config(cfg)
             self.app_cfg = cfg
             self.current_kv = selected_kv
@@ -751,6 +853,10 @@ class LLMEngineSettingsDialog(FramelessDialog):
             self._initial_kv = selected_kv
             self._initial_fa = fa_enabled
             self.current_thinking = selected_thinking
+            self.current_mtp = mtp_enabled
+            self.current_mtp_draft_max = int(mtp_draft_max)
+            self._initial_mtp = mtp_enabled
+            self._initial_mtp_draft_max = int(mtp_draft_max)
 
             parent_win = self._parent_ref or self.parent()
             top_win = parent_win.window() if (parent_win and hasattr(parent_win, "window")) else None
@@ -759,20 +865,23 @@ class LLMEngineSettingsDialog(FramelessDialog):
                     win.app_config["kv_cache_type"] = selected_kv
                     win.app_config["flash_attention_enabled"] = fa_enabled
                     win.app_config["thinking_mode"] = selected_thinking
+                    win.app_config["mtp_enabled"] = mtp_enabled
+                    win.app_config["mtp_draft_max"] = int(mtp_draft_max)
 
             logger.info(
                 f"[LLMEngineSettingsDialog] Сохранено: kv_cache_type={selected_kv}, "
-                f"flash_attention={fa_enabled}, thinking_mode={selected_thinking}"
+                f"flash_attention={fa_enabled}, thinking_mode={selected_thinking}, "
+                f"mtp_enabled={mtp_enabled}, mtp_draft_max={mtp_draft_max}"
             )
 
-            # Перезапуск llama-server ТОЛЬКО если изменились аппаратные параметры KV или FA
-            if kv_changed or fa_changed:
+            # Перезапуск llama-server ТОЛЬКО если изменились аппаратные параметры KV, FA или MTP
+            if kv_changed or fa_changed or mtp_changed:
                 parent_win = self._parent_ref or self.parent()
                 pm = getattr(parent_win, "process_manager", None)
                 if pm and hasattr(pm, "restart_llama_server_async"):
                     if pm.is_lm_studio_running():
                         pm.restart_llama_server_async()
-                        logger.info("[LLMEngineSettingsDialog] Отправлена команда перезапуска llama-server (изменились KV/FA).")
+                        logger.info("[LLMEngineSettingsDialog] Отправлена команда перезапуска llama-server (изменились KV/FA/MTP).")
             else:
                 logger.info("[LLMEngineSettingsDialog] Перезапуск llama-server не требуется (изменился только thinking_mode).")
 
@@ -859,8 +968,8 @@ class LLMEngineSettingsDialog(FramelessDialog):
     def _on_download_finished(self, success: bool, msg: str):
         self.btn_download_server.setEnabled(True)
         self.btn_download_prism_server.setEnabled(True)
-        self.btn_download_server.setText("Скачать / обновить llama-server")
-        self.btn_download_prism_server.setText("Скачать / обновить PrismML (PTQ1_0)")
+        self.btn_download_server.setText("Скачать / обновить")
+        self.btn_download_prism_server.setText("Скачать / обновить")
         self._refresh_engine_status()
         if success:
             toast_success(self, "llama-server", msg)

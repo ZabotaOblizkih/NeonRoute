@@ -55,11 +55,16 @@ def test_launch_isolated_splash_factory():
 
     # В тестовом окружении фабрика возвращает in-process SmoothSplashScreen
     splash = launch_isolated_splash(splash_path)
+    assert isinstance(splash, SmoothSplashScreen)
+    splash.show()
+    _app.processEvents()
     try:
-        assert hasattr(splash, "fade_out_and_close")
-        assert hasattr(splash, "pump_animation")
+        splash.pump_animation()
+        assert splash.isVisible() is True
     finally:
         splash.fade_out_and_close(duration_ms=0)
+        _app.processEvents()
+        assert splash.isVisible() is False
 
 
 def test_isolated_splash_screen_subprocess_lifecycle(tmp_path):
