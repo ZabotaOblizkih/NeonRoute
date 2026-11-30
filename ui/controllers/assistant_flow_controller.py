@@ -1088,6 +1088,8 @@ class AssistantFlowControllerMixin:
                 )
             else:
                 msg_widget.show_art_loading_placeholder(prompt=extracted_image_prompt)
+        elif hasattr(msg_widget, "hide_art_loading_placeholder"):
+            msg_widget.hide_art_loading_placeholder()
 
         # Формируем контент для памяти модели: сохраняем компактный [IMAGE_PROMPT: ...]
         memory_content = text

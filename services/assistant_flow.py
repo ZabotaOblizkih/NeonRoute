@@ -915,15 +915,14 @@ class StreamArtTagFilter:
             return "", False
 
         # Проверка на JSON-стрим арт-плана (потоковое инкрементальное извлечение reply_ru)
-        buf_lstrip = buf.lstrip()
+        # Важно: проверяем начало всего ответа (stripped_comb), а не отдельного чанка buf,
+        # чтобы '{' в середине обычного текста (напр. множества {A, B}) не включал _json_mode.
         stripped_comb = (prior_text + buf).lstrip()
         for prefix in ("```json", "```"):
-            if buf_lstrip.startswith(prefix):
-                buf_lstrip = buf_lstrip[len(prefix):].lstrip()
             if stripped_comb.startswith(prefix):
                 stripped_comb = stripped_comb[len(prefix):].lstrip()
 
-        if buf_lstrip.startswith("{") or stripped_comb.startswith("{") or self._json_mode:
+        if stripped_comb.startswith("{") or self._json_mode:
             self._json_mode = True
             self.buffer = buf if not force else ""
 

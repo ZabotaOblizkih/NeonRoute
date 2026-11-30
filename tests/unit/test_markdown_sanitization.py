@@ -340,3 +340,22 @@ def test_roleplay_ephemeral_prompt_clean_typo_prefix(monkeypatch):
     prompt_lower = controller._generate_ephemeral_rp_art_prompt("sess_1", "реплика")
     assert not prompt_lower.lower().startswith("image")
     assert "1girl, blue hair, resting, library" in prompt_lower
+
+
+def test_stream_art_tag_filter_ignores_midstream_braces():
+    """Проверяет, что '{' в середине обычного ответа не переключает StreamArtTagFilter в JSON-режим."""
+    from services.assistant_flow import StreamArtTagFilter
+
+    flt = StreamArtTagFilter()
+    rendered, triggered = flt.process_buffer("{GPU, Свитч}", prior_text="Варианты: `", force=False)
+    assert triggered is False
+    assert flt.is_json_stream is False
+    assert rendered == "{GPU, Свитч}"
+
+    # При этом реальный JSON-арт с начала ответа по-прежнему активирует режим
+    flt_json = StreamArtTagFilter()
+    rendered_json, triggered_json = flt_json.process_buffer('{"reply_ru": "Рисую"}', prior_text="", force=False)
+    assert triggered_json is True
+    assert flt_json.is_json_stream is True
+    assert rendered_json == "Рисую"
+
