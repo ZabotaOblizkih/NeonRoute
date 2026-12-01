@@ -765,8 +765,8 @@ class SettingsDialog(FramelessDialog):
         self.card_help = PushSettingCard(
             text="Открыть",
             icon=FIF.HELP,
-            title="Горячие клавиши",
-            content="Интерактивная таблица всех шорткатов управления чатом и песочницей",
+            title="Руководство пользователя",
+            content="Справочник по возможностям, настройке моделей и горячим клавишам",
             parent=group
         )
         self.card_help.clicked.connect(

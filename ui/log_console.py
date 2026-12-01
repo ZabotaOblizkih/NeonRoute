@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     PushButton,
@@ -81,7 +81,7 @@ def setup_global_log_handler() -> QtLogHandler:
     return _GLOBAL_QT_HANDLER
 
 
-class LogConsoleDialog(FramelessDialog):
+class LogConsoleDialog(IsolatedFramelessDialog):
     """
     Современная интерактивная консоль текущей сессии приложения NeonRoute в стиле Fluent Design.
     """
@@ -122,7 +122,7 @@ class LogConsoleDialog(FramelessDialog):
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         """Ищет активные обои в иерархии родительских окон."""
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap:
                 return p.background_pixmap
@@ -433,7 +433,7 @@ class LogConsoleDialog(FramelessDialog):
         """Закрывает консоль логов и открывает диалог отправки отчёта об ошибке."""
         from PyQt6.QtCore import QTimer
 
-        parent_win = self.window or self.parent()
+        parent_win = self.window or self.logical_parent()
         lines = self.text_edit.toPlainText().splitlines()
         error_lines = [ln for ln in lines if "[ERROR]" in ln or "[CRITICAL]" in ln]
         summary = error_lines[-1] if error_lines else ""
@@ -469,9 +469,9 @@ class LogConsoleDialog(FramelessDialog):
 
         self.update_adaptive_palette()
 
-        if self.parent():
+        if self.logical_parent():
             try:
-                parent_geom = self.parent().geometry()
+                parent_geom = self.logical_parent().geometry()
                 x = parent_geom.x() + (parent_geom.width() - self.width()) // 2
                 y = parent_geom.y() + (parent_geom.height() - self.height()) // 2
                 self.move(max(20, x), max(20, y))

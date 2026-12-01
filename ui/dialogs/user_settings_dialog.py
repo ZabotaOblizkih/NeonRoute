@@ -34,7 +34,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QFileDialog, QMessageBox, QFrame, QSizePolicy
 )
 
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     SegmentedWidget,
@@ -190,12 +190,12 @@ class _GenderComboCompat:
         pass
 
 
-class UserSettingsDialog(FramelessDialog):
+class UserSettingsDialog(IsolatedFramelessDialog):
     profiles_updated = pyqtSignal()
     settings_applied = pyqtSignal(dict)
 
     def __init__(self, initial_tab: int = 0, parent=None):
-        super().__init__(parent=parent if isinstance(parent, QWidget) else None)
+        super().__init__(parent=parent)
         self._parent_ref = parent
         self.setWindowTitle("Настройки профиля и Эларии — NeonRoute")
         self.setObjectName("UserSettingsDialog")

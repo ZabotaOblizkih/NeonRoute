@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLabel, QCheckBox,
     QPushButton, QProgressBar, QMessageBox, QFrame, QWidget
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import FluentTitleBar
 
 from ui.common.palette_utils import extract_adaptive_palette
@@ -329,7 +329,7 @@ class CacheCleanWorker(QThread):
         self.clean_completed.emit(total_freed, cleared_summary)
 
 
-class CleanCacheDialog(FramelessDialog):
+class CleanCacheDialog(IsolatedFramelessDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("CleanCacheDialog")
@@ -354,7 +354,7 @@ class CleanCacheDialog(FramelessDialog):
 
         self._apply_palette()
     def _resolve_pixmap(self):
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap:
                 return p.background_pixmap

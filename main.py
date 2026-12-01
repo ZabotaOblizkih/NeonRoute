@@ -203,6 +203,10 @@ def setup_environment_and_logging():
         handlers=handlers
     )
 
+    # Приглушаем INFO-спам сторонних HTTP/HF клиентов, сохраняя WARNING и ERROR
+    for _noisy_logger in ("httpx", "httpcore", "huggingface_hub"):
+        logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
+
     try:
         from ui.log_console import setup_global_log_handler
         setup_global_log_handler()

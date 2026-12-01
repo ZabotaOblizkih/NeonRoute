@@ -27,7 +27,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -63,7 +63,7 @@ from ui.workers.integrity_worker import (
 logger = logging.getLogger("NeonRoute.UpdatesDialog")
 
 
-class UpdatesDialog(FramelessDialog):
+class UpdatesDialog(IsolatedFramelessDialog):
     """Модальный диалог проверки и выборочного применения обновлений."""
 
     def __init__(self, parent=None):
@@ -103,7 +103,7 @@ class UpdatesDialog(FramelessDialog):
         self._refresh_rollback_button()
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap:
                 return p.background_pixmap

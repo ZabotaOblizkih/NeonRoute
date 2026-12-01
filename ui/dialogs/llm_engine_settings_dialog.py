@@ -131,13 +131,15 @@ class LLMEngineSettingsDialog(FramelessDialog):
     }
 
     def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent=parent if isinstance(parent, QWidget) else None)
+        # Изолируем owner HWND от MainWindow/SettingsDialog, чтобы FramelessDialog
+        # не вызывал DWM-рассинхрон главного окна при сворачивании/разворачивании.
+        super().__init__(parent=None)
         self._parent_ref = parent
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setWindowTitle("Настройки движка LLM (llama-server) — NeonRoute")
         self.setObjectName("LLMEngineSettingsDialog")
         self.resize(520, 660)
         self.setMinimumSize(460, 520)
-        self.setModal(True)
 
         # 1. Custom Fluent TitleBar с [X] в правом верхнем углу
         title_bar = FluentTitleBar(self)
@@ -975,3 +977,37 @@ class LLMEngineSettingsDialog(FramelessDialog):
             toast_success(self, "llama-server", msg)
         else:
             toast_error(self, "Ошибка загрузки", msg)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_shown_once", False):
+            self._shown_once = True
+            ref = getattr(self, "_parent_ref", None)
+            if ref is not None and hasattr(ref, "geometry"):
+                try:
+                    pg = ref.geometry()
+                    x = pg.x() + (pg.width() - self.width()) // 2
+                    y = pg.y() + (pg.height() - self.height()) // 2
+                    self.move(max(20, x), max(20, y))
+                    return
+                except Exception:
+                    pass
+            from PyQt6.QtWidgets import QApplication
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen:
+                avail = screen.availableGeometry()
+                geo = self.frameGeometry()
+                geo.moveCenter(avail.center())
+                self.move(geo.topLeft())
+
+    def reject(self):
+        from PyQt6.QtWidgets import QApplication
+        while QApplication.overrideCursor() is not None:
+            QApplication.restoreOverrideCursor()
+        super().reject()
+
+    def accept(self):
+        from PyQt6.QtWidgets import QApplication
+        while QApplication.overrideCursor() is not None:
+            QApplication.restoreOverrideCursor()
+        super().accept()

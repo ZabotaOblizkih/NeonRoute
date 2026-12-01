@@ -42,6 +42,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     SegmentedWidget,
+    SmoothScrollDelegate,
     SwitchButton,
 )
 
@@ -1140,6 +1141,7 @@ class GGUFCatalogDialog(FramelessDialog):
         self.scroll_area = QScrollArea(self.body_widget)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_delegate = SmoothScrollDelegate(self.scroll_area)
 
         self.cards_container = QWidget(self.scroll_area)
         self.cards_layout = QVBoxLayout(self.cards_container)

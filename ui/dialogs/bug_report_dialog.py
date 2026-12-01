@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -49,7 +49,7 @@ from ui.workers.bug_report_worker import BugReportSendWorker
 logger = logging.getLogger("NeonRoute.BugReportDialog")
 
 
-class BugReportDialog(FramelessDialog):
+class BugReportDialog(IsolatedFramelessDialog):
     """Модальный диалог предпросмотра, редактирования и отправки отчёта об ошибке."""
 
     def __init__(
@@ -94,7 +94,7 @@ class BugReportDialog(FramelessDialog):
         self.update_adaptive_palette()
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap:
                 return p.background_pixmap

@@ -244,7 +244,7 @@ class MenuBuilder:
         act_check_deps.triggered.connect(window.open_dependency_dialog)
         help_menu.addAction(act_check_deps)
 
-        act_help = Action(FIF.HELP, "Горячие клавиши", root_menu)
+        act_help = Action(FIF.HELP, "Руководство пользователя", root_menu)
         act_help.triggered.connect(lambda *_: window._open_help_dialog())
         help_menu.addAction(act_help)
 

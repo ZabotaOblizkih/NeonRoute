@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QApplication,
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     Slider,
@@ -110,7 +110,7 @@ class SamplingSlider(Slider):
         e.ignore()
 
 
-class ModelSamplingDialog(FramelessDialog):
+class ModelSamplingDialog(IsolatedFramelessDialog):
     """
     Диалоговое окно настройки параметров сэмплинга текстовой модели NeonRoute
     в стиле Windows 11 Fluent Design (FramelessDialog, FluentTitleBar, Adaptive Palette):
@@ -223,7 +223,7 @@ class ModelSamplingDialog(FramelessDialog):
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         """Ищет активные обои в иерархии родительских окон для адаптивной палитры."""
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap:
                 return p.background_pixmap
@@ -1423,7 +1423,7 @@ class ModelSamplingDialog(FramelessDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        parent = self.parent()
+        parent = self.logical_parent()
         if parent and hasattr(parent, "geometry"):
             geo = parent.geometry()
             self.move(

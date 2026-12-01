@@ -1,159 +1,69 @@
 # История изменений и релизов NeonRoute
 
-## Hotfix: Идемпотентный запуск llama-server, SSOT контекста и MTP fallback (2026-12-01)
+## Патч-лог (2026-12-01)
 
-> **Ключевое обновление:** устранена гонка потоков при холодном старте и лишняя перезагрузка `llama-server` на первом запросе пользователя, а также восстановлен приоритетный fallback и телеметрия для MTP (`draft-mtp`) в `LMStudioClient`.
+> **Ключевое обновление:** исправление пропорций плейсхолдера «СИНТЕЗ КАДРА // GENERATING» при генерации изображений по JSON-схеме без скачков макета и залипания ширины бабла.
 
 ### Что изменилось
 
-- **Устранение двойного/тройного перезапуска `llama-server` на старте:** в `LMStudioClient.ensure_model_loaded()` и `chat_completion()` при отсутствии явного `context_length` в headless-режиме целевой контекст теперь определяется через единый SSOT-резолвер `LayerBudgeter.get_effective_model_context()`, а не через статичный дефолт профиля режима (`14336`).
-- **Идемпотентность запуска и защита от гонки (`ProcessManager` + `LMStudioClient`):** `LMStudioClient.ensure_model_loaded()` больше не выполняет преждевременный `check_health()` с таймаутом 1.2–2.4 с, если сервер уже находится в состоянии `STARTING` / `RESTORING`, а `ProcessManager.start_llama_server_sync()` под `_process_lock` проверяет эквивалентность уже запущенного `READY`-процесса и пропускает избыточное убийство и рестарт сервера.
-- **MTP fallback и телеметрия `draft_n`:** при ошибке старта с `--spec-type draft-mtp` (`is_mtp_startup_error`) `LMStudioClient.ensure_model_loaded()` приоритетно повторяет запуск без MTP (не урезая `NGL`), а `chat_completion()` извлекает `draft_n` / `draft_n_accepted` из `timings` и выводит процент принятых токенов в `[LMS-TELEMETRY]`.
+#### Корректные пропорции окна «СИНТЕЗ КАДРА // GENERATING» в JSON-режиме
+
+- **Устранение дефолтного горизонтального размера при выдаче JSON-схемы:** при потоковом ответе модели в формате Structured JSON плейсхолдер ожидания кадра больше не создаётся «вслепую» на первом символе `{` до прихода поля `aspect_ratio`. Теперь он открывается сразу в нужных пропорциях будущего кадра (`portrait`, `square`, `wide`, `ultrawide` и др.), а при уточнении параметров после завершения стриминга или второго прохода аккуратно перестраивает свой размер и ширину бабла без визуальных рывков и сбоев анимации.
 
 ---
 
 ### Технический список изменений (Changelog)
 
-- **SSOT-контекст, защита от `STARTING` и MTP (`services/lm_studio.py`):**
-  - Добавлен `_resolve_target_context()` для унификации выбора `target_ctx` в `ensure_model_loaded()` и `chat_completion()`.
-  - Добавлен пропуск `check_health()` при `server_state` в `("starting", "restoring")`.
-  - В `ensure_model_loaded()` добавлена ветка `is_mtp_startup_error` с установкой `_mtp_disabled_fallback_model`, предупреждением `[MTP] Ошибка старта` и повторным запуском без MTP; в `chat_completion()` добавлен парсинг `draft_n` / `draft_n_accepted` для stream и non-stream ответов.
-- **Идемпотентный guard (`services/process_manager.py`):**
-  - Добавлен `_is_same_llama_server_running()`, сверяющий модель, достаточность `CTX` (`running_ctx >= effective_ctx`), `KV-cache`, `Flash Attention`, `MTP`, порт и ручной `NGL`; добавлен флаг `force_restart=True` в `restart_llama_server_async()`.
+- **Отображение и ресайз плейсхолдера синтеза кадра (`ui/controllers/chat_flow_controller.py`, `ui/components/assistant_chat_bubble.py`):**
+  - В `ChatFlowControllerMixin._flush_stream_buffer()` при `art_filter.is_json_stream == True` из буфера стриминга извлекается поле `aspect_ratio` перед вызовом `bubble.show_art_loading_placeholder()`; до его получения показ плейсхолдера откладывается до появления поля или финализации `VisualIntent` в `_handle_assistant_llm_response()`.
+  - В `AssistantChatMessageWidget.show_art_loading_placeholder()` добавлено обновление размеров уже существующего `CyberpunkArtPlaceholderWidget` (`target_width`, `target_height`, `setFixedWidth()`, `bubble_container.setMinimumWidth()`, обновление `endValue` у `_placeholder_height_anim` или `setFixedHeight()`) и восстановление исходной ширины `_pre_placeholder_min_width` в `hide_art_loading_placeholder()`.
+
+## v0.9.9.2-beta (2026-12-01)
+
+> **Ключевое обновление:** нативная поддержка MTP-моделей (`draft-mtp`) с умным fallback и идемпотентным запуском `llama-server`, каскадная автонастройка параметров сэмплирования для GGUF по кнопке **«✨ Автонастройка»**, нативные карточки кода с подсветкой синтаксиса и копированием, переход на шрифт `Segoe UI Variable Text`, плавные края у капсул источников (`Edge Feathering`), устранение DWM-сдвига главного окна после `SettingsDialog` и усиление изоляции песочницы.
+
+### Что изменилось
+
+#### Поддержка MTP-моделей, автонастройка сэмплирования и быстрый старт LLM
+
+- **Нативная поддержка MTP-моделей (`Multi-Token Prediction`):** программа автоматически распознаёт встроенные `nextn`-слои в GGUF-моделях, учитывает их вес и KV-кэш в расчёте слоёв GPU и адаптивного контекста, а в окне «Настройки движка LLM (`llama-server`)» появился переключатель MTP и выбор глубины предсказания (`Шаг 2 / 3 / 4`). При несовместимости или нехватке VRAM система сначала перезапускает модель без MTP, сохраняя 100% слоёв на GPU, и выводит процент принятых draft-токенов в `[LMS-TELEMETRY]`.
+- **Устранение лишних перезагрузок `llama-server` на первом запросе:** `LMStudioClient` и `ProcessManager` теперь используют единый SSOT-контекст и идемпотентную проверку уже запущенного `READY`-сервера, исключая двойные/тройные рестарты и лишние задержки при холодном старте.
+- **Каскадная автонастройка параметров сэмплирования («✨ Автонастройка»):** в диалоге настройки текстовой модели (как для глобальных настроек режима, так и для отдельного чата) появилась кнопка автоподбора параметров под конкретную модель GGUF. Система считывает архитектуру и квантование (с защитным `Quant Guard` для `PTQ1_0`, `IQ1`, `IQ2`, `Q2_K`), ищет оригинальный конфиг на HuggingFace в фоне (с быстрым отказом при отсутствии сети), сохраняет персональные пресеты по моделям и проверяет корректность всех параметров.
+
+#### Нативные карточки кода, типографика и полировка интерфейса
+
+- **Нативные карточки кода с подсветкой и копированием (`CodeBlockWidget`):** ограждённые блоки кода (`Python`, `PowerShell`, `Bash`, `JSON` и др.) в чате теперь рендерятся как отдельные тёмные карточки со скруглёнными краями, названием языка, подсветкой синтаксиса и кнопкой копирования в правом верхнем углу — с плавным обновлением прямо во время стриминга без поломки Markdown-таблиц.
+- **Современный шрифт `Segoe UI Variable Text` и плавные края капсул источников:** основной текст в баблах сообщений и поле ввода переведён на нативный шрифт Windows 11 `Segoe UI Variable Text`, плашки памяти и документов (`KnowledgeSourceChip`) получили мягкое затухание краёв (`Edge Feathering`), а ссылки `http(s)://...` больше не конфликтуют с парсером локальных путей и не захватывают соседнюю пунктуацию.
+- **Устранение сдвига главного окна после закрытия настроек:** `SettingsDialog` переведён на изолированное модальное окно (`parent=None` + `ApplicationModal`), что полностью исключило визуальный сдвиг главного окна при последующем сворачивании и разворачивании.
+
+#### Безопасность песочницы, миграции базы памяти и стабильность
+
+- **Ужесточена изоляция песочницы (`SandboxGuard`):** убрано безусловное разрешение на системный каталог `Temp` и пропуск по подстроке `pytest-` в пути — доступ к сторонним временным директориям вне `workspace` жёстко блокируется.
+- **Автомиграция старых баз `memory.db` и защита от битых сессий:** при открытии старой базы памяти недостающая колонка `status` в таблице `reminders` добавляется автоматически без потери данных, повреждённые файлы сессий с неверной структурой безопасно отбрасываются при загрузке, а фоновая проверка целостности при старте защищена от необработанных исключений.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Поддержка MTP-моделей, идемпотентный старт и телеметрия (`services/layer_budgeter.py`, `services/server_config.py`, `services/process_manager.py`, `services/lm_studio.py`, `utils/config_manager.py`, `ui/dialogs/llm_engine_settings_dialog.py`):**
+  - В `LayerBudgeter._parse_gguf_header()` и `parse_gguf_metadata()` тензоры `*.nextn.*` отделены в `mtp_bytes` с извлечением `nextn_predict_layers`, `mtp_weight_mb` и `has_mtp` (`CURRENT_CACHE_SCHEMA_VERSION = 6`); учтены в `estimate_kv_cache_mb()`, `calculate_layer_offload()` и отпечатке `_get_hardware_fingerprint()`.
+  - В `ServerConfigResolver` выделен `_probe_server_help()` и добавлен `resolve_mtp_args()` с кэшем `_MTP_SUPPORT_CACHE` и клампингом `draft_max` (`1..8`); в `DEFAULT_SETTINGS` добавлены `mtp_enabled: True` и `mtp_draft_max: 3`; в `LLMEngineSettingsDialog` добавлена карточка `mtpFrame` (`switch_mtp`, `combo_mtp_draft`).
+  - В `ProcessManager.start_llama_server_sync()` добавлены инжекция `--spec-type draft-mtp --spec-draft-n-max <N>`, идемпотентный guard `_is_same_llama_server_running()`, флаг `force_restart=True` в `restart_llama_server_async()`, инвалидация `slot_metadata.json` при смене MTP и распознавание ошибок MTP (`is_mtp_startup_error`).
+  - В `LMStudioClient` добавлены `_resolve_target_context()` (SSOT через `LayerBudgeter.get_effective_model_context()`), пропуск преждевременного `check_health()` при `server_state` в `("starting", "restoring")`, приоритетный fallback без MTP (`_mtp_disabled_fallback_model`) и телеметрия `draft_n` / `draft_n_accepted` в `[LMS-TELEMETRY]`.
+- **Каскадная автонастройка параметров сэмплирования (`services/llm_catalog_service.py`, `utils/config_manager.py`, `services/session_manager.py`, `ui/workers/llm_sampling_worker.py`, `ui/dialogs/model_sampling_dialog.py`, `ui/controllers/dialog_controller.py`):**
+  - Реализован `resolve_llm_sampling_preset()` с BFS-поиском по HuggingFace API (`_HF_TIMEOUT_SEC = 2.5`, `_HF_TOTAL_BUDGET_SEC = 7.0`, TTL-кэш `600s`), fallback-профилями семейств моделей, `Quant Guard` для низкобитных квантов, расчётом `context_length` и санитайзером `_sanitize_sampling_params()` по `SAMPLING_PARAM_BOUNDS`.
+  - В `DEFAULT_SETTINGS` добавлен `model_sampling_overrides: {}`, в `ConfigManager` реализованы атомарные методы работы с оверрайдами под `RLock`, а в `SessionManager` — единый SSOT-резолвер `get_effective_sampling_params()` (внедрён во все контроллеры чата, инженерного субагента и мобильный сервер).
+  - Добавлен фоновый воркер `LLMSamplingAutoFillWorker(QThread, parent=None)` и кнопка **«✨ Автонастройка»** в `ModelSamplingDialog`.
+- **Нативные карточки кода, сегментированный рендер и типографика (`ui/components/code_block_widget.py`, `ui/components/chat_bubble.py`, `ui/components/rp/rp_chat_bubble.py`, `ui/components/input_box.py`, `ui/components/chat_message_widget.py`):**
+  - Реализованы `CodeBlockWidget(QFrame)`, `split_markdown_code_segments()`, `format_code_language_label()` и `highlight_code_to_html()` с поддержкой инкрементального стриминга и копирования через `TransparentToolButton(FIF.COPY)`.
+  - `ChatMessageWidget` и `RPChatMessageWidget` переведены на сегментированный рендер (`BubbleContentContainer`), шрифт обновлён на `'Segoe UI Variable Text', 'Segoe UI', sans-serif`, улучшены стили инлайн-кода и заголовков, исправлен `_format_http_link()` без захвата пунктуации и конфликта с `path_link_sub`.
+  - В `KnowledgeSourceChip` реализован `paintEvent()` с `Edge Feathering` (`CompositionMode_DestinationIn`).
+- **Изоляция модального цикла, безопасность песочницы и миграции (`ui/dialogs/settings_dialog.py`, `ui/controllers/dialog_controller.py`, `services/sandbox_guard.py`, `services/memory_db.py`, `services/session_manager.py`, `ui/workers/integrity_worker.py`):**
+  - `SettingsDialog` переведён на `super().__init__(parent=None)` + `Qt.WindowModality.ApplicationModal` с однократным центрированием в `showEvent` и очисткой курсоров в `_open_settings_dialog()`.
+  - В `SandboxGuard` убран безусловный допуск `tempfile.gettempdir()` и подстроки `"pytest-"` в пользу `_is_pytest_allowed_path()`.
+  - В `MemoryDB._init_db()` добавлена идемпотентная миграция колонки `status` в `reminders`, в `SessionManager.load_session()` — валидация `isinstance(data, dict)`, в `LocalIntegrityWorker.run()` — защитный перехват исключений.
 - **Верификация (`tests/`):**
-  - Добавлен `tests/unit/test_llama_startup_idempotency.py` (`5 passed`); полный прогон `pytest -q`: **1131 passed, 1 xfailed**.
-
-## Hotfix: Изоляция owner HWND в SettingsDialog, Edge Feathering плашек источников и обновление шрифтов (2026-12-01)
-
-> **Ключевое обновление:** устранён баг с визуальным смещением главного окна вверх-влево при сворачивании/разворачивании после открытия окна настроек `SettingsDialog`, добавлено плавное растворение краёв (`Edge Feathering`) для всех плашек источников в чате (`KnowledgeSourceChip`), а основной шрифт интерфейса в баблах и поле ввода переведён на современный нативный стек `Segoe UI Variable Text`.
-
-### Что изменилось
-
-- **Устранение DWM-сдвига главного окна после `SettingsDialog`:** окно настроек теперь открывается по единому безопасному паттерну `ImagePreviewDialog` (`super().__init__(parent=None)` + `Qt.WindowModality.ApplicationModal` с отдельной ссылкой на `MainWindow`). Изоляция Win32 owner HWND (`GWLP_HWNDPARENT`) исключила рассинхрон композиции DWM/Mica у `FramelessMainWindow` при последующих циклах сворачивания и разворачивания.
-- **Плавные края у плашек памяти и документов (`KnowledgeSourceChip`):** убрана жёсткая QSS-рамка `1px solid`, вместо неё добавлена кастомная отрисовка в `paintEvent` с горизонтальным и вертикальным затуханием альфа-канала (`CompositionMode_DestinationIn`) в покое и мягким проявлением контура при наведении.
-- **Современный стек шрифтов (`Segoe UI Variable Text`):** основной шрифт в баблах сообщений (`ChatMessageWidget`, `RPChatMessageWidget`) и поле ввода (`ChatInputBox`) переведён с отсутствовавшего в системе `Inter` (откатывавшегося на старый `Segoe UI`) на нативный шрифт Windows 11 `Segoe UI Variable Text` с fallback на `Segoe UI, sans-serif`.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Изоляция модального цикла `SettingsDialog` (`ui/dialogs/settings_dialog.py`, `ui/controllers/dialog_controller.py`):**
-  - В `SettingsDialog.__init__` вызов `super().__init__(parent=parent)` заменён на `super().__init__(parent=None)` с `self.window = parent` и `setWindowModality(Qt.WindowModality.ApplicationModal)`, кнопка закрытия переведена на `self.reject`.
-  - В `showEvent` добавлено однократное центрирование (`_shown_once`) относительно `self.window` (или `availableGeometry()`), добавлены `reject()` / `accept()` и очистка `restoreOverrideCursor()` / `unsetCursor()` в `finally` блока `_open_settings_dialog()`.
-- **Капсулы источников знаний (`ui/components/chat_message_widget.py`):**
-  - В `KnowledgeSourceChip` добавлены `enterEvent()`, `leaveEvent()` и `paintEvent()` с `Edge Feathering` для обоих типов чипов (`is_memory=True` и документов БЗ).
-- **Типографика чата (`ui/components/chat_bubble.py`, `ui/components/rp/rp_chat_bubble.py`, `ui/components/input_box.py`):**
-  - Обновлены `QFont` и QSS/HTML `font-family` на `'Segoe UI Variable Text', 'Segoe UI', sans-serif`.
-- **Верификация (`tests/`):**
-  - `tests/ui/test_settings_dialog.py` (`14 passed`), `tests/ui/test_memory_hud_chip.py` + `tests/unit/test_code_block_widget.py` + `tests/unit/test_chat_cleanup.py` + `tests/ui/test_markdown_table_rendering.py` (`21 passed`).
-
-## Hotfix: Нативные карточки кода с копированием, сегментированный рендер и полировка Markdown в баблах (2026-12-01)
-
-> **Ключевое обновление:** блоки кода (`Python`, `PowerShell`, `Bash`, `JSON` и др.) в сообщениях чата теперь рендерятся как нативные тёмные карточки `CodeBlockWidget` со скруглёнными краями в стиле баблов и картинок, подсветкой синтаксиса и аккуратной иконкой копирования в правом верхнем углу. Улучшено оформление инлайн-кода, заголовков и HTTP(S)-ссылок без конфликта с парсером локальных путей.
-
-### Что изменилось
-
-- **Нативные карточки кода (`CodeBlockWidget`):** ограждённые блоки ` ```lang ... ``` ` отображаются в виде отдельных тёмных карточек (`#080B11`, `border-radius: 12px`) с мягкой неоновой рамкой, названием языка слева, значком копирования в буфер обмена в правом верхнем углу (с кратким откликом `✓`) и подсветкой синтаксиса.
-- **Плавный стриминг и совместимость с таблицами:** `ChatMessageWidget` и `RPChatMessageWidget` переведены на сегментированный рендер (`BubbleContentContainer`), который на лету обновляет незакрытый блок кода во время стриминга без пересоздания виджетов и сохраняет корректный расчёт геометрии для Markdown-таблиц.
-- **Полировка инлайн-кода, заголовков и ссылок:** инлайн-код (`` `curl` ``) получил мягкий фон `#141D2F` и современный моноширинный шрифт (`Cascadia Code` / `JetBrains Mono`), заголовки `# / ## / ###` переведены в спокойную палитру без лишних двойных отступов `<br>`, а ссылки `http(s)://...` больше не ломаются парсером локальных путей на подстроке `s:/` и не захватывают хвостовую пунктуацию (`...`, `.`, `,`, `!`, `?`).
-
----
-
-### Технический список изменений (Changelog)
-
-- **Новый компонент карточек кода (`ui/components/code_block_widget.py`):**
-  - Реализованы `CodeBlockWidget(QFrame)`, `split_markdown_code_segments()`, `format_code_language_label()` и `highlight_code_to_html()`.
-  - Поддержаны инкрементальное обновление при стриминге незакрытых блоков ` ``` `, авто-подгон высоты и копирование в буфер обмена через `TransparentToolButton(FIF.COPY)` с возвратом иконки через 1.5 с.
-- **Сегментированный рендер и форматирование в баблах (`ui/components/chat_bubble.py`, `ui/components/rp/rp_chat_bubble.py`):**
-  - В `ChatMessageWidget` добавлены `_ensure_content_container()`, `_render_segmented_content()`, `_create_text_browser()`, `_apply_text_browser_style()`, обновлены `append_stream_chunk()`, `_update_rendered_text()`, `_adjust_text_height()` и `set_font_size()`.
-  - В `RPChatMessageWidget` обновлены `_setup_rp_widgets()` и `_update_rendered_text()` для работы через `_render_segmented_content()`.
-  - Добавлен `ChatMessageWidget._format_http_link()` и защита в `path_link_sub` (`(?<![a-zA-Z0-9_])` + пропуск готовых `<a ...>...</a>`), обновлены стили `inline_code_sub` и `h1`–`h3`.
-- **Верификация (`tests/`):**
-  - Добавлены `tests/unit/test_code_block_widget.py` (включая проверку стриминга, копирования и отсутствия вложенных `<a>`/захвата пунктуации) и обновлён `tests/ui/test_markdown_table_rendering.py::test_ignore_tables_in_code_blocks` (`33 passed`).
-
-## Hotfix: Автонастройка параметров сэмплирования моделей GGUF (2026-11-30)
-
-> **Ключевое обновление:** добавлена каскадная автонастройка параметров сэмплирования LLM и контекстного окна `n_ctx` под связку `(режим, модель GGUF)` по нажатию кнопки **«✨ Автонастройка»** в диалоге настроек сэмплирования, с единым потокобезопасным хранением пресетов по моделям (`model_sampling_overrides`), защитой от некорректных значений из внешних конфигов и быстрым сетевым fallback.
-
-### Что изменилось
-
-- **Кнопка «✨ Автонастройка» в параметрах сэмплирования:** в диалоге настройки модели (как для глобальных настроек режима, так и для отдельного чата) появилась кнопка автоподбора параметров. Поиск выполняется в фоне без блокировки интерфейса, а источник подобранного пресета отображается под заголовком.
-- **Умный каскад подбора (HuggingFace + локальный GGUF + Quant Guard):** система считывает архитектуру и типы тензоров из GGUF, при наличии сети ищет оригинальный конфиг модели на HuggingFace (с обходом графа базовых моделей `base_model`, быстрым отказом при сетевых таймаутах и кэшированием), а в офлайне подбирает профиль по семейству модели (`Qwen`, `Gemma`, `Mistral`, `Reasoning`, `RP-Merge`, `Yandex-Alice`). Для экстремально сжатых квантов (`PTQ1_0`, `IQ1`, `IQ2`, `Q2_K`) автоматически включается защитный Quant Guard, а в режиме «⚡ Инженер» сохраняется жёсткая блокировка `DRY = 0.00` и `XTC = 0.00`.
-- **Персональные пресеты по моделям и единый приоритет в рантайме:** настройки для конкретной связки `(режим, модель)` сохраняются в `config.json -> model_sampling_overrides` потокобезопасно, а все ветки генерации (Desktop UI, Ролевой чат, Инженер и Mobile Gateway) теперь используют единую цепочку приоритетов: `базовый профиль → глобальные дефолты режима → пресет модели → индивидуальные настройки чата → per-request оверрайд`.
-- **Валидация, санитизация и понятные уведомления:** при обнаружении `NaN`, `inf`, нечисловых значений или выхода параметров за допустимые границы они автоматически корректируются до безопасных значений с выводом предупреждающей плашки, а подробное диагностическое логирование фиксирует этапы подбора и причины сбоев.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Сервис каталога и санитайзер (`services/llm_catalog_service.py`):**
-  - Реализован `resolve_llm_sampling_preset(model_path_or_name, mode, *, allow_network=True)` (0 импортов `PyQt6`) с BFS-поиском по HuggingFace API (`_HF_TIMEOUT_SEC = 2.5`, общий бюджет `_HF_TOTAL_BUDGET_SEC = 7.0`, fast-fail при `URLError`/`TimeoutError`, TTL-кэш `_HF_BFS_CACHE = 600s`), fallback-профилями и расчётом адаптивного `context_length` через `LayerBudgeter.resolve_model_adaptive_context()`.
-  - Добавлены `SAMPLING_PARAM_BOUNDS` и `_sanitize_sampling_params()` с возвратом `has_invalid_values` и `invalid_fields`, а также диагностическое логирование `[LLMCatalog]`.
-- **Хранение пресетов, единый резолвер и потокобезопасность (`utils/config_manager.py`, `services/session_manager.py`, `services/layer_budgeter.py`):**
-  - В `DEFAULT_SETTINGS` добавлен `model_sampling_overrides: {}`; в `ConfigManager` реализованы атомарные методы `get_model_sampling_override()`, `set_model_sampling_override()`, `remove_model_sampling_override()`, `update_settings_atomic()` под `RLock`.
-  - В `services/session_manager.py` добавлен SSOT-резолвер `get_effective_sampling_params()` с санитизацией некорректных оверрайдов; на него переведены `assistant_flow_controller.py`, `roleplay_flow_controller.py` (исправлен порядок инициализации `is_custom`/`sampling`), `chat_flow_controller.py`, `subagent_engineer.py` и `mobile_server/services/chat_service.py`.
-  - В `LayerBudgeter` добавлен `threading.RLock()` (`_models_cache_lock`) и уникальные временные файлы для `_read_models_cache()` / `_write_models_cache()`.
-- **Фоновый воркер и интеграция в диалог (`ui/workers/llm_sampling_worker.py`, `ui/dialogs/model_sampling_dialog.py`, `ui/controllers/dialog_controller.py`):**
-  - Реализован `LLMSamplingAutoFillWorker(QThread)` с `parent=None`, `abort()`, замером времени и логированием трассировки (`exc_info=True`).
-  - В `ModelSamplingDialog` добавлены `btn_autofill`, `lbl_autofill_source`, обновление контролов под `blockSignals(True)` с вызовом `sync_spinbox_lineedit_geometry()`, предупреждающие плашки через `show_toast()` при битых/неполных параметрах и корректная очистка воркера при закрытии.
-- **Верификация (`tests/`):**
-  - Добавлены `tests/unit/test_llm_catalog_service.py` (BFS, фильтрация форков, Quant Guard, fast-fail/кэш, битый `generation_config.json`, санитизация `get_effective_sampling_params`) и расширены `tests/ui/test_model_sampling_dialog.py`, `tests/unit/test_adaptive_context.py` (`36 passed`).
-
-## Hotfix: Защита песочницы, миграции SQLite, устойчивость сессий и усиление тестового контура (2026-11-29)
-
-> **Ключевое обновление:** закрыты 5 дефектов надёжности, выявленных в ходе аудита тестового контура (обходы `SandboxGuard` через системный `Temp` и подстроку `pytest-`, отсутствие миграции колонки `status` в старой таблице `reminders`, возврат не-`dict` структур из `SessionManager.load_session()` и необработанное исключение в `LocalIntegrityWorker.run()`), а также усилен и ускорен набор автотестов (`1100 passed`, время прогона снижено со `145.24s` до `85.72s`).
-
-### Что изменилось
-
-- **Ужесточена изоляция песочницы (`SandboxGuard`):** убрано безусловное разрешение на весь системный `Temp` (`tempfile.gettempdir()`) и наивный пропуск файлов по подстроке `pytest-` в пути — доступ к сторонним временным каталогам и файлам вида `pytest-*.txt` вне `workspace` теперь жёстко блокируется.
-- **Автомиграция старой базы памяти (`MemoryDB`):** при открытии устаревшего файла `memory.db` без колонки `status` в таблице `reminders` недостающая колонка добавляется автоматически через `ALTER TABLE` без потери существующих записей.
-- **Защита загрузки повреждённых сессий (`SessionManager`):** при чтении битого файла сессии, содержащего валидный JSON-список или иной не-словарь, `load_session()` теперь безопасно возвращает `None` с предупреждением в лог вместо передачи сырого списка в UI.
-- **Безопасный старт проверки целостности (`LocalIntegrityWorker`):** поток стартовой проверки целостности перехватывает исключения внутри `run()` и штатно завершается в режиме Warn-Only.
-- **Усиление и ускорение тестового контура:** «картонные» моки клиентов в E2E-тестах заменены на реальные `LMStudioClient`, `ForgeClient`, `HealthChecker` и `SystemMonitor` с имитацией сбоев только на транспортных/системных границах, добавлены контрактные тесты для `ToolEngine`, `CodeFirstTDDPipeline`, `ui/workers/*`, битых JSON и обрывов SSE (`ChunkedEncodingError` / `ReadTimeout`), а смоук-тест `test_forge_vae_tiling_isolated_contract_and_options_emulation` ускорен с `38.99s` до `0.52s`.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Безопасность песочницы (`services/sandbox_guard.py`):**
-  - Добавлены `_is_pytest_runtime()` и `_is_pytest_allowed_path()`; в `_is_safe_path()` убран безусловный допуск всего `tempfile.gettempdir()`, для активного `pytest` разрешён только изолированный каталог сессии `pytest-of-*`.
-  - В аудит-хуках `open`, `os.remove`, `os.unlink`, `os.rmdir`, `os.rename`, `os.replace`, `shutil.rmtree` проверка подстроки `"pytest-"` заменена на `_is_pytest_allowed_path()`.
-- **Миграция SQLite и устойчивость сессий (`services/memory_db.py`, `services/session_manager.py`):**
-  - В `MemoryDB._init_db()` перед созданием индекса `idx_reminders_status_time` добавлена идемпотентная проверка `PRAGMA table_info(reminders)` с миграцией `ALTER TABLE reminders ADD COLUMN status TEXT DEFAULT 'pending'`.
-  - В `SessionManager.load_session()` добавлена валидация `isinstance(data, dict)` перед дальнейшей обработкой данных из JSON-зеркала или SQLite.
-- **Отказоустойчивость UI-воркера (`ui/workers/integrity_worker.py`):**
-  - `LocalIntegrityWorker.run()` обёрнут в `try ... except Exception` с `logger.exception(...)` и эмиссией `check_completed.emit(None)`.
-- **Тестовый контур (`tests/`):**
-  - Обновлены: `tests/integration/test_e2e_fault_tolerance.py`, `tests/unit/test_lm_studio.py`, `tests/integration/test_sandbox_security.py`, `tests/integration/test_mobile_server_gateway.py`, `tests/ui/test_splash_screen.py`, `tests/ui/test_engineer_task_card.py` (удалён UTF-8 BOM), `tests/smoke/test_forge_vram_profiles_smoke.py`.
-  - Добавлены: `tests/unit/test_tool_engine.py`, `tests/integration/test_engineer_tdd_pipeline.py`, `tests/unit/test_config_manager_corruption.py`, `tests/unit/test_session_manager_corruption.py`, `tests/unit/test_memory_db_migrations.py`, `tests/unit/test_system_monitoring.py`, `tests/ui/test_workers_contracts.py`.
-  - Итоговый прогон `pytest -p no:cacheprovider -q`: `1100 passed, 1 xfailed` за `85.72s`.
-
-## Hotfix: Поддержка MTP-моделей (Multi-Token Prediction) (2026-11-29)
-
-> **Ключевое обновление:** нативная поддержка GGUF-моделей со встроенными головами предсказания нескольких токенов (`--spec-type draft-mtp`), автоматический расчёт их бюджета в VRAM/KV-кэше, безопасный откат при нехватке памяти или несовместимости бинарника и прозрачная телеметрия `[MTP]` для диагностики и баг-репортов.
-
-### Что изменилось
-
-- **Автоматическое распознавание MTP-моделей и расчёт VRAM:** при загрузке GGUF-модели программа сама определяет наличие встроенных `nextn`-слоёв, учитывает их вес и дополнительный KV-кэш в расчёте слоёв GPU и адаптивного контекста, не искажая распределение основного ствола модели.
-- **Переключатель MTP и выбор глубины в настройках движка LLM:** в окне «Настройки движка LLM (llama-server)» появилась карточка «Ускорение генерации MTP (draft-mtp)» с тумблером включения и выбором шага предсказания (`Шаг 2 / 3 / 4`). При изменении параметров `llama-server` мягко перезапускается.
-- **Умный fallback и защита от сбоев:** перед запуском программа проверяет, поддерживает ли текущий `llama-server.exe` флаги `--spec-type draft-mtp`. Если при старте с MTP возникает ошибка несовместимости или нехватки VRAM, система сначала перезапускает модель без MTP, сохраняя 100% слоёв на GPU, и только при повторной нехватке памяти снижает `NGL`.
-- **Защита KV-слотов и телеметрия в логах:** при переключении MTP старые дампы KV-слотов после выгрузки под SD Forge корректно инвалидируются, а в логи и баг-репорты пишутся подробные события `[MTP]` и процент принятых draft-токенов в `[LMS-TELEMETRY]`.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Парсинг GGUF и бюджетирование VRAM (`services/layer_budgeter.py`):**
-  - В `_parse_gguf_header()` тензоры `*.nextn.*` и `nextn.*` отделены от `blocks_bytes` в `mtp_bytes`; в `parse_gguf_metadata()` извлекаются `nextn_predict_layers`, `mtp_weight_mb` и `has_mtp` (с логированием `[MTP]`), а `CURRENT_CACHE_SCHEMA_VERSION` повышена до `6`.
-  - В `estimate_kv_cache_mb()` и `calculate_layer_offload()` добавлен учёт `nextn_predict_layers`, `mtp_weight_mb` и буфера логитов под `draft_n_max`; в `_get_hardware_fingerprint()` добавлены `mtp_enabled` и `mtp_draft_max` для автоматической инвалидации `adaptive_ctx_hw`.
-- **Зондирование CLI и оркестрация запуска (`services/server_config.py`, `services/process_manager.py`):**
-  - В `ServerConfigResolver` выделен общий `_probe_server_help()` и добавлен `resolve_mtp_args()` с кэшем `_MTP_SUPPORT_CACHE` и клампингом `draft_max` (`1..8`).
-  - В `ProcessManager.start_llama_server_sync()` добавлены инжекция `--spec-type draft-mtp --spec-draft-n-max <N>`, предупреждение для гибридных моделей (`full_attention_interval > 1`) с `q4_0` KV, учёт `mtp_enabled` / `mtp_draft_max` в `slot_metadata.json` (`_save_kv_slot_for_eviction`, `_restore_kv_slot_after_start`) и распознавание ошибок MTP в `_extract_llama_startup_error()` (`is_mtp_startup_error`).
-- **Fallback, телеметрия и настройки UI (`services/lm_studio.py`, `utils/config_manager.py`, `ui/dialogs/llm_engine_settings_dialog.py`):**
-  - В `LMStudioClient.ensure_model_loaded()` реализован приоритетный fallback на запуск без MTP (через `_mtp_disabled_fallback_model`) до урезания `NGL`; в `chat_completion()` добавлено извлечение `timings.draft_n` и `timings.draft_n_accepted` с выводом в `[LMS-TELEMETRY]`.
-  - В `DEFAULT_SETTINGS` добавлены `mtp_enabled` (`True`) и `mtp_draft_max` (`3`); в `LLMEngineSettingsDialog` добавлена карточка `mtpFrame` (`switch_mtp`, `combo_mtp_draft`).
-- **Верификация (`tests/smoke/test_mtp_pipeline_smoke.py`):**
-  - Добавлен изолированный смок-тест `TestMTPPipelineSmoke` (парсинг `nextn`, бюджет VRAM/fingerprint, CLI-зонд, сборка `cmd`, инвалидация KV-слота, fallback и телеметрия). Прогон релевантных unit/smoke-наборов: `161 passed`; `tests/ui/test_llm_engine_settings_dialog.py`: `9 passed`.
+  - Добавлены и обновлены наборы тестов (`test_llama_startup_idempotency.py`, `test_mtp_pipeline_smoke.py`, `test_llm_catalog_service.py`, `test_code_block_widget.py`, `test_tool_engine.py`, `test_engineer_tdd_pipeline.py`, `test_memory_db_migrations.py`, `test_workers_contracts.py` и др.); полный прогон `pytest -q`: **1131 passed, 1 xfailed**.
 
 ## v0.9.9.1-beta (2026-11-29)
 

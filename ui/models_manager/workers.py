@@ -116,11 +116,37 @@ class ForgeScanWorker(QThread):
         if self._is_aborted or self.isInterruptionRequested():
             return
 
-        try:
-            installed = self.forge_client.get_installed_checkpoints() or []
-        except Exception as e:
-            logger.warning(f"[ForgeModelsWorker] Сбой получения чекпоинтов Forge: {e}")
-            installed = []
+        has_disk_dir = False
+        disk_files: List[str] = []
+        if hasattr(self.forge_client, "get_disk_checkpoints"):
+            try:
+                res = self.forge_client.get_disk_checkpoints()
+                if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], bool):
+                    has_disk_dir, disk_files = res
+            except Exception as e:
+                logger.debug(f"[ForgeModelsWorker] Сбой локального сканирования диска: {e}")
+
+        if has_disk_dir:
+            installed = list(disk_files)
+            disk_set = {Path(fn).name.lower() for fn in disk_files}
+            if raw_models:
+                filtered_raw = []
+                for item in raw_models:
+                    if isinstance(item, dict):
+                        fn = item.get("filename")
+                        cand = Path(fn).name.lower() if fn else ""
+                        if not cand:
+                            t = str(item.get("title") or item.get("model_name") or "").strip()
+                            cand = Path(t.split(" [", 1)[0]).name.lower()
+                        if cand in disk_set:
+                            filtered_raw.append(item)
+                raw_models = filtered_raw
+        else:
+            try:
+                installed = self.forge_client.get_installed_checkpoints() or []
+            except Exception as e:
+                logger.warning(f"[ForgeModelsWorker] Сбой получения чекпоинтов Forge: {e}")
+                installed = []
 
         if self._is_aborted or self.isInterruptionRequested():
             return

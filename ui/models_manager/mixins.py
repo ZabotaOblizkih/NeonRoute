@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import (
     QWidget, QMessageBox, QDialog, QTableWidgetItem, QApplication, QInputDialog
 )
@@ -48,6 +49,7 @@ MessageBox = _DynamicModuleProxy("MessageBox", _QFWMessageBox)
 InfoBarPosition = _DynamicModuleProxy("InfoBarPosition", _QFWInfoBarPosition)
 
 from services.art_director.geometry import is_xl_model
+from services.forge_models import sync_registry_with_user_config
 from services.model_catalog_service import (
     merge_unique_str_list,
     safe_bool,
@@ -649,6 +651,11 @@ class ModelPipelineFormMixin:
                 self._load_model_to_form(next_row)
             else:
                 self.current_selected_row = -1
+            if hasattr(self, "_update_cleanup_missing_button"):
+                self._update_cleanup_missing_button()
+            if hasattr(self, "_save_models_to_json"):
+                self._save_models_to_json()
+            sync_registry_with_user_config()
 
 
 # ============================================================================
@@ -763,10 +770,23 @@ class ForgeCivitaiSyncMixin:
                 if cp_name and cp_name not in found_checkpoints:
                     found_checkpoints.append(cp_name)
 
-        if not found_checkpoints:
+        disk_dir_available = False
+        if hasattr(self, "forge_client") and hasattr(self.forge_client, "get_disk_checkpoints"):
+            try:
+                res = self.forge_client.get_disk_checkpoints()
+                if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], bool):
+                    disk_dir_available = res[0]
+            except Exception:
+                pass
+
+        if not found_checkpoints and not disk_dir_available:
             found_checkpoints = list(self.available_checkpoints)
 
         self.available_checkpoints = found_checkpoints
+
+        # 2.5. Щадящая сверка с диском: помечаем отсутствующие и отключаем их активность
+        if raw_models or installed_list or disk_dir_available:
+            self._update_missing_disk_markers(found_checkpoints)
 
         # 3. Обновление комбобокса чекпоинтов в форме редактора
         curr = self.combo_checkpoint.currentText().strip()
@@ -882,6 +902,99 @@ class ForgeCivitaiSyncMixin:
             if new_added > 0:
                 msg += f"\n\nАвтоматически добавлено новых моделей: {new_added}."
             QMessageBox.information(self, "Сканирование чекпоинтов Forge", msg)
+
+    def _update_cleanup_missing_button(self):
+        """Показывает кнопку очистки только если среди моделей есть отсутствующие на диске."""
+        btn = getattr(self, "btn_cleanup_missing", None)
+        if btn is None:
+            return
+        missing_count = sum(1 for r in self.row_widgets if r.get("missing_on_disk"))
+        btn.setVisible(missing_count > 0)
+        if missing_count > 0:
+            btn.setText(f"Очистить отсутствующие ({missing_count})")
+        else:
+            btn.setText("Очистить отсутствующие")
+
+    def _update_missing_disk_markers(self, found_checkpoints: List[str]):
+        """Помечает в таблице профили, чьи чекпоинты физически отсутствуют на диске."""
+        found_names = {Path(cp).name.lower() for cp in found_checkpoints if cp}
+        found_stems = {normalize_checkpoint_stem(cp) for cp in found_checkpoints if cp}
+
+        for r in self.row_widgets:
+            ckpt = str(r.get("checkpoint") or "").strip()
+            chk = r.get("chk")
+            item_ckpt = r.get("item_ckpt")
+            if not ckpt:
+                r["missing_on_disk"] = False
+                continue
+
+            is_present = (
+                Path(ckpt).name.lower() in found_names
+                or normalize_checkpoint_stem(ckpt) in found_stems
+            )
+            if not is_present:
+                r["missing_on_disk"] = True
+                if chk is not None:
+                    chk.setChecked(False)
+                    chk.setEnabled(False)
+                if item_ckpt is not None:
+                    item_ckpt.setText(f"{ckpt} [Нет на диске]")
+                    item_ckpt.setForeground(QBrush(QColor("#F87171")))
+                    item_ckpt.setToolTip(
+                        "Файл чекпоинта не найден на диске. Нажмите «Очистить отсутствующие» или восстановите файл."
+                    )
+            else:
+                r["missing_on_disk"] = False
+                if chk is not None:
+                    chk.setEnabled(True)
+                if item_ckpt is not None:
+                    item_ckpt.setText(ckpt)
+                    item_ckpt.setData(Qt.ItemDataRole.ForegroundRole, None)
+                    item_ckpt.setToolTip("")
+
+        self._update_cleanup_missing_button()
+
+    def _cleanup_missing_models(self):
+        """Удаляет все помеченные как отсутствующие на диске профили и сохраняет конфиг."""
+        missing_indices = [i for i, r in enumerate(self.row_widgets) if r.get("missing_on_disk")]
+        if not missing_indices:
+            self._update_cleanup_missing_button()
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Очистка отсутствующих моделей",
+            f"Удалить {len(missing_indices)} профилей моделей, файлы которых не найдены на диске?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        for idx in reversed(missing_indices):
+            self.table.removeRow(idx)
+            self.row_widgets.pop(idx)
+
+        if self.row_widgets:
+            next_row = min(max(0, self.current_selected_row), len(self.row_widgets) - 1)
+            self.table.selectRow(next_row)
+            self.current_selected_row = next_row
+            self._load_model_to_form(next_row)
+        else:
+            self.current_selected_row = -1
+
+        self._update_cleanup_missing_button()
+        if hasattr(self, "_save_models_to_json"):
+            self._save_models_to_json()
+        sync_registry_with_user_config()
+
+        InfoBar.success(
+            title="Список очищен",
+            content=f"Удалено отсутствующих на диске моделей: {len(missing_indices)}.",
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=3500,
+        )
 
     def _scan_forge_checkpoints(self, silent: bool = False):
         """Псевдоним для обратной совместимости."""

@@ -12,13 +12,13 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
     QLabel, QSlider, QFileDialog, QFrame
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import FluentTitleBar
 
 from ui.common.palette_utils import extract_adaptive_palette
 
 
-class BackgroundSettingsDialog(FramelessDialog):
+class BackgroundSettingsDialog(IsolatedFramelessDialog):
     """
     Compact dialog for configuring MainWindow background image and dimming layer.
     Styled with Windows 11 Fluent dark aesthetics, frameless custom title bar,
@@ -140,7 +140,7 @@ class BackgroundSettingsDialog(FramelessDialog):
                 pix = QPixmap(str(self._current_path))
                 if not pix.isNull():
                     return pix
-            p = self.parent()
+            p = self.logical_parent()
             while p:
                 if hasattr(p, "background_pixmap") and p.background_pixmap and not p.background_pixmap.isNull():
                     return p.background_pixmap
@@ -342,9 +342,9 @@ class BackgroundSettingsDialog(FramelessDialog):
 
         self.update_adaptive_palette()
 
-        if self.parent():
+        if self.logical_parent():
             try:
-                parent_geom = self.parent().geometry()
+                parent_geom = self.logical_parent().geometry()
                 x = parent_geom.x() + (parent_geom.width() - self.width()) // 2
                 y = parent_geom.y() + (parent_geom.height() - self.height()) // 2
                 self.move(max(20, x), max(20, y))

@@ -88,9 +88,13 @@ class ChatStreamWidget(QWidget):
         self.chat_viewport.reset_background_requested.connect(self.window._on_background_reset)
         self.scroll_area.setViewport(self.chat_viewport)
 
-        # Reinstall smooth scroll delegate on custom viewport
+        # Reinstall smooth scroll delegate on custom viewport & keep scrollbars above viewport in Z-order
         if hasattr(self.scroll_area, "delegate") and self.scroll_area.delegate:
             self.chat_viewport.installEventFilter(self.scroll_area.delegate)
+            for bar_attr in ("vScrollBar", "hScrollBar"):
+                bar = getattr(self.scroll_area.delegate, bar_attr, None)
+                if bar is not None:
+                    bar.raise_()
 
         # 3. Inner Container & Vertical Bubble Layout
         self.chat_container = QWidget()

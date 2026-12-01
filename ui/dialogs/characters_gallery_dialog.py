@@ -26,7 +26,7 @@ from PyQt6.QtWidgets import (
     QFrame, QApplication, QCheckBox, QGraphicsDropShadowEffect,
     QStyledItemDelegate, QSizePolicy
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 
 from ui.components.step_progress_button import StepProgressButton
 from qfluentwidgets import (
@@ -81,7 +81,7 @@ from ui.dialogs.gallery.character_card_widget import (
     CharacterCardWidget,
 )
 
-class CharactersGalleryDialog(FramelessDialog, GalleryDnaPartyMixin, GalleryTranslationMixin):
+class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, GalleryTranslationMixin):
     """
     Two-pane characters gallery dialog with NeonRoute cyberpunk styling,
     modernized to Windows 11 Fluent Design (FramelessDialog, FluentTitleBar, Dynamic Adaptive Palette).
@@ -158,7 +158,7 @@ class CharactersGalleryDialog(FramelessDialog, GalleryDnaPartyMixin, GalleryTran
     def _ensure_task_queue_connected(self):
         """Гарантирует однократное подключение сигналов очереди задач."""
         if not self._task_queue:
-            parent_win = self.parent()
+            parent_win = self.logical_parent()
             self._task_queue = getattr(parent_win, "task_queue", None) if parent_win else None
             if self._task_queue:
                 try:
@@ -228,7 +228,7 @@ class CharactersGalleryDialog(FramelessDialog, GalleryDnaPartyMixin, GalleryTran
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         """Ищет активные обои в иерархии родительских окон для адаптивной палитры."""
         try:
-            p = self.parent()
+            p = self.logical_parent()
             while p:
                 if hasattr(p, "background_pixmap") and p.background_pixmap and not p.background_pixmap.isNull():
                     return p.background_pixmap
@@ -1991,7 +1991,7 @@ class CharactersGalleryDialog(FramelessDialog, GalleryDnaPartyMixin, GalleryTran
 
             # Синхронизация обновленного Visual DNA с кэшем текущей активной сессии
             try:
-                parent_win = self.parent()
+                parent_win = self.logical_parent()
                 if parent_win and getattr(parent_win, "current_session", None):
                     curr_sess = parent_win.current_session
                     cd = curr_sess.get("character_data")

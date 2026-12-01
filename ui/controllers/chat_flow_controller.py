@@ -1035,14 +1035,20 @@ class ChatFlowControllerMixin:
         if has_art_trigger and bubble is not None and hasattr(bubble, "show_art_loading_placeholder"):
             extracted_prompt = None
             cast_ar = None
-            full_text = (prior_text or "") + (buf or "")
-            img_match = art_filter.RE_IMAGE_FULL.search(full_text)
-            if img_match:
-                tag_content = img_match.group(0)
-                m_prompt = TextRegexFilter.RE_IMAGE_TAG.search(tag_content)
-                if m_prompt:
-                    extracted_prompt = m_prompt.group(1).strip()
-            bubble.show_art_loading_placeholder(aspect_ratio=cast_ar, prompt=extracted_prompt)
+            if getattr(art_filter, "is_json_stream", False):
+                m_ar = re.search(r'["\']aspect_ratio["\']\s*:\s*["\']([^"\']+)["\']', buf or "")
+                if m_ar:
+                    cast_ar = m_ar.group(1).strip()
+                    bubble.show_art_loading_placeholder(aspect_ratio=cast_ar, prompt=None)
+            else:
+                full_text = (prior_text or "") + (buf or "")
+                img_match = art_filter.RE_IMAGE_FULL.search(full_text)
+                if img_match:
+                    tag_content = img_match.group(0)
+                    m_prompt = TextRegexFilter.RE_IMAGE_TAG.search(tag_content)
+                    if m_prompt:
+                        extracted_prompt = m_prompt.group(1).strip()
+                bubble.show_art_loading_placeholder(aspect_ratio=cast_ar, prompt=extracted_prompt)
 
         if not chunk_to_render:
             return

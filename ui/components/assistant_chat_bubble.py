@@ -362,21 +362,8 @@ class AssistantChatMessageWidget(ChatMessageWidget):
         prompt: Optional[str] = None
     ):
         """Отображает киберпанк-лоадер синтеза кадра в теле бабла с плавной анимацией разворачивания."""
-        if getattr(self, "art_placeholder", None) is not None:
-            return
-
-        if getattr(self, "art_proposal_chip", None) is not None:
-            self.art_proposal_chip.setVisible(False)
-
         if not hasattr(self, "bubble_container") or not self.bubble_container:
             return
-
-        # 1. Мгновенное скрытие пустого текста без остаточных отступов
-        if not self.raw_text or not self.raw_text.strip():
-            if hasattr(self, "text_browser") and self.text_browser:
-                self.text_browser.setFixedHeight(0)
-                self.text_browser.setVisible(False)
-                self.text_browser.hide()
 
         # Fallback к visual_intent бабла, если параметры не переданы явно
         if aspect_ratio is None or prompt is None:
@@ -391,6 +378,42 @@ class AssistantChatMessageWidget(ChatMessageWidget):
                     aspect_ratio = getattr(vi, "aspect_ratio", None) or getattr(vi, "ar", None)
                 if prompt is None:
                     prompt = getattr(vi, "prompt", None)
+
+        existing = getattr(self, "art_placeholder", None)
+        if existing is not None:
+            new_w, new_h = CyberpunkArtPlaceholderWidget.calculate_target_size(
+                aspect_ratio=aspect_ratio,
+                prompt=prompt,
+            )
+            if (new_w, new_h) == (existing.target_width, existing.target_height):
+                return
+
+            existing.target_width = new_w
+            existing.target_height = new_h
+            existing.setFixedWidth(new_w)
+            base_min_w = getattr(self, "_pre_placeholder_min_width", 0)
+            self.bubble_container.setMinimumWidth(max(base_min_w, new_w))
+
+            anim_group = getattr(self, "_placeholder_anim_group", None)
+            height_anim = getattr(self, "_placeholder_height_anim", None)
+            if anim_group is not None and anim_group.state() == QParallelAnimationGroup.State.Running and height_anim is not None:
+                height_anim.setEndValue(new_h)
+            else:
+                existing.setFixedHeight(new_h)
+
+            self._update_bubble_geometry()
+            self._adjust_text_height()
+            return
+
+        if getattr(self, "art_proposal_chip", None) is not None:
+            self.art_proposal_chip.setVisible(False)
+
+        # 1. Мгновенное скрытие пустого текста без остаточных отступов
+        if not self.raw_text or not self.raw_text.strip():
+            if hasattr(self, "text_browser") and self.text_browser:
+                self.text_browser.setFixedHeight(0)
+                self.text_browser.setVisible(False)
+                self.text_browser.hide()
 
         # 2. Создание плейсхолдера с анимацией разворачивания по высоте и прозрачности
         placeholder = CyberpunkArtPlaceholderWidget(
@@ -412,8 +435,8 @@ class AssistantChatMessageWidget(ChatMessageWidget):
         if layout:
             layout.addWidget(placeholder)
 
-        if self.bubble_container:
-            self.bubble_container.setMinimumWidth(max(self.bubble_container.minimumWidth(), target_w))
+        self._pre_placeholder_min_width = self.bubble_container.minimumWidth()
+        self.bubble_container.setMinimumWidth(max(self._pre_placeholder_min_width, target_w))
 
         anim_group = QParallelAnimationGroup(self)
 
@@ -441,12 +464,13 @@ class AssistantChatMessageWidget(ChatMessageWidget):
         height_anim.valueChanged.connect(lambda _: _on_anim_step())
 
         def _on_anim_finished():
-            placeholder.setFixedHeight(target_h)
+            placeholder.setFixedHeight(placeholder.target_height)
             placeholder.setGraphicsEffect(None)
             self._update_bubble_geometry()
             self._adjust_text_height()
 
         anim_group.finished.connect(_on_anim_finished)
+        self._placeholder_height_anim = height_anim
         self._placeholder_anim_group = anim_group
         anim_group.start()
 
@@ -458,6 +482,7 @@ class AssistantChatMessageWidget(ChatMessageWidget):
             except Exception:
                 pass
             self._placeholder_anim_group = None
+        self._placeholder_height_anim = None
 
         placeholder = getattr(self, "art_placeholder", None)
         if placeholder is not None:
@@ -468,6 +493,8 @@ class AssistantChatMessageWidget(ChatMessageWidget):
             except Exception:
                 pass
             self.art_placeholder = None
+            if hasattr(self, "_pre_placeholder_min_width") and getattr(self, "bubble_container", None):
+                self.bubble_container.setMinimumWidth(self._pre_placeholder_min_width)
             self._update_bubble_geometry()
             self._adjust_text_height()
 

@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QMessageBox,
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     PushButton,
@@ -36,7 +36,7 @@ from ui.common.palette_utils import extract_adaptive_palette
 logger = logging.getLogger("NeonRoute.DependencyDialog")
 
 
-class DependencyDialog(FramelessDialog):
+class DependencyDialog(IsolatedFramelessDialog):
     """
     Диалоговое окно «Проверка компонентов» NeonRoute в стиле Windows 11 Fluent Design.
     """
@@ -77,7 +77,7 @@ class DependencyDialog(FramelessDialog):
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         """Ищет активные обои в иерархии родительских окон для адаптивной палитры."""
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap:
                 return p.background_pixmap
@@ -419,9 +419,9 @@ class DependencyDialog(FramelessDialog):
 
         self.update_adaptive_palette()
 
-        if self.parent():
+        if self.logical_parent():
             try:
-                parent_geom = self.parent().geometry()
+                parent_geom = self.logical_parent().geometry()
                 x = parent_geom.x() + (parent_geom.width() - self.width()) // 2
                 y = parent_geom.y() + (parent_geom.height() - self.height()) // 2
                 self.move(max(20, x), max(20, y))

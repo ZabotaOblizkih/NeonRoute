@@ -13,7 +13,7 @@ from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLabel, QWidget, QFrame
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     ComboBox,
@@ -28,7 +28,7 @@ from utils.config_manager import ConfigManager
 logger = logging.getLogger("NeonRoute.ModeModelSettingsDialog")
 
 
-class EngineerSettingsDialog(FramelessDialog):
+class EngineerSettingsDialog(IsolatedFramelessDialog):
     """
     Модальное окно выбора моделей по режимам в стиле Windows 11 Fluent Design.
     Позволяет настраивать постоянные GGUF-модели отдельно для:
@@ -38,7 +38,7 @@ class EngineerSettingsDialog(FramelessDialog):
     """
 
     def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent=parent if isinstance(parent, QWidget) else None)
+        super().__init__(parent=parent)
         self._parent_ref = parent
         self.setWindowTitle("Выбор моделей по режимам — NeonRoute")
         self.setObjectName("ModeModelSettingsDialog")

@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QFrame, QLabel,
     QStackedWidget, QSplitter, QListWidgetItem
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     TitleLabel,
@@ -226,7 +226,7 @@ class SkillListItemWidget(QWidget):
         layout.addLayout(text_layout, stretch=1)
 
 
-class KnowledgeManagerDialog(FramelessDialog):
+class KnowledgeManagerDialog(IsolatedFramelessDialog):
     """
     Модальное окно управления базой знаний и скиллами Эларии.
     Построено исключительно на компонентах PyQt-Fluent-Widgets (qfluentwidgets).
@@ -265,7 +265,7 @@ class KnowledgeManagerDialog(FramelessDialog):
         self._load_system_prompt()
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap and not p.background_pixmap.isNull():
                 return p.background_pixmap
@@ -637,7 +637,7 @@ class KnowledgeManagerDialog(FramelessDialog):
         ConfigManager.save_config(cfg)
 
         # Обновляем память окна, если доступно
-        parent_win = self.parent()
+        parent_win = self.logical_parent()
         if parent_win and hasattr(parent_win, "app_config") and isinstance(parent_win.app_config, dict):
             parent_win.app_config["assistant_custom_prompt_template"] = new_text
 
@@ -738,7 +738,7 @@ class KnowledgeManagerDialog(FramelessDialog):
         if is_builtin:
             try:
                 from services.assistant_prompt_builder import AssistantPromptBuilder
-                parent_win = self.parent()
+                parent_win = self.logical_parent()
                 u_name = None
                 if parent_win and hasattr(parent_win, "app_config") and isinstance(parent_win.app_config, dict):
                     u_name = parent_win.app_config.get("user_name")

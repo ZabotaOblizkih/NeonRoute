@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
     QHeaderView, QMessageBox, QFrame, QWidget, QApplication,
     QSplitter, QFormLayout, QScrollArea
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     LineEdit,
@@ -81,7 +81,7 @@ from ui.models_manager.mixins import (
 
 
 class ModelsManagerDialog(
-    FramelessDialog,
+    IsolatedFramelessDialog,
     ModelPipelineFormMixin,
     ForgeCivitaiSyncMixin,
     FP8ConversionMixin,
@@ -420,6 +420,12 @@ class ModelsManagerDialog(
         self.btn_civitai_catalog.setToolTip("Открыть каталог и загрузчик моделей Civitai с автосохранением в Forge")
         self.btn_civitai_catalog.clicked.connect(self._open_civitai_catalog)
         tbl_bar.addWidget(self.btn_civitai_catalog)
+
+        self.btn_cleanup_missing = PushButton("Очистить отсутствующие", left_widget, icon=FIF.DELETE)
+        self.btn_cleanup_missing.setToolTip("Удалить из списка профили моделей, чьи файлы отсутствуют на диске")
+        self.btn_cleanup_missing.clicked.connect(self._cleanup_missing_models)
+        self.btn_cleanup_missing.setVisible(False)
+        tbl_bar.addWidget(self.btn_cleanup_missing)
 
         tbl_bar.addStretch()
 
@@ -999,9 +1005,6 @@ class ModelsManagerDialog(
             }
             models_to_save.append(model_item)
 
-        if not models_to_save:
-            return
-
         if hasattr(self, "router") and self.router:
             self.router.save_profiles(models_to_save)
         save_art_director_models(models_to_save)
@@ -1012,9 +1015,6 @@ class ModelsManagerDialog(
         Сохраняет модели в data/art_director_models.json и запускает неблокирующее обновление FastEmbed.
         """
         self._save_models_to_json()
-        if not self.models:
-            QMessageBox.warning(self, "Ошибка", "Таблица моделей пуста.")
-            return
 
         # 2. Неблокирующее обновление FastEmbed эмбеддингов
         if self.art_director and hasattr(self.art_director, "router") and self.art_director.router:

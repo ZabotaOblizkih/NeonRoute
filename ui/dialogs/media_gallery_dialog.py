@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QApplication,
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     PushButton,
@@ -126,7 +126,7 @@ class ThumbnailButton(QPushButton):
             pass
 
 
-class ChatMediaGalleryDialog(FramelessDialog):
+class ChatMediaGalleryDialog(IsolatedFramelessDialog):
     """
     Диалоговое окно «Медиа галерея» NeonRoute в стиле Windows 11 Fluent Design.
     """
@@ -198,7 +198,7 @@ class ChatMediaGalleryDialog(FramelessDialog):
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         """Ищет активные обои в иерархии родительских окон для адаптивной палитры."""
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap:
                 return p.background_pixmap

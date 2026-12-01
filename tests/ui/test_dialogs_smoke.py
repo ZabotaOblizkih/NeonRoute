@@ -37,7 +37,7 @@ def dummy_window(qapp):
 
 @pytest.mark.parametrize("dialog_cls_path,title_substr", [
     ("ui.dialogs.about_dialog.AboutDialog", "О программе"),
-    ("ui.dialogs.help_dialog.HelpDialog", "Горячие клавиши"),
+    ("ui.dialogs.help_dialog.HelpDialog", "Руководство пользователя"),
 ])
 def test_simple_frameless_dialog_init_palette_and_escape(qapp, dummy_window, dialog_cls_path, title_substr):
     import importlib
@@ -74,16 +74,57 @@ def test_help_dialog_search_filter(qapp, dummy_window):
     dialog.show()
     try:
         assert len(dialog._cards) > 0
-        assert all(card.isVisible() for card in dialog._cards)
+        assert all(not card.isHidden() for card in dialog._cards)
 
-        dialog._on_search_changed("Ctrl + B")
+        dialog._on_search_changed("VRAM")
         visible_cards = [c for c in dialog._cards if not c.isHidden()]
-        assert 1 <= len(visible_cards) < len(dialog._cards)
+        assert 1 <= len(visible_cards) <= len(dialog._cards)
+
+        dialog._on_search_changed("абракадабра_несуществующий_запрос_xyz")
+        assert all(card.isHidden() for card in dialog._cards)
 
         dialog._on_search_changed("")
-        assert all(card.isVisible() for card in dialog._cards)
+        assert all(not card.isHidden() for card in dialog._cards)
     finally:
         dialog.deleteLater()
+
+
+def test_help_dialog_missing_readme_fallback(qapp, dummy_window, tmp_path, monkeypatch):
+    from ui.dialogs.help_dialog import HelpDialog
+
+    monkeypatch.setattr(HelpDialog, "_get_readme_path", lambda self: tmp_path / "MISSING_README.md")
+    dialog = HelpDialog(dummy_window)
+    dialog.show()
+    try:
+        assert len(dialog._cards) > 0
+        dialog._on_search_changed("Ctrl + B")
+        visible_cards = [c for c in dialog._cards if not c.isHidden()]
+        assert len(visible_cards) == 1
+    finally:
+        dialog.deleteLater()
+
+
+def test_parse_readme_sections_handles_details_and_images():
+    from ui.dialogs.help_dialog import parse_readme_sections
+
+    sample = (
+        "# NeonRoute\n\n"
+        '<p align="center"><img src="docs/assets/splash.gif"></p>\n\n'
+        "Краткое введение.\n\n"
+        "## Скриншоты интерфейса\n\n"
+        "| A | B |\n| :---: | :---: |\n| ![A](a.png) | ![B](b.png) |\n\n"
+        "## Быстрый старт\n\n"
+        "1. Шаг первый.\n\n"
+        "<details>\n<summary><b>Дополнительно</b></summary>\n\nСкрытый текст про VRAM.\n\n</details>\n"
+    )
+    sections = parse_readme_sections(sample)
+    titles = [s.title for s in sections]
+    assert "🚀 О проекте NeonRoute" in titles
+    assert "Скриншоты интерфейса" not in titles
+    assert "Быстрый старт" in titles
+    assert "Дополнительно" in titles
+    collapsible = [s for s in sections if s.collapsible]
+    assert len(collapsible) == 1 and "VRAM" in collapsible[0].plain_text
 
 
 def test_image_preview_dialog_contract_and_accordion(qapp, tmp_path):

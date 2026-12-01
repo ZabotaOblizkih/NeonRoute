@@ -433,6 +433,48 @@ class ForgeClient(QObject):
             logger.debug(f"Failed to fetch models from Forge: {e}")
             return []
 
+    def get_disk_checkpoints(self) -> Tuple[bool, List[str]]:
+        """
+        Scans local Forge checkpoint directories strictly on disk.
+        Returns (found_any_dir, filenames) so callers can distinguish
+        'Forge directory not configured/offline' from '0 checkpoints on disk'.
+        """
+        import config
+        mod_root = globals().get("FORGE_ROOT_DIR")
+        cfg_root = getattr(config, "FORGE_ROOT_DIR", None)
+        curr_root = mod_root if (mod_root is not None and mod_root != cfg_root) else (cfg_root or mod_root)
+
+        candidate_dirs = []
+        if (mod_root is None or mod_root == cfg_root) and hasattr(config, "get_forge_models_dir"):
+            try:
+                candidate_dirs.append(config.get_forge_models_dir())
+            except Exception:
+                pass
+        if curr_root:
+            p_root = Path(curr_root).resolve()
+            candidate_dirs.extend([
+                p_root / "models" / "Stable-diffusion",
+                p_root / "webui" / "models" / "Stable-diffusion",
+                p_root / "webui_forge_cu121_torch231" / "webui" / "models" / "Stable-diffusion"
+            ])
+
+        seen_dirs = set()
+        checkpoints: List[str] = []
+        for cand_dir in candidate_dirs:
+            try:
+                r_dir = Path(cand_dir).resolve()
+                if r_dir in seen_dirs or not r_dir.is_dir():
+                    continue
+                seen_dirs.add(r_dir)
+                for f in r_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt"):
+                        if f.name not in checkpoints:
+                            checkpoints.append(f.name)
+            except Exception as e:
+                logger.debug(f"Failed to scan local Forge models dir {cand_dir}: {e}")
+
+        return bool(seen_dirs), checkpoints
+
     def get_installed_checkpoints(self) -> List[str]:
         """
         Retrieves list of checkpoint names/files installed in Forge.
@@ -459,39 +501,10 @@ class ForgeClient(QObject):
             except Exception as e:
                 logger.debug(f"Failed to fetch installed checkpoints from Forge API: {e}")
 
-        # Local directory fallback scan (discovers files instantly if Forge is offline or booting)
-        import config
-        mod_root = globals().get("FORGE_ROOT_DIR")
-        cfg_root = getattr(config, "FORGE_ROOT_DIR", None)
-        curr_root = mod_root if (mod_root is not None and mod_root != cfg_root) else (cfg_root or mod_root)
-
-        candidate_dirs = []
-        if (mod_root is None or mod_root == cfg_root) and hasattr(config, "get_forge_models_dir"):
-            try:
-                candidate_dirs.append(config.get_forge_models_dir())
-            except Exception:
-                pass
-        if curr_root:
-            p_root = Path(curr_root).resolve()
-            candidate_dirs.extend([
-                p_root / "models" / "Stable-diffusion",
-                p_root / "webui" / "models" / "Stable-diffusion",
-                p_root / "webui_forge_cu121_torch231" / "webui" / "models" / "Stable-diffusion"
-            ])
-
-        seen_dirs = set()
-        for cand_dir in candidate_dirs:
-            try:
-                r_dir = Path(cand_dir).resolve()
-                if r_dir in seen_dirs or not r_dir.is_dir():
-                    continue
-                seen_dirs.add(r_dir)
-                for f in r_dir.iterdir():
-                    if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt"):
-                        if f.name not in checkpoints:
-                            checkpoints.append(f.name)
-            except Exception as e:
-                logger.debug(f"Failed to scan local Forge models dir {cand_dir}: {e}")
+        _, disk_checkpoints = self.get_disk_checkpoints()
+        for name in disk_checkpoints:
+            if name not in checkpoints:
+                checkpoints.append(name)
 
         return checkpoints
 

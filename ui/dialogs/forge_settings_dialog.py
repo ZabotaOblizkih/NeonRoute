@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QFileDialog,
 )
-from qframelesswindow import FramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -61,7 +61,7 @@ from utils.config_manager import ConfigManager
 logger = logging.getLogger("NeonRoute.ForgeSettingsDialog")
 
 
-class ForgeSettingsDialog(FramelessDialog):
+class ForgeSettingsDialog(IsolatedFramelessDialog):
     """
     Модальный диалог настройки SD WebUI Forge:
     - Выбор и валидация рабочей директории Forge
@@ -73,7 +73,7 @@ class ForgeSettingsDialog(FramelessDialog):
     """
 
     def __init__(self, parent: Optional[QWidget] = None, auto_start_download: bool = False):
-        super().__init__(parent=parent if isinstance(parent, QWidget) else None)
+        super().__init__(parent=parent)
         self._parent_ref = parent
         self._auto_start_download = auto_start_download
         self._hardware_spec: Optional[ForgeInstallSpec] = None

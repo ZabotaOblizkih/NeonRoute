@@ -694,3 +694,66 @@ def test_clean_release_starts_empty_and_populates_from_forge_scan(qapp, isolated
     dialog.reject()
 
 
+def test_models_manager_delete_persists_including_empty_list(qapp, isolated_storage):
+    """Удаление модели (вплоть до пустого списка) сразу сохраняется в art_director_models.json."""
+    with patch.object(ModelsManagerDialog, "_start_forge_scan"):
+        dialog = ModelsManagerDialog()
+
+    assert dialog.table.rowCount() == 2
+    first_id = dialog.row_widgets[0]["id"]
+    second_id = dialog.row_widgets[1]["id"]
+
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        dialog._remove_model_by_id(first_id)
+        assert len(load_art_director_models()) == 1
+
+        dialog._remove_model_by_id(second_id)
+        assert dialog.table.rowCount() == 0
+        assert load_art_director_models() == []
+
+    dialog.reject()
+
+    # Повторное открытие: удалённые модели не возвращаются
+    with patch.object(ModelsManagerDialog, "_start_forge_scan"):
+        dialog2 = ModelsManagerDialog()
+    assert dialog2.table.rowCount() == 0
+    dialog2.reject()
+
+
+def test_models_manager_marks_and_cleans_missing_disk_models(qapp, isolated_storage):
+    """Щадящий режим: отсутствующие на диске модели помечаются, отключаются и очищаются по кнопке."""
+    mock_forge = MagicMock()
+    mock_forge.get_disk_checkpoints.return_value = (True, ["sdxl_anime_v1.safetensors"])
+
+    with patch.object(ModelsManagerDialog, "_start_forge_scan"):
+        dialog = ModelsManagerDialog(forge_client=mock_forge)
+
+    dialog._scan_silent = True
+    dialog._on_forge_scan_completed(
+        raw_models=[],
+        installed_list=["sdxl_anime_v1.safetensors"],
+        upscalers=[],
+    )
+
+    present_row = dialog.row_widgets[0]
+    missing_row = dialog.row_widgets[1]
+    assert present_row.get("missing_on_disk") is False
+    assert missing_row.get("missing_on_disk") is True
+    assert not missing_row["chk"].isChecked()
+    assert not missing_row["chk"].isEnabled()
+    assert "[Нет на диске]" in missing_row["item_ckpt"].text()
+    assert not dialog.btn_cleanup_missing.isHidden()
+    assert "(1)" in dialog.btn_cleanup_missing.text()
+
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        dialog._cleanup_missing_models()
+
+    assert dialog.table.rowCount() == 1
+    assert dialog.row_widgets[0]["checkpoint"] == "sdxl_anime_v1.safetensors"
+    assert dialog.btn_cleanup_missing.isHidden()
+    saved = load_art_director_models()
+    assert [m["checkpoint"] for m in saved] == ["sdxl_anime_v1.safetensors"]
+
+    dialog.reject()
+
+
