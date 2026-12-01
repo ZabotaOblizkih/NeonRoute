@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -1065,6 +1066,76 @@ def publish_github_release(
         (manifest_path, "application/json"),
     ]
 
+    def _upload_release_asset_with_progress(
+        requests_mod,
+        upload_url: str,
+        asset_path: Path,
+        content_type: str,
+        max_attempts: int = 3,
+        chunk_size: int = 256 * 1024,
+    ) -> bool:
+        """Загружает ассет на GitHub Releases с отображением прогресса и ограниченным числом повторов."""
+        asset_name = asset_path.name
+        total_size = asset_path.stat().st_size
+        total_mb = total_size / (1024 * 1024)
+
+        for attempt in range(1, max_attempts + 1):
+            print(f"  [INFO] Загрузка ассета {asset_name} ({total_size} байт, попытка {attempt}/{max_attempts})...")
+            up_headers = dict(headers)
+            up_headers["Content-Type"] = content_type
+            up_headers["Content-Length"] = str(total_size)
+
+            try:
+                with open(asset_path, "rb") as f:
+                    def _iter_chunks():
+                        sent = 0
+                        last_print = 0.0
+                        while True:
+                            chunk = f.read(chunk_size)
+                            if not chunk:
+                                break
+                            sent += len(chunk)
+                            now = time.monotonic()
+                            if sent == total_size or (now - last_print) >= 0.2:
+                                pct = (sent * 100.0 / total_size) if total_size > 0 else 100.0
+                                print(
+                                    f"\r  [UPLOAD] {asset_name}: {pct:5.1f}% ({sent / (1024 * 1024):.1f}/{total_mb:.1f} MB)",
+                                    end="",
+                                    flush=True,
+                                )
+                                last_print = now
+                            yield chunk
+
+                    up_resp = requests_mod.post(
+                        upload_url,
+                        headers=up_headers,
+                        data=_iter_chunks(),
+                        timeout=300,
+                    )
+                print()
+                if up_resp.status_code in (200, 201):
+                    print(f"  [OK] Ассет {asset_name} загружен.")
+                    return True
+
+                print(f"  [WARN] Ошибка загрузки {asset_name}: HTTP {up_resp.status_code} {up_resp.text}")
+                if up_resp.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                    delay = 2 * attempt
+                    print(f"  [INFO] Повторная попытка через {delay} с...")
+                    time.sleep(delay)
+                    continue
+                return False
+            except requests_mod.exceptions.RequestException as exc:
+                print()
+                if attempt < max_attempts:
+                    delay = 2 * attempt
+                    print(f"  [WARN] Сбой загрузки {asset_name} ({exc}). Повтор через {delay} с...")
+                    time.sleep(delay)
+                    continue
+                print(f"  [ERROR] Не удалось загрузить {asset_name} после {max_attempts} попыток: {exc}")
+                return False
+
+        return False
+
     for asset_path, content_type in assets_to_upload:
         asset_name = asset_path.name
         if asset_name in existing_assets and existing_assets[asset_name]:
@@ -1075,20 +1146,14 @@ def publish_github_release(
                 print(f"  [ERROR] Не удалось удалить ассет {asset_name}: HTTP {del_resp.status_code}")
                 return False
 
-        print(f"  [INFO] Загрузка ассета {asset_name} ({asset_path.stat().st_size} байт)...")
-        up_headers = dict(headers)
-        up_headers["Content-Type"] = content_type
-        with open(asset_path, "rb") as f:
-            up_resp = requests.post(
-                f"{upload_base}?name={asset_name}",
-                headers=up_headers,
-                data=f,
-                timeout=300,
-            )
-        if up_resp.status_code not in (200, 201):
-            print(f"  [ERROR] Ошибка загрузки {asset_name}: HTTP {up_resp.status_code} {up_resp.text}")
+        if not _upload_release_asset_with_progress(
+            requests_mod=requests,
+            upload_url=f"{upload_base}?name={asset_name}",
+            asset_path=asset_path,
+            content_type=content_type,
+            max_attempts=3,
+        ):
             return False
-        print(f"  [OK] Ассет {asset_name} загружен.")
 
     print(f"  [SUCCESS] Релиз {tag_name} успешно опубликован: {release_data.get('html_url', '')}")
     return True
