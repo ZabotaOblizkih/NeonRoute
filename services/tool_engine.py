@@ -894,7 +894,19 @@ class ToolEngine:
                 except ValueError:
                     continue
         if not target_dt:
+            logger.warning(f"[Reminder] Невалидное время от модели: raw={time!r}, parsed={target_dt}")
             return f"[Ошибка]: Не удалось распознать время '{time}'."
+        if target_dt < now:
+            if (now - target_dt) < timedelta(hours=24):
+                raw_dt = target_dt
+                target_dt += timedelta(days=1)
+                logger.info(
+                    f"[Reminder] Время {raw_dt} оказалось в прошлом (<24ч), "
+                    f"скорректировано на {target_dt.strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+            else:
+                logger.warning(f"[Reminder] Невалидное время от модели: raw={time!r}, parsed={target_dt}")
+                return "[Ошибка]: Указанное время уже прошло."
         target_iso = target_dt.strftime("%Y-%m-%d %H:%M:%S")
         r_id = memory_db.add_reminder(text, target_iso)
         if r_id != -1:

@@ -4,8 +4,11 @@ Periodically polls SQLite for due reminders and dispatches Windows Tray,
 PowerShell Toasts, and in-app neon Toast widgets.
 """
 
+import os
 import subprocess
+import threading
 import logging
+from datetime import datetime
 from typing import List, Optional
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QSystemTrayIcon, QStyle, QWidget
@@ -44,14 +47,39 @@ class ReminderController(QObject):
                 r_id = item["id"]
                 r_text = item["text"]
                 r_time = item["remind_at"]
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                logger.info(f"[Reminder] Срабатывание #{r_id} (план: {r_time}, факт: {now_str}): {r_text!r}")
                 memory_db.mark_reminder_done(r_id)
 
-                self._dispatch_toast(r_text, r_time)
+                self._dispatch_toast(r_text, r_time, reminder_id=r_id)
                 self.reminder_triggered.emit(r_text)
         except Exception as e:
             logger.debug(f"[ReminderController] Heartbeat error: {e}")
 
-    def _dispatch_toast(self, text: str, remind_at: str):
+    @staticmethod
+    def _monitor_powershell_toast(proc: subprocess.Popen) -> None:
+        """Проверяет код возврата и stderr процесса PowerShell Toast без блокировки UI."""
+        try:
+            _, stderr_bytes = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            logger.warning("[Reminder] Windows Toast (PowerShell) превысил таймаут 15с и был завершён")
+            return
+        except Exception as e:
+            logger.debug(f"[Reminder] Ошибка чтения результата PowerShell Toast: {e}")
+            return
+
+        stderr_text = ""
+        if stderr_bytes:
+            try:
+                stderr_text = stderr_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                stderr_text = stderr_bytes.decode("cp1251", errors="replace").strip()
+
+        if proc.returncode != 0 or stderr_text:
+            logger.warning(f"[Reminder] Windows Toast вернул код {proc.returncode}: {stderr_text}")
+
+    def _dispatch_toast(self, text: str, remind_at: str, reminder_id: Optional[int] = None):
         # 1. Native Windows Tray
         try:
             self.tray_icon.showMessage(
@@ -61,22 +89,35 @@ class ReminderController(QObject):
                 12000
             )
         except Exception as te:
-            logger.debug(f"[ReminderController] Tray error: {te}")
+            logger.warning(f"[Reminder] Сбой QSystemTrayIcon.showMessage: {te}")
 
         # 2. PowerShell Toast Notification
         try:
+            env = os.environ.copy()
+            env["NR_TOAST_TEXT"] = str(text)
             ps_cmd = (
-                f'[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; '
-                f'$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); '
-                f'$textNodes = $template.GetElementsByTagName("text"); '
-                f'$textNodes.Item(0).AppendChild($template.CreateTextNode("Элария • Напоминание")) > $null; '
-                f'$textNodes.Item(1).AppendChild($template.CreateTextNode("{text}")) > $null; '
-                f'$toast = [Windows.UI.Notifications.ToastNotification]::new($template); '
-                f'[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("NeonRoute").Show($toast);'
+                '[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; '
+                '$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); '
+                '$textNodes = $template.GetElementsByTagName("text"); '
+                '$textNodes.Item(0).AppendChild($template.CreateTextNode("Элария • Напоминание")) > $null; '
+                '$textNodes.Item(1).AppendChild($template.CreateTextNode($env:NR_TOAST_TEXT)) > $null; '
+                '$toast = [Windows.UI.Notifications.ToastNotification]::new($template); '
+                '[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("NeonRoute").Show($toast);'
             )
-            subprocess.Popen(["powershell", "-WindowStyle", "Hidden", "-Command", ps_cmd], creationflags=0x08000000)
-        except Exception:
-            pass
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=0x08000000,
+            )
+            threading.Thread(
+                target=self._monitor_powershell_toast,
+                args=(proc,),
+                daemon=True,
+            ).start()
+        except Exception as e:
+            logger.error(f"[Reminder] Не удалось запустить PowerShell для Windows Toast: {e}", exc_info=True)
 
         # 3. In-App Neon Toast Widget
         toast = ReminderToastWidget(text, remind_at, self.window)
@@ -96,6 +137,8 @@ class ReminderController(QObject):
         toast.show()
         toast.raise_()
         self._active_toasts.append(toast)
+        rid_label = f"#{reminder_id}" if reminder_id is not None else "ad-hoc"
+        logger.debug(f"[Reminder] Отображён внутриоконный ReminderToastWidget для {rid_label}")
 
     def cleanup(self) -> None:
         """Останавливает внутренний таймер и убирает трей-иконку с панели задач."""

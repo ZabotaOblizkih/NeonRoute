@@ -475,89 +475,6 @@ class ChatFlowControllerMixin:
         self._send_click_ts = time.perf_counter()
         self._last_llm_msg_text = None
 
-        # Гарантированный детерминированный перехват установки напоминаний
-        if re.search(r'^\s*(?:элария,?\s*)?напомни\b', text, re.IGNORECASE):
-            from services.tool_engine import ToolEngine
-            from datetime import datetime
-            import dateparser
-
-            raw_payload = re.sub(r'^\s*(?:элария,?\s*)?напомни(?:\s+мне)?\s+', '', text, flags=re.IGNORECASE).strip()
-            target_dt = None
-            matched_time_str = ""
-            action_text = ""
-            now = datetime.now()
-
-            # Регулярное выражение для точного захвата временной конструкции
-            time_pattern = (
-                r'('
-                r'\d{1,2}\.\d{1,2}(?:\.\d{2,4})?(?:\s+(?:в\s+)?\d{1,2}:\d{2}(?::\d{2})?)?'
-                r'|\d{1,2}\s+[а-яё]+(?:\s+\d{4}(?:\s*года?)?)?(?:\s+(?:в\s+)?\d{1,2}:\d{2}(?::\d{2})?)?'
-                r'|(?:сегодня|завтра|послезавтра)(?:\s+(?:в\s+)?(?:\d{1,2}:\d{2}(?::\d{2})?|полдень|полночь|вечер\w*|утр\w*))?'
-                r'|через\s+[^\s,]+(?:\s+[^\s,]+)?'
-                r'|\bв\s+\d{1,2}:\d{2}(?::\d{2})?'
-                r')'
-            )
-
-            m_time = re.search(time_pattern, raw_payload, re.IGNORECASE)
-            dp_settings = {
-                'PREFER_DATES_FROM': 'future',
-                'RELATIVE_BASE': now,
-                'DATE_ORDER': 'DMY',
-                'RETURN_AS_TIMEZONE_AWARE': False
-            }
-
-            if m_time:
-                matched_time_str = m_time.group(1).strip()
-                # Нормализация для dateparser: замена "полдень" на 12:00, "полночь" на 00:00
-                parseable_str = re.sub(r'\bполдень\b', '12:00', matched_time_str, flags=re.IGNORECASE)
-                parseable_str = re.sub(r'\bполночь\b', '00:00', parseable_str, flags=re.IGNORECASE)
-                parseable_str = re.sub(r'\b(?:в|at|к)\s+', '', parseable_str, flags=re.IGNORECASE).strip()
-
-                target_dt = dateparser.parse(parseable_str, languages=['ru', 'en'], settings=dp_settings)
-                if target_dt:
-                    action_candidate = raw_payload.replace(matched_time_str, '', 1).strip()
-                    action_candidate = re.sub(
-                        r'^(?:[,\s\-—:]+)*(?:пожалуйста,?\s*)?(?:о\s+том,?\s*)?(?:чтобы|что бы|что)?\s*(?:я\s+)?',
-                        '', action_candidate, flags=re.IGNORECASE
-                    ).strip(' ,:;-—.?!\t\n')
-                    action_text = action_candidate or "напоминание"
-
-            if not target_dt:
-                # Фоллбэк на fuzzy search_dates, если конструкция нестандартная
-                try:
-                    from dateparser.search import search_dates
-                    found = search_dates(raw_payload, languages=['ru'], settings=dp_settings)
-                    if found:
-                        matched_time_str, target_dt = found[0]
-                        action_candidate = raw_payload.replace(matched_time_str, '', 1).strip()
-                        action_candidate = re.sub(
-                            r'^(?:[,\s\-—:]+)*(?:пожалуйста,?\s*)?(?:о\s+том,?\s*)?(?:чтобы|что бы|что)?\s*(?:я\s+)?',
-                            '', action_candidate, flags=re.IGNORECASE
-                        ).strip(' ,:;-—.?!\t\n')
-                        action_text = action_candidate or "напоминание"
-                except Exception:
-                    pass
-
-            if target_dt:
-                time_arg = target_dt.strftime("%Y-%m-%d %H:%M:%S")
-                final_action = action_text if action_text else "напоминание"
-                res_str = ToolEngine.set_reminder(final_action, time_arg)
-
-                self.input_box.clear()
-                self._append_message("Вы", text, is_user=True)
-
-                if res_str.startswith("[Ошибка"):
-                    reply_text = f"Не смогла установить напоминание: {res_str}"
-                else:
-                    friendly_time = target_dt.strftime("%d.%m.%Y в %H:%M")
-                    reply_text = f"Договорились, напомню {friendly_time}: «{final_action}»."
-
-                self._append_message("Элария", reply_text, is_user=False)
-                self.chat_history.append({"role": "user", "content": text})
-                # Сохраняем сессию тихо без запуска экстрактора памяти
-                self._sync_turn(role="assistant", content=reply_text, replace_last=True, trigger_memory=False)
-                return
-
         try:
             self.input_box.clear()
             attached_copy = list(self.attached_files)
@@ -1022,6 +939,12 @@ class ChatFlowControllerMixin:
         buf = self._stream_token_buffer
         bubble = getattr(self, "_turn_bubble", None)
 
+        held_tool_tail = ""
+        m_tool_stream = re.search(r'<<TOOL|<<$', buf, flags=re.IGNORECASE)
+        if m_tool_stream:
+            held_tool_tail = buf[m_tool_stream.start():]
+            buf = buf[:m_tool_stream.start()]
+
         from services.assistant_flow import StreamArtTagFilter
         art_filter = getattr(self, "_stream_art_filter", None)
         if art_filter is None:
@@ -1030,7 +953,7 @@ class ChatFlowControllerMixin:
 
         prior_text = getattr(bubble, "raw_text", "") if bubble is not None else ""
         chunk_to_render, has_art_trigger = art_filter.process_buffer(buf, prior_text=prior_text, force=force)
-        self._stream_token_buffer = art_filter.buffer
+        self._stream_token_buffer = art_filter.buffer + held_tool_tail
 
         if has_art_trigger and bubble is not None and hasattr(bubble, "show_art_loading_placeholder"):
             extracted_prompt = None

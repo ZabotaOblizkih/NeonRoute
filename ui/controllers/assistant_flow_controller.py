@@ -977,6 +977,31 @@ class AssistantFlowControllerMixin:
             user_requested_art=user_asked_art,
         )
 
+        # Однопроходное исполнение <<TOOL:set_reminder>> строго в режиме Assistant
+        from services.tool_engine import ToolEngine
+        if ToolEngine and ToolEngine.has_tool_call(text):
+            tool_calls = ToolEngine.parse_tool_calls(text)
+            reminder_statuses = []
+            for call in tool_calls:
+                if getattr(call, "name", "").lower() == "set_reminder":
+                    p = getattr(call, "params", {}) or {}
+                    r_text = p.get("text") or p.get("message") or p.get("remind") or p.get("content") or (getattr(call, "body", "") or "")
+                    r_time = p.get("time") or p.get("remind_at") or p.get("at") or p.get("when") or ""
+                    logger.info(f"[Reminder] LLM вызвала set_reminder: text={r_text!r}, raw_time={r_time!r}")
+                    res = ToolEngine.execute_tool_call(call)
+                    if res.success:
+                        logger.info(f"[Reminder] Успешно сохранено: {res.output}")
+                        detail = re.sub(r'^\[Успешно\]:\s*', '', str(res.output)).strip()
+                        detail = re.sub(r'^Напоминание\s+#\d+\s+установлено\s+на\s+', '', detail).rstrip('.')
+                        reminder_statuses.append(f"⏰ *Напоминание установлено ({detail})*")
+                    else:
+                        logger.warning(f"[Reminder] Ошибка установки напоминания: {res.output}")
+                        reminder_statuses.append(f"⚠️ *Не удалось установить напоминание: {res.output}*")
+            text = ToolEngine.strip_tool_tags(text).strip()
+            if reminder_statuses:
+                status_block = "\n".join(reminder_statuses)
+                text = f"{text}\n\n{status_block}".strip() if text else status_block
+
         msg_widget = getattr(self, "_turn_bubble", None)
         if msg_widget is None:
             msg_widget = getattr(self, "_current_streaming_widget", None)

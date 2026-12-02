@@ -1501,17 +1501,30 @@ class MemoryDB:
         return self.clear_all()
 
     def add_reminder(self, text: str, remind_at_iso: str) -> int:
-        """Добавляет напоминание в очередь планировщика."""
+        """Добавляет напоминание в очередь планировщика (идемпотентно в окне ±60 сек)."""
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        clean_text = text.strip()
+        clean_remind_at = remind_at_iso.strip()
         try:
             with self._get_connection() as conn:
+                existing = conn.execute(
+                    "SELECT id FROM reminders "
+                    "WHERE status = 'pending' AND text = ? "
+                    "AND ABS((julianday(remind_at) - julianday(?)) * 86400.0) <= 60 "
+                    "ORDER BY id DESC LIMIT 1;",
+                    (clean_text, clean_remind_at)
+                ).fetchone()
+                if existing is not None:
+                    existing_id = int(existing["id"])
+                    logger.info(f"[Reminder] Дубль отклонён (идемпотентность), возвращён существующий id={existing_id}")
+                    return existing_id
                 cursor = conn.execute(
                     "INSERT INTO reminders (text, remind_at, status, created_at) VALUES (?, ?, 'pending', ?);",
-                    (text.strip(), remind_at_iso.strip(), now_str)
+                    (clean_text, clean_remind_at, now_str)
                 )
                 conn.commit()
                 r_id = cursor.lastrowid
-                logger.info(f"Saved new reminder [ID: {r_id}] for {remind_at_iso}: '{text}'")
+                logger.info(f"[Reminder] Записано в SQLite: id={r_id}, remind_at={clean_remind_at}, text={clean_text!r}")
                 return r_id
         except Exception as e:
             logger.error(f"Error adding reminder: {e}")
