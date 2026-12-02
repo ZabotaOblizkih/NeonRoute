@@ -86,3 +86,33 @@ def test_manual_and_direct_image_task_skips_when_forge_offline(qapp):
         mock_release.assert_not_called()
         host._reload_active_lms_model_async.assert_not_called()
         host.task_queue.enqueue.assert_not_called()
+
+
+def test_plan_from_visual_intent_skips_missing_checkpoint_when_available_models_given():
+    from services.art_director.director import ArtDirector
+    from services.art_director.contracts import VisualIntent, TargetSubject
+
+    ad = ArtDirector()
+    ad.router.match_prompt = MagicMock(return_value=("auto_cyberrealistic", 0.91))
+    ad.router.get_profile = MagicMock(return_value={
+        "id": "auto_cyberrealistic",
+        "name": "CyberRealistic",
+        "checkpoint": "cyberrealistic_classicV50Final_pruned_fp16.safetensors",
+        "architecture": "sd15",
+    })
+    ad.router.get_checkpoint_for_model = MagicMock(return_value="cyberrealistic_classicV50Final_pruned_fp16.safetensors")
+
+    intent = VisualIntent(
+        prompt="woman with pink hair in cozy glowing room",
+        target_subject=TargetSubject.COMPANION,
+        suggested_model="realistic",
+        mode="roleplay",
+    )
+    available = [{"title": "cyberrealistic_classicV50Final_pruned_fp16.safetensors", "model_name": "cyberrealistic"}]
+    plan = ad.plan_from_visual_intent(
+        visual_intent=intent,
+        preferred_style=None,
+        available_models=available,
+        mode="roleplay",
+    )
+    assert plan.target_checkpoint == "cyberrealistic_classicV50Final_pruned_fp16.safetensors"

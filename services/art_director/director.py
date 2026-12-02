@@ -922,6 +922,72 @@ class ArtDirector:
 
         canon = selected_profile.canon
         target_ckpt = actual_model_ckpt or (preferred_style if preferred_style and preferred_style.endswith(".safetensors") else selected_profile.canonical_filename)
+
+        if available_models and target_ckpt:
+            def _ckpt_exists_in_available(ckpt_name: Optional[str]) -> bool:
+                if not ckpt_name:
+                    return False
+                c_low = str(ckpt_name).strip().lower()
+                c_base = Path(c_low).name
+                c_stem = Path(c_low).stem
+                for m in available_models:
+                    if isinstance(m, dict):
+                        vals = [str(m.get(k, "")).strip().lower() for k in ("title", "model_name", "filename", "name")]
+                    else:
+                        vals = [str(m).strip().lower()]
+                    for v in vals:
+                        if not v:
+                            continue
+                        if c_low == v or c_base == Path(v).name or (c_base and c_base in v) or (c_stem and c_stem == Path(v).stem):
+                            return True
+                return False
+
+            if not _ckpt_exists_in_available(target_ckpt):
+                has_explicit_pref = bool(
+                    preferred_style
+                    and not preferred_style.startswith("✨")
+                    and preferred_style.lower() not in ("default", "none", "auto")
+                )
+                resolved_real_ckpt = None
+                if not has_explicit_pref and hasattr(self, "router") and self.router:
+                    base_p = (intent.prompt or "").strip()
+                    if base_p:
+                        best_id, score = self.router.match_prompt(base_p)
+                        best_prof = self.router.get_profile(best_id) if best_id and hasattr(self.router, "get_profile") else None
+                        best_ckpt = (best_prof.get("checkpoint") if isinstance(best_prof, dict) else None) or (
+                            self.router.get_checkpoint_for_model(best_id) if best_id else None
+                        )
+                        if _ckpt_exists_in_available(best_ckpt):
+                            logger.info(
+                                f"[ArtDirector] Резолв несуществующего '{target_ckpt}' -> Router match '{best_id}' "
+                                f"(score={score:.4f}, ckpt='{best_ckpt}')"
+                            )
+                            chosen_style = best_id
+                            router_profile = best_prof if isinstance(best_prof, dict) else None
+                            resolved_real_ckpt = best_ckpt
+
+                if not resolved_real_ckpt:
+                    dict_models = [m for m in available_models if isinstance(m, dict)]
+                    if dict_models:
+                        resolved_real_ckpt = find_checkpoint_for_style(selected_profile.id, dict_models)
+                    if not resolved_real_ckpt:
+                        first_m = available_models[0]
+                        resolved_real_ckpt = (
+                            first_m.get("title") or first_m.get("model_name") or first_m.get("filename")
+                            if isinstance(first_m, dict)
+                            else str(first_m)
+                        )
+                    if resolved_real_ckpt:
+                        logger.info(
+                            f"[ArtDirector] Чекпоинт '{target_ckpt}' отсутствует в Forge; выбран доступный '{resolved_real_ckpt}'."
+                        )
+                        router_profile = None
+
+                if resolved_real_ckpt:
+                    target_ckpt = resolved_real_ckpt
+                    style_id = detect_style_from_checkpoint(target_ckpt)
+                    selected_profile = MODEL_REGISTRY.get(style_id) or selected_profile
+                    canon = selected_profile.canon
         if not router_profile and target_ckpt:
             router_profile = self.router.get_profile(target_ckpt) if hasattr(self.router, "get_profile") else None
             if not isinstance(router_profile, dict):

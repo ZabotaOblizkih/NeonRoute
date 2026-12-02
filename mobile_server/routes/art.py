@@ -18,12 +18,14 @@ from services.art_director.director import ArtDirector
 from services.art_director.contracts import VisualIntent, TargetSubject
 from services.art_director.prompting import extract_negations_from_prompt
 from services.forge_client import ForgeClient
+from services.lm_studio import LMStudioClient
 from services.mode_coordinator import AppMode
 from services.model_router import normalize_model_choice
 from services.regex_filter import TextRegexFilter
+from services.roleplay_flow_controller import run_scene_art_pipeline
 from services.rp_cast_manager import RPCastManager
 from services.session_manager import SessionManager
-from services.task_queue import TaskQueueWorker
+from services.task_queue import InferenceTask, PRIORITY_NORMAL, TaskQueueWorker
 from services.tavern_parser import CharacterCard
 from services.vram_arbiter import VRAMArbiter
 
@@ -43,6 +45,7 @@ from mobile_server.schemas import (
 from mobile_server.dependencies import (
     get_forge_client,
     get_art_director,
+    get_lm_studio_client,
     get_task_queue_worker,
     get_vram_arbiter,
 )
@@ -127,11 +130,13 @@ async def generate_scene_art(
     req: GenerateArtRequest,
     forge: ForgeClient = Depends(get_forge_client),
     art_director: ArtDirector = Depends(get_art_director),
+    lm_client: LMStudioClient = Depends(get_lm_studio_client),
     task_queue: TaskQueueWorker = Depends(get_task_queue_worker),
     _arbiter: VRAMArbiter = Depends(get_vram_arbiter),
 ) -> GenerateArtResponse:
     """
-    Main ArtDirector generation pipeline running sequentially via TaskQueueWorker & VRAMArbiter.
+    Unified ArtDirector generation pipeline running sequentially via TaskQueueWorker & VRAMArbiter.
+    Delegates scene-art orchestration to SSOT run_scene_art_pipeline().
     """
     is_ready = await asyncio.to_thread(forge.is_server_ready, timeout=0.8)
     if not is_ready:
@@ -144,83 +149,140 @@ async def generate_scene_art(
     mode = AppMode.from_session(session_data).value
     char_data = session_data.get("character_data")
     character_card = CharacterCard.from_dict(char_data) if char_data else None
-
-    raw_text = req.prompt or req.prompt_override or req.text or ""
-    extracted_tag, _ = TextRegexFilter.extract_image_prompt(
-        raw_text,
-        strip_thoughts=True,
-        allow_markdown_fallback=True,
-    )
-    if extracted_tag:
-        raw_text = extracted_tag
-    elif not raw_text.strip():
-        msgs = session_data.get("messages", [])
-        for m in reversed(msgs):
-            if m.get("role") == "assistant" and m.get("content"):
-                c = re.sub(r"<[^>]+>", "", m["content"]).strip()
-                raw_text = " ".join(c.split()[:45])
-                break
-        if not raw_text.strip():
-            raw_text = "beautiful cyberpunk portrait, highly detailed, dramatic lighting"
-
-    pos_clean, neg_extracted = extract_negations_from_prompt(raw_text)
-    user_neg_parts = [p.strip() for p in (req.negative_prompt,) if p and p.strip()]
-    if neg_extracted:
-        user_neg_parts.extend(neg_extracted)
-    combined_neg = ", ".join(user_neg_parts)
+    active_char_name = getattr(character_card, "name", None) if character_card else None
 
     chosen_model = req.model_id or get_session_forge_model(req.session_id, session_data)
     pref_style = normalize_model_choice(chosen_model)
 
-    intent = VisualIntent(
-        prompt=pos_clean,
-        target_subject=TargetSubject.COMPANION if (mode == "roleplay" and character_card) else TargetSubject.SCENE_OBJECT,
-        raw_user_query=raw_text,
-        user_neg=combined_neg,
-        aspect_ratio=req.aspect_ratio or "portrait",
-        session_id=req.session_id,
-        mode=mode,
-        suggested_model=pref_style,
-        character_card=character_card,
+    explicit_raw = req.prompt or req.prompt_override or req.text or ""
+    extracted_tag, _ = TextRegexFilter.extract_image_prompt(
+        explicit_raw,
+        strip_thoughts=True,
+        allow_markdown_fallback=True,
     )
+    raw_text = extracted_tag if extracted_tag else explicit_raw
 
-    available_models = await asyncio.to_thread(forge.get_models)
-    plan = await asyncio.to_thread(
-        art_director.plan_from_visual_intent,
-        visual_intent=intent,
-        preferred_style=pref_style,
-        available_models=available_models,
-        session_id=req.session_id,
-        mode=mode,
-        character=character_card,
+    intent: Optional[VisualIntent] = None
+    scene_text = raw_text
+
+    if mode == "roleplay":
+        if not raw_text.strip():
+            for m in reversed(session_data.get("messages", [])):
+                if m.get("role") == "assistant":
+                    vi_dict = m.get("visual_intent")
+                    if isinstance(vi_dict, dict) and vi_dict.get("prompt"):
+                        intent = VisualIntent.from_dict(vi_dict)
+                        break
+                    if m.get("image_prompt"):
+                        raw_text = str(m["image_prompt"])
+                        extracted_tag = raw_text
+                        break
+                    if m.get("content"):
+                        scene_text = str(m["content"])
+                        break
+
+        # Build direct VisualIntent only if an explicit English/tag prompt was provided (no Cyrillic scene text)
+        if intent is None and raw_text.strip() and (extracted_tag or not re.search(r"[а-яА-ЯёЁ]", raw_text)):
+            pos_clean, neg_extracted = extract_negations_from_prompt(raw_text)
+            user_neg_parts = [p.strip() for p in (req.negative_prompt,) if p and p.strip()]
+            if neg_extracted:
+                user_neg_parts.extend(neg_extracted)
+            intent = VisualIntent(
+                prompt=pos_clean,
+                target_subject=TargetSubject.COMPANION if character_card else TargetSubject.SCENE_OBJECT,
+                raw_user_query=raw_text,
+                user_neg=", ".join(user_neg_parts),
+                aspect_ratio=req.aspect_ratio or "portrait",
+                session_id=req.session_id,
+                mode=mode,
+                suggested_model=pref_style,
+                character_card=character_card,
+            )
+    else:
+        if not raw_text.strip():
+            for m in reversed(session_data.get("messages", [])):
+                if m.get("role") == "assistant" and m.get("content"):
+                    c = re.sub(r"<[^>]+>", "", m["content"]).strip()
+                    raw_text = " ".join(c.split()[:45])
+                    break
+            if not raw_text.strip():
+                raw_text = "beautiful cyberpunk portrait, highly detailed, dramatic lighting"
+
+        pos_clean, neg_extracted = extract_negations_from_prompt(raw_text)
+        user_neg_parts = [p.strip() for p in (req.negative_prompt,) if p and p.strip()]
+        if neg_extracted:
+            user_neg_parts.extend(neg_extracted)
+        intent = VisualIntent(
+            prompt=pos_clean,
+            target_subject=TargetSubject.SCENE_OBJECT,
+            raw_user_query=raw_text,
+            user_neg=", ".join(user_neg_parts),
+            aspect_ratio=req.aspect_ratio or "portrait",
+            session_id=req.session_id,
+            mode=mode,
+            suggested_model=pref_style,
+            character_card=character_card,
+        )
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+
+    def _run_unified_scene_art():
+        try:
+            res = run_scene_art_pipeline(
+                forge_client=forge,
+                art_director=art_director,
+                session_id=req.session_id,
+                mode=mode,
+                visual_intent=intent,
+                scene_text=scene_text,
+                preferred_style=pref_style,
+                lm_client=lm_client,
+                character_card=character_card,
+                character_name=active_char_name,
+                override_params=req.override_params,
+                output_dir=SessionManager.get_session_images_dir(req.session_id),
+                unload_after=True,
+                prompt_label=getattr(intent, "prompt", None) or scene_text,
+            )
+            loop.call_soon_threadsafe(fut.set_result, res)
+        except Exception as exc:
+            loop.call_soon_threadsafe(fut.set_exception, exc)
+
+    is_rp_scene = mode == "roleplay" and intent is None
+    task_queue.enqueue(
+        InferenceTask(
+            name=f"{'SceneArt' if is_rp_scene else 'ArtGen'}_{req.session_id}",
+            task_type="scene_art" if is_rp_scene else "image",
+            func=_run_unified_scene_art,
+            abort_fn=getattr(forge, "interrupt", None),
+            priority=PRIORITY_NORMAL,
+            metadata={"session_id": req.session_id, "is_scene_art": is_rp_scene},
+        )
     )
 
     try:
         logger.info(
-            f"[MobileArt] /generate session={req.session_id} model={chosen_model or 'auto'} "
-            f"ar={req.aspect_ratio or 'portrait'}"
+            f"[MobileArt] /generate session={req.session_id} mode={mode} "
+            f"model={chosen_model or 'auto'} ar={req.aspect_ratio or 'portrait'} rp_ephemeral={is_rp_scene}"
         )
-        gen_res = await enqueue_forge_generation_async(
-            task_queue=task_queue,
-            forge=forge,
-            art_director=art_director,
-            task_name=f"ArtGen_{req.session_id}",
-            task_type="image",
-            session_id=req.session_id,
-            mode=mode,
-            plan=plan,
-            override_params=req.override_params,
-            preferred_style=pref_style,
-            prompt_label=pos_clean,
-        )
-        image_path = gen_res["image_path"]
-        forge_kwargs = gen_res["forge_kwargs"]
+        gen_res = await fut
     except Exception as exc:
         logger.error(f"[ArtRoute] Generation failed: {exc}", exc_info=True)
         return GenerateArtResponse(
             success=False,
             error=f"Ошибка генерации изображения: {exc}",
         )
+
+    if gen_res.get("error") or not gen_res.get("image_path"):
+        return GenerateArtResponse(
+            success=False,
+            error=gen_res.get("error") or "Не удалось сформировать изображение сцены",
+        )
+
+    image_path = gen_res["image_path"]
+    forge_kwargs = gen_res["forge_kwargs"]
+    plan = gen_res["plan"]
 
     gen_params = GenerationParamsPayload.from_plan(
         plan, forge_kwargs, image_path, fallback_model=chosen_model

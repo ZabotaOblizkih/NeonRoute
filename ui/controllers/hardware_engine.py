@@ -965,48 +965,36 @@ class HardwareEngineMixin:
         active_char_name = getattr(captured_char, "name", None) if captured_char else None
         sess_id = self.current_session.get("id") if getattr(self, "current_session", None) else None
 
-        from services.assistant_flow import run_forge_art_generation
-        from services.art_director.contracts import VisualIntent
+        from services.roleplay_flow_controller import run_scene_art_pipeline
 
-        raw_prompt = scene_text or ""
-        lm_for_plan = self.lm_client if hasattr(self, "lm_client") else None
-        if captured_mode in ("roleplay", "rp") and not v_payload:
-            rp_res = self._generate_ephemeral_rp_art_prompt(
-                sess_id=sess_id,
-                last_assistant_message=scene_text or "",
-                target_model_id=ckpt or "realistic",
-            )
-            lm_for_plan = None
-            if isinstance(rp_res, VisualIntent):
-                v_payload = rp_res
-                raw_prompt = rp_res.prompt
-                if widget is not None:
-                    widget.visual_intent = rp_res
-                    if hasattr(widget, "show_art_loading_placeholder"):
-                        widget.show_art_loading_placeholder(aspect_ratio=rp_res.aspect_ratio, prompt=rp_res.prompt)
-            else:
-                raw_prompt = rp_res
-
-        if not v_payload and not (raw_prompt or "").strip():
-            logger.warning("[SceneArt] Генерация отменена: не удалось сформировать визуальный промпт сцены (пустой результат LLM).")
-            return {"image_path": None, "plan": None, "checkpoint": None, "error": "Не удалось сформировать описание сцены"}
+        def _on_resolved(rp_res: Any):
+            if widget is not None:
+                widget.visual_intent = rp_res
+                if hasattr(widget, "show_art_loading_placeholder"):
+                    widget.show_art_loading_placeholder(aspect_ratio=rp_res.aspect_ratio, prompt=rp_res.prompt)
 
         try:
-            gen_res = run_forge_art_generation(
-                forge_client=self.forge_client,
-                art_director=self.art_director,
+            gen_res = run_scene_art_pipeline(
+                forge_client=getattr(self, "forge_client", None),
+                art_director=getattr(self, "art_director", None),
                 session_id=sess_id,
                 mode=captured_mode,
                 visual_intent=v_payload,
-                raw_prompt=raw_prompt,
+                scene_text=scene_text or "",
                 preferred_style=ckpt,
-                lm_client=lm_for_plan,
-                character=None,
-                character_name=None if (captured_mode in ("roleplay", "rp") and not v_payload) else active_char_name,
+                lm_client=getattr(self, "lm_client", None),
+                character_card=captured_char,
+                character_name=active_char_name,
                 unload_after=False,
+                on_visual_intent_resolved=_on_resolved,
+                ephemeral_prompt_fn=getattr(self, "_generate_ephemeral_rp_art_prompt", None),
             )
         finally:
-            self._finalize_forge_generation()
+            if hasattr(self, "_finalize_forge_generation"):
+                self._finalize_forge_generation()
+
+        if gen_res.get("error") and not gen_res.get("image_path"):
+            return {"image_path": None, "plan": None, "checkpoint": None, "error": gen_res["error"]}
 
         if gen_res.get("is_ambiguous"):
             return gen_res

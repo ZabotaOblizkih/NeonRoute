@@ -27,6 +27,275 @@ RE_IMAGE_TAG = re.compile(r'\[IMAGE[\s_-]PROMPT:\s*([\s\S]*?)\]', re.IGNORECASE)
 
 
 
+def assemble_roleplay_messages(
+    user_prompt: str = "",
+    session_id: Optional[str] = None,
+    session: Optional[Dict[str, Any]] = None,
+    character_card: Optional[Any] = None,
+    history: Optional[List[Dict[str, Any]]] = None,
+    history_limit: int = 65,
+    vision_content: Optional[List[Dict[str, Any]]] = None,
+    art_guidance: Optional[str] = None,
+    controller: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Единый SSOT-сборщик контекста для Ролевого режима (RP):
+    - резолвит персону, карту персонажа и метаданные сессии;
+    - выполняет RPCastManager.scan_and_tick() и извлекает факты мира;
+    - собирает историю через SessionManager.get_lm_studio_messages();
+    - применяет макросы к custom_system_prompt и инжектирует Depth-1 якорь.
+    """
+    from services.session_manager import SessionManager
+    from services.rp_cast_manager import RPCastManager
+    from services.roleplay_prompt_builder import RoleplayPromptBuilder
+
+    curr_sess = session if isinstance(session, dict) else (getattr(controller, "current_session", None) if controller else None)
+    if curr_sess is None and session_id:
+        curr_sess = SessionManager.load_session(session_id)
+
+    curr_sess_id = session_id or (curr_sess.get("id") if isinstance(curr_sess, dict) else None)
+    sess_persona_id = curr_sess.get("user_persona_id") if isinstance(curr_sess, dict) else None
+    active_p = SessionManager.get_active_user_persona(is_roleplay=True, session_persona_id=sess_persona_id)
+    effective_user_name = active_p.get("name") or "Игрок"
+
+    active_char = character_card or (getattr(controller, "active_character", None) if controller else None)
+    c_name = getattr(active_char, "name", "Спутница") if active_char else "Спутница"
+    is_env = getattr(active_char, "is_environment", False) if active_char else False
+
+    active_cast_block, recalled_lore_block, meta_context_block = "", "", ""
+    effective_world_facts = None
+    if curr_sess or curr_sess_id:
+        scan_blocks = RPCastManager.scan_and_tick(
+            curr_sess_id,
+            user_prompt or "",
+            user_name=effective_user_name,
+            companion_name=c_name,
+            is_environment=is_env,
+        )
+        active_cast_block = scan_blocks.get("active_cast", "")
+        recalled_lore_block = scan_blocks.get("recalled_lore", "")
+        meta_context_block = scan_blocks.get("meta_context", "")
+        effective_world_facts = RPCastManager.get_world_state(curr_sess_id)
+        if not is_env and curr_sess_id:
+            cast_meta = RPCastManager.load_cast(curr_sess_id, user_name=effective_user_name, companion_name=c_name)
+            c_name = cast_meta.get("focus_companion", c_name)
+
+    is_dm = bool(curr_sess.get("is_dm_mode", False)) if isinstance(curr_sess, dict) else False
+    custom_sys_prompt = curr_sess.get("custom_system_prompt") if isinstance(curr_sess, dict) else None
+
+    eff_history = history
+    if eff_history is None and isinstance(curr_sess, dict):
+        eff_history = curr_sess.get("chat_history")
+    if eff_history is None:
+        eff_history = getattr(controller, "chat_history", []) if controller else []
+
+    assembled_messages = SessionManager.get_lm_studio_messages(
+        history=eff_history,
+        mode="roleplay",
+        is_roleplay=True,
+        character_card=active_char,
+        is_excel=False,
+        is_word=False,
+        vision_content=vision_content,
+        history_limit=history_limit,
+        user_name=effective_user_name,
+        session_id=curr_sess_id,
+        session_persona_id=sess_persona_id,
+        is_engineer=False,
+        world_facts=effective_world_facts,
+        art_guidance=art_guidance,
+        active_cast_block=active_cast_block,
+        recalled_lore_block=recalled_lore_block,
+        meta_context_block=meta_context_block,
+        is_dm_mode=is_dm,
+        custom_system_prompt=custom_sys_prompt,
+    )
+
+    if custom_sys_prompt and assembled_messages and assembled_messages[0].get("role") == "system":
+        assembled_messages[0]["content"] = RoleplayPromptBuilder.process_macros(
+            custom_sys_prompt, user_name=effective_user_name, char_name=c_name
+        )
+
+    if active_char and assembled_messages:
+        custom_anchor = curr_sess.get("custom_depth_anchor") if isinstance(curr_sess, dict) else None
+        depth_anchor = RoleplayPromptBuilder.build_depth_anchor(
+            active_char,
+            user_name=effective_user_name,
+            user_query=user_prompt or "",
+            custom_anchor=custom_anchor,
+        )
+        logger.info(f"[RPFlow.DepthAnchor] ⚓ Активный Depth-1 якорь (кастомный={bool(custom_anchor)}):\n{depth_anchor.strip()}")
+        if depth_anchor and depth_anchor.strip():
+            for idx in reversed(range(len(assembled_messages))):
+                if assembled_messages[idx].get("role") == "user":
+                    anchor_msg = {"role": "system", "content": depth_anchor.strip()}
+                    assembled_messages.insert(idx, anchor_msg)
+                    break
+
+    return assembled_messages
+
+
+def build_roleplay_sampling_params(
+    model_name: Optional[str] = None,
+    session: Optional[Dict[str, Any]] = None,
+    request_overrides: Optional[Dict[str, Any]] = None,
+    app_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Единый SSOT-резолвер параметров сэмплинга и контекста для Ролевого режима (RP).
+    """
+    from config import MASTER_MAX_RESPONSE_TOKENS
+    from services.session_manager import get_mode_profile, get_effective_sampling_params
+    from services.assistant_flow import resolve_effective_thinking
+
+    mode_profile = get_mode_profile("roleplay", model_name=model_name) or {}
+    profile_sampling = mode_profile.get("sampling", {})
+    sampling = (session.get("sampling_params") or {}) if isinstance(session, dict) else {}
+    is_custom = bool(session.get("is_custom_sampling", False)) if isinstance(session, dict) else False
+
+    target_ctx_len = int(mode_profile.get("context_length", 24576))
+    if is_custom and sampling.get("context_length"):
+        try:
+            target_ctx_len = int(sampling["context_length"])
+        except (ValueError, TypeError):
+            pass
+    elif model_name:
+        try:
+            from services.layer_budgeter import LayerBudgeter
+            target_ctx_len = int(LayerBudgeter.get_effective_model_context(model_name))
+        except Exception:
+            pass
+
+    eff_sampling = get_effective_sampling_params(
+        mode="roleplay",
+        model_name=model_name or "",
+        session=session,
+        request_overrides=request_overrides if isinstance(request_overrides, dict) else None,
+        app_config=app_config if isinstance(app_config, dict) else None,
+    )
+    temp = float(eff_sampling.get("temperature", 1.10))
+    min_p = float(eff_sampling.get("min_p", 0.05))
+    rep_pen = float(eff_sampling.get("repeat_penalty", 1.02))
+    top_p_val = eff_sampling.get("top_p", 0.95)
+    top_p = float(top_p_val) if top_p_val is not None else 0.95
+    dry_mult = float(eff_sampling.get("dry_multiplier", 0.80))
+    xtc_prob = float(eff_sampling.get("xtc_probability", 0.30))
+    xtc_thresh = float(eff_sampling.get("xtc_threshold", 0.10))
+
+    default_max_tok = int(profile_sampling.get("max_tokens", 4096))
+    raw_user_max = eff_sampling.get("max_tokens", default_max_tok)
+    try:
+        target_max_tokens = max(128, min(int(raw_user_max or default_max_tok), MASTER_MAX_RESPONSE_TOKENS))
+    except (ValueError, TypeError):
+        target_max_tokens = min(default_max_tok, MASTER_MAX_RESPONSE_TOKENS)
+
+    explicit_thinking = (
+        request_overrides.get("enable_thinking")
+        if isinstance(request_overrides, dict)
+        else None
+    )
+    enable_thinking = resolve_effective_thinking(
+        mode="roleplay",
+        model_name=model_name,
+        active_skill=None,
+        explicit_override=explicit_thinking,
+    )
+    if (
+        enable_thinking
+        and not is_custom
+        and not (isinstance(request_overrides, dict) and "xtc_probability" in request_overrides)
+    ):
+        xtc_prob = 0.0
+
+    return {
+        "temperature": temp,
+        "stop": None,
+        "is_roleplay": True,
+        "is_engineer": False,
+        "enable_thinking": enable_thinking,
+        "context_length": target_ctx_len,
+        "max_tokens": target_max_tokens,
+        "min_p": min_p,
+        "top_p": top_p,
+        "repetition_penalty": rep_pen,
+        "repeat_penalty": rep_pen,
+        "dry_multiplier": dry_mult,
+        "dry_base": float(eff_sampling.get("dry_base", 1.75)),
+        "dry_allowed_length": int(eff_sampling.get("dry_allowed_length", 2)),
+        "dry_penalty_last_n": int(eff_sampling.get("dry_penalty_last_n", 0)),
+        "xtc_probability": xtc_prob,
+        "xtc_threshold": xtc_thresh,
+    }
+
+
+def finalize_roleplay_turn_output(
+    raw_text: str,
+    session_id: Optional[str] = None,
+    user_query: str = "",
+    selected_forge_checkpoint: Optional[str] = None,
+    character_card: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Единая SSOT-постобработка ответа модели в Ролевом режиме (RP):
+    - закрывает незакрытые теги <stats>/<meters>/<choices>;
+    - применяет RoleplayStateManager.process_model_turn и TextRegexFilter;
+    - извлекает inline [IMAGE_PROMPT: ...] и строит VisualIntent;
+    - сбрасывает pending_event_nudge в RPCastManager.
+    """
+    final_reply = raw_text or ""
+    for tag in ("stats", "meters", "choices"):
+        open_tag = f"<{tag}>"
+        close_tag = f"</{tag}>"
+        if open_tag in final_reply and close_tag not in final_reply:
+            if "```" in final_reply and final_reply.count("```") % 2 != 0:
+                final_reply += "\n```"
+            final_reply += f"\n{close_tag}"
+
+    extracted_image_prompt, clean_text = TextRegexFilter.extract_image_prompt(
+        final_reply,
+        strip_thoughts=True,
+    )
+    if extracted_image_prompt is not None:
+        final_reply = clean_text
+
+    text = RoleplayStateManager.process_model_turn(session_id, final_reply)
+    text = TextRegexFilter.process_output(text)
+    text = re.sub(r'(?:\n|\s)*🔔\s*Напоминаю:[^\n]*', '', text).strip()
+    text = re.sub(r'(?:\s*--model\s+[a-zA-Z0-9_\-]+)+\s*$', '', text).strip()
+
+    if extracted_image_prompt is not None and not text:
+        text = "*Внимательно смотрит на вас, визуализируя образ...*"
+
+    if session_id:
+        try:
+            cast_data = RPCastManager.load_cast(session_id)
+            if cast_data.get("pending_event_nudge"):
+                nudge_val = cast_data["pending_event_nudge"]
+                cast_data["pending_event_nudge"] = None
+                RPCastManager.save_cast(session_id, cast_data)
+                logger.info(f"[RPFlow] Сброшен pending_event_nudge ('{nudge_val}') для сессии {session_id}")
+        except Exception as _e_nudge:
+            logger.debug(f"[RPFlow] Ошибка сброса pending_event_nudge: {_e_nudge}")
+
+    v_intent = None
+    pref_style = None
+    if extracted_image_prompt:
+        v_intent, pref_style = prepare_roleplay_inline_art_intent(
+            extracted_image_prompt=extracted_image_prompt,
+            user_query=user_query or "",
+            selected_forge_checkpoint=selected_forge_checkpoint,
+            session_id=session_id,
+            character_card=character_card,
+        )
+
+    return {
+        "text": text,
+        "extracted_image_prompt": extracted_image_prompt,
+        "visual_intent": v_intent,
+        "preferred_style": pref_style,
+    }
+
+
 def run_roleplay_inference_deferred(
     prompt: Optional[str] = None,
     user_prompt: Optional[str] = None,
@@ -40,8 +309,7 @@ def run_roleplay_inference_deferred(
     """
     Фоновый исполнитель задачи Ролевого режима с отложенной сборкой контекста.
     - Если messages уже передан: прямой вызов lm_client.chat_completion (Legacy / тесты).
-    - Если messages is None: асинхронный поиск в памяти/лоре (RPCastManager.scan_and_tick),
-      сборка сообщений через SessionManager и инъекция Depth-1 якоря.
+    - Если messages is None: сборка через assemble_roleplay_messages() и вызов lm_client.chat_completion().
     """
     client = lm_client or (getattr(controller, "lm_client", None) if controller else None)
     if client is None:
@@ -53,93 +321,23 @@ def run_roleplay_inference_deferred(
         for k in [
             "controller", "user_prompt", "prompt", "session_id", "history_limit",
             "effective_user_name", "include_memory", "vision_content", "art_guidance",
-            "character_card", "lm_client", "history"
+            "character_card", "lm_client", "history", "session"
         ]:
             call_kwargs.pop(k, None)
         return client.chat_completion(**call_kwargs)
 
     actual_prompt = user_prompt or prompt or ""
-    from services.session_manager import SessionManager
-    from services.rp_cast_manager import RPCastManager
-    from services.roleplay_prompt_builder import RoleplayPromptBuilder
-
-    curr_sess = getattr(controller, "current_session", None) if controller else None
-    curr_sess_id = session_id or (curr_sess.get("id") if curr_sess else None)
-    sess_persona_id = curr_sess.get("user_persona_id") if curr_sess else None
-    active_p = SessionManager.get_active_user_persona(is_roleplay=True, session_persona_id=sess_persona_id)
-    effective_user_name = active_p.get("name") or "Игрок"
-
-    active_char = character_card or (getattr(controller, "active_character", None) if controller else None)
-    c_name = getattr(active_char, "name", "Спутница") if active_char else "Спутница"
-    is_env = getattr(active_char, "is_environment", False) if active_char else False
-
-    active_cast_block, recalled_lore_block, meta_context_block = "", "", ""
-    effective_world_facts = None
-    if curr_sess:
-        scan_blocks = RPCastManager.scan_and_tick(
-            curr_sess_id,
-            actual_prompt,
-            user_name=effective_user_name,
-            companion_name=c_name,
-            is_environment=is_env
-        )
-        active_cast_block = scan_blocks.get("active_cast", "")
-        recalled_lore_block = scan_blocks.get("recalled_lore", "")
-        meta_context_block = scan_blocks.get("meta_context", "")
-        effective_world_facts = RPCastManager.get_world_state(curr_sess_id)
-        if not is_env and curr_sess_id:
-            cast_meta = RPCastManager.load_cast(curr_sess_id, user_name=effective_user_name, companion_name=c_name)
-            c_name = cast_meta.get("focus_companion", c_name)
-
-    is_dm = bool(curr_sess.get("is_dm_mode", False)) if curr_sess else False
-    custom_sys_prompt = curr_sess.get("custom_system_prompt") if curr_sess else None
-
-    history = kwargs.get("history")
-    if history is None:
-        history = getattr(controller, "chat_history", []) if controller else []
-
-    assembled_messages = SessionManager.get_lm_studio_messages(
-        history=history,
-        mode="roleplay",
-        is_roleplay=True,
-        character_card=active_char,
-        is_excel=False,
-        is_word=False,
-        vision_content=kwargs.get("vision_content"),
+    assembled_messages = assemble_roleplay_messages(
+        user_prompt=actual_prompt,
+        session_id=session_id,
+        session=kwargs.get("session"),
+        character_card=character_card,
+        history=kwargs.get("history"),
         history_limit=kwargs.get("history_limit", 65),
-        user_name=effective_user_name,
-        session_id=curr_sess_id,
-        session_persona_id=sess_persona_id,
-        is_engineer=False,
-        world_facts=effective_world_facts,
+        vision_content=kwargs.get("vision_content"),
         art_guidance=kwargs.get("art_guidance"),
-        active_cast_block=active_cast_block,
-        recalled_lore_block=recalled_lore_block,
-        meta_context_block=meta_context_block,
-        is_dm_mode=is_dm,
-        custom_system_prompt=custom_sys_prompt
+        controller=controller,
     )
-
-    if custom_sys_prompt and assembled_messages and assembled_messages[0].get("role") == "system":
-        assembled_messages[0]["content"] = RoleplayPromptBuilder.process_macros(
-            custom_sys_prompt, user_name=effective_user_name, char_name=c_name
-        )
-
-    if active_char and assembled_messages:
-        custom_anchor = curr_sess.get("custom_depth_anchor") if curr_sess else None
-        depth_anchor = RoleplayPromptBuilder.build_depth_anchor(
-            active_char,
-            user_name=effective_user_name,
-            user_query=actual_prompt,
-            custom_anchor=custom_anchor
-        )
-        logger.info(f"[RPFlow.DepthAnchor] ⚓ Активный Depth-1 якорь (кастомный={bool(custom_anchor)}):\n{depth_anchor.strip()}")
-        if depth_anchor and depth_anchor.strip():
-            for idx in reversed(range(len(assembled_messages))):
-                if assembled_messages[idx].get("role") == "user":
-                    anchor_msg = {"role": "system", "content": depth_anchor.strip()}
-                    assembled_messages.insert(idx, anchor_msg)
-                    break
 
     call_kwargs = dict(kwargs)
     call_kwargs["messages"] = assembled_messages
@@ -148,11 +346,325 @@ def run_roleplay_inference_deferred(
     for k in [
         "controller", "user_prompt", "prompt", "session_id", "history_limit",
         "effective_user_name", "include_memory", "vision_content", "art_guidance",
-        "character_card", "lm_client", "history"
+        "character_card", "lm_client", "history", "session"
     ]:
         call_kwargs.pop(k, None)
 
     return client.chat_completion(**call_kwargs)
+
+def generate_ephemeral_rp_art_prompt(
+    sess_id: Optional[str],
+    last_assistant_message: str,
+    lm_client: Optional[Any],
+    character_card: Optional[Any] = None,
+    target_model_id: Optional[str] = None,
+    active_model: Optional[str] = None,
+) -> Any:
+    """
+    Единый SSOT-генератор эфемерного английского промпта для SD-сцены РП-режима
+    через кинематографические архетипы, cast_data и Structured JSON Output.
+    """
+    from services.rp_cast_manager import RPCastManager
+    from services.roleplay_prompt_builder import RoleplayPromptBuilder
+
+    char_name = getattr(character_card, "name", None) or "Спутница"
+    cast_data = RPCastManager.load_cast(sess_id, companion_name=char_name) if sess_id else {}
+
+    # 1. Считывание кино-архетипа
+    scene_type = str(cast_data.get("scene_type") or "dialogue").lower().strip()
+    if scene_type not in ("intimate", "action", "dialogue", "exploration"):
+        scene_type = "dialogue"
+
+    # 2. Локация и атмосфера
+    env = cast_data.get("environment", {}) if isinstance(cast_data, dict) else {}
+    cur_loc = cast_data.get("current_location") or env.get("location_dna", "")
+    scene_ambience = env.get("scene_ambience", "")
+    if scene_ambience:
+        cur_loc = f"{cur_loc} ({scene_ambience})".strip() if cur_loc else scene_ambience
+
+    # 3. Внешность персонажей
+    comp_state = cast_data.get("companion_state", {}) if isinstance(cast_data, dict) else {}
+    comp_dna = comp_state.get("visual_dna")
+    if not comp_dna and character_card is not None:
+        comp_dna = getattr(character_card, "visual_dna", "")
+
+    visual_summary = f"{char_name}: {comp_dna}" if comp_dna else ""
+    clean_visual_summary = re.sub(r'<lora:[^>]+>', '', visual_summary or '').strip(' ,')
+
+    # Очищаем контекст реплики от технической разметки (<stats>, <thought>, [STATUS])
+    raw_ctx = last_assistant_message or ""
+    clean_ctx = re.sub(r'<stats>.*?</stats>', '', raw_ctx, flags=re.DOTALL | re.IGNORECASE)
+    clean_ctx = re.sub(r'<thought>.*?</thought>', '', clean_ctx, flags=re.DOTALL | re.IGNORECASE)
+    clean_ctx = re.sub(rf'\[(?:СЦЕНА|SCENE|СТАТУС|STATUS|ШРАМ|SCAR|КВЕСТ|QUEST|{TextRegexFilter.IMAGE_TAG_LABEL_PATTERN})[^\]]*\]', '', clean_ctx, flags=re.IGNORECASE)
+    clean_ctx = re.sub(r'</?(?:stats|thought|meters|choices|check|terminal|sms|phone)>', '', clean_ctx, flags=re.IGNORECASE).strip()
+
+    # 4. Формирование контекста под мизансцену
+    from services.assistant_prompt_builder import (
+        AssistantPromptBuilder,
+        resolve_prompt_dialect,
+        resolve_model_architecture,
+    )
+    ckpt_for_resolver = None if (not target_model_id or str(target_model_id).lower().strip() == "realistic") else target_model_id
+    resolved_prof = AssistantPromptBuilder.resolve_gallery_target_profile(
+        effective_query=clean_ctx,
+        selected_forge_checkpoint=ckpt_for_resolver,
+        check_config_fallback=True,
+    )
+    resolved_profile_id = None
+    if isinstance(resolved_prof, dict):
+        target_profile = resolved_prof
+        style_desc = target_profile.get("routing_description", "") if target_profile else ""
+        resolved_profile_id = target_profile.get("id") or None
+        target_model_id = resolved_profile_id or target_model_id
+        arch = target_profile.get("architecture") or resolve_model_architecture(target_model_id, target_profile)
+    elif isinstance(resolved_prof, (tuple, list)) and len(resolved_prof) >= 3:
+        resolved_profile_id = resolved_prof[0] or None
+        target_model_id = resolved_profile_id or target_model_id
+        arch = resolved_prof[1] or resolve_model_architecture(target_model_id)
+        style_desc = resolved_prof[2] or ""
+    else:
+        arch = resolve_model_architecture(target_model_id)
+        style_desc = ""
+
+    prompt_task_header = (
+        "Generate a concise descriptive visual prompt (2-3 sentences) for this RP scene:"
+        if resolve_prompt_dialect(arch, style_desc) == "phrases"
+        else "Generate concise, comma-separated Danbooru tags for this RP scene:"
+    )
+
+    if scene_type == "intimate":
+        gear_status = "ЗАБЛОКИРОВАНО (nude, экипировка скрыта)"
+        payload_lines = [
+            prompt_task_header,
+            f"- Location: {cur_loc or 'Private quarters'}",
+            "- State: strictly alone in private intimate sanctuary (characters undressed, bare skin)",
+            f"- Subject: {clean_visual_summary or char_name}",
+            f"- Scene context: {clean_ctx or 'Intimate moment'}",
+        ]
+    else:
+        inv_items = cast_data.get("inventory", []) if isinstance(cast_data, dict) else []
+        inventory_str = ", ".join(str(i) for i in inv_items) if isinstance(inv_items, list) else str(inv_items)
+        comp_outfit = comp_state.get("current_outfit", "") or "Стандартная каноничная одежда"
+
+        gear_status = f"АКТИВНО ({inventory_str})" if inventory_str else "В ножнах/убрано"
+        payload_lines = [
+            prompt_task_header,
+            f"- Location: {cur_loc or 'Unspecified'}",
+            f"- Outfit: {comp_outfit}",
+            f"- Subject: {clean_visual_summary or char_name}",
+            f"- Scene context: {clean_ctx or 'Dialogue scene'}",
+        ]
+        if inventory_str and scene_type in ("action", "exploration"):
+            payload_lines.insert(2, f"- Equipment: {inventory_str}")
+
+    if resolve_prompt_dialect(arch, style_desc) == "phrases":
+        payload_lines.append(
+            "CRITICAL: Write ONLY the descriptive prompt inside JSON `scene_prompt`. "
+            "Do NOT write conversational filler or prose outside JSON."
+        )
+    else:
+        payload_lines.append(
+            "CRITICAL: Write ONLY comma-separated tags inside JSON `scene_prompt`. "
+            "Do NOT write prose or paragraphs."
+        )
+
+    logger.info(
+        f"[ArtDirector.Cinema] 🎥 Мизансцена: '{scene_type.upper()}' -> "
+        f"Применена кино-директива: '{scene_type}'. Снаряжение: {gear_status}"
+    )
+
+    from services.forge_models import detect_style_from_checkpoint
+    clean_target_style = detect_style_from_checkpoint(target_model_id) if target_model_id else "realistic"
+    system_prompt = RoleplayPromptBuilder.get_cinematic_scene_directive(
+        scene_type,
+        clean_target_style,
+        architecture=arch,
+        model_hint=style_desc,
+    )
+
+    user_payload = "\n".join(payload_lines)
+    temp_messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_payload},
+    ]
+
+    eff_model = (getattr(lm_client, "_last_loaded_model_id", None) if lm_client else None) or active_model
+    active_ctx = (getattr(lm_client, "_current_loaded_ctx", 24576) if lm_client else 24576) or 24576
+
+    logger.info(
+        f"\n[RoleplayFlow.CinemaPrompt] >>> ВХОД ДЛЯ LLM ({eff_model}):\n"
+        f"[SYSTEM DIRECTIVE]:\n{system_prompt}\n"
+        f"[USER CONTEXT]:\n{user_payload}"
+    )
+
+    from services.assistant_flow import resolve_effective_thinking, parse_structured_art_response
+    from services.assistant_prompt_builder import ART_DIRECTOR_RP_SCENE_JSON_SCHEMA
+
+    eff_thinking = resolve_effective_thinking(
+        mode="roleplay",
+        model_name=eff_model,
+        active_skill="gallery",
+        explicit_override=False,
+    )
+
+    try:
+        raw_response = lm_client.chat_completion(
+            messages=temp_messages,
+            model=eff_model,
+            context_length=active_ctx,
+            temperature=0.3,
+            max_tokens=350,
+            stream=False,
+            emit_signal=False,
+            is_roleplay=False,
+            enable_thinking=eff_thinking,
+            cache_prompt=False,
+            id_slot=None,
+            response_format=ART_DIRECTOR_RP_SCENE_JSON_SCHEMA,
+        )
+        raw_text = raw_response if isinstance(raw_response, str) else str(raw_response or "")
+    except Exception as e:
+        logger.error(f"[RoleplayFlow] Ошибка генерации эфемерного арт-промпта РП: {e}")
+        raw_text = ""
+
+    raw_preview = (raw_text.strip()[:140] + "...") if len(raw_text.strip()) > 140 else raw_text.strip()
+    logger.info(f"[RoleplayFlow.CinemaPrompt] Выход LLM получен ({len(raw_text)} симв.): {raw_preview}")
+    logger.debug(f"[RoleplayFlow.CinemaPrompt] <<< СЫРОЙ ВЫХОД LLM:\n{raw_text}\n")
+
+    raw_text_clean = TextRegexFilter.strip_thought_blocks(raw_text, mask_code=True).strip()
+    parsed_json = parse_structured_art_response(raw_text_clean)
+    if parsed_json is not None:
+        sp = str(parsed_json.get("scene_prompt") or "").strip()
+        sp = re.sub(r',?\s*\[IMAGE_PROMPT:[^\]]*(?:\]|$)', '', sp, flags=re.IGNORECASE).strip(' ,')
+        fp = parsed_json.get("face_prompt")
+        hp = parsed_json.get("hands_prompt")
+        ar = parsed_json.get("aspect_ratio") or "portrait"
+        has_concrete_profile = bool(
+            resolved_profile_id
+            and str(resolved_profile_id).lower().strip() not in ("realistic", "auto", "default", "none")
+        )
+        sug_model = (
+            resolved_profile_id
+            if has_concrete_profile
+            else (parsed_json.get("suggested_model") or clean_target_style)
+        )
+        v_intent = VisualIntent(
+            prompt=sp,
+            face_prompt=fp,
+            hands_prompt=hp,
+            aspect_ratio=ar,
+            scene_type=scene_type,
+            suggested_model=sug_model,
+            target_subject=TargetSubject.COMPANION,
+            session_id=sess_id,
+            mode="roleplay",
+        )
+        logger.info(f"[RoleplayFlow.CinemaPrompt] Сформирован VisualIntent: prompt='{sp[:60]}', ar='{ar}'")
+        return v_intent
+
+    extracted_prompt, _ = TextRegexFilter.extract_image_prompt(
+        raw_text_clean,
+        strip_thoughts=False,
+        allow_markdown_fallback=True,
+    )
+    if extracted_prompt is not None:
+        prompt_content = extracted_prompt
+    else:
+        line_matches = list(re.finditer(rf'(?:^|\n)[\s*#_-]*{TextRegexFilter.IMAGE_TAG_LABEL_PATTERN}:\s*([^\n\r]+)', raw_text_clean, re.IGNORECASE))
+        prompt_content = line_matches[-1].group(1).strip() if line_matches else raw_text_clean
+
+    prompt_content = re.split(r'\[(?:Description|Narrative|Scene)\]|(?:\n\s*\n)', prompt_content, flags=re.IGNORECASE)[0]
+    prompt_content = re.sub(rf'^[\s\[]*{TextRegexFilter.IMAGE_TAG_LABEL_PATTERN}:\s*', '', prompt_content, flags=re.IGNORECASE)
+
+    clean_prompt = re.sub(r'--model\s+[^-\n\r]+', '', prompt_content, flags=re.IGNORECASE).strip(' ,[]')
+    logger.info(f"[RoleplayFlow.CinemaPrompt] ИТОГОВЫЙ ПРОМПТ ДЛЯ АРТ-ДИРЕКТОРА: '{clean_prompt}'")
+    return clean_prompt
+
+
+def run_scene_art_pipeline(
+    forge_client: Any,
+    art_director: Any,
+    session_id: Optional[str],
+    mode: str = "assistant",
+    visual_intent: Optional[Any] = None,
+    scene_text: str = "",
+    preferred_style: Optional[str] = None,
+    lm_client: Optional[Any] = None,
+    character_card: Optional[Any] = None,
+    character_name: Optional[str] = None,
+    override_params: Optional[Dict[str, Any]] = None,
+    output_dir: Optional[Any] = None,
+    unload_after: bool = False,
+    prompt_label: Optional[str] = None,
+    on_visual_intent_resolved: Optional[Any] = None,
+    ephemeral_prompt_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Единый SSOT-оркестратор генерации арта сцены (для Desktop и Mobile Server):
+    1. В режиме roleplay при отсутствии готового VisualIntent вызывает эфемерный Арт-директор.
+    2. Применяет Fail-Fast Guard до выгрузки LLM из VRAM.
+    3. Запускает run_forge_art_generation().
+    """
+    from services.assistant_flow import run_forge_art_generation
+
+    v_payload = visual_intent
+    raw_prompt = scene_text or ""
+    lm_for_plan = lm_client
+
+    norm_mode = (mode or "assistant").strip().lower()
+    if norm_mode in ("roleplay", "rp") and not v_payload:
+        prompt_gen = ephemeral_prompt_fn or generate_ephemeral_rp_art_prompt
+        if ephemeral_prompt_fn is not None:
+            rp_res = prompt_gen(
+                sess_id=session_id,
+                last_assistant_message=raw_prompt,
+                target_model_id=preferred_style or "realistic",
+            )
+        else:
+            rp_res = prompt_gen(
+                sess_id=session_id,
+                last_assistant_message=raw_prompt,
+                lm_client=lm_client,
+                character_card=character_card,
+                target_model_id=preferred_style or "realistic",
+            )
+        lm_for_plan = None
+        if isinstance(rp_res, VisualIntent):
+            v_payload = rp_res
+            raw_prompt = rp_res.prompt
+            if callable(on_visual_intent_resolved):
+                on_visual_intent_resolved(rp_res)
+        else:
+            raw_prompt = str(rp_res or "")
+
+    # Fail-Fast Guard: не выгружать LLM из VRAM при пустом результате
+    if not v_payload and not (raw_prompt or "").strip():
+        logger.warning("[SceneArt] Генерация отменена: не удалось сформировать визуальный промпт сцены (пустой результат LLM).")
+        return {
+            "image_path": None,
+            "plan": None,
+            "checkpoint": None,
+            "error": "Не удалось сформировать описание сцены",
+        }
+
+    eff_char_name = None if (norm_mode in ("roleplay", "rp") and not v_payload) else character_name
+    return run_forge_art_generation(
+        forge_client=forge_client,
+        art_director=art_director,
+        session_id=session_id,
+        mode=mode,
+        visual_intent=v_payload,
+        raw_prompt=raw_prompt,
+        preferred_style=preferred_style,
+        lm_client=lm_for_plan,
+        character=None,
+        character_name=eff_char_name,
+        override_params=override_params,
+        output_dir=output_dir,
+        unload_after=unload_after,
+        prompt_label=prompt_label or getattr(v_payload, "prompt", None) or raw_prompt,
+    )
+
 
 class RoleplayFlowControllerMixin:
     """Изолированный контроллер диалогового цикла и режиссуры ролевого режима (RP)."""
@@ -212,60 +724,13 @@ class RoleplayFlowControllerMixin:
 
         curr_sess_id = self.current_session.get("id") if self.current_session else None
 
-        # Параметры сэмплинга ролевого режима (SSOT с защитой мастер-предохранителем)
-        from config import MASTER_MAX_RESPONSE_TOKENS
-        from services.session_manager import get_mode_profile, get_effective_sampling_params
-
-        mode_profile = get_mode_profile("roleplay", model_name=model_name) or {}
-        profile_sampling = mode_profile.get("sampling", {})
-        sampling = (self.current_session.get("sampling_params") or {}) if self.current_session else {}
-        is_custom = bool(self.current_session.get("is_custom_sampling", False)) if self.current_session else False
-
-        target_ctx_len = int(mode_profile.get("context_length", 24576))
-        if is_custom and sampling.get("context_length"):
-            try:
-                target_ctx_len = int(sampling["context_length"])
-            except (ValueError, TypeError):
-                pass
-        elif model_name:
-            try:
-                from services.layer_budgeter import LayerBudgeter
-                target_ctx_len = int(LayerBudgeter.get_effective_model_context(model_name))
-            except Exception:
-                pass
-
+        # Параметры сэмплинга ролевого режима (единый SSOT)
         _app_cfg = getattr(self, "app_config", None) if isinstance(getattr(self, "app_config", None), dict) else None
-        eff_sampling = get_effective_sampling_params(
-            mode="roleplay",
-            model_name=model_name or "",
+        rp_params = build_roleplay_sampling_params(
+            model_name=model_name,
             session=self.current_session,
             app_config=_app_cfg,
         )
-        temp = float(eff_sampling.get("temperature", 1.10))
-        min_p = float(eff_sampling.get("min_p", 0.05))
-        rep_pen = float(eff_sampling.get("repeat_penalty", 1.02))
-        top_p_val = eff_sampling.get("top_p", 0.95)
-        top_p = float(top_p_val) if top_p_val is not None else 0.95
-        dry_mult = float(eff_sampling.get("dry_multiplier", 0.80))
-        xtc_prob = float(eff_sampling.get("xtc_probability", 0.30))
-        xtc_thresh = float(eff_sampling.get("xtc_threshold", 0.10))
-
-        default_max_tok = int(profile_sampling.get("max_tokens", 4096))
-        raw_user_max = eff_sampling.get("max_tokens", default_max_tok)
-        try:
-            target_max_tokens = max(128, min(int(raw_user_max or default_max_tok), MASTER_MAX_RESPONSE_TOKENS))
-        except (ValueError, TypeError):
-            target_max_tokens = min(default_max_tok, MASTER_MAX_RESPONSE_TOKENS)
-
-        from services.assistant_flow import resolve_effective_thinking
-        enable_thinking = resolve_effective_thinking(
-            mode="roleplay",
-            model_name=model_name,
-            active_skill=None,
-            explicit_override=None
-        )
-        if enable_thinking and not is_custom:
-            xtc_prob = 0.0
 
         llm_kwargs = {
             "user_prompt": _req,
@@ -273,29 +738,13 @@ class RoleplayFlowControllerMixin:
             "session_id": curr_sess_id,
             "messages": None,
             "model": model_name,
-            "temperature": temp,
-            "stop": None,
-            "is_roleplay": True,
-            "is_engineer": False,
-            "enable_thinking": enable_thinking,
-            "context_length": target_ctx_len,
-            "max_tokens": target_max_tokens,
-            "min_p": min_p,
-            "top_p": top_p,
-            "repetition_penalty": rep_pen,
-            "repeat_penalty": rep_pen,
-            "dry_multiplier": dry_mult,
-            "dry_base": 1.75,
-            "dry_allowed_length": 2,
-            "dry_penalty_last_n": 0,
-            "xtc_probability": xtc_prob,
-            "xtc_threshold": xtc_thresh,
+            **rp_params,
             "stream": True,
             "vision_content": vision_content,
             "art_guidance": art_guidance,
             "character_card": getattr(self, "active_character", None),
             "controller": self,
-            "lm_client": self.lm_client
+            "lm_client": self.lm_client,
         }
 
         task = InferenceTask(
@@ -377,35 +826,16 @@ class RoleplayFlowControllerMixin:
                     thought_data.get("token_count", 0)
                 )
 
-        # Предохранитель парсера стрима: защита от незакрытых тегов (Задача 4)
-        final_reply = text
-        for tag in ["stats", "meters", "choices"]:
-            open_tag = f"<{tag}>"
-            close_tag = f"</{tag}>"
-            if open_tag in final_reply and close_tag not in final_reply:
-                # Если блок кода внутри тега остался открытым, закрываем его
-                if "```" in final_reply and final_reply.count("```") % 2 != 0:
-                    final_reply += "\n```"
-                final_reply += f"\n{close_tag}"
-        text = final_reply
-
         sess_id = self.current_session.get("id") if getattr(self, "current_session", None) else None
-        text = RoleplayStateManager.process_model_turn(sess_id, text)
-        text = TextRegexFilter.process_output(text)
-        text = re.sub(r'(?:\n|\s)*🔔\s*Напоминаю:[^\n]*', '', text).strip()
-        text = re.sub(r'(?:\s*--model\s+[a-zA-Z0-9_\-]+)+\s*$', '', text).strip()
-
-        # Поиск и парсинг тега [IMAGE_PROMPT: ...]
-        extracted_image_prompt, clean_text = TextRegexFilter.extract_image_prompt(
-            text,
-            strip_thoughts=True,
+        fin = finalize_roleplay_turn_output(
+            raw_text=text,
+            session_id=sess_id,
+            user_query=getattr(self, "_current_user_request", ""),
+            selected_forge_checkpoint=getattr(self, "selected_forge_checkpoint", None),
+            character_card=active_card,
         )
-        if extracted_image_prompt is not None:
-            # Срезаем все теги [IMAGE_PROMPT: ...], сохраняя окружающий художественный текст
-            if clean_text:
-                text = clean_text
-            else:
-                text = "*Внимательно смотрит на вас, визуализируя образ...*"
+        text = fin["text"]
+        extracted_image_prompt = fin["extracted_image_prompt"]
 
         sender_name = self.active_character.name if (hasattr(self, "active_character") and self.active_character) else "Персонаж"
         avatar = self.active_character.avatar_path if (hasattr(self, "active_character") and self.active_character) else None
@@ -439,27 +869,10 @@ class RoleplayFlowControllerMixin:
         if hasattr(self, "_check_mode_lock"):
             self._check_mode_lock()
 
-        # Сброс подсказки микро-события строго после успешной фиксации ответа модели в сессии
-        if sess_id:
-            try:
-                cast_data = RPCastManager.load_cast(sess_id)
-                if cast_data.get("pending_event_nudge"):
-                    nudge_val = cast_data["pending_event_nudge"]
-                    cast_data["pending_event_nudge"] = None
-                    RPCastManager.save_cast(sess_id, cast_data)
-                    logger.info(f"[RPFlow] Сброшен pending_event_nudge ('{nudge_val}') для сессии {sess_id}")
-            except Exception as _e_nudge:
-                logger.debug(f"[RPFlow] Ошибка сброса pending_event_nudge: {_e_nudge}")
-
         # Обработка визуального кадра сцены
         if extracted_image_prompt:
-            sess_id_cur = self.current_session.get("id") if getattr(self, "current_session", None) else None
-            v_intent, pref_style = prepare_roleplay_inline_art_intent(
-                extracted_image_prompt=extracted_image_prompt,
-                user_query=getattr(self, "_current_user_request", ""),
-                selected_forge_checkpoint=getattr(self, "selected_forge_checkpoint", None),
-                session_id=sess_id_cur,
-            )
+            v_intent = fin["visual_intent"]
+            pref_style = fin["preferred_style"]
 
             if v_intent is not None:
                 raw_prompt = v_intent.prompt
@@ -615,220 +1028,14 @@ class RoleplayFlowControllerMixin:
         self._on_scene_visual_intent_ready(session_id, v_intent)
 
     def _generate_ephemeral_rp_art_prompt(self, sess_id: Optional[str], last_assistant_message: str, target_model_id: Optional[str] = None) -> Any:
-        """
-        Формирует изолированный английский промпт для SD через кинематографические архетипы сцены.
-        Исключает передачу оружия и подставляет nude в интимных сценах.
-        """
-        from services.rp_cast_manager import RPCastManager
-        from services.roleplay_prompt_builder import RoleplayPromptBuilder
-
-        char_name = self.active_character.name if (hasattr(self, "active_character") and self.active_character) else "Спутница"
-        cast_data = RPCastManager.load_cast(sess_id, companion_name=char_name) if sess_id else {}
-
-        # 1. Считывание кино-архетипа
-        scene_type = str(cast_data.get("scene_type") or "dialogue").lower().strip()
-        if scene_type not in ("intimate", "action", "dialogue", "exploration"):
-            scene_type = "dialogue"
-
-        # 2. Локация и атмосфера
-        env = cast_data.get("environment", {}) if isinstance(cast_data, dict) else {}
-        cur_loc = cast_data.get("current_location") or env.get("location_dna", "")
-        scene_ambience = env.get("scene_ambience", "")
-        if scene_ambience:
-            cur_loc = f"{cur_loc} ({scene_ambience})".strip() if cur_loc else scene_ambience
-
-        # 3. Внешность персонажей
-        comp_state = cast_data.get("companion_state", {}) if isinstance(cast_data, dict) else {}
-        comp_dna = comp_state.get("visual_dna")
-        if not comp_dna and hasattr(self, "active_character") and self.active_character:
-            comp_dna = getattr(self.active_character, "visual_dna", "")
-
-        visual_summary = f"{char_name}: {comp_dna}" if comp_dna else ""
-
-        # Очищаем визуальное ДНК от технического синтаксиса LoRA перед передачей в ТЗ
-        clean_visual_summary = re.sub(r'<lora:[^>]+>', '', visual_summary or '').strip(' ,')
-
-        # Очищаем контекст реплики от технической разметки (<stats>, <thought>, [STATUS])
-        # чтобы статы, уровни и мысли не попадали в Danbooru-промпт для Stable Diffusion
-        raw_ctx = last_assistant_message or ""
-        clean_ctx = re.sub(r'<stats>.*?</stats>', '', raw_ctx, flags=re.DOTALL | re.IGNORECASE)
-        clean_ctx = re.sub(r'<thought>.*?</thought>', '', clean_ctx, flags=re.DOTALL | re.IGNORECASE)
-        clean_ctx = re.sub(rf'\[(?:СЦЕНА|SCENE|СТАТУС|STATUS|ШРАМ|SCAR|КВЕСТ|QUEST|{TextRegexFilter.IMAGE_TAG_LABEL_PATTERN})[^\]]*\]', '', clean_ctx, flags=re.IGNORECASE)
-        clean_ctx = re.sub(r'</?(?:stats|thought|meters|choices|check|terminal|sms|phone)>', '', clean_ctx, flags=re.IGNORECASE).strip()
-
-        # 4. Формирование контекста под мизансцену
-        from services.assistant_prompt_builder import (
-            AssistantPromptBuilder,
-            resolve_prompt_dialect,
-            resolve_model_architecture
+        """Прокси к SSOT-функции generate_ephemeral_rp_art_prompt."""
+        active_char = self.active_character if (hasattr(self, "active_character") and self.active_character) else None
+        return generate_ephemeral_rp_art_prompt(
+            sess_id=sess_id,
+            last_assistant_message=last_assistant_message,
+            lm_client=getattr(self, "lm_client", None),
+            character_card=active_char,
+            target_model_id=target_model_id,
+            active_model=getattr(self, "active_lms_model", None),
         )
-        ckpt_for_resolver = None if (not target_model_id or str(target_model_id).lower().strip() == "realistic") else target_model_id
-        resolved_prof = AssistantPromptBuilder.resolve_gallery_target_profile(
-            effective_query=clean_ctx,
-            selected_forge_checkpoint=ckpt_for_resolver,
-            check_config_fallback=True
-        )
-        if isinstance(resolved_prof, dict):
-            target_profile = resolved_prof
-            style_desc = target_profile.get("routing_description", "") if target_profile else ""
-            target_model_id = target_profile.get("id") or target_model_id
-            arch = target_profile.get("architecture") or resolve_model_architecture(target_model_id, target_profile)
-        elif isinstance(resolved_prof, (tuple, list)) and len(resolved_prof) >= 3:
-            target_model_id = resolved_prof[0] or target_model_id
-            arch = resolved_prof[1] or resolve_model_architecture(target_model_id)
-            style_desc = resolved_prof[2] or ""
-        else:
-            arch = resolve_model_architecture(target_model_id)
-            style_desc = ""
-
-        prompt_task_header = (
-            "Generate a concise descriptive visual prompt (2-3 sentences) for this RP scene:"
-            if resolve_prompt_dialect(arch, style_desc) == "phrases"
-            else "Generate concise, comma-separated Danbooru tags for this RP scene:"
-        )
-
-        if scene_type == "intimate":
-            gear_status = "ЗАБЛОКИРОВАНО (nude, экипировка скрыта)"
-            payload_lines = [
-                prompt_task_header,
-                f"- Location: {cur_loc or 'Private quarters'}",
-                "- State: strictly alone in private intimate sanctuary (characters undressed, bare skin)",
-                f"- Subject: {clean_visual_summary or char_name}",
-                f"- Scene context: {clean_ctx or 'Intimate moment'}"
-            ]
-        else:
-            inv_items = cast_data.get("inventory", []) if isinstance(cast_data, dict) else []
-            inventory_str = ", ".join(str(i) for i in inv_items) if isinstance(inv_items, list) else str(inv_items)
-            comp_outfit = comp_state.get("current_outfit", "") or "Стандартная каноничная одежда"
-
-            gear_status = f"АКТИВНО ({inventory_str})" if inventory_str else "В ножнах/убрано"
-            payload_lines = [
-                prompt_task_header,
-                f"- Location: {cur_loc or 'Unspecified'}",
-                f"- Outfit: {comp_outfit}",
-                f"- Subject: {clean_visual_summary or char_name}",
-                f"- Scene context: {clean_ctx or 'Dialogue scene'}"
-            ]
-            if inventory_str and scene_type in ("action", "exploration"):
-                payload_lines.insert(2, f"- Equipment: {inventory_str}")
-
-        if resolve_prompt_dialect(arch, style_desc) == "phrases":
-            payload_lines.append(
-                "CRITICAL: Write ONLY the descriptive prompt inside JSON `scene_prompt`. "
-                "Do NOT write conversational filler or prose outside JSON."
-            )
-        else:
-            payload_lines.append(
-                "CRITICAL: Write ONLY comma-separated tags inside JSON `scene_prompt`. "
-                "Do NOT write prose or paragraphs."
-            )
-
-        logger.info(
-            f"[ArtDirector.Cinema] 🎥 Мизансцена: '{scene_type.upper()}' -> "
-            f"Применена кино-директива: '{scene_type}'. Снаряжение: {gear_status}"
-        )
-
-        from services.forge_models import detect_style_from_checkpoint
-        clean_target_style = detect_style_from_checkpoint(target_model_id) if target_model_id else "realistic"
-        system_prompt = RoleplayPromptBuilder.get_cinematic_scene_directive(
-            scene_type,
-            clean_target_style,
-            architecture=arch,
-            model_hint=style_desc
-        )
-
-        user_payload = "\n".join(payload_lines)
-
-        temp_messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_payload}
-        ]
-
-        active_model = getattr(self.lm_client, "_last_loaded_model_id", None) or getattr(self, "active_lms_model", None)
-        active_ctx = getattr(self.lm_client, "_current_loaded_ctx", 24576) or 24576
-
-        logger.info(
-            f"\n[RoleplayFlow.CinemaPrompt] >>> ВХОД ДЛЯ LLM ({active_model}):\n"
-            f"[SYSTEM DIRECTIVE]:\n{system_prompt}\n"
-            f"[USER CONTEXT]:\n{user_payload}"
-        )
-
-        from services.assistant_flow import resolve_effective_thinking
-        eff_thinking = resolve_effective_thinking(
-            mode="roleplay",
-            model_name=active_model,
-            active_skill="gallery",
-            explicit_override=False
-        )
-
-        from services.assistant_prompt_builder import ART_DIRECTOR_RP_SCENE_JSON_SCHEMA
-        from services.assistant_flow import parse_structured_art_response
-        from services.art_director import VisualIntent, TargetSubject
-
-        try:
-            raw_response = self.lm_client.chat_completion(
-                messages=temp_messages,
-                model=active_model,
-                context_length=active_ctx,
-                temperature=0.3,
-                max_tokens=350,
-                stream=False,
-                emit_signal=False,
-                is_roleplay=False,
-                enable_thinking=eff_thinking,
-                cache_prompt=False,
-                id_slot=None,
-                response_format=ART_DIRECTOR_RP_SCENE_JSON_SCHEMA,
-            )
-            raw_text = raw_response if isinstance(raw_response, str) else str(raw_response or "")
-        except Exception as e:
-            logger.error(f"[RoleplayFlow] Ошибка генерации эфемерного арт-промпта РП: {e}")
-            raw_text = ""
-
-        raw_preview = (raw_text.strip()[:140] + "...") if len(raw_text.strip()) > 140 else raw_text.strip()
-        logger.info(f"[RoleplayFlow.CinemaPrompt] Выход LLM получен ({len(raw_text)} симв.): {raw_preview}")
-        logger.debug(f"[RoleplayFlow.CinemaPrompt] <<< СЫРОЙ ВЫХОД LLM:\n{raw_text}\n")
-
-        raw_text_clean = TextRegexFilter.strip_thought_blocks(raw_text, mask_code=True).strip()
-        parsed_json = parse_structured_art_response(raw_text_clean)
-        if parsed_json is not None:
-            sp = str(parsed_json.get("scene_prompt") or "").strip()
-            sp = re.sub(r',?\s*\[IMAGE_PROMPT:[^\]]*(?:\]|$)', '', sp, flags=re.IGNORECASE).strip(' ,')
-            fp = parsed_json.get("face_prompt")
-            hp = parsed_json.get("hands_prompt")
-            ar = parsed_json.get("aspect_ratio") or "portrait"
-            sug_model = parsed_json.get("suggested_model") or clean_target_style
-            v_intent = VisualIntent(
-                prompt=sp,
-                face_prompt=fp,
-                hands_prompt=hp,
-                aspect_ratio=ar,
-                scene_type=scene_type,
-                suggested_model=sug_model,
-                target_subject=TargetSubject.COMPANION,
-                session_id=sess_id,
-                mode="roleplay",
-            )
-            logger.info(f"[RoleplayFlow.CinemaPrompt] Сформирован VisualIntent: prompt='{sp[:60]}', ar='{ar}'")
-            return v_intent
-
-        extracted_prompt, _ = TextRegexFilter.extract_image_prompt(
-            raw_text_clean,
-            strip_thoughts=False,
-            allow_markdown_fallback=True,
-        )
-        if extracted_prompt is not None:
-            prompt_content = extracted_prompt
-        else:
-            line_matches = list(re.finditer(rf'(?:^|\n)[\s*#_-]*{TextRegexFilter.IMAGE_TAG_LABEL_PATTERN}:\s*([^\n\r]+)', raw_text_clean, re.IGNORECASE))
-            prompt_content = line_matches[-1].group(1).strip() if line_matches else raw_text_clean
-
-        # Отсекаем описательные блоки Description и пустые переносы
-        prompt_content = re.split(r'\[(?:Description|Narrative|Scene)\]|(?:\n\s*\n)', prompt_content, flags=re.IGNORECASE)[0]
-        prompt_content = re.sub(rf'^[\s\[]*{TextRegexFilter.IMAGE_TAG_LABEL_PATTERN}:\s*', '', prompt_content, flags=re.IGNORECASE)
-
-        # Срезаем флаг --model со всеми последующими словами до флага или конца строки (включая хвосты v5, v0.9 и т.д.)
-        clean_prompt = re.sub(r'--model\s+[^-\n\r]+', '', prompt_content, flags=re.IGNORECASE).strip(' ,[]')
-        logger.info(f"[RoleplayFlow.CinemaPrompt] ИТОГОВЫЙ ПРОМПТ ДЛЯ АРТ-ДИРЕКТОРА: '{clean_prompt}'")
-        return clean_prompt
 

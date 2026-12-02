@@ -8,6 +8,7 @@ import uuid
 import time
 import logging
 import threading
+import traceback
 from queue import PriorityQueue, Empty
 from typing import Callable, Any, Optional, Set, Tuple
 from PyQt6.QtCore import QObject, pyqtSignal, QThread
@@ -273,6 +274,15 @@ class TaskQueueWorker(QThread):
                             logger.warning(f"[TaskQueue] Task stopped (model switched, {exec_duration_ms:.1f}мс): {task.name} - {err_str}")
                         else:
                             logger.error(f"[TaskQueue] Task failed ({exec_duration_ms:.1f}мс): {task.name} - Error: {e}", exc_info=True)
+                            try:
+                                from services.bug_report_service import record_last_error
+                                record_last_error(
+                                    summary=f"{task.name}: {err_str}",
+                                    traceback_text=traceback.format_exc(),
+                                    source="task_queue",
+                                )
+                            except Exception:
+                                pass
                         self.task_failed.emit(task.id, err_str)
                 finally:
                     with self._lock:

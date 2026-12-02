@@ -71,8 +71,11 @@ async def enqueue_forge_generation_async(
     session_id: str,
     mode: str = "assistant",
     plan: Optional[Any] = None,
+    visual_intent: Optional[Any] = None,
+    raw_prompt: str = "",
     override_params: Optional[Dict[str, Any]] = None,
     preferred_style: Optional[str] = None,
+    character_name: Optional[str] = None,
     prompt_label: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Submits unified run_forge_art_generation() to TaskQueueWorker and awaits its result."""
@@ -88,8 +91,11 @@ async def enqueue_forge_generation_async(
                 art_director=art_director,
                 session_id=session_id,
                 mode=mode,
+                visual_intent=visual_intent,
                 plan=plan,
+                raw_prompt=raw_prompt,
                 preferred_style=preferred_style,
+                character_name=character_name,
                 override_params=override_params,
                 output_dir=SessionManager.get_session_images_dir(session_id),
                 unload_after=True,

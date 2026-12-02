@@ -16,9 +16,10 @@ import os
 import platform
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -73,6 +74,38 @@ class BugReportResult:
     message: str
     issue_url: Optional[str] = None
     issue_number: Optional[int] = None
+
+
+_LAST_ERROR_LOCK = threading.Lock()
+_LAST_ERROR: Optional[Dict[str, str]] = None
+
+
+def record_last_error(summary: str, traceback_text: str = "", source: str = "runtime") -> None:
+    """Запоминает последнюю ошибку рантайма для автоподстановки в ручной баг-репорт."""
+    clean_sum = (summary or "").strip()
+    clean_tb = (traceback_text or "").strip()
+    if not clean_sum and not clean_tb:
+        return
+    with _LAST_ERROR_LOCK:
+        global _LAST_ERROR
+        _LAST_ERROR = {
+            "summary": clean_sum,
+            "traceback": clean_tb,
+            "source": (source or "runtime").strip() or "runtime",
+        }
+
+
+def get_last_recorded_error() -> Optional[Dict[str, str]]:
+    """Возвращает копию последней зафиксированной ошибки рантайма или None."""
+    with _LAST_ERROR_LOCK:
+        return dict(_LAST_ERROR) if _LAST_ERROR else None
+
+
+def clear_last_recorded_error() -> None:
+    """Очищает буфер последней ошибки рантайма."""
+    with _LAST_ERROR_LOCK:
+        global _LAST_ERROR
+        _LAST_ERROR = None
 
 
 def get_bug_report_endpoint() -> str:
@@ -472,6 +505,14 @@ def _collect_recent_logs(log_tail_lines: int) -> str:
         stderr_lines = _read_tail_lines(logs_dir / "stderr.log", min(log_tail_lines, 30))
         if stderr_lines:
             chunks.append("### stderr.log (tail)\n" + "\n".join(stderr_lines))
+
+        llama_lines = _read_tail_lines(logs_dir / "llama_server.log", min(log_tail_lines, 40))
+        if llama_lines:
+            chunks.append("### llama_server.log (tail)\n" + "\n".join(llama_lines))
+
+        forge_lines = _read_tail_lines(logs_dir / "forge.log", min(log_tail_lines, 30))
+        if forge_lines:
+            chunks.append("### forge.log (tail)\n" + "\n".join(forge_lines))
     except Exception:
         pass
 
@@ -491,7 +532,15 @@ def build_bug_report_payload(
     env_summary = collect_environment_summary()
     app_version = str(env_summary.get("app_version", "N/A"))
 
-    clean_summary = sanitize_text((error_summary or "").strip())
+    eff_summary = (error_summary or "").strip()
+    eff_tb = (traceback_text or "").strip()
+    if not eff_summary and not eff_tb:
+        last_err = get_last_recorded_error()
+        if last_err:
+            eff_summary = last_err.get("summary", "")
+            eff_tb = last_err.get("traceback", "")
+
+    clean_summary = sanitize_text(eff_summary)
     if clean_summary:
         first_line = clean_summary.splitlines()[0].strip()
         raw_title = f"[Bug] {first_line}"
@@ -518,7 +567,7 @@ def build_bug_report_payload(
         ),
     ]
 
-    clean_tb = sanitize_text((traceback_text or "").strip())
+    clean_tb = sanitize_text(eff_tb)
     if clean_tb:
         sections.append(f"## Traceback\n```python\n{clean_tb}\n```")
 
@@ -530,8 +579,23 @@ def build_bug_report_payload(
     body = "\n\n".join(sections)
 
     if max_body_chars > 0 and len(body) > max_body_chars:
-        keep_len = max(0, max_body_chars - len(TRUNCATION_MARKER))
-        body = body[:keep_len].rstrip() + TRUNCATION_MARKER
+        if clean_logs and len(sections) >= 2:
+            prefix = "\n\n".join(sections[:-1])
+            log_wrapper_overhead = len("\n\n## Логи\n```text\n\n```")
+            head_marker = "... [Ранние строки лога усечены до лимита символов]\n"
+            avail = max_body_chars - len(prefix) - log_wrapper_overhead - len(head_marker)
+            if avail >= 200:
+                tail_slice = clean_logs[-avail:]
+                nl_pos = tail_slice.find("\n")
+                if 0 <= nl_pos < len(tail_slice) - 1:
+                    tail_slice = tail_slice[nl_pos + 1:]
+                body = f"{prefix}\n\n## Логи\n```text\n{head_marker}{tail_slice}\n```"
+            else:
+                keep_len = max(0, max_body_chars - len(TRUNCATION_MARKER))
+                body = body[:keep_len].rstrip() + TRUNCATION_MARKER
+        else:
+            keep_len = max(0, max_body_chars - len(TRUNCATION_MARKER))
+            body = body[:keep_len].rstrip() + TRUNCATION_MARKER
 
     return BugReportPayload(
         title=title,

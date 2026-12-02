@@ -356,3 +356,44 @@ def test_collect_environment_summary_includes_integrity_and_runtime_profile(monk
     assert "Alice" not in payload.body
     assert "stderr.log" in payload.body
     assert "Fatal C-ext warning" in payload.body
+
+
+def test_collect_recent_logs_includes_llama_server_and_preserves_tail_on_truncation(monkeypatch, tmp_path):
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    old_lines = [f"[INFO] Old log line {i} " + ("x" * 120) for i in range(60)]
+    (logs_dir / "neonroute.log").write_text("\n".join(old_lines) + "\n", encoding="utf-8")
+    (logs_dir / "llama_server.log").write_text(
+        "prompt processing, n_tokens = 3015, progress = 1.00\n"
+        "ggml_cuda_flash_attn_ext_vec: warning\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "LOGS_DIR", logs_dir)
+
+    payload = build_bug_report_payload(
+        error_summary="ConnectionResetError 10054",
+        log_tail_lines=80,
+        max_body_chars=2500,
+    )
+    assert "llama_server.log" in payload.body
+    assert "prompt processing, n_tokens = 3015" in payload.body
+    assert "Ранние строки лога усечены" in payload.body
+
+
+def test_record_last_error_autopopulates_manual_bug_report(monkeypatch, tmp_path):
+    from services.bug_report_service import clear_last_recorded_error, record_last_error
+
+    monkeypatch.setattr(config, "LOGS_DIR", tmp_path / "logs")
+    clear_last_recorded_error()
+    try:
+        record_last_error(
+            summary="LLM Ответ: ConnectionResetError(10054)",
+            traceback_text="Traceback (most recent call last):\n  File 'lm_studio.py', line 959\nConnectionResetError: 10054",
+            source="task_queue",
+        )
+        payload = build_bug_report_payload(error_summary="", traceback_text="", log_tail_lines=0, source="menu")
+        assert "ConnectionResetError(10054)" in payload.title
+        assert "## Traceback" in payload.body
+        assert "ConnectionResetError: 10054" in payload.body
+    finally:
+        clear_last_recorded_error()

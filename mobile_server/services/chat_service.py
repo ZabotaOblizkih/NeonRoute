@@ -33,6 +33,11 @@ from services.context_window_builder import ContextWindowBuilder
 from services.lm_studio import LMStudioClient
 from services.mode_coordinator import AppMode
 from services.regex_filter import TextRegexFilter
+from services.roleplay_flow_controller import (
+    assemble_roleplay_messages,
+    build_roleplay_sampling_params,
+    finalize_roleplay_turn_output,
+)
 from services.roleplay_state_manager import RoleplayStateManager
 from services.rp_cast_extractor import RPCastExtractor
 from services.session_manager import SessionManager
@@ -86,6 +91,21 @@ def build_chat_context_and_params(
 
     selected_ckpt = get_session_forge_model(session_id, session)
 
+    # Determine active model identifier for reasoning detection and effective thinking resolution
+    model_id = active_model_name
+    cfg = None
+    if not isinstance(model_id, str) or not model_id.strip():
+        try:
+            cfg = ConfigManager.load_config()
+            if target_mode == AppMode.ROLEPLAY:
+                model_id = cfg.get("rp_model_name") or cfg.get("active_model") or ""
+            elif target_mode == AppMode.ENGINEER:
+                model_id = cfg.get("engineer_model_name") or cfg.get("engineer_model") or cfg.get("active_model") or ""
+            else:
+                model_id = cfg.get("assistant_model_name") or cfg.get("active_model") or ""
+        except Exception:
+            model_id = ""
+
     routed_skill = None
     if target_mode == AppMode.ASSISTANT:
         prompt_builder = AssistantPromptBuilder.get_instance()
@@ -107,6 +127,22 @@ def build_chat_context_and_params(
             active_assistant_skill=routed_skill,
             selected_forge_checkpoint=selected_ckpt,
         )
+    elif target_mode == AppMode.ROLEPLAY:
+        context_msgs = assemble_roleplay_messages(
+            user_prompt=user_text,
+            session_id=session_id,
+            session=session,
+            character_card=card_obj,
+            history=session.get("chat_history", []),
+            history_limit=65,
+        )
+        sampling_params = build_roleplay_sampling_params(
+            model_name=model_id,
+            session=session,
+            request_overrides=sampling_overrides if isinstance(sampling_overrides, dict) else None,
+            app_config=cfg,
+        )
+        return context_msgs, sampling_params, target_mode, profile, card_obj
     else:
         context_msgs = ContextWindowBuilder.get_lm_studio_messages(
             history=session.get("chat_history", []),
@@ -119,16 +155,6 @@ def build_chat_context_and_params(
             task_text=user_text,
             mode=target_mode.value,
         )
-
-    # Determine active model identifier for reasoning detection and effective thinking resolution
-    model_id = active_model_name
-    cfg = None
-    if not isinstance(model_id, str) or not model_id.strip():
-        try:
-            cfg = ConfigManager.load_config()
-            model_id = cfg.get("assistant_model_name") or cfg.get("active_model") or ""
-        except Exception:
-            model_id = ""
 
     from services.session_manager import get_effective_sampling_params
     sampling_params = get_effective_sampling_params(
@@ -508,7 +534,7 @@ def _trigger_rp_cast_extractor(
             u_name = active_p.get("name") or "Игрок"
             c_name = getattr(card_obj, "name", None) or (session.get("character_data") or {}).get("name", "Спутница")
             is_env = bool(getattr(card_obj, "is_environment", False)) if card_obj else False
-            recent_msgs = (session.get("chat_history") or session.get("messages") or [])[-4:]
+            recent_msgs = session.get("messages") or session.get("chat_history") or []
             RPCastExtractor.extract_cast_async(
                 messages_history=recent_msgs,
                 session_id=session_id,
@@ -649,37 +675,17 @@ async def stream_chat_sse(
                         memory_content = (full_normal + f"\n\n[IMAGE_PROMPT: {extracted_image_prompt}]").strip()
 
                 elif target_mode == AppMode.ROLEPLAY:
-                    # Preserve <stats>, <meters>, <choices> and isolate RP domain logic
-                    rp_raw = full_normal_raw
-                    for tag in ("stats", "meters", "choices"):
-                        open_tag = f"<{tag}>"
-                        close_tag = f"</{tag}>"
-                        if open_tag in rp_raw and close_tag not in rp_raw:
-                            if "```" in rp_raw and rp_raw.count("```") % 2 != 0:
-                                rp_raw += "\n```"
-                            rp_raw += f"\n{close_tag}"
-
-                    extracted_image_prompt, clean_rp = TextRegexFilter.extract_image_prompt(
-                        rp_raw,
-                        strip_thoughts=True,
+                    fin = finalize_roleplay_turn_output(
+                        raw_text=full_normal_raw,
+                        session_id=session_id,
+                        user_query=user_text,
+                        selected_forge_checkpoint=selected_ckpt,
+                        character_card=card_obj,
                     )
-                    if extracted_image_prompt is not None:
-                        rp_raw = clean_rp
-                    if extracted_image_prompt:
-                        rp_visual_intent, rp_pref_style = prepare_roleplay_inline_art_intent(
-                            extracted_image_prompt=extracted_image_prompt,
-                            user_query=user_text,
-                            selected_forge_checkpoint=selected_ckpt,
-                            session_id=session_id,
-                            character_card=card_obj,
-                        )
-
-                    full_normal = RoleplayStateManager.process_model_turn(session_id, rp_raw)
-                    full_normal = TextRegexFilter.process_output(full_normal)
-                    full_normal = re.sub(r'(?:\n|\s)*🔔\s*Напоминаю:[^\n]*', '', full_normal).strip()
-                    full_normal = re.sub(r'(?:\s*--model\s+[a-zA-Z0-9_\-]+)+\s*$', '', full_normal).strip()
-                    if not full_normal and extracted_image_prompt:
-                        full_normal = "*Внимательно смотрит на вас, визуализируя образ...*"
+                    full_normal = fin["text"]
+                    extracted_image_prompt = fin["extracted_image_prompt"]
+                    rp_visual_intent = fin["visual_intent"]
+                    rp_pref_style = fin["preferred_style"]
                     memory_content = full_normal
 
                 else:
