@@ -1,5 +1,30 @@
 # История изменений и релизов NeonRoute
 
+## Текущие изменения (2026-12-02)
+
+> **Ключевое обновление:** повышена надёжность проверки обновлений на GitHub Releases — добавлены раздельные таймауты, автоматические повторы, обход проблемного системного прокси, прямой fallback в обход `api.github.com` и безопасное завершение фоновых воркеров при закрытии окна обновлений.
+
+### Что изменилось
+
+#### Надёжность проверки обновлений и стабильность интерфейса
+
+- **Устранение сетевых таймаутов при проверке обновлений:** увеличено время ожидания ответа от GitHub, добавлены автоматические повторные попытки при временных сбоях сети и автоматический обход зависшего системного прокси. Если `api.github.com` недоступен или сработал лимит запросов (`403`/`429`), проверка автоматически переключается на прямую загрузку `release_manifest.json` с `github.com/releases/latest/download/`.
+- **Безопасное закрытие окна «Обновления и целостность NeonRoute»:** при закрытии диалога во время активной сетевой проверки или загрузки обновления фоновые потоки корректно отменяются и безопасно удерживаются до завершения без риска падения интерфейса.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Отказоустойчивая загрузка релизного манифеста (`services/integrity_service.py`):**
+  - В `fetch_remote_release_manifest()` единый таймаут `8.0` с заменён на раздельный `DEFAULT_UPDATE_CHECK_TIMEOUT = (8.0, 20.0)` (`connect`, `read`) и добавлен параметр `cancel_check`.
+  - Реализованы `_build_update_session()` (`requests.Session` + `HTTPAdapter` с `Retry(total=2, connect=2, read=2, backoff_factor=0.5)` на коды `429, 500, 502, 503, 504`) и `_http_get_with_retry()` с автоматическим повтором при `ProxyError`/`Timeout` через `trust_env=False`, если в системе настроены прокси (`urllib.request.getproxies()`).
+  - Добавлены `_fetch_manifest_direct_fallback()` (прямая загрузка `release_manifest.json` через `github.com/{repo}/releases/latest/download/` в обход `api.github.com`) и `_format_network_error()` для понятных диагностических сообщений пользователю.
+- **Отмена фоновой проверки и жизненный цикл `UpdatesDialog` (`ui/workers/integrity_worker.py`, `ui/dialogs/updates_dialog.py`):**
+  - В `RemoteUpdateCheckWorker` убран жёсткий `timeout=8.0`, добавлен `cancel()` (`threading.Event`) и передача `cancel_check=self._cancel_event.is_set`.
+  - В `UpdatesDialog` добавлен флаг `_is_closing` в слотах `_on_check_finished`, `_on_apply_progress`, `_on_apply_finished`, `_on_rollback_finished` и метод `_detach_worker_if_running()` с удержанием активных `QThread` в `_DETACHED_WORKERS` до `finished` и `deleteLater()` в `closeEvent()`.
+- **Модульные тесты (`tests/unit/test_integrity_and_updates.py`):**
+  - Добавлены unit-тесты на прямой fallback при `ReadTimeout` и `HTTP 403`, итоговую ошибку при отказе всех источников, обход системного прокси (`trust_env=False`) и отмену через `cancel_check`.
+
 ## v0.9.9.3-beta (2026-12-02)
 
 > **Ключевое обновление:** сквозная модернизация долговременной памяти Ассистента и ролевой памяти РП-чата с гибридным поиском `BM25 + Dense + RRF`, версионированием фактов по слотам, фоновой консолидацией портрета в простое и ручным редактированием знаний в настройках («О себе» / «Знания о вас»), единая изоляция всех модальных диалогов (`IsolatedFramelessDialog`) без DWM-сдвига главного окна и корректные пропорции плейсхолдера генерации изображений в JSON-режиме.

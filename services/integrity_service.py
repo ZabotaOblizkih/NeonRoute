@@ -19,14 +19,17 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from utils.file_utils import atomic_write_json
 
@@ -528,44 +531,192 @@ class ThreeWayReport:
     entries: List[ThreeWayFileEntry] = field(default_factory=list)
 
 
+UPDATE_CHECK_CONNECT_TIMEOUT = 8.0
+UPDATE_CHECK_READ_TIMEOUT = 20.0
+DEFAULT_UPDATE_CHECK_TIMEOUT: Tuple[float, float] = (
+    UPDATE_CHECK_CONNECT_TIMEOUT,
+    UPDATE_CHECK_READ_TIMEOUT,
+)
+_UPDATE_USER_AGENT = "NeonRoute-Updater"
+
+
+def _build_update_session(trust_env: bool = True) -> requests.Session:
+    """Создаёт HTTP-сессию с повторными попытками для проверки обновлений."""
+    session = requests.Session()
+    session.trust_env = trust_env
+    retry = Retry(
+        total=2,
+        connect=2,
+        read=2,
+        backoff_factor=0.5,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET",),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def _http_get_with_retry(
+    url: str,
+    headers: Dict[str, str],
+    timeout: Union[float, Tuple[float, float]],
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> requests.Response:
+    """
+    Выполняет GET-запрос с retry и автоматическим обходом системного прокси,
+    если он настроен и вызвал ProxyError или Timeout.
+    """
+    if cancel_check and cancel_check():
+        raise InterruptedError("Проверка обновлений отменена.")
+
+    try:
+        with _build_update_session(trust_env=True) as session:
+            return session.get(url, headers=headers, timeout=timeout)
+    except (requests.exceptions.ProxyError, requests.exceptions.Timeout) as first_err:
+        if cancel_check and cancel_check():
+            raise InterruptedError("Проверка обновлений отменена.")
+        has_proxies = bool(urllib.request.getproxies())
+        if not has_proxies:
+            raise
+        logger.warning(
+            "[Integrity] Запрос %s через системный прокси завершился ошибкой (%s); повтор без прокси.",
+            url,
+            first_err,
+        )
+        with _build_update_session(trust_env=False) as session:
+            return session.get(url, headers=headers, timeout=timeout)
+
+
+def _format_network_error(exc: Exception, prefix: str = "Сетевая ошибка при проверке обновлений") -> str:
+    """Формирует понятное пользователю сообщение об ошибке сети."""
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return f"{prefix}: ошибка подключения через прокси. Проверьте настройки прокси или VPN."
+    if isinstance(exc, requests.exceptions.Timeout):
+        return (
+            f"{prefix}: превышено время ожидания ответа от GitHub. "
+            "Проверьте подключение к интернету, VPN или прокси и повторите попытку."
+        )
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return f"{prefix}: не удалось установить соединение с GitHub. Проверьте подключение к интернету."
+    return f"{prefix}: {exc}"
+
+
+def _fetch_manifest_direct_fallback(
+    repo: str,
+    timeout: Union[float, Tuple[float, float]],
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Резервная загрузка release_manifest.json напрямую через github.com/releases/latest/download/
+    в обход api.github.com (на случай таймаута API или rate limit).
+    """
+    direct_url = f"https://github.com/{repo}/releases/latest/download/{MANIFEST_FILENAME}"
+    try:
+        resp = _http_get_with_retry(
+            direct_url,
+            headers={"User-Agent": _UPDATE_USER_AGENT},
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
+        if resp.status_code != 200:
+            return None, None, f"Не удалось скачать {MANIFEST_FILENAME}: HTTP {resp.status_code}"
+        remote_manifest = resp.json()
+        if not isinstance(remote_manifest, dict) or not isinstance(remote_manifest.get("files"), dict):
+            return None, None, f"Некорректный формат удалённого {MANIFEST_FILENAME}."
+    except InterruptedError as e:
+        return None, None, str(e)
+    except requests.RequestException as e:
+        logger.warning("[Integrity] Fallback-загрузка %s не удалась: %s", direct_url, e)
+        return None, None, _format_network_error(e)
+    except Exception as e:
+        logger.warning("[Integrity] Ошибка разбора fallback-манифеста %s: %s", direct_url, e)
+        return None, None, f"Ошибка загрузки {MANIFEST_FILENAME}: {e}"
+
+    tag_name = str(remote_manifest.get("tag") or "").strip()
+    app_version = str(remote_manifest.get("app_version") or "").strip()
+    zip_name = f"NeonRoute_v{app_version}.zip" if app_version else None
+    zip_url = (
+        f"https://github.com/{repo}/releases/download/{tag_name}/{zip_name}"
+        if tag_name and zip_name
+        else None
+    )
+    html_url = (
+        f"https://github.com/{repo}/releases/tag/{tag_name}"
+        if tag_name
+        else f"https://github.com/{repo}/releases"
+    )
+    release_meta = {
+        "tag_name": tag_name,
+        "html_url": html_url,
+        "body": "",
+        "zip_url": zip_url,
+        "zip_name": zip_name,
+        "zip_size": 0,
+    }
+    return remote_manifest, release_meta, None
+
+
 def fetch_remote_release_manifest(
     repo: str = GITHUB_REPO,
-    timeout: float = 8.0,
+    timeout: Union[float, Tuple[float, float]] = DEFAULT_UPDATE_CHECK_TIMEOUT,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
     """
     Запрашивает последний релиз с release_manifest.json на GitHub Releases.
+    При сбое или ограничении api.github.com использует прямой fallback через github.com.
     Возвращает (remote_manifest, release_meta, error_message).
     """
     headers = {
         "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "NeonRoute-Updater",
+        "User-Agent": _UPDATE_USER_AGENT,
     }
     releases_to_check: List[Dict[str, Any]] = []
+    api_error: Optional[str] = None
 
     try:
         latest_url = f"https://api.github.com/repos/{repo}/releases/latest"
-        resp = requests.get(latest_url, headers=headers, timeout=timeout)
+        resp = _http_get_with_retry(latest_url, headers=headers, timeout=timeout, cancel_check=cancel_check)
         if resp.status_code == 200:
             releases_to_check.append(resp.json())
         elif resp.status_code in (403, 429):
-            return None, None, f"Превышен лимит запросов GitHub API (HTTP {resp.status_code}). Попробуйте позже."
+            api_error = f"Превышен лимит запросов GitHub API (HTTP {resp.status_code}). Попробуйте позже."
         elif resp.status_code != 404:
-            return None, None, f"Ошибка GitHub API: HTTP {resp.status_code}"
+            api_error = f"Ошибка GitHub API: HTTP {resp.status_code}"
+    except InterruptedError as e:
+        return None, None, str(e)
     except requests.RequestException as e:
-        return None, None, f"Сетевая ошибка при проверке обновлений: {e}"
+        logger.warning("[Integrity] Сетевая ошибка при запросе %s: %s", f"api.github.com/repos/{repo}/releases/latest", e)
+        api_error = _format_network_error(e)
+
+    if api_error is not None:
+        logger.info("[Integrity] Переход на прямой fallback после ошибки GitHub API: %s", api_error)
+        fb_manifest, fb_meta, fb_err = _fetch_manifest_direct_fallback(
+            repo=repo,
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
+        if fb_manifest is not None:
+            return fb_manifest, fb_meta, None
+        return None, None, fb_err or api_error
 
     if not releases_to_check:
         try:
             list_url = f"https://api.github.com/repos/{repo}/releases?per_page=5"
-            resp = requests.get(list_url, headers=headers, timeout=timeout)
+            resp = _http_get_with_retry(list_url, headers=headers, timeout=timeout, cancel_check=cancel_check)
             if resp.status_code == 200 and isinstance(resp.json(), list):
                 releases_to_check.extend(resp.json())
             elif resp.status_code in (403, 429):
                 return None, None, f"Превышен лимит запросов GitHub API (HTTP {resp.status_code})."
             else:
                 return None, None, f"Релизы не найдены (HTTP {resp.status_code})."
+        except InterruptedError as e:
+            return None, None, str(e)
         except requests.RequestException as e:
-            return None, None, f"Сетевая ошибка при получении списка релизов: {e}"
+            logger.warning("[Integrity] Сетевая ошибка при получении списка релизов: %s", e)
+            return None, None, _format_network_error(e, "Сетевая ошибка при получении списка релизов")
 
     chosen_release = None
     manifest_asset = None
@@ -590,12 +741,24 @@ def fetch_remote_release_manifest(
 
     try:
         dl_url = manifest_asset.get("browser_download_url")
-        m_resp = requests.get(dl_url, headers={"User-Agent": "NeonRoute-Updater"}, timeout=timeout)
+        if not dl_url:
+            return None, None, f"В релизе отсутствует ссылка на {MANIFEST_FILENAME}."
+        m_resp = _http_get_with_retry(
+            dl_url,
+            headers={"User-Agent": _UPDATE_USER_AGENT},
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
         if m_resp.status_code != 200:
             return None, None, f"Не удалось скачать {MANIFEST_FILENAME}: HTTP {m_resp.status_code}"
         remote_manifest = m_resp.json()
         if not isinstance(remote_manifest, dict) or not isinstance(remote_manifest.get("files"), dict):
             return None, None, f"Некорректный формат удалённого {MANIFEST_FILENAME}."
+    except InterruptedError as e:
+        return None, None, str(e)
+    except requests.RequestException as e:
+        logger.warning("[Integrity] Ошибка загрузки %s: %s", MANIFEST_FILENAME, e)
+        return None, None, _format_network_error(e, f"Ошибка загрузки {MANIFEST_FILENAME}")
     except Exception as e:
         return None, None, f"Ошибка загрузки {MANIFEST_FILENAME}: {e}"
 

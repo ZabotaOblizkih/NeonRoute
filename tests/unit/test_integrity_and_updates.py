@@ -581,3 +581,134 @@ def test_analyze_three_way_ignores_tag_mismatch_when_aggregate_hash_identical(tm
     rep = analyze_three_way_updates(tmp_path, remote_m, local_manifest=local_m)
     assert rep.is_up_to_date is True
     assert rep.entries == []
+
+
+def test_fetch_remote_manifest_falls_back_to_direct_github_on_api_timeout(monkeypatch):
+    """При ReadTimeout на api.github.com проверка использует прямой fallback github.com."""
+    import requests
+    from services.integrity_service import fetch_remote_release_manifest
+
+    manifest_payload = {
+        "schema_version": 1,
+        "app_version": "0.9.9.4-beta",
+        "tag": "v0.9.9.4-beta",
+        "files": {"main.py": {"sha256": "abc", "size": 10}},
+    }
+
+    class _FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    calls = []
+
+    def _fake_get(url, headers=None, timeout=None, cancel_check=None):
+        calls.append(url)
+        if "api.github.com" in url:
+            raise requests.exceptions.ReadTimeout("HTTPSConnectionPool: Read timed out.")
+        return _FakeResp(200, manifest_payload)
+
+    monkeypatch.setattr("services.integrity_service._http_get_with_retry", _fake_get)
+
+    remote_m, meta, err = fetch_remote_release_manifest(repo="ZabotaOblizkih/NeonRoute")
+    assert err is None
+    assert remote_m == manifest_payload
+    assert meta["tag_name"] == "v0.9.9.4-beta"
+    assert meta["zip_name"] == "NeonRoute_v0.9.9.4-beta.zip"
+    assert meta["zip_url"].endswith("/releases/download/v0.9.9.4-beta/NeonRoute_v0.9.9.4-beta.zip")
+    assert any("github.com/ZabotaOblizkih/NeonRoute/releases/latest/download/release_manifest.json" in u for u in calls)
+
+
+def test_fetch_remote_manifest_falls_back_on_api_rate_limit(monkeypatch):
+    """При HTTP 403/429 от api.github.com проверка переходит на прямой fallback."""
+    from services.integrity_service import fetch_remote_release_manifest
+
+    manifest_payload = {
+        "schema_version": 1,
+        "app_version": "0.9.9.4-beta",
+        "tag": "v0.9.9.4-beta",
+        "files": {"main.py": {"sha256": "abc", "size": 10}},
+    }
+
+    class _FakeResp:
+        def __init__(self, status_code, payload=None):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, headers=None, timeout=None, cancel_check=None):
+        if "api.github.com" in url:
+            return _FakeResp(403, {"message": "API rate limit exceeded"})
+        return _FakeResp(200, manifest_payload)
+
+    monkeypatch.setattr("services.integrity_service._http_get_with_retry", _fake_get)
+
+    remote_m, meta, err = fetch_remote_release_manifest(repo="ZabotaOblizkih/NeonRoute")
+    assert err is None
+    assert remote_m == manifest_payload
+    assert meta["tag_name"] == "v0.9.9.4-beta"
+
+
+def test_fetch_remote_manifest_reports_timeout_when_all_sources_fail(monkeypatch):
+    """Если и API, и прямой fallback падают по таймауту, возвращается понятная ошибка."""
+    import requests
+    from services.integrity_service import fetch_remote_release_manifest
+
+    def _always_timeout(url, headers=None, timeout=None, cancel_check=None):
+        raise requests.exceptions.ReadTimeout("timed out")
+
+    monkeypatch.setattr("services.integrity_service._http_get_with_retry", _always_timeout)
+
+    remote_m, meta, err = fetch_remote_release_manifest(repo="ZabotaOblizkih/NeonRoute")
+    assert remote_m is None
+    assert meta is None
+    assert "превышено время ожидания" in err
+
+
+def test_http_get_with_retry_bypasses_broken_system_proxy(monkeypatch):
+    """При ProxyError/Timeout и наличии системного прокси запрос повторяется с trust_env=False."""
+    import requests
+    from services.integrity_service import _http_get_with_retry
+
+    seen_trust_env = []
+
+    class _FakeSession:
+        def __init__(self, trust_env):
+            self.trust_env = trust_env
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, headers=None, timeout=None):
+            seen_trust_env.append(self.trust_env)
+            if self.trust_env:
+                raise requests.exceptions.ProxyError("proxy down")
+            return "ok_resp"
+
+    monkeypatch.setattr("services.integrity_service._build_update_session", lambda trust_env=True: _FakeSession(trust_env))
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"https": "http://127.0.0.1:8888"})
+
+    res = _http_get_with_retry("https://example.com", headers={}, timeout=(8.0, 20.0))
+    assert res == "ok_resp"
+    assert seen_trust_env == [True, False]
+
+
+def test_fetch_remote_manifest_respects_cancel_check():
+    """При активном cancel_check сетевые запросы не выполняются."""
+    from services.integrity_service import fetch_remote_release_manifest
+
+    remote_m, meta, err = fetch_remote_release_manifest(
+        repo="ZabotaOblizkih/NeonRoute",
+        cancel_check=lambda: True,
+    )
+    assert remote_m is None
+    assert meta is None
+    assert "отменена" in err.lower()

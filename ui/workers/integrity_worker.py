@@ -55,13 +55,19 @@ class RemoteUpdateCheckWorker(QThread):
         self._base_dir = Path(base_dir)
         self._current_version = current_version
         self._repo = repo
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
             remote_manifest, release_meta, err = fetch_remote_release_manifest(
                 repo=self._repo,
-                timeout=8.0,
+                cancel_check=self._cancel_event.is_set,
             )
+            if self._cancel_event.is_set():
+                return
             if err or remote_manifest is None:
                 self.check_finished.emit(None, release_meta, err or "Не удалось получить манифест.")
                 return
@@ -71,11 +77,15 @@ class RemoteUpdateCheckWorker(QThread):
                 remote_manifest=remote_manifest,
                 current_app_version=self._current_version,
             )
+            if self._cancel_event.is_set():
+                return
             # Сохраняем remote_manifest в release_meta для последующего применения
             meta_with_manifest = dict(release_meta or {})
             meta_with_manifest["remote_manifest"] = remote_manifest
             self.check_finished.emit(report, meta_with_manifest, None)
         except Exception as e:
+            if self._cancel_event.is_set():
+                return
             logger.warning(f"[IntegrityWorker] Ошибка проверки обновлений: {e}")
             self.check_finished.emit(None, None, str(e))
 

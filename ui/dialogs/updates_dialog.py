@@ -61,6 +61,7 @@ from ui.workers.integrity_worker import (
 )
 
 logger = logging.getLogger("NeonRoute.UpdatesDialog")
+_DETACHED_WORKERS: set = set()
 
 
 class UpdatesDialog(IsolatedFramelessDialog):
@@ -89,6 +90,7 @@ class UpdatesDialog(IsolatedFramelessDialog):
             self.titleBar.closeBtn.clicked.connect(self.close)
 
         self.setObjectName("UpdatesDialog")
+        self._is_closing: bool = False
         self._check_worker: Optional[RemoteUpdateCheckWorker] = None
         self._apply_worker: Optional[SelectiveUpdateApplyWorker] = None
         self._rollback_worker: Optional[RollbackUpdateWorker] = None
@@ -341,6 +343,8 @@ class UpdatesDialog(IsolatedFramelessDialog):
         self._check_worker.start()
 
     def _on_check_finished(self, report: Optional[ThreeWayReport], meta: Optional[dict], error: Optional[str]) -> None:
+        if self._is_closing:
+            return
         self.btn_check.setEnabled(True)
         self._refresh_rollback_button()
         if error or report is None:
@@ -465,6 +469,8 @@ class UpdatesDialog(IsolatedFramelessDialog):
         self._apply_worker.start()
 
     def _on_apply_progress(self, cur: int, tot: int, msg: str) -> None:
+        if self._is_closing:
+            return
         if tot > 0:
             pct = max(0, min(100, int((cur / tot) * 100)))
             self.progress_bar.setValue(pct)
@@ -516,6 +522,8 @@ class UpdatesDialog(IsolatedFramelessDialog):
             return False
 
     def _on_apply_finished(self, result: Optional[UpdateApplyResult], error: Optional[str]) -> None:
+        if self._is_closing:
+            return
         self.btn_check.setEnabled(True)
         self.progress_bar.setVisible(False)
         self._refresh_rollback_button()
@@ -632,6 +640,8 @@ class UpdatesDialog(IsolatedFramelessDialog):
         self._rollback_worker.start()
 
     def _on_rollback_finished(self, result: Optional[UpdateApplyResult], error: Optional[str]) -> None:
+        if self._is_closing:
+            return
         self.btn_check.setEnabled(True)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setVisible(False)
@@ -672,15 +682,32 @@ class UpdatesDialog(IsolatedFramelessDialog):
             duration=5500,
         )
 
+    @staticmethod
+    def _detach_worker_if_running(worker: Optional[object], wait_ms: int) -> None:
+        if worker is None:
+            return
+        if hasattr(worker, "cancel"):
+            worker.cancel()
+        if worker.isRunning():
+            worker.quit()
+            worker.wait(wait_ms)
+        if worker.isRunning():
+            _DETACHED_WORKERS.add(worker)
+
+            def _cleanup(_w=worker) -> None:
+                _DETACHED_WORKERS.discard(_w)
+                _w.deleteLater()
+
+            worker.finished.connect(_cleanup)
+            if not worker.isRunning():
+                _DETACHED_WORKERS.discard(worker)
+
     def closeEvent(self, event) -> None:
-        if self._apply_worker and self._apply_worker.isRunning():
-            self._apply_worker.cancel()
-            self._apply_worker.quit()
-            self._apply_worker.wait(1500)
-        if self._rollback_worker and self._rollback_worker.isRunning():
-            self._rollback_worker.quit()
-            self._rollback_worker.wait(1500)
-        if self._check_worker and self._check_worker.isRunning():
-            self._check_worker.quit()
-            self._check_worker.wait(1000)
+        self._is_closing = True
+        self._detach_worker_if_running(self._apply_worker, 1500)
+        self._apply_worker = None
+        self._detach_worker_if_running(self._rollback_worker, 1500)
+        self._rollback_worker = None
+        self._detach_worker_if_running(self._check_worker, 500)
+        self._check_worker = None
         super().closeEvent(event)
