@@ -1295,11 +1295,26 @@ class CivitaiCatalogDialog(FramelessDialog):
                 border-bottom-right-radius: 14px;
             }}
             QLabel {{ color: #94A3B8; font-size: 11px; font-weight: bold; background: transparent; }}
+            QCheckBox {{
+                color: {palette['text_primary']}; spacing: 6px; font-size: 12px; background: transparent;
+            }}
             QLineEdit, QComboBox, QTextEdit {{
                 background-color: #0A0D14; color: #F8FAFC; border: 1px solid #1E2B42;
                 border-radius: 6px; padding: 6px; font-size: 12px;
             }}
             QLineEdit:focus, QComboBox:focus, QTextEdit:focus {{ border: 1px solid #00F0FF; }}
+            QComboBox QAbstractItemView {{
+                background-color: {palette['card']}; color: {palette['text_primary']};
+                border: 1px solid {palette['border']};
+                selection-background-color: {palette['card_hover']}; selection-color: {palette['accent']};
+                outline: none;
+            }}
+            QComboBox QAbstractItemView::item {{
+                padding: 6px 10px; color: {palette['text_primary']}; background-color: transparent;
+            }}
+            QComboBox QAbstractItemView::item:hover, QComboBox QAbstractItemView::item:selected {{
+                background-color: {palette['card_hover']}; color: {palette['accent']};
+            }}
             QListWidget {{
                 background-color: #0A0D15; border: 1px solid #1E283D; border-radius: 8px;
                 padding: 6px; outline: none;
