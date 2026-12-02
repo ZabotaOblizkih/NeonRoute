@@ -5,9 +5,9 @@ tests/unit/test_user_settings_dialog.py
 - Инициализация FramelessDialog и FluentTitleBar
 - Корректность отображения кнопки закрытия [X] в правом верхнем углу (minBtn/maxBtn скрыты)
 - Проверка вкладок SegmentedWidget («⚡ Ассистент» и «🎭 Ролевой чат»)
-- Проверка полей профиля ассистента (аватар, имя, био, модель, режим артов)
+- Проверка полей профиля ассистента (аватар, имя, био)
 - Проверка менеджера персон игрока (список персон, создание, установка основного, удаление)
-- Обратная совместимость адаптеров (tab_widget, rb_art_auto/manual, combo_rp_gender)
+- Обратная совместимость адаптеров (tab_widget, combo_rp_gender)
 - Динамическая адаптация цветовой палитры под цвет активных обоев (Material You / Fluent Tint)
 - Сохранение настроек и эмит сигналов settings_applied и profiles_updated
 - Закрытие окна по клавише Escape и кнопке «Отмена»
@@ -79,8 +79,8 @@ def test_user_settings_dialog_initialization(qapp, dummy_window):
     assert hasattr(dialog, "asst_avatar_lbl")
     assert hasattr(dialog, "asst_name_input")
     assert hasattr(dialog, "asst_bio_input")
-    assert hasattr(dialog, "combo_asst_model")
-    assert hasattr(dialog, "art_mode_segmented")
+    assert not hasattr(dialog, "combo_asst_model")
+    assert not hasattr(dialog, "art_mode_segmented")
 
     # Элементы вкладки РП чат
     assert hasattr(dialog, "list_personas")
@@ -97,8 +97,6 @@ def test_user_settings_dialog_initialization(qapp, dummy_window):
 
     # Прокси обратной совместимости
     assert hasattr(dialog, "tab_widget")
-    assert hasattr(dialog, "rb_art_auto")
-    assert hasattr(dialog, "rb_art_manual")
     assert hasattr(dialog, "combo_rp_gender")
 
     dialog.close()
@@ -182,7 +180,6 @@ def test_save_all_profiles_and_signal_emissions(qapp, dummy_window):
 
     dialog.asst_name_input.setText("Тестовый Пользователь")
     dialog.asst_bio_input.setPlainText("Тестовый био контекст")
-    dialog.art_mode_segmented.setCurrentItem("auto")
 
     settings_applied_payload = []
     profiles_updated_called = []
@@ -204,7 +201,6 @@ def test_save_all_profiles_and_signal_emissions(qapp, dummy_window):
     assert len(settings_applied_payload) == 1
     assert len(profiles_updated_called) == 1
     assert mock_saved_cfg.get("user_name") == "Тестовый Пользователь"
-    assert mock_saved_cfg.get("auto_generate_art") is True
     assert mock_save_profiles.called
 
     dialog.close()

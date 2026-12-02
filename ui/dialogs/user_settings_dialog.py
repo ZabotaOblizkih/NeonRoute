@@ -8,7 +8,7 @@ Refactored strictly according to Windows 11 Fluent Design standard:
   • Tab 1: «⚡ Ассистент»
   • Tab 2: «🎭 Ролевой чат» (Player Personas Manager)
 - Tab 1: Circular interactive user avatar with preview and file selection, LineEdit for user name,
-  TextEdit for bio context (<UserInfo>), ComboBox for LM Studio model, SegmentedWidget for art generation mode.
+  TextEdit for bio context (<UserInfo>) and editable long-term memory summary.
 - Tab 2: Two-panel persona manager:
   • Left panel: Persona list with [➕ Создать], [★ Сделать основным], [🗑️ Удалить]
   • Right panel: Detailed persona card (avatar, hero name, grammatical gender switch, traits, backstory,
@@ -44,11 +44,10 @@ from qfluentwidgets import (
     TransparentToolButton,
     LineEdit,
     TextEdit,
-    ComboBox,
     FluentIcon as FIF
 )
 
-from config import CHARACTERS_DIR, DATA_DIR, DEFAULT_AUTO_GENERATE_ART
+from config import CHARACTERS_DIR, DATA_DIR
 from services.session_manager import SessionManager
 from ui.common.palette_utils import extract_adaptive_palette
 from utils.config_manager import ConfigManager
@@ -160,20 +159,6 @@ class _TabCompatProxy:
 
     def currentIndex(self) -> int:
         return self._dlg.stacked_widget.currentIndex()
-
-
-class _RadioCompat:
-    """Адаптер для совместимости с радиокнопками rb_art_auto / rb_art_manual."""
-    def __init__(self, segmented: SegmentedWidget, target_key: str):
-        self._seg = segmented
-        self._target_key = target_key
-
-    def isChecked(self) -> bool:
-        return self._seg.currentRouteKey() == self._target_key
-
-    def setChecked(self, checked: bool):
-        if checked:
-            self._seg.setCurrentItem(self._target_key)
 
 
 class _GenderComboCompat:
@@ -353,22 +338,6 @@ class UserSettingsDialog(IsolatedFramelessDialog):
                 border: 1px solid {palette['accent']};
                 background-color: {palette['card_hover']};
             }}
-            ComboBox {{
-                background-color: {palette['bg']};
-                color: {palette['text_primary']};
-                border: 1px solid {palette['card_border']};
-                border-radius: 6px;
-                padding: 5px 10px;
-                font-size: 12px;
-                min-height: 28px;
-            }}
-            ComboBox:hover {{
-                border-color: {palette['accent']};
-                background-color: {palette['card_hover']};
-            }}
-            ComboBox:focus {{
-                border-color: {palette['accent']};
-            }}
             QListWidget {{
                 background-color: {palette['bg']};
                 border: 1px solid {palette['card_border']};
@@ -432,6 +401,52 @@ class UserSettingsDialog(IsolatedFramelessDialog):
             PrimaryPushButton:hover {{
                 background-color: {palette['group_title']};
                 border-color: {palette['group_title']};
+            }}
+            #UserSettingsDialog QScrollBar:vertical {{
+                border: none;
+                background: transparent;
+                width: 6px;
+                margin: 0px;
+            }}
+            #UserSettingsDialog QScrollBar::handle:vertical {{
+                background-color: {palette['border']};
+                min-height: 24px;
+                border-radius: 3px;
+            }}
+            #UserSettingsDialog QScrollBar::handle:vertical:hover {{
+                background-color: {palette['accent']};
+            }}
+            #UserSettingsDialog QScrollBar::add-line:vertical,
+            #UserSettingsDialog QScrollBar::sub-line:vertical {{
+                height: 0px;
+                background: none;
+            }}
+            #UserSettingsDialog QScrollBar::add-page:vertical,
+            #UserSettingsDialog QScrollBar::sub-page:vertical {{
+                background: none;
+            }}
+            #UserSettingsDialog QScrollBar:horizontal {{
+                border: none;
+                background: transparent;
+                height: 6px;
+                margin: 0px;
+            }}
+            #UserSettingsDialog QScrollBar::handle:horizontal {{
+                background-color: {palette['border']};
+                min-width: 24px;
+                border-radius: 3px;
+            }}
+            #UserSettingsDialog QScrollBar::handle:horizontal:hover {{
+                background-color: {palette['accent']};
+            }}
+            #UserSettingsDialog QScrollBar::add-line:horizontal,
+            #UserSettingsDialog QScrollBar::sub-line:horizontal {{
+                width: 0px;
+                background: none;
+            }}
+            #UserSettingsDialog QScrollBar::add-page:horizontal,
+            #UserSettingsDialog QScrollBar::sub-page:horizontal {{
+                background: none;
             }}
         """)
 
@@ -597,29 +612,6 @@ class UserSettingsDialog(IsolatedFramelessDialog):
         )
         layout.addWidget(self.asst_knowledge_input)
 
-        # 4. Model Selection for Elaria
-        lbl_model = QLabel("МОДЕЛЬ ДЛЯ ЭЛАРИИ (LM STUDIO):")
-        lbl_model.setProperty("class", "field_label")
-        layout.addWidget(lbl_model)
-
-        self.combo_asst_model = ComboBox(widget)
-        layout.addWidget(self.combo_asst_model)
-
-        # 5. Art Generation Mode
-        lbl_art = QLabel("ГЕНЕРАЦИЯ ИЛЛЮСТРАЦИЙ ЭЛАРИЕЙ:")
-        lbl_art.setProperty("class", "field_label")
-        layout.addWidget(lbl_art)
-
-        self.art_mode_segmented = SegmentedWidget(widget)
-        self.art_mode_segmented.addItem("manual", "✋ Вручную (по кнопке в сообщении)")
-        self.art_mode_segmented.addItem("auto", "⚡ Автоматически (сразу в Forge)")
-        self.art_mode_segmented.setCurrentItem("manual")
-        layout.addWidget(self.art_mode_segmented)
-
-        # Backward compatibility aliases
-        self.rb_art_manual = _RadioCompat(self.art_mode_segmented, "manual")
-        self.rb_art_auto = _RadioCompat(self.art_mode_segmented, "auto")
-
         layout.addStretch()
         scroll.setWidget(widget)
         return scroll
@@ -645,39 +637,6 @@ class UserSettingsDialog(IsolatedFramelessDialog):
         self.asst_bio_input.setPlainText(asst.get("bio", ""))
         self._refresh_knowledge_summary()
         self._update_assistant_avatar_preview()
-
-        cfg = ConfigManager.load_config()
-        auto_art = cfg.get("auto_generate_art", DEFAULT_AUTO_GENERATE_ART)
-        if auto_art:
-            self.art_mode_segmented.setCurrentItem("auto")
-        else:
-            self.art_mode_segmented.setCurrentItem("manual")
-
-        self.combo_asst_model.blockSignals(True)
-        self.combo_asst_model.clear()
-
-        parent_window = self._parent_ref or self.parent()
-        parent_combo = getattr(parent_window, "lm_combo", None) if parent_window else None
-        active_model = cfg.get("active_model", "")
-
-        if parent_combo and hasattr(parent_combo, "count") and parent_combo.count() > 0:
-            for i in range(parent_combo.count()):
-                m_text = parent_combo.itemText(i).strip()
-                if m_text and not m_text.startswith("default") and self.combo_asst_model.findText(m_text) == -1:
-                    self.combo_asst_model.addItem(m_text)
-            curr_parent_model = parent_combo.currentText().strip()
-            if curr_parent_model and not curr_parent_model.startswith("default"):
-                active_model = curr_parent_model
-
-        if active_model:
-            idx = self.combo_asst_model.findText(active_model)
-            if idx >= 0:
-                self.combo_asst_model.setCurrentIndex(idx)
-            else:
-                self.combo_asst_model.addItem(active_model)
-                self.combo_asst_model.setCurrentIndex(self.combo_asst_model.count() - 1)
-
-        self.combo_asst_model.blockSignals(False)
 
     def _choose_assistant_avatar(self):
         f, _ = QFileDialog.getOpenFileName(
@@ -1175,11 +1134,6 @@ class UserSettingsDialog(IsolatedFramelessDialog):
         # 3. Сохранение настроек Эларии в config.json
         cfg = ConfigManager.load_config()
         cfg["user_name"] = self.asst_name_input.text().strip() or "Пользователь"
-        is_auto = (self.art_mode_segmented.currentRouteKey() == "auto") if hasattr(self, "art_mode_segmented") else self.rb_art_auto.isChecked()
-        cfg["auto_generate_art"] = is_auto
-        selected_model = self.combo_asst_model.currentText().strip()
-        if selected_model and not selected_model.startswith("default"):
-            cfg["active_model"] = selected_model
         ConfigManager.save_config(cfg)
 
         new_config = ConfigManager.load_config()

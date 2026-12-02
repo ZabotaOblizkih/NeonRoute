@@ -805,7 +805,7 @@ class ModelsManagerDialog(
         test_input_row.addWidget(self.input_test_prompt, stretch=1)
 
         self.btn_test_match = PushButton("Проверить выбор", test_panel, icon=FIF.PLAY)
-        self.btn_test_match.setFixedWidth(150)
+        self.btn_test_match.setMinimumWidth(175)
         self.btn_test_match.clicked.connect(self._run_test_match)
         test_input_row.addWidget(self.btn_test_match)
 

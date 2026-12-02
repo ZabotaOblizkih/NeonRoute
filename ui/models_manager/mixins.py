@@ -27,6 +27,14 @@ from qfluentwidgets import (
 )
 
 
+def _reset_cursor_start(widget: Any) -> None:
+    """Сбрасывает курсор в начало поля, чтобы длинный текст отображался с начала."""
+    if hasattr(widget, "setCursorPosition"):
+        widget.setCursorPosition(0)
+    elif hasattr(widget, "lineEdit") and widget.lineEdit() is not None:
+        widget.lineEdit().setCursorPosition(0)
+
+
 class _DynamicModuleProxy:
     """Динамический прокси для прозрачной поддержки unittest.mock.patch('ui.models_manager_dialog.*')."""
     def __init__(self, attr_name: str, fallback):
@@ -388,6 +396,7 @@ class ModelPipelineFormMixin:
             self.combo_checkpoint.setCurrentIndex(idx_c)
         else:
             self.combo_checkpoint.setEditText(ckpt)
+        _reset_cursor_start(self.combo_checkpoint)
 
         pipe = r.get("pipeline", {})
 
@@ -487,6 +496,7 @@ class ModelPipelineFormMixin:
         self.chk_is_default.setChecked(bool(r.get("is_default", False)))
         triggers = r.get("style_triggers", [])
         self.edit_style_triggers.setText(", ".join(triggers) if isinstance(triggers, list) else str(triggers))
+        _reset_cursor_start(self.edit_style_triggers)
 
         for w in widgets_to_block:
             w.blockSignals(False)
@@ -801,6 +811,7 @@ class ForgeCivitaiSyncMixin:
             self.combo_checkpoint.setCurrentIndex(idx)
         elif curr:
             self.combo_checkpoint.setEditText(curr)
+        _reset_cursor_start(self.combo_checkpoint)
         self.combo_checkpoint.blockSignals(False)
 
         # 4. Авторегистрация новых чекпоинтов
@@ -1287,6 +1298,7 @@ class ForgeCivitaiSyncMixin:
                 self.input_desc.setPlainText(final_desc)
                 self.input_guidance.setPlainText(final_guidance)
                 self.edit_style_triggers.setText(", ".join(merged_style_triggers))
+                _reset_cursor_start(self.edit_style_triggers)
                 self._update_ad_status_label(pipe)
 
                 for w in widgets_to_block:
@@ -1826,6 +1838,7 @@ class FP8ConversionMixin:
             self.combo_checkpoint.setCurrentIndex(idx_final)
         else:
             self.combo_checkpoint.setEditText(final_checkpoint_name)
+        _reset_cursor_start(self.combo_checkpoint)
         self.combo_checkpoint.blockSignals(False)
 
         # 5. Обновление записи строго в строке target_row
