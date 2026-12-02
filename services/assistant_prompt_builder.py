@@ -269,7 +269,7 @@ REASONING_PROTOCOL = ROUTING_TAIL_PROTOCOL
 
 GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "\n\n[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]\n"
-    "You are an expert prompt engineer for Stable Diffusion 1.5. Convert the user's request into a JSON object with 15 to 30 comma-separated English keyword tags in `scene_prompt`.\n"
+    "You are an expert prompt engineer for Stable Diffusion 1.5. Convert the user's request into a JSON object with 21 to 36 comma-separated English keyword tags in `scene_prompt`.\n"
     "NO full sentences, NO Russian words, NO brackets [], NO --flags.\n"
     "STYLE GUIDANCE (adapt your visual tags to match this aesthetic; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
 
@@ -313,10 +313,10 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
-    '  "scene_prompt": "15-30 English tags for full scene (no brackets or --flags)",\n'
-    '  "face_prompt": "7-14 tags STRICTLY for face ADetailer (eyes, gaze, hair, expression, skin, light; NO clothes/hands/background; empty string if face is hidden)",\n'
-    '  "hands_prompt": "6-12 tags STRICTLY for hands ADetailer (anatomical fingers, natural hand pose, realistic skin texture, light; do NOT name held items so ADetailer does not duplicate objects onto both hands; NO face/hair/background; empty string if hands are hidden or no humans)",\n'
-    '  "negative_prompt": "MUST be empty string unless user explicitly requests exclusions",\n'
+    '  "scene_prompt": "21-36 English tags for full scene (no brackets or --flags)",\n'
+    '  "face_prompt": "8-17 tags STRICTLY for face ADetailer (eyes, gaze, hair, expression, skin, light; NO clothes/hands/background; empty string if face is hidden)",\n'
+    '  "hands_prompt": "7-15 tags STRICTLY for hands ADetailer (anatomical fingers, natural hand pose, realistic skin texture, light; do NOT name held items so ADetailer does not duplicate objects onto both hands; NO face/hair/background; empty string if hands are hidden or no humans)",\n'
+    '  "negative_prompt": "Write only if the user requested without X ('без X', 'убери X', 'no X')",\n'
     '  "aspect_ratio": "portrait" | "square" | "wide" | "cinematic" | "ultrawide",\n'
     '  "suggested_model": "{target_model_id}",\n'
     '  "is_self_portrait": boolean\n'
@@ -325,7 +325,7 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
 
 GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
     "\n\n[SYSTEM DIRECTIVE: SDXL Image Tag Translator]\n"
-    "You are an expert AI prompt engineer specializing in SDXL. Convert the user's idea into a JSON object with 12 to 24 expressive, comma-separated English visual phrases in `scene_prompt`.\n"
+    "You are an expert AI prompt engineer specializing in SDXL. Convert the user's idea into a JSON object with 25 to 45 expressive, comma-separated English visual phrases in `scene_prompt`.\n"
     "NO booru/SD1.5 tags (1girl, 1boy, 1woman, solo, masterpiece, best quality), NO brackets [], NO --flags.\n"
     "STYLE GUIDANCE (adapt your vocabulary and descriptors to match this aesthetic; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
 
@@ -371,10 +371,10 @@ GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
-    '  "scene_prompt": "12-24 English descriptive phrases for full scene (no brackets, booru tags, or --flags)",\n'
+    '  "scene_prompt": "25-45 English descriptive phrases for full scene (no brackets, booru tags, or --flags)",\n'
     '  "face_prompt": "7-14 phrases STRICTLY for face crop (eyes, gaze, hair, expression, skin, light; NO clothes/hands/background; empty string if face is hidden)",\n'
     '  "hands_prompt": "6-12 phrases STRICTLY for hands crop (anatomical fingers, natural hand pose, realistic skin texture, light; do NOT name held items or grips so ADetailer does not duplicate objects; NO face/hair/background; empty string if hands are hidden or no people)",\n'
-    '  "negative_prompt": "MUST be empty string unless user explicitly requests exclusions",\n'
+    '  "negative_prompt": "Write only if the user requested without X ('без X', 'убери X', 'no X')",\n'
     '  "aspect_ratio": "portrait" | "square" | "wide" | "cinematic" | "ultrawide",\n'
     '  "suggested_model": "{target_model_id}",\n'
     '  "is_self_portrait": boolean\n'
@@ -383,7 +383,7 @@ GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
 
 CINEMATIC_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "\n\n[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Cinematic Frame Director]\n"
-    "You are a film director and cinematographer for Stable Diffusion 1.5. Convert the user's idea into a JSON object with 14 to 26 comma-separated English keyword tags in `scene_prompt`, styled as a widescreen movie still.\n"
+    "You are a film director and cinematographer for Stable Diffusion 1.5. Convert the user's idea into a JSON object with 21 to 36 comma-separated English keyword tags in `scene_prompt`, styled as a widescreen movie still.\n"
     "NO full sentences, NO Russian words, NO brackets `[]`, NO `--flags`.\n"
     "STYLE GUIDANCE (adapt your visual tags to match this aesthetic without overriding the chosen model; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
     "### Core Rules\n"
@@ -403,10 +403,10 @@ CINEMATIC_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
-    '  "scene_prompt": "14-26 English keyword tags for widescreen movie still (no brackets or --flags)",\n'
-    '  "face_prompt": "7-14 tags STRICTLY for face ADetailer (eyes, gaze, hair, expression, skin, light; NO clothes/hands/bg; \'\' if face hidden)",\n'
-    '  "hands_prompt": "6-12 tags STRICTLY for hands ADetailer (anatomical fingers, natural hand pose, realistic skin texture, light; avoid naming held items or grips so ADetailer does not duplicate objects onto both hands; NO face/hair/bg; \'\' if hands hidden/no humans)",\n'
-    '  "negative_prompt": "MUST be \'\' unless user explicitly requests exclusions (\'без/убери X\'); NEVER add default quality/anatomy tags",\n'
+    '  "scene_prompt": "21-36 English keyword tags for widescreen movie still (no brackets or --flags)",\n'
+    '  "face_prompt": "8-16 tags STRICTLY for face ADetailer (eyes, gaze, hair, expression, skin, light; NO clothes/hands/bg; \'\' if face hidden)",\n'
+    '  "hands_prompt": "9-15 tags STRICTLY for hands ADetailer (anatomical fingers, natural hand pose, realistic skin texture, light; avoid naming held items or grips so ADetailer does not duplicate objects onto both hands; NO face/hair/bg; \'\' if hands hidden/no humans)",\n'
+    '  "negative_prompt": "Write only if the user requested without X ('без X', 'убери X', 'no X')",\n'
     '  "aspect_ratio": "cinematic" | "ultrawide" | "portrait" | "square" | "wide",\n'
     '  "suggested_model": "{target_model_id}",\n'
     '  "is_self_portrait": boolean\n'
@@ -415,7 +415,7 @@ CINEMATIC_SKILL_DIRECTIVE_SD15_TEMPLATE = (
 
 CINEMATIC_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
     "\n\n[SYSTEM DIRECTIVE: SDXL Cinematic Frame Director]\n"
-    "You are an expert film director and cinematographer for SDXL. Convert the user's idea into a JSON object with 14 to 24 expressive, comma-separated English visual phrases in `scene_prompt`, framed as a widescreen movie still.\n"
+    "You are an expert film director and cinematographer for SDXL. Convert the user's idea into a JSON object with 24 to 36 expressive, comma-separated English visual phrases in `scene_prompt`, framed as a widescreen movie still.\n"
     "NO booru/SD1.5 tags (`1girl`, `1boy`, `1woman`, `solo`, `masterpiece`, `best quality`), NO brackets `[]`, NO `--flags`.\n"
     "STYLE GUIDANCE (adapt your visual vocabulary to match this aesthetic without overriding the chosen model; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
     "### Core Rules\n"
@@ -435,10 +435,10 @@ CINEMATIC_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
-    '  "scene_prompt": "14-24 English descriptive phrases for widescreen movie still (no brackets, booru tags, or --flags)",\n'
-    '  "face_prompt": "7-14 phrases STRICTLY for face crop (eyes, gaze, hair, expression, skin, light; NO clothes/hands/bg; \'\' if face hidden)",\n'
-    '  "hands_prompt": "6-12 phrases STRICTLY for hands crop (anatomical fingers, natural hand pose, realistic skin texture, light; avoid naming held items or grips so ADetailer does not duplicate objects onto both hands; NO face/hair/bg; \'\' if hands hidden/no people)",\n'
-    '  "negative_prompt": "MUST be \'\' unless user explicitly requests exclusions (\'без/убери X\'); NEVER add default quality/anatomy phrases",\n'
+    '  "scene_prompt": "24-36 English descriptive phrases for widescreen movie still (no brackets, booru tags, or --flags)",\n'
+    '  "face_prompt": "8-17 phrases STRICTLY for face crop (eyes, gaze, hair, expression, skin, light; NO clothes/hands/bg; \'\' if face hidden)",\n'
+    '  "hands_prompt": "7-15 phrases STRICTLY for hands crop (anatomical fingers, natural hand pose, realistic skin texture, light; avoid naming held items or grips so ADetailer does not duplicate objects onto both hands; NO face/hair/bg; \'\' if hands hidden/no people)",\n'
+    '  "negative_prompt": "Write only if the user requested without X ('без X', 'убери X', 'no X')",\n'
     '  "aspect_ratio": "cinematic" | "ultrawide" | "portrait" | "square" | "wide",\n'
     '  "suggested_model": "{target_model_id}",\n'
     '  "is_self_portrait": boolean\n'
@@ -621,6 +621,71 @@ class AssistantPromptBuilder:
             f"{bio_part}".rstrip() + "\n"
             f"</UserInfo>\n\n"
         )
+
+    @staticmethod
+    def build_user_dossier_block(dossier_context: Optional[str]) -> str:
+        if not dossier_context or not str(dossier_context).strip():
+            return ""
+        return (
+            f"<UserDossier>\n"
+            f"{str(dossier_context).strip()}\n"
+            f"</UserDossier>\n\n"
+        )
+
+    @staticmethod
+    def _estimate_tokens_safe(text: str) -> int:
+        if not text:
+            return 0
+        try:
+            from services.token_budget_manager import TokenBudgetManager
+            return int(TokenBudgetManager.estimate_text_tokens(text))
+        except Exception:
+            return len(text) // 3
+
+    @staticmethod
+    def _filter_facts_against_dossier(
+        facts: List[str],
+        user_dossier: Optional[str],
+    ) -> List[str]:
+        """Отсекает факты <PassiveMemory>, уже покрытые строками <UserDossier>."""
+        if not facts or not user_dossier or not user_dossier.strip():
+            return list(facts)
+
+        stop = {"пользователь", "использует", "работает", "пишет", "стек", "железо", "проекты", "цели", "предпочтения", "стиль", "общения"}
+        dossier_lines = []
+        for raw_line in user_dossier.splitlines():
+            tokens = {
+                w for w in re.findall(r"[a-zа-яё0-9_+#.-]{2,}", raw_line.lower())
+                if w not in stop
+            }
+            if tokens:
+                dossier_lines.append((raw_line.lower(), tokens))
+
+        if not dossier_lines:
+            return list(facts)
+
+        unique: List[str] = []
+        for fact in facts:
+            f_clean = str(fact or "").strip()
+            if not f_clean:
+                continue
+            f_tokens = {
+                w for w in re.findall(r"[a-zа-яё0-9_+#.-]{2,}", f_clean.lower())
+                if w not in stop
+            }
+            is_dup = False
+            if f_tokens:
+                for d_low, d_tokens in dossier_lines:
+                    overlap = len(f_tokens & d_tokens)
+                    if overlap >= 2 and (overlap / len(f_tokens)) >= 0.65:
+                        is_dup = True
+                        break
+                    if len(f_clean) >= 8 and f_clean.lower() in d_low:
+                        is_dup = True
+                        break
+            if not is_dup:
+                unique.append(f_clean)
+        return unique
 
     @staticmethod
     def build_passive_memory(passive_memory: Optional[Union[List[str], str]] = None) -> str:
@@ -970,6 +1035,7 @@ class AssistantPromptBuilder:
         user_name: str = "Пользователь",
         include_memory: bool = True,
         relevant_facts: Optional[List[str]] = None,
+        user_dossier: Optional[str] = None,
         knowledge_block: Optional[str] = None,
         matched_knowledge_docs: Optional[List[Any]] = None,
         attached_docs: Optional[List[Any]] = None,
@@ -982,7 +1048,8 @@ class AssistantPromptBuilder:
         Формирует служебный контекст текущего хода <TurnContext>...</TurnContext>,
         объединяющий только волатильные динамические данные:
         - Текущая дата и время
-        - Память LanceDB (<PassiveMemory>)
+        - Портрет пользователя (<UserDossier>)
+        - Память LanceDB (<PassiveMemory>) с контролем общего бюджета <= 400 токенов
         - База знаний (<KnowledgeBase>)
         - Прикрепленные документы (<AttachedDocument>)
         - Активный скилл от SkillRouter (включая директивы gallery)
@@ -993,11 +1060,35 @@ class AssistantPromptBuilder:
         current_dt_str = AssistantPromptBuilder.get_current_datetime_str(kwargs.get("dt"))
         dt_line = f"- Текущая дата и время: {current_dt_str}.\n\n"
 
-        # 2. <PassiveMemory>
+        # 2. <UserDossier> + <PassiveMemory> (бюджет <= 400 токенов, приоритет у <UserDossier>)
+        dossier_block = ""
         passive_memory_block = ""
         if include_memory:
+            dossier_block = AssistantPromptBuilder.build_user_dossier_block(user_dossier)
+            dossier_tokens = AssistantPromptBuilder._estimate_tokens_safe(dossier_block)
+            remaining_mem_budget = max(0, 400 - dossier_tokens)
+
             memory_data = relevant_facts if relevant_facts is not None else kwargs.get("passive_memory")
-            passive_memory_block = AssistantPromptBuilder.build_passive_memory(memory_data)
+            if isinstance(memory_data, list):
+                filtered_facts = AssistantPromptBuilder._filter_facts_against_dossier(
+                    [str(f) for f in memory_data if f and str(f).strip()],
+                    user_dossier,
+                )
+                kept_facts: List[str] = []
+                for fact in filtered_facts:
+                    candidate_block = AssistantPromptBuilder.build_passive_memory(kept_facts + [fact])
+                    if AssistantPromptBuilder._estimate_tokens_safe(candidate_block) <= remaining_mem_budget:
+                        kept_facts.append(fact)
+                    else:
+                        break
+                passive_memory_block = AssistantPromptBuilder.build_passive_memory(kept_facts)
+            elif isinstance(memory_data, str) and memory_data.strip():
+                candidate_block = AssistantPromptBuilder.build_passive_memory(memory_data)
+                if AssistantPromptBuilder._estimate_tokens_safe(candidate_block) <= remaining_mem_budget:
+                    passive_memory_block = candidate_block
+                elif remaining_mem_budget > 20:
+                    max_chars = max(40, remaining_mem_budget * 3)
+                    passive_memory_block = AssistantPromptBuilder.build_passive_memory(memory_data.strip()[:max_chars])
 
         # 3. <KnowledgeBase>
         knowledge_section = ""
@@ -1072,6 +1163,7 @@ class AssistantPromptBuilder:
 
         turn_parts = [
             dt_line,
+            dossier_block,
             passive_memory_block,
             knowledge_section,
             attached_section,

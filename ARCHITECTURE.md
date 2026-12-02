@@ -1661,57 +1661,59 @@ flowchart TD
 
 ### 6.6. Архитектура генерации арта сцены в РП-чате и дата-дривен диалекты (Data-Driven Prompt Dialect Resolution)
 
-В ролевом режиме (РП-чат) генерация фонового арта текущей сцены по кнопке «Арт сцены» или тегу `[IMAGE_PROMPT: ...]` представляет собой многоэтапный конвейер взаимодействия языковой модели (LLM), Арт-директора и диффузионного движка (Forge).
+В ролевом режиме (РП-чат) генерация фонового арта текущей сцены по кнопке «Арт сцены» или по inline-тегу `[IMAGE_PROMPT: ...]` (либо кадру от `RPCastExtractor`) представляет собой разветвлённый конвейер взаимодействия UI-контроллера, языковой модели (LLM), Арт-директора и диффузионного движка (Forge).
 
 ```mermaid
 flowchart TD
-    subgraph UI_RP["1. Пользовательский интерфейс РП-чата"]
-        UserClick["Клик: «Арт сцены»"] --> GenEphemeral["RoleplayFlowControllerMixin<br>._generate_ephemeral_rp_art_prompt()"]
-        ModelTag["Ответ модели с тегом<br>[IMAGE_PROMPT: ...]"] --> TagFilter["SSOT TextRegexFilter<br>.extract_image_prompt()"]
+    subgraph UI_RP["1. Источники визуального намерения в РП-чате"]
+        ModelTag["Ответ модели с тегом<br>[IMAGE_PROMPT: ...]"] --> TagFilter["TextRegexFilter.extract_image_prompt()<br>-> prepare_roleplay_inline_art_intent()"]
+        TagFilter --> ReadyIntent["Готовый VisualIntent<br>(или кадр от RPCastExtractor)"]
+        UserClick["Клик: «Арт сцены»<br>(без готового VisualIntent)"] --> OnReq["HardwareEngineMixin._on_scene_art_requested()<br>-> постановка _scene_art_pipeline() в очередь"]
+        ReadyIntent --> OnReq
     end
 
-    subgraph PromptPrep["2. Подготовка промпта и резолвинг профиля"]
-        GenEphemeral --> CleanCtx["Очистка контекста сцены<br>(strip_image_tags)"]
-        TagFilter --> CleanCtx
-        CleanCtx --> ResolveProfile["AssistantPromptBuilder<br>.resolve_gallery_target_profile()<br>(Авто-подбор модели по сцене clean_ctx)"]
-        ResolveProfile --> DialectRes["resolve_prompt_dialect(arch, style_desc)<br>• sd15 -> tags<br>• booru markers -> tags<br>• prohibition filtering (avoid, do not use)"]
+    subgraph Ephemeral["2. Эфемерный Арт-директор (только если v_payload is None)"]
+        OnReq --> HasIntent{"v_payload уже есть?"}
+        HasIntent -- "Нет" --> GenEphemeral["RoleplayFlowControllerMixin<br>._generate_ephemeral_rp_art_prompt()"]
+        GenEphemeral --> CleanCtx["Очистка реплики сцены<br>(re.sub: stats, thought, служебные теги)"]
+        CleanCtx --> ResolveProfile["AssistantPromptBuilder<br>.resolve_gallery_target_profile()<br>(сброс 'realistic' -> None, конфиг/ModelRouter)"]
+        ResolveProfile --> DialectRes["resolve_prompt_dialect(arch, style_desc)<br>• sd15 / 1.5 -> tags<br>• booru markers -> tags<br>• prohibition filtering (avoid, do not use, не использ*)"]
+        DialectRes --> Directive["RoleplayPromptBuilder<br>.get_cinematic_scene_directive(..., model_hint)<br>• Инъекция STYLE GUIDANCE"]
+        Directive --> ServiceLLM["LMStudioClient.chat_completion()<br>• enable_thinking=False (подавление CoT)<br>• id_slot=None (сохранение KV-слота 0 диалога)<br>• prefill отключён при response_format"]
+        ServiceLLM --> ExtractPrompt["Разбор JSON в VisualIntent<br>(prompt, face_prompt, hands_prompt, ar, suggested_model)<br>или regex-fallback"]
     end
 
-    subgraph LLM_Director["3. Служебный вызов LLM (Эфемерный промптинг)"]
-        DialectRes --> Directive["RoleplayPromptBuilder<br>.get_cinematic_scene_directive(model_hint)<br>• Инъекция STYLE GUIDANCE"]
-        Directive --> ServiceLLM["LMStudioClient.chat_completion()<br>• enable_thinking=False (подавление CoT)<br>• id_slot=None (сохранение KV-слота 0 диалога)<br>• prefill disabled upon response_format"]
-    end
-
-    subgraph Guard_Render["4. Fail-Fast Guard и диффузионный рендеринг"]
-        ServiceLLM --> ExtractPrompt["Формирование prompt, subject, neg"]
-        ExtractPrompt --> VRAMGuard{"Промпт не пустой?<br>(Fail-Fast Guard)"}
-        VRAMGuard -- "Пусто / Сбой" --> AbortNoVRAM["Прерывание без выгрузки LLM<br>(VRAMArbiter НЕ вызывается)"]
-        VRAMGuard -- "Промпт готов" --> ReleaseLLM["VRAMArbiter.release_llm_for_diffusion()"]
+    subgraph Guard_Render["3. Fail-Fast Guard и диффузионный рендеринг"]
+        HasIntent -- "Да" --> VRAMGuard{"v_payload или raw_prompt<br>не пусты? (Fail-Fast Guard)"}
+        ExtractPrompt --> VRAMGuard
+        VRAMGuard -- "Пусто / Сбой" --> AbortNoVRAM["Прерывание без выгрузки LLM<br>(run_forge_art_generation НЕ вызывается)"]
+        VRAMGuard -- "Готово" --> RunForge["run_forge_art_generation()<br>-> ArtDirector (plan / plan_from_visual_intent)"]
+        RunForge --> ReleaseLLM["VRAMArbiter.release_llm_for_diffusion()"]
         ReleaseLLM --> ForgeRender["ForgeClient.text_to_image()<br>(Рендеринг сцены в Forge)"]
     end
 ```
 
 #### 6.6.1. Служебные вызовы LLM, Structured JSON и защита диалогового слота
-- **Чистый Structured JSON Output (`ART_DIRECTOR_RP_SCENE_JSON_SCHEMA`)**: `RoleplayPromptBuilder.get_cinematic_scene_directive()` и `_generate_ephemeral_rp_art_prompt()` формируют директивы строго под JSON-схему (поле `scene_prompt`, `aspect_ratio`, `suggested_model`, `negative_prompt`) без инструкций, примеров и запретов устаревшей обёртки `[IMAGE_PROMPT: ...]`, что исключает конфликт форматов и утечку тега внутрь `scene_prompt` (плюс защитная очистка хвоста `[IMAGE_PROMPT: ...]` при разборе JSON).
-- **Подавление режима рассуждений (`enable_thinking=False`)**: для вторичных задач (извлечение каста персонажей `RPCastExtractor`, генерация эфемерного арт-промпта `_generate_ephemeral_rp_art_prompt`, суммаризация) рассуждения модели принудительно отключаются. Это исключает замусоривание служебного JSON-ответа CoT-токенами и экономит время пользователя.
-- **Отключение Assistant Prefill при валидации схемы**: передача искусственного prefill `{"role": "assistant", "content": "..."}` при активной JSON-грамматике (`response_format={"type": "json_object"}`) ломает синтаксический анализатор современных моделей; prefill передается строго при отсутствии `response_format`.
+- **Чистый Structured JSON Output (`ART_DIRECTOR_RP_SCENE_JSON_SCHEMA`)**: `RoleplayPromptBuilder.get_cinematic_scene_directive()` и `_generate_ephemeral_rp_art_prompt()` формируют директивы строго под JSON-схему (`scene_prompt`, `face_prompt`, `hands_prompt`, `negative_prompt`, `aspect_ratio`, `suggested_model`, `is_self_portrait`) без инструкций, примеров и запретов устаревшей обёртки `[IMAGE_PROMPT: ...]`, что исключает конфликт форматов и утечку тега внутрь `scene_prompt` (плюс защитная очистка хвоста `[IMAGE_PROMPT: ...]` при разборе JSON и fallback на `TextRegexFilter.extract_image_prompt()` при сбое парсинга JSON).
+- **Подавление режима рассуждений (`enable_thinking=False`)**: для вторичных задач (извлечение каста персонажей `RPCastExtractor`, генерация эфемерного арт-промпта `_generate_ephemeral_rp_art_prompt`, суммаризация) рассуждения модели принудительно отключаются через `resolve_effective_thinking(..., explicit_override=False)`. Это исключает замусоривание служебного JSON-ответа CoT-токенами и экономит время пользователя.
+- **Отключение Assistant Prefill при валидации схемы**: передача искусственного prefill `{"role": "assistant", "content": "<think>\n\n</think>\n\n"}` при активной JSON-грамматике (`response_format`, например `type: "json_schema"` или `"json_object"`) ломает синтаксический анализатор современных моделей; в `LMStudioClient.chat_completion()` prefill добавляется строго при `enable_thinking is False and not kwargs.get("response_format")`.
 - **Изоляция диалогового KV-слота (`id_slot=None`)**: диалог пользователя привязан к слоту 0 (`id_slot=0`) для быстрого кэширования префикса. Служебные подзапросы передают `id_slot=None`, направляясь в свободные эфемерные слоты инференс-сервера и не вытесняя кэшированный контекст активной беседы.
 
 #### 6.6.2. Fail-Fast Guard арбитража видеопамяти
-Перед дорогостоящей процедурой выгрузки LLM из видеопамяти (`VRAMArbiter.release_llm_for_diffusion()`) контроллер `HardwareEngineMixin._on_scene_art_requested()` проверяет наличие валидного непустого арт-промпта. Если генерация промпта вернула пустую строку или завершилась сбоем, процесс рендеринга прерывается немедленно: LLM остаётся в VRAM, не вызывая бесполезных и долгих циклов выгрузки и повторной загрузки модели.
+Контроллер `HardwareEngineMixin._on_scene_art_requested()` ставит в очередь задачу `HardwareEngineMixin._scene_art_pipeline()`. Внутри `_scene_art_pipeline()` перед вызовом `run_forge_art_generation()` (где происходит дорогостоящая выгрузка LLM через `VRAMArbiter.get_instance().release_llm_for_diffusion()`) выполняется проверка `if not v_payload and not (raw_prompt or "").strip():`. Если генерация эфемерного промпта вернула пустую строку или завершилась сбоем, процесс рендеринга прерывается немедленно: LLM остаётся в VRAM, не вызывая бесполезных и долгих циклов выгрузки и повторной загрузки модели.
 
 #### 6.6.3. Единый SSOT-перехватчик арт-тегов и устойчивость к опечаткам
 В `services/regex_filter.py` стандартизирована константа `IMAGE_TAG_LABEL_PATTERN`:
 - Перехватывает любые формы тегов: `[IMAGE_PROMPT: ...]`, `[IMAGE_PROP: ...]`, `[IMAGE_PROMT: ...]`, `[IMG_PROMPT: ...]`, `[img_prop: ...]`.
 - Регулярное выражение скомпилировано с флагом `re.IGNORECASE`.
-- Предоставлен централизованный метод `TextRegexFilter.strip_image_tags(text)`, гарантирующий полное удаление тегов арта из диалогового пузыря, истории сессии и контекста последующих ходов.
+- Предоставлен централизованный метод `TextRegexFilter.strip_image_tags(text)`, гарантирующий удаление тегов арта из диалогового пузыря (`chat_bubble_builder.py`) и контекста последующих ходов (`context_window_builder.py`).
 
 #### 6.6.4. Data-Driven определение диалекта промпта (`resolve_prompt_dialect`)
 Вместо захардкоженных списков моделей в коде архитектурное решение опирается на данные конфигурации модели (`architecture` и `routing_description`):
-1. Если `architecture == "sd15"`, всегда возвращается диалект `"tags"`.
-2. Для других архитектур (SDXL, Pony и др.) строка `routing_description` разбивается на фрагменты по `[.;!\n]+`, отфильтровываются фрагменты с запретами (`avoid`, `never use`, `do not use`, `don't use`, `не используй*`). Это предотвращает ложные срабатывания, когда описание модели содержит запрет вида «Avoid Danbooru tags».
+1. Если нормализованная `architecture` равна `"sd15"` или `"1.5"`, всегда возвращается диалект `"tags"`.
+2. Для других архитектур (SDXL, Pony и др.) строка `routing_description` разбивается на фрагменты по `[.;!\n]+`, отфильтровываются фрагменты с запретами (`avoid`, `never use`, `do not use`, `don't use`, `не использ*`). Это предотвращает ложные срабатывания, когда описание модели содержит запрет вида «Avoid Danbooru tags».
 3. Оставшийся фрагмент проверяется на наличие маркеров тегов (`danbooru`, `e621`, `booru`, `1girl`, `1boy`). При их обнаружении выбирается диалект `"tags"`, в остальных случаях — `"phrases"`.
-4. В генераторе промптов устранена ловушка технического плейсхолдера `"realistic"`: при значении `"realistic"` параметр чекпоинта сбрасывается в `None`, обеспечивая честный выбор модели через `ModelRouter` по контексту текущей сцены.
+4. В `_generate_ephemeral_rp_art_prompt()` устранена ловушка технического плейсхолдера `"realistic"`: при значении `"realistic"` параметр `selected_forge_checkpoint` сбрасывается в `None` и передаётся в `resolve_gallery_target_profile(..., check_config_fallback=True)`, что при отсутствии ручного выбора в конфиге (режим «Авто») обеспечивает честный подбор модели через `ModelRouter.match_prompt()` по контексту текущей сцены (`clean_ctx`).
 
 ### 6.7. Архитектура 3-слойного раздельного промптинга ADetailer через Structured JSON Output
 

@@ -9,7 +9,7 @@ import time
 import logging
 import threading
 from queue import PriorityQueue, Empty
-from typing import Callable, Any, Optional
+from typing import Callable, Any, Optional, Set, Tuple
 from PyQt6.QtCore import QObject, pyqtSignal, QThread
 
 from services.vram_arbiter import VRAMArbiter
@@ -54,6 +54,7 @@ class InferenceTask:
         self.metadata = metadata or {}
         self.keep_llm_unloaded: bool = bool(self.metadata.get('keep_llm_unloaded', False))
         self.is_aborted = threading.Event()
+        self.abort_reason: Optional[str] = None
         self.created_at = time.perf_counter()
 
         # Автоматическое определение приоритета, если не задан явно
@@ -100,6 +101,15 @@ class TaskQueueWorker(QThread):
 
     def enqueue(self, task: InferenceTask):
         """Add a new task to the prioritized sequential queue."""
+        is_user_task = (
+            task.task_type in ("llm", "image", "scene_art", "scene_background", "tts", "file", "translation")
+            and not (task.metadata or {}).get("is_llm_reload")
+        )
+        if is_user_task:
+            try:
+                VRAMArbiter.get_instance().notify_user_activity(reason=f"enqueue:{task.task_type}")
+            except Exception:
+                pass
         if task.task_type in ("llm", "image", "scene_art", "scene_background") and not (task.metadata or {}).get("is_llm_reload"):
             try:
                 VRAMArbiter.get_instance().cancel_llm_reload(reason=f"new_task:{task.task_type}")
@@ -125,13 +135,33 @@ class TaskQueueWorker(QThread):
                 logger.warning(f"Aborting active task: {self._current_task.name} [{self._current_task.id}]")
                 self._current_task.abort()
 
-    def abort_tasks_by_type(self, task_type: str):
-        """Вытесняющая отмена активной и запланированных задач указанного типа."""
+    def abort_current_if_type(self, target_types: Tuple[str, ...], reason: str) -> bool:
+        """Прерывает текущую задачу, если её тип входит в target_types, с записью abort_reason."""
+        with self._lock:
+            if self._current_task and getattr(self._current_task, "task_type", None) in target_types:
+                self._current_task.abort_reason = reason
+                self.abort_current()
+                return True
+            return False
+
+    def abort_tasks_by_type(
+        self,
+        task_type: str,
+        exclude_types: Optional[Set[str]] = None,
+    ) -> None:
+        """
+        Вытесняющая отмена активной и запланированных задач указанного типа (или 'all').
+        По умолчанию защищает фоновую экстракцию памяти ({'memory', 'memory_extraction', 'memory_sync'}),
+        если exclude_types не передан явно.
+        """
+        protected = exclude_types if exclude_types is not None else {"memory", "memory_extraction", "memory_sync"}
         with self._lock:
             # 1. Если текущая выполняемая задача совпадает по типу — прерываем инференс
-            if self._current_task and getattr(self._current_task, "task_type", None) == task_type:
-                logger.info(f"[TaskQueue.Preemption] Отмена устаревшей задачи '{self._current_task.name}' ({task_type})")
-                self.abort_current()
+            if self._current_task:
+                cur_type = getattr(self._current_task, "task_type", None)
+                if cur_type not in protected and (task_type == "all" or cur_type == task_type):
+                    logger.info(f"[TaskQueue.Preemption] Отмена устаревшей задачи '{self._current_task.name}' ({cur_type})")
+                    self.abort_current()
             # 2. Очищаем очередь от задач этого типа
             temp_list = []
             while not self._queue.empty():
@@ -140,11 +170,11 @@ class TaskQueueWorker(QThread):
                     self._queue.task_done()
                     task_obj = item[2] if (isinstance(item, tuple) and len(item) == 3) else item
                     t_type = getattr(task_obj, "task_type", None)
-                    if t_type == task_type:
+                    if t_type not in protected and (task_type == "all" or t_type == task_type):
                         t_name = getattr(task_obj, "name", str(task_obj))
                         if hasattr(task_obj, "abort"):
                             task_obj.abort()
-                        logger.info(f"[TaskQueue.Preemption] Удалена из очереди задача '{t_name}' ({task_type})")
+                        logger.info(f"[TaskQueue.Preemption] Удалена из очереди задача '{t_name}' ({t_type})")
                         continue
                     temp_list.append(item)
                 except Exception:
@@ -250,6 +280,11 @@ class TaskQueueWorker(QThread):
                     self._queue.task_done()
                     if self._queue.empty():
                         self.queue_empty.emit()
+                        if getattr(task, "task_type", None) != "memory_consolidation":
+                            try:
+                                VRAMArbiter.get_instance().schedule_idle_consolidation()
+                            except Exception:
+                                pass
         except Exception as e:
             logger.error(f"TaskQueueWorker encountered fatal error: {e}", exc_info=True)
             task_id = self._current_task.id if self._current_task else ""

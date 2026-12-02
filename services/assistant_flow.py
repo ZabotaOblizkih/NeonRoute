@@ -318,11 +318,15 @@ def assemble_assistant_context(
 
     include_memory = kwargs.get("include_memory", True)
     relevant_memory_facts: List[str] = []
+    user_dossier_ctx: Optional[str] = kwargs.get("user_dossier")
     if include_memory and actual_prompt:
         t_mem_start = time.perf_counter()
         try:
             from services.memory_db import memory_db
+            from services.user_profile_manager import UserProfileManager
             relevant_memory_facts = memory_db.search_relevant_facts(actual_prompt, top_k=5)
+            if user_dossier_ctx is None:
+                user_dossier_ctx = UserProfileManager.get_effective_dossier_context(is_roleplay=False)
             if relevant_memory_facts:
                 logger.info(
                     f"[AssistantFlow.Deferred] Память: извлечено {len(relevant_memory_facts)} факт(ов) для контекста"
@@ -441,6 +445,7 @@ def assemble_assistant_context(
         user_name=effective_user_name,
         include_memory=include_memory,
         relevant_facts=relevant_memory_facts,
+        user_dossier=user_dossier_ctx,
         session_id=session_id,
         session_persona_id=sess_persona_id,
         is_engineer=False,

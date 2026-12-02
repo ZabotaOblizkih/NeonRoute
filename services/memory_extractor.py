@@ -12,7 +12,7 @@ import logging
 import threading
 from typing import List, Dict, Any, Optional
 
-from services.memory_db import memory_db
+from services.memory_db import memory_db, ALLOWED_MEMORY_SLOTS, MemoryDB
 
 logger = logging.getLogger("NeonRoute.MemoryExtractor")
 
@@ -168,6 +168,7 @@ class MemoryExtractor:
                 priority=PRIORITY_LOW,
                 metadata={"silent": True}
             )
+            task.kwargs["abort_event"] = task.is_aborted
             tq.enqueue(task)
         else:
             threading.Thread(
@@ -178,7 +179,11 @@ class MemoryExtractor:
             ).start()
 
     @staticmethod
-    def _run_extraction(messages_history: List[Dict[str, Any]], lm_client: Optional[Any] = None):
+    def _run_extraction(
+        messages_history: List[Dict[str, Any]],
+        lm_client: Optional[Any] = None,
+        abort_event: Optional[threading.Event] = None,
+    ):
         with MemoryExtractor._lock:
             if MemoryExtractor._is_running:
                 logger.debug("[MemoryExtractor] Экстракция уже запущена, пропуск дубликата.")
@@ -233,7 +238,8 @@ class MemoryExtractor:
             ]
 
             raw_resp = ""
-            # Спецификация Structured Outputs под требования LM Studio
+            # Спецификация Structured Outputs под требования LM Studio / llama-server
+            slot_enum = sorted(ALLOWED_MEMORY_SLOTS) + [None]
             schema_payload = {
                 "type": "json_schema",
                 "json_schema": {
@@ -244,10 +250,26 @@ class MemoryExtractor:
                         "properties": {
                             "facts": {
                                 "type": "array",
-                                "items": {"type": "string"}
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "fact": {"type": "string"},
+                                        "category": {
+                                            "type": "string",
+                                            "enum": ["hardware", "stack", "project", "preference", "personal", "general"]
+                                        },
+                                        "slot_key": {
+                                            "type": ["string", "null"],
+                                            "enum": slot_enum
+                                        }
+                                    },
+                                    "required": ["fact", "category", "slot_key"],
+                                    "additionalProperties": False
+                                }
                             }
                         },
-                        "required": ["facts"]
+                        "required": ["facts"],
+                        "additionalProperties": False
                     }
                 }
             }
@@ -256,11 +278,17 @@ class MemoryExtractor:
                     messages=req_messages,
                     temperature=0.1,
                     max_tokens=512,
-                    stream=False,
+                    stream=True,
                     emit_signal=False,
                     enable_thinking=False,
+                    id_slot=None,
+                    purpose="memory_fact_extraction",
+                    abort_event=abort_event,
                     response_format=schema_payload
                 )
+            except InterruptedError:
+                logger.info("[MemoryExtractor] Экстракция прервана по abort_event.")
+                return
             except Exception as _e_json:
                 logger.debug(f"[MemoryExtractor] Structured outputs fallback: {_e_json}")
                 try:
@@ -268,10 +296,16 @@ class MemoryExtractor:
                         messages=req_messages,
                         temperature=0.1,
                         max_tokens=512,
-                        stream=False,
+                        stream=True,
                         emit_signal=False,
-                        enable_thinking=False
+                        enable_thinking=False,
+                        id_slot=None,
+                        purpose="memory_fact_extraction",
+                        abort_event=abort_event,
                     )
+                except InterruptedError:
+                    logger.info("[MemoryExtractor] Экстракция прервана по abort_event (fallback).")
+                    return
                 except Exception as _e_raw:
                     logger.debug(f"[MemoryExtractor] Raw chat_completion failed: {_e_raw}")
 
@@ -316,12 +350,21 @@ class MemoryExtractor:
 
             if isinstance(facts, list) and facts:
                 saved_count = 0
-                for f in facts:
-                    f_str = str(f).strip()
-                    if f_str and len(f_str) > 5:
-                        row_id = memory_db.add_fact(f_str)
-                        if row_id != -1:
-                            saved_count += 1
+                for item in facts:
+                    if isinstance(item, dict):
+                        f_str = str(item.get("fact") or "").strip()
+                        f_cat = str(item.get("category") or "general").strip().lower() or "general"
+                        f_slot = item.get("slot_key")
+                        if f_str and len(f_str) > 5:
+                            row_id = memory_db.add_fact(f_str, category=f_cat, slot_key=f_slot)
+                            if row_id is not None and row_id != -1:
+                                saved_count += 1
+                    else:
+                        f_str = str(item).strip()
+                        if f_str and len(f_str) > 5:
+                            row_id = memory_db.add_fact(f_str)
+                            if row_id is not None and row_id != -1:
+                                saved_count += 1
                 if saved_count > 0:
                     logger.info(f"[MemoryExtractor] Автоматически извлечено и сохранено новых фактов: {saved_count}")
         except Exception as e:
@@ -329,3 +372,62 @@ class MemoryExtractor:
         finally:
             with MemoryExtractor._lock:
                 MemoryExtractor._is_running = False
+
+
+_TECH_STYLE_RE = re.compile(
+    r"```|[A-Za-z]:\\|/[a-zA-Z0-9_.-]+|\b[a-z]+_[a-z0-9_]+\b|\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b|\.(?:py|json|sql|ts|js|cpp)\b"
+)
+
+
+def update_user_style_metrics(
+    user_text: str,
+    mode: str = "assistant",
+    memory_db_instance: Optional[MemoryDB] = None,
+    **kwargs,
+) -> None:
+    """
+    Обновляет CPU-метрики стиля общения пользователя (EMA, alpha=0.15)
+    строго в режиме 'assistant' и без выставления dossier_dirty.
+    """
+    if mode != "assistant":
+        return
+    clean = (user_text or "").strip()
+    if not clean:
+        return
+
+    from services.memory_db import handle_memory_command, memory_db as global_memory_db
+    if handle_memory_command(clean)[0]:
+        return
+
+    target_db = memory_db_instance or kwargs.get("memory_db") or global_memory_db
+    if target_db is None:
+        return
+
+    has_code = 1.0 if _TECH_STYLE_RE.search(clean) else 0.0
+    is_question = 1.0 if "?" in clean else 0.0
+    char_len = float(len(clean))
+
+    entries = target_db.get_dossier_entries()
+    prev_raw = (entries.get("style_metrics") or {}).get("value")
+    prev = prev_raw if isinstance(prev_raw, dict) else {}
+    sample_count = int(prev.get("sample_count", 0) or 0)
+
+    alpha = 0.15
+    if sample_count <= 0:
+        avg_chars = char_len
+        code_ratio = has_code
+        question_ratio = is_question
+    else:
+        avg_chars = (1.0 - alpha) * float(prev.get("avg_chars", char_len)) + alpha * char_len
+        code_ratio = (1.0 - alpha) * float(prev.get("code_ratio", has_code)) + alpha * has_code
+        question_ratio = (1.0 - alpha) * float(prev.get("question_ratio", is_question)) + alpha * is_question
+
+    target_db.upsert_dossier_entry(
+        "style_metrics",
+        {
+            "avg_chars": round(avg_chars, 2),
+            "code_ratio": round(code_ratio, 4),
+            "question_ratio": round(question_ratio, 4),
+            "sample_count": sample_count + 1,
+        },
+    )

@@ -1,4 +1,5 @@
 import logging
+import os
 import threading
 import time
 from enum import Enum
@@ -90,6 +91,17 @@ class VRAMArbiter:
         self._lock = threading.RLock()
         self._reload_timer: Optional[threading.Timer] = None
         self._reload_generation: int = 0
+        self._last_user_activity_ts: float = time.monotonic()
+        self._idle_timer: Optional[threading.Timer] = None
+        self._idle_generation: int = 0
+
+    @property
+    def current_owner(self) -> GPUOwner:
+        return self._current_owner
+
+    @property
+    def last_user_activity_ts(self) -> float:
+        return self._last_user_activity_ts
 
     @classmethod
     def get_instance(cls) -> "VRAMArbiter":
@@ -396,4 +408,91 @@ class VRAMArbiter:
             priority=PRIORITY_LOW,
             metadata={"silent": True, "is_llm_reload": True},
         )
+        tq.enqueue(task)
+
+    def cancel_idle_consolidation(self) -> bool:
+        """Отменяет отложенный таймер фоновой консолидации портрета (потокобезопасно)."""
+        with self._lock:
+            self._idle_generation += 1
+            timer = self._idle_timer
+            self._idle_timer = None
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+                return True
+            return False
+
+    def notify_user_activity(self, reason: str = "activity") -> None:
+        """
+        Фиксирует активность пользователя, сбрасывает таймер простоя
+        и мгновенно прерывает активную фоновую консолидацию строго вне self._lock
+        через локальный abort_event задачи (без глобального lm_client.abort()).
+        """
+        with self._lock:
+            self._last_user_activity_ts = time.monotonic()
+            self._idle_generation += 1
+            timer = self._idle_timer
+            self._idle_timer = None
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+
+        from services.task_queue import get_task_queue
+        tq = get_task_queue()
+        if tq is not None:
+            tq.abort_current_if_type(("memory_consolidation",), reason=reason)
+
+    def schedule_idle_consolidation(self, delay: Optional[float] = None) -> bool:
+        """Планирует проверку и запуск фоновой консолидации портрета в простое."""
+        if delay is None and os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+
+        from services.memory_consolidator import MemoryConsolidator
+        wait_s = max(0.05, float(delay if delay is not None else MemoryConsolidator.IDLE_CONSOLIDATION_DELAY_SEC))
+
+        with self._lock:
+            self._idle_generation += 1
+            if self._idle_timer is not None:
+                try:
+                    self._idle_timer.cancel()
+                except Exception:
+                    pass
+            gen = self._idle_generation
+            timer = threading.Timer(wait_s, self._on_idle_timer, args=(gen,))
+            timer.daemon = True
+            self._idle_timer = timer
+            timer.start()
+            return True
+
+    def _on_idle_timer(self, expected_gen: int) -> None:
+        """Ставит задачу консолидации в TaskQueueWorker, если все инварианты соблюдены."""
+        with self._lock:
+            if expected_gen != self._idle_generation:
+                return
+            self._idle_timer = None
+
+        from services.memory_consolidator import MemoryConsolidator
+        from services.task_queue import get_task_queue, InferenceTask, PRIORITY_LOW
+
+        consolidator = MemoryConsolidator.get_instance()
+        ok, _ = consolidator.can_run_consolidation(ignore_idle_timer=True)
+        if not ok:
+            return
+
+        tq = get_task_queue()
+        if tq is None or not getattr(tq, "_running", True):
+            return
+
+        task = InferenceTask(
+            name="🧠 Консолидация портрета пользователя",
+            task_type="memory_consolidation",
+            func=consolidator.run_consolidation_task,
+            priority=PRIORITY_LOW,
+            metadata={"silent": True},
+        )
+        task.args = (task,)
         tq.enqueue(task)

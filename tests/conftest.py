@@ -161,6 +161,12 @@ def fast_test_guards(request, monkeypatch):
             "_wait_for_vram_stabilization",
             lambda self, *args, **kwargs: None,
         )
+    yield
+    try:
+        VRAMArbiter.get_instance().cancel_idle_consolidation()
+        VRAMArbiter.get_instance().cancel_llm_reload(reason="pytest_cleanup")
+    except Exception:
+        pass
 
 
 @pytest.fixture(autouse=True)

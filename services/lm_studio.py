@@ -16,7 +16,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Any, Iterator
+from typing import List, Dict, Optional, Tuple, Any, Iterator, Union, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -238,6 +238,43 @@ class LMStudioClient(QObject):
                 active_resp.close()
             except Exception:
                 pass
+
+    def _is_call_aborted(self, abort_event: Optional[threading.Event] = None) -> bool:
+        """Проверяет локальный флаг отмены клиента или переданный внешний abort_event."""
+        return bool(self._is_aborted or (abort_event is not None and abort_event.is_set()))
+
+    @staticmethod
+    def _resolve_abort_reason(abort_reason: Optional[Union[str, Callable[[], Optional[str]]]] = None) -> str:
+        """Безопасно извлекает строковую причину прерывания."""
+        if callable(abort_reason):
+            try:
+                val = abort_reason()
+                return str(val).strip() if val else "cancelled"
+            except Exception:
+                return "cancelled"
+        if abort_reason is not None and str(abort_reason).strip():
+            return str(abort_reason).strip()
+        return "cancelled"
+
+    def _raise_if_aborted(
+        self,
+        purpose: Optional[str],
+        abort_event: Optional[threading.Event],
+        abort_reason: Optional[Union[str, Callable[[], Optional[str]]]],
+        stage: str,
+        t_start: float,
+    ) -> None:
+        """Логирует прерывание сервисного/пользовательского вызова и выбрасывает InterruptedError."""
+        if not self._is_call_aborted(abort_event):
+            return
+        reason = self._resolve_abort_reason(abort_reason)
+        if purpose is not None:
+            logger.info(
+                f"[LMS-SERVICE] ABORTED purpose='{purpose}' | reason='{reason}' | "
+                f"stage='{stage}' | elapsed={time.time() - t_start:.2f}s"
+            )
+            raise InterruptedError(f"LLM call aborted ({purpose}): {reason}")
+        raise InterruptedError("Запрос к LM Studio был прерван пользователем.")
 
     def unload_models_cli(self) -> bool:
         """Полная выгрузка моделей из VRAM с обновлением флага состояния."""
@@ -649,6 +686,9 @@ class LMStudioClient(QObject):
         is_roleplay: Optional[bool] = None,
         enable_thinking: Optional[bool] = None,
         respect_master_cap: bool = True,
+        purpose: Optional[str] = None,
+        abort_event: Optional[threading.Event] = None,
+        abort_reason: Optional[Union[str, Callable[[], Optional[str]]]] = None,
         **kwargs
     ) -> str:
         """
@@ -818,19 +858,44 @@ class LMStudioClient(QObject):
         endpoint = f"{self.base_url}/chat/completions"
 
         try:
+            self._raise_if_aborted(purpose, abort_event, abort_reason, "pre_request", t_start)
+            if purpose is not None:
+                logger.info(
+                    f"[LMS-SERVICE] START purpose='{purpose}' | id_slot={payload.get('id_slot')} | "
+                    f"thinking={enable_thinking} | stream={stream} | messages={len(req_messages)}"
+                )
 
+            req_timeout = (3.0, 45.0) if purpose is not None else 180.0
             resp = self._current_session.post(
                 endpoint,
                 json=payload,
                 headers=headers,
                 stream=stream,
-                timeout=180.0
+                timeout=req_timeout
             )
             self._active_response = resp
             resp.encoding = "utf-8"
 
-            if self._is_aborted:
-                raise InterruptedError("Запрос к LM Studio был прерван пользователем.")
+            local_done_event: Optional[threading.Event] = None
+            if abort_event is not None and stream:
+                local_done_event = threading.Event()
+
+                def _local_abort_watcher(local_resp=resp, done_evt=local_done_event, ab_evt=abort_event):
+                    while not done_evt.is_set():
+                        if ab_evt.wait(timeout=0.05):
+                            try:
+                                local_resp.close()
+                            except Exception:
+                                pass
+                            break
+
+                threading.Thread(
+                    target=_local_abort_watcher,
+                    daemon=True,
+                    name="LMSLocalAbortWatcher",
+                ).start()
+
+            self._raise_if_aborted(purpose, abort_event, abort_reason, "headers", t_start)
 
             if resp.status_code != 200:
                 resp_text = resp.text
@@ -892,8 +957,7 @@ class LMStudioClient(QObject):
 
                 try:
                     for line_bytes in resp.iter_lines(decode_unicode=False):
-                        if self._is_aborted:
-                            raise InterruptedError("Запрос к LM Studio был прерван пользователем.")
+                        self._raise_if_aborted(purpose, abort_event, abort_reason, "stream_iter", t_start)
                         if not line_bytes:
                             continue
 
@@ -1024,11 +1088,9 @@ class LMStudioClient(QObject):
                         if emit_signal:
                             self.token_streamed.emit("</think>")
 
-                    if self._is_aborted:
-                        raise InterruptedError("Запрос к LM Studio был прерван пользователем.")
+                    self._raise_if_aborted(purpose, abort_event, abort_reason, "stream_iter", t_start)
                 except Exception as stream_err:
-                    if self._is_aborted:
-                        raise InterruptedError("Запрос к LM Studio был прерван пользователем.")
+                    self._raise_if_aborted(purpose, abort_event, abort_reason, "stream_iter", t_start)
                     raise stream_err
                 finally:
                     try:
@@ -1037,7 +1099,8 @@ class LMStudioClient(QObject):
                         pass
 
                 content = "".join(accumulated)
-                if not content and not self._is_aborted:
+                self._raise_if_aborted(purpose, abort_event, abort_reason, "stream_iter", t_start)
+                if not content and not self._is_call_aborted(abort_event):
                     raise RuntimeError("LLM stream closed with 0 tokens (server disconnected/crashed)")
 
             if not content:
@@ -1095,84 +1158,99 @@ class LMStudioClient(QObject):
                 f"(KV hit: {cache_n} tok, eval: {prompt_n} tok) "
                 f"{mtp_telemetry_str}{_get_vram_telemetry_str()}"
             )
+            if purpose is not None:
+                logger.info(
+                    f"[LMS-SERVICE] DONE purpose='{purpose}' | tokens={tokens_count} | "
+                    f"time={t_total:.2f}s | KV hit={cache_n} tok, eval={prompt_n} tok"
+                )
 
             if emit_signal:
                 self.response_received.emit(content)
             return content
 
+        except InterruptedError:
+            raise
         except ModelNotFoundError:
             raise
-        except requests.exceptions.HTTPError as http_err:
-            resp_text = getattr(http_err.response, "text", "")
-            if "No models loaded" in resp_text or "not found" in resp_text.lower():
-                raise ModelNotFoundError(model or "активная модель")
-            raise RuntimeError(f"Ошибка LM Studio [HTTP {http_err.response.status_code}]: {resp_text}")
-        except requests.exceptions.ConnectionError:
-            self._is_model_unloaded = True
-            self._last_loaded_model_id = None
+        except (requests.RequestException, OSError, ValueError, AttributeError, RuntimeError) as err:
+            self._raise_if_aborted(purpose, abort_event, abort_reason, "stream_iter", t_start)
+            if isinstance(err, requests.exceptions.HTTPError):
+                resp_text = getattr(err.response, "text", "")
+                if "No models loaded" in resp_text or "not found" in resp_text.lower():
+                    raise ModelNotFoundError(model or "активная модель")
+                raise RuntimeError(f"Ошибка LM Studio [HTTP {err.response.status_code}]: {resp_text}")
+            if isinstance(err, requests.exceptions.ConnectionError):
+                self._is_model_unloaded = True
+                self._last_loaded_model_id = None
 
-            if self.process_manager is not None:
-                try:
-                    self.process_manager.is_lm_studio_running()
-                except Exception:
-                    pass
+                if self.process_manager is not None:
+                    try:
+                        self.process_manager.is_lm_studio_running()
+                    except Exception:
+                        pass
 
-            is_headless = (
-                self.process_manager is not None
-                and hasattr(self.process_manager, "has_headless_server")
-                and (self.process_manager.has_headless_server() is True)
-            )
+                is_headless = (
+                    self.process_manager is not None
+                    and hasattr(self.process_manager, "has_headless_server")
+                    and (self.process_manager.has_headless_server() is True)
+                )
 
-            is_evicted = False
-            if self.process_manager is not None:
-                state = getattr(self.process_manager, "_server_state", None)
-                state_val = getattr(state, "value", state)
-                if state_val in ("EVICTED_FOR_FORGE",):
-                    is_evicted = True
+                is_evicted = False
+                if self.process_manager is not None:
+                    state = getattr(self.process_manager, "_server_state", None)
+                    state_val = getattr(state, "value", state)
+                    if state_val in ("EVICTED_FOR_FORGE",):
+                        is_evicted = True
 
-            if is_headless and not is_evicted:
-                proc = getattr(self.process_manager, "_llama_process", None)
-                proc_poll = proc.poll() if (proc is not None and callable(getattr(proc, "poll", None))) else None
-                if isinstance(proc_poll, int):
-                    rc = proc_poll
-                    detail_msg = ""
-                    if hasattr(self.process_manager, "_extract_llama_startup_error"):
-                        try:
-                            detail_msg, _ = self.process_manager._extract_llama_startup_error()
-                        except Exception:
-                            pass
-                    last_err = getattr(self.process_manager, "last_error", "") or ""
-                    err_desc = detail_msg or last_err or f"код завершения {rc}"
-                    err_msg = f"Локальный процесс llama-server аварийно завершился (код {rc}): {err_desc}"
-                    logger.error(f"[LMStudio] {err_msg}")
-                    self.error_occurred.emit(err_msg)
-                    raise ConnectionError(err_msg)
+                if is_headless and not is_evicted:
+                    proc = getattr(self.process_manager, "_llama_process", None)
+                    proc_poll = proc.poll() if (proc is not None and callable(getattr(proc, "poll", None))) else None
+                    if isinstance(proc_poll, int):
+                        rc = proc_poll
+                        detail_msg = ""
+                        if hasattr(self.process_manager, "_extract_llama_startup_error"):
+                            try:
+                                detail_msg, _ = self.process_manager._extract_llama_startup_error()
+                            except Exception:
+                                pass
+                        last_err = getattr(self.process_manager, "last_error", "") or ""
+                        err_desc = detail_msg or last_err or f"код завершения {rc}"
+                        err_msg = f"Локальный процесс llama-server аварийно завершился (код {rc}): {err_desc}"
+                        logger.error(f"[LMStudio] {err_msg}")
+                        self.error_occurred.emit(err_msg)
+                        raise ConnectionError(err_msg)
 
-            err_msg = (
-                f"Не удалось подключиться к LM Studio / серверу LLM на {self.base_url}.\n"
-                f"Убедитесь, что сервер запущен в LM Studio на порту 1234."
-            )
-            logger.error(err_msg)
-            self.error_occurred.emit(err_msg)
-            raise ConnectionError(err_msg)
-        except Exception as e:
-            err_str = str(e).lower()
-            if isinstance(e, RuntimeError) and any(m in err_str for m in ("0 tokens", "bad allocation", "out of memory", "cudamalloc failed")):
-                logger.warning(f"[LMStudio] Обнаружен срыв потока/OOM ('{e}'). Сброс состояния модели для перезапуска.")
+                err_msg = (
+                    f"Не удалось подключиться к LM Studio / серверу LLM на {self.base_url}.\n"
+                    f"Убедитесь, что сервер запущен в LM Studio на порту 1234."
+                )
+                logger.error(err_msg)
+                self.error_occurred.emit(err_msg)
+                raise ConnectionError(err_msg)
+            err_str = str(err).lower()
+            if isinstance(err, RuntimeError) and any(m in err_str for m in ("0 tokens", "bad allocation", "out of memory", "cudamalloc failed")):
+                logger.warning(f"[LMStudio] Обнаружен срыв потока/OOM ('{err}'). Сброс состояния модели для перезапуска.")
                 self._is_model_unloaded = True
                 self._last_loaded_model_id = None
                 if self.process_manager is not None:
                     try:
                         if any(m in err_str for m in ("bad allocation", "out of memory", "cudamalloc failed")):
                             self.process_manager.is_oom_failure = True
-                            self.process_manager.last_error = str(e)
+                            self.process_manager.last_error = str(err)
                         self.process_manager.is_lm_studio_running()
                     except Exception:
                         pass
-            if not self._is_aborted:
+            if not self._is_call_aborted(abort_event):
+                self.error_occurred.emit(str(err))
+            raise
+        except Exception as e:
+            self._raise_if_aborted(purpose, abort_event, abort_reason, "stream_iter", t_start)
+            if not self._is_call_aborted(abort_event):
                 self.error_occurred.emit(str(e))
             raise
         finally:
+            if "local_done_event" in locals() and local_done_event is not None:
+                local_done_event.set()
             self._current_session = None
             self._active_response = None
 

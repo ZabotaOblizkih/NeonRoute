@@ -55,6 +55,21 @@ async def chat_stream(
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    try:
+        from services.vram_arbiter import VRAMArbiter
+        VRAMArbiter.get_instance().notify_user_activity(reason="mobile_chat")
+    except Exception:
+        pass
+
+    has_explicit_session_mode = bool(
+        isinstance(session, dict) and (session.get("mode") or session.get("type") == "engineering")
+    )
+    target_mode = (
+        AppMode.from_session(session)
+        if has_explicit_session_mode
+        else AppMode.from_session(session, req.mode)
+    )
+
     user_msg = {
         "id": str(uuid.uuid4()),
         "role": "user",
@@ -66,12 +81,38 @@ async def chat_stream(
 
     if not session.get("is_custom_titled") and session.get("title") in ("Новый диалог", "Диалог", "", None):
         char_name = (session.get("character_data") or {}).get("name", "")
-        target_mode = AppMode.from_session(session, req.mode)
         session["title"] = SessionManager.generate_smart_title(
             req.text,
             mode=target_mode.value,
             character_name=char_name,
         )
+
+    if target_mode == AppMode.ASSISTANT:
+        from services.memory_db import handle_memory_command
+        is_memory_cmd, reply_text = await asyncio.to_thread(handle_memory_command, req.text)
+        if is_memory_cmd:
+            asst_msg = {
+                "id": str(uuid.uuid4()),
+                "role": "assistant",
+                "content": reply_text or "",
+                "timestamp": datetime.now().isoformat(),
+            }
+            session["messages"].append(asst_msg)
+            session["chat_history"].append({"role": "assistant", "content": reply_text or ""})
+            await asyncio.to_thread(SessionManager.save_session, session, False)
+            logger.info(f"[MobileChat] /stream memory command intercepted session={req.session_id}")
+
+            async def _memory_cmd_sse():
+                yield {"event": "token", "data": reply_text or ""}
+                yield {"event": "done", "data": reply_text or ""}
+
+            return EventSourceResponse(_memory_cmd_sse())
+
+        try:
+            from services.memory_extractor import update_user_style_metrics
+            await asyncio.to_thread(update_user_style_metrics, req.text, "assistant")
+        except Exception:
+            pass
 
     await asyncio.to_thread(SessionManager.save_session, session)
     logger.info(
@@ -127,6 +168,12 @@ async def chat_regenerate(
     session = await asyncio.to_thread(_prepare_session)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+
+    try:
+        from services.vram_arbiter import VRAMArbiter
+        VRAMArbiter.get_instance().notify_user_activity(reason="mobile_chat")
+    except Exception:
+        pass
 
     if not session.get("messages"):
         raise HTTPException(status_code=400, detail="Cannot regenerate an empty dialog")

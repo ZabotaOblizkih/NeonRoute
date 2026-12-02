@@ -159,6 +159,19 @@ class TaskLifecycleMixin:
         art_guidance: Optional[str] = None
     ):
         """Analyzes intent and enqueues sequential task."""
+        try:
+            from services.vram_arbiter import VRAMArbiter
+            VRAMArbiter.get_instance().notify_user_activity(reason="desktop_send")
+        except Exception:
+            pass
+
+        if getattr(self, "current_mode", None) == "assistant":
+            try:
+                from services.memory_extractor import update_user_style_metrics
+                update_user_style_metrics(prompt, mode="assistant")
+            except Exception:
+                pass
+
         # 0. Intercept Long-Term User Memory Commands (View, Delete by ID/Keyword, Clear All, Save)
         is_memory_cmd, reply_text = handle_memory_command(prompt)
         if is_memory_cmd:

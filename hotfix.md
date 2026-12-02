@@ -1,5 +1,28 @@
 # История изменений и релизов NeonRoute
 
+## Hotfix: Единая изоляция модальных диалогов (IsolatedFramelessDialog) (2026-12-02)
+
+> **Ключевое обновление:** все модальные диалоги приложения переведены на единый базовый класс `IsolatedFramelessDialog`, полностью исключающий DWM-рассинхрон главного окна при сворачивании и разворачивании после открытия любых вложенных окон из «Параметров и настроек» и боковой панели.
+
+### Что изменилось
+
+- **Единый базовый класс `IsolatedFramelessDialog`:** выделен общий базовый класс, который инициализирует `FramelessDialog` с `parent=None` и `Qt.WindowModality.ApplicationModal` (без Win32 owner-связи `GWLP_HWNDPARENT` с `MainWindow`), сохраняет логического родителя для адаптивной палитры и центрирования, а также гарантированно сбрасывает `overrideCursor` при закрытии.
+- **Устранение бага во всех разделах настроек:** на `IsolatedFramelessDialog` переведены все дочерние окна меню «Параметры и настройки» (включая «Настройка движка ЛЛМ», «Выбор моделей по режимам», «SD Forge», «Модели генерации», «Галерея персонажей», настройки пользователя, базу знаний, очистку кэша, обои, параметры сэмплирования, медиагалерею, зависимости, консоль логов, справку, «О программе», обновления и баг-репорты).
+- **Обновлено архитектурное правило:** в `ARCHITECTURE.md` зафиксировано обязательное требование использовать `IsolatedFramelessDialog` для всех новых модальных окон.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Базовый класс (`ui/common/isolated_frameless_dialog.py`):**
+  - Реализован `IsolatedFramelessDialog(FramelessDialog)` с `self._parent_ref`, `logical_parent()`, однократным центрированием в `showEvent()` и очисткой `QApplication.restoreOverrideCursor()` в `reject()` / `accept()`.
+- **Миграция диалогов (`ui/dialogs/*`, `ui/log_console.py`, `ui/models_manager_dialog.py`):**
+  - На `IsolatedFramelessDialog` и `self.logical_parent()` переведены: `LLMEngineSettingsDialog`, `EngineerSettingsDialog` (`ModeModelSettingsDialog`), `ForgeSettingsDialog`, `UserSettingsDialog`, `KnowledgeManagerDialog`, `CleanCacheDialog`, `BackgroundSettingsDialog`, `ModelSamplingDialog`, `ChatMediaGalleryDialog`, `DependencyDialog`, `HelpDialog`, `AboutDialog`, `UpdatesDialog`, `CharactersGalleryDialog`, `BugReportDialog`, `LogConsoleDialog` и `ModelsManagerDialog`.
+- **Документация (`ARCHITECTURE.md`):**
+  - Обновлён инвариант №8 («Чистые миксины UI и модальная безопасность») и раздел топологии `ui/common/`.
+- **Верификация (`tests/`):**
+  - `tests/ui/test_settings_dialog.py`, `tests/ui/test_llm_engine_settings_dialog.py`, `tests/ui/test_mode_model_settings_dialog.py`, `tests/ui/test_user_settings_dialog.py`, `tests/ui/test_background_dialog.py`, `tests/ui/test_dialogs_smoke.py`, `tests/smoke/test_forge_settings_dialog_smoke.py` (`52 passed`).
+
 ## Патч-лог (2026-12-01)
 
 > **Ключевое обновление:** исправление пропорций плейсхолдера «СИНТЕЗ КАДРА // GENERATING» при генерации изображений по JSON-схеме без скачков макета и залипания ширины бабла.

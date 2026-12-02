@@ -46,6 +46,12 @@ class ShutdownWorker(QThread):
 
         # 2. Остановка рабочих потоков с таймаутом
         try:
+            try:
+                from services.vram_arbiter import VRAMArbiter
+                VRAMArbiter.get_instance().cancel_idle_consolidation()
+                VRAMArbiter.get_instance().cancel_llm_reload(reason="app_shutdown")
+            except Exception:
+                pass
             self.main_window.health_worker.stop()
             self.main_window.system_monitor.stop()
             self.main_window.task_queue.stop()

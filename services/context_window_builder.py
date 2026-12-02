@@ -1075,7 +1075,7 @@ class ContextWindowBuilder:
         if not is_roleplay and not is_engineer and messages:
             clean_kw = dict(kwargs)
             for k in (
-                "user_name", "include_memory", "relevant_facts", "knowledge_block",
+                "user_name", "include_memory", "relevant_facts", "user_dossier", "knowledge_block",
                 "matched_knowledge_docs", "attached_docs", "attached_document",
                 "attached_document_name", "user_query", "task_text",
                 "active_assistant_skill", "session_metadata", "session_id",
@@ -1083,10 +1083,19 @@ class ContextWindowBuilder:
             ):
                 clean_kw.pop(k, None)
 
+            effective_dossier = kwargs.get("user_dossier")
+            if effective_dossier is None and include_memory:
+                try:
+                    effective_dossier = UserProfileManager.get_effective_dossier_context(is_roleplay=False)
+                except Exception as e_dos:
+                    logger.debug(f"[ContextWindowBuilder] Ошибка получения user_dossier: {e_dos}")
+                    effective_dossier = None
+
             turn_ctx = AssistantPromptBuilder.build_turn_context(
                 user_name=user_name,
                 include_memory=include_memory,
                 relevant_facts=relevant_facts,
+                user_dossier=effective_dossier,
                 knowledge_block=kwargs.get("knowledge_block") or kwargs.get("knowledge_context"),
                 matched_knowledge_docs=kwargs.get("matched_knowledge_docs"),
                 attached_docs=kwargs.get("attached_docs") or kwargs.get("attached_documents"),
@@ -1104,25 +1113,25 @@ class ContextWindowBuilder:
                 for idx in range(len(messages) - 1, -1, -1):
                     if messages[idx].get("role") == "user":
                         final_messages = list(messages)
-                        last_u = dict(final_messages[idx])
-                        c = last_u.get("content", "")
+                        c = final_messages[idx].get("content", "")
                         if isinstance(c, str):
-                            last_u["content"] = f"{turn_ctx}\n\n{c}".strip()
+                            new_content = f"{turn_ctx}\n\n{c}".strip()
                         elif isinstance(c, list):
                             new_parts = []
                             text_prepended = False
                             for part in c:
                                 if isinstance(part, dict) and part.get("type") == "text" and not text_prepended:
-                                    p_copy = dict(part)
-                                    p_copy["text"] = f"{turn_ctx}\n\n{p_copy.get('text', '')}".strip()
+                                    p_copy = {**part, "text": f"{turn_ctx}\n\n{part.get('text', '')}".strip()}
                                     new_parts.append(p_copy)
                                     text_prepended = True
                                 else:
                                     new_parts.append(part)
                             if not text_prepended:
                                 new_parts.insert(0, {"type": "text", "text": f"{turn_ctx}\n\n"})
-                            last_u["content"] = new_parts
-                        final_messages[idx] = last_u
+                            new_content = new_parts
+                        else:
+                            new_content = c
+                        final_messages[idx] = {**final_messages[idx], "content": new_content}
                         messages = final_messages
                         break
 

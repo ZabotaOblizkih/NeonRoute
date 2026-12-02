@@ -175,5 +175,73 @@ class UserProfileManager:
 
         return atomic_write_json(target_path, card_obj)
 
+    @staticmethod
+    def get_effective_dossier_context(
+        is_roleplay: bool = False,
+        max_tokens: int = 180,
+        memory_db_instance: Optional[Any] = None,
+    ) -> Optional[str]:
+        """
+        Возвращает компактный портрет пользователя из user_dossier + 1 строку стиля общения
+        (строго для режима Ассистента; для Roleplay всегда возвращает None).
+        Исключает дублирование с заполненным вручную assistant_user.bio.
+        """
+        if is_roleplay:
+            return None
+
+        from services.memory_db import memory_db as global_memory_db
+        from services.token_budget_manager import TokenBudgetManager
+
+        target_db = memory_db_instance or global_memory_db
+        if target_db is None:
+            return None
+
+        entries = target_db.get_dossier_entries()
+        if not entries:
+            return None
+
+        persona = UserProfileManager.get_active_user_persona(is_roleplay=False)
+        manual_bio_lower = str(persona.get("bio") or "").strip().lower()
+
+        lines: list[str] = []
+        section_labels = (
+            ("stack_hardware", "Стек и железо"),
+            ("projects_goals", "Проекты и цели"),
+            ("preferences_taboos", "Предпочтения"),
+        )
+        for key, label in section_labels:
+            raw_val = (entries.get(key) or {}).get("value")
+            text_val = ""
+            if isinstance(raw_val, dict):
+                text_val = str(raw_val.get("text") or "").strip()
+            elif isinstance(raw_val, str):
+                text_val = raw_val.strip()
+            if not text_val:
+                continue
+            if manual_bio_lower and text_val.lower() in manual_bio_lower:
+                continue
+            lines.append(f"- {label}: {text_val}")
+
+        style_val = (entries.get("style_metrics") or {}).get("value")
+        if isinstance(style_val, dict) and int(style_val.get("sample_count", 0) or 0) >= 5:
+            avg_chars = float(style_val.get("avg_chars", 0.0) or 0.0)
+            code_ratio = float(style_val.get("code_ratio", 0.0) or 0.0)
+            brevity = "короткие и ёмкие" if avg_chars < 90 else ("развёрнутые" if avg_chars > 260 else "сбалансированные")
+            tech = ", высокая плотность кода/терминов" if code_ratio >= 0.45 else ""
+            lines.append(f"- Стиль общения: предпочитает {brevity} ответы{tech}")
+
+        if not lines:
+            return None
+
+        result_lines: list[str] = []
+        for line in lines:
+            candidate = "\n".join(result_lines + [line])
+            if TokenBudgetManager.estimate_text_tokens(candidate) <= max_tokens:
+                result_lines.append(line)
+            else:
+                break
+
+        return "\n".join(result_lines) if result_lines else None
+
 
 __all__ = ["USER_PROFILES_FILE", "DEFAULT_USER_PROFILES", "UserProfileManager"]

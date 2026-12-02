@@ -7,6 +7,7 @@ Features semantic and exact deduplication and pronoun normalization.
 
 import os
 import re
+import json
 import sqlite3
 import logging
 import time
@@ -27,6 +28,19 @@ _LANCE_LOCK = threading.RLock()
 _EMBED_MODEL = None
 _LANCE_TABLE = None
 _RP_LANCE_TABLE = None
+
+ALLOWED_MEMORY_SLOTS = frozenset({
+    "user_name",
+    "os",
+    "cpu",
+    "gpu",
+    "vram_ram",
+    "primary_language",
+    "gui_framework",
+    "ide_editor",
+    "current_project",
+    "communication_style",
+})
 
 def _normalize_l2(vector: List[float]) -> List[float]:
     """Выполняет L2-нормализацию вектора (приведение к единичной евклидовой норме)."""
@@ -259,6 +273,9 @@ class MemoryDB:
         self.db_path = Path(db_path) if db_path else MEMORY_DB_PATH
         self._init_db()
         self._sync_checked = False
+        self._bm25_index = None
+        self._bm25_doc_ids: List[int] = []
+        self._bm25_lock = threading.Lock()
 
     @contextlib.contextmanager
     def _get_connection(self):
@@ -281,7 +298,36 @@ class MemoryDB:
                     CREATE TABLE IF NOT EXISTS user_memory (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         fact TEXT NOT NULL,
-                        created_at TEXT NOT NULL
+                        created_at TEXT NOT NULL,
+                        category TEXT DEFAULT 'general',
+                        slot_key TEXT DEFAULT NULL,
+                        status TEXT DEFAULT 'active',
+                        superseded_by INTEGER DEFAULT NULL,
+                        updated_at TEXT DEFAULT NULL,
+                        confidence REAL DEFAULT 1.0
+                    );
+                    """
+                )
+                um_cols = {row["name"] for row in conn.execute("PRAGMA table_info(user_memory);").fetchall()}
+                um_migrations = [
+                    ("category", "TEXT DEFAULT 'general'"),
+                    ("slot_key", "TEXT DEFAULT NULL"),
+                    ("status", "TEXT DEFAULT 'active'"),
+                    ("superseded_by", "INTEGER DEFAULT NULL"),
+                    ("updated_at", "TEXT DEFAULT NULL"),
+                    ("confidence", "REAL DEFAULT 1.0"),
+                ]
+                for col_name, col_def in um_migrations:
+                    if col_name not in um_cols:
+                        conn.execute(f"ALTER TABLE user_memory ADD COLUMN {col_name} {col_def};")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_user_memory_status_cat ON user_memory(status, category);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_user_memory_slot ON user_memory(slot_key, status);")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_dossier (
+                        key TEXT PRIMARY KEY,
+                        value_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
                     );
                     """
                 )
@@ -342,7 +388,9 @@ class MemoryDB:
                 return 0
 
             with self._get_connection() as conn:
-                cursor = conn.execute("SELECT id, fact FROM user_memory ORDER BY id ASC;")
+                cursor = conn.execute(
+                    "SELECT id, fact FROM user_memory WHERE COALESCE(status, 'active') = 'active' ORDER BY id ASC;"
+                )
                 sqlite_facts = cursor.fetchall()
 
             _, facts_t, _ = _get_embedding_engine()
@@ -618,10 +666,120 @@ class MemoryDB:
         except Exception as e:
             logger.debug(f"[RPMemory] Ошибка очистки сессии: {e}")
 
-    def add_fact(self, text: str) -> int:
+    def _delete_ids_from_lance(self, fact_ids: List[int]) -> None:
+        """Удаляет указанные ID фактов из таблицы LanceDB 'facts'."""
+        if not fact_ids:
+            return
+        try:
+            _, table, _ = _get_embedding_engine()
+            if table:
+                with _LANCE_LOCK:
+                    for fid in fact_ids:
+                        safe_id = str(fid).replace("'", "''")
+                        table.delete(f"id = '{safe_id}'")
+        except Exception as e_del:
+            logger.warning(f"Error deleting facts {fact_ids} from LanceDB: {e_del}")
+
+    @staticmethod
+    def _set_dossier_dirty_conn(conn: sqlite3.Connection, dirty: bool = True) -> None:
+        """Устанавливает флаг __meta_dirty__ внутри открытой SQLite-транзакции."""
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        payload = json.dumps({"dirty": bool(dirty)}, ensure_ascii=False)
+        conn.execute(
+            """
+            INSERT INTO user_dossier (key, value_json, updated_at)
+            VALUES ('__meta_dirty__', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at;
+            """,
+            (payload, now_iso),
+        )
+
+    def get_dossier_entries(self) -> Dict[str, Any]:
+        """Возвращает все сохранённые секции user_dossier (кроме служебного флага __meta_dirty__)."""
+        result: Dict[str, Any] = {}
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT key, value_json, updated_at FROM user_dossier "
+                    "WHERE key NOT IN ('__meta_dirty__', 'dossier_dirty');"
+                ).fetchall()
+                for row in rows:
+                    try:
+                        parsed = json.loads(row["value_json"])
+                    except Exception:
+                        parsed = row["value_json"]
+                    result[row["key"]] = {
+                        "value": parsed,
+                        "updated_at": row["updated_at"],
+                    }
+        except Exception as e:
+            logger.error(f"Error fetching user_dossier entries: {e}")
+        return result
+
+    def upsert_dossier_entry(self, key: str, value: Dict[str, Any]) -> None:
+        """Создаёт или обновляет запись в таблице user_dossier."""
+        if not key or not str(key).strip():
+            return
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        payload = json.dumps(value, ensure_ascii=False)
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO user_dossier (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (str(key).strip(), payload, now_iso),
+                )
+        except Exception as e:
+            logger.error(f"Error upserting user_dossier '{key}': {e}")
+
+    def is_dossier_dirty(self) -> bool:
+        """Проверяет, требуется ли пересборка агрегированного портрета пользователя."""
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT value_json FROM user_dossier WHERE key IN ('__meta_dirty__', 'dossier_dirty') LIMIT 1;"
+                ).fetchone()
+                if not row:
+                    return False
+                data = json.loads(row["value_json"])
+                return bool(data.get("dirty", False)) if isinstance(data, dict) else bool(data)
+        except Exception as e:
+            logger.debug(f"Error reading dossier_dirty: {e}")
+            return False
+
+    def clear_dossier_dirty(self) -> None:
+        """Сбрасывает флаг необходимости пересборки досье."""
+        try:
+            with self._get_connection() as conn:
+                self._set_dossier_dirty_conn(conn, dirty=False)
+        except Exception as e:
+            logger.debug(f"Error clearing dossier_dirty: {e}")
+
+    def reset_dossier(self) -> None:
+        """Полностью очищает таблицу user_dossier (при сбросе памяти)."""
+        try:
+            with self._get_connection() as conn:
+                conn.execute("DELETE FROM user_dossier;")
+        except Exception as e:
+            logger.error(f"Error resetting user_dossier: {e}")
+
+    def add_fact(
+        self,
+        text: str,
+        category: str = "general",
+        slot_key: Optional[str] = None,
+        confidence: float = 1.0,
+    ) -> Optional[int]:
         """
         Adds a fact with automatic 3rd person normalization,
-        exact duplicate check, and semantic similarity check.
+        slot-based conflict resolution, exact duplicate check, and semantic similarity check.
         """
         raw_fact = text.strip() if text else ""
         if not raw_fact:
@@ -629,46 +787,107 @@ class MemoryDB:
 
         clean_fact = normalize_fact_text(raw_fact)
         clean_fact_lower = clean_fact.lower()
-
-        # 1. Exact duplicate check in SQLite
-        existing_facts = self.get_all_facts()
-        for ef in existing_facts:
-            ef_lower = ef["fact"].strip().lower()
-            if ef_lower == clean_fact_lower or clean_fact_lower in ef_lower or ef_lower in clean_fact_lower:
-                logger.info(f"Duplicate fact ignored (exact/substring match): '{clean_fact}' matches #{ef['id']}")
-                return ef["id"]
-
-        # 2. Semantic similarity check via LanceDB (cosine distance < 0.15 means near identical)
+        norm_category = (str(category).strip().lower() if category else "general") or "general"
+        norm_slot = slot_key if slot_key in ALLOWED_MEMORY_SLOTS else None
         try:
-            embed_model, table, _ = _get_embedding_engine()
-            if embed_model and table:
-                with _LANCE_LOCK:
-                    raw_v = list(embed_model.embed([clean_fact]))[0]
-                    vec = _normalize_l2(raw_v.tolist() if hasattr(raw_v, "tolist") else raw_v)
-                    sim_res = table.search(vec).metric("cosine").limit(1).to_list()
-                if sim_res:
-                    top_match = sim_res[0]
-                    dist = top_match.get("_distance", 1.0)
-                    if top_match.get("id") != "init_id" and dist < 0.15:
-                        logger.info(f"Semantic duplicate ignored (cosine dist={dist:.3f}): '{clean_fact}' ~ '{top_match.get('text')}'")
-                        return int(top_match.get("id")) if top_match.get("id", "").isdigit() else -1
-        except Exception as e:
-            logger.debug(f"Semantic deduplication skipped: {e}")
+            norm_conf = float(confidence)
+        except (TypeError, ValueError):
+            norm_conf = 1.0
 
-        # 3. Insert new unique fact into SQLite
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        superseded_ids: List[int] = []
+
+        # 1. Slot-based versioning (строгий приоритет над общим поиском дублей)
+        if norm_slot is not None:
+            try:
+                with self._get_connection() as conn:
+                    slot_rows = conn.execute(
+                        "SELECT id, fact FROM user_memory "
+                        "WHERE COALESCE(status, 'active') = 'active' AND slot_key = ?;",
+                        (norm_slot,),
+                    ).fetchall()
+                    for sr in slot_rows:
+                        if str(sr["fact"]).strip().lower() == clean_fact_lower:
+                            conn.execute(
+                                "UPDATE user_memory SET updated_at = ?, confidence = ? WHERE id = ?;",
+                                (now_iso, norm_conf, sr["id"]),
+                            )
+                            return sr["id"]
+                        superseded_ids.append(int(sr["id"]))
+            except Exception as e:
+                logger.warning(f"[MemoryDB] Slot lookup error for '{norm_slot}': {e}")
+        else:
+            # 2. Exact duplicate check in SQLite (strictly active facts)
+            existing_facts = self.get_all_facts()
+            for ef in existing_facts:
+                ef_lower = ef["fact"].strip().lower()
+                if ef_lower == clean_fact_lower or clean_fact_lower in ef_lower or ef_lower in clean_fact_lower:
+                    logger.info(f"Duplicate fact ignored (exact/substring match): '{clean_fact}' matches #{ef['id']}")
+                    return ef["id"]
+
+            # 3. Semantic similarity check via LanceDB
+            try:
+                embed_model, table, _ = _get_embedding_engine()
+                if embed_model and table:
+                    with _LANCE_LOCK:
+                        raw_v = list(embed_model.embed([clean_fact]))[0]
+                        vec = _normalize_l2(raw_v.tolist() if hasattr(raw_v, "tolist") else raw_v)
+                        sim_res = table.search(vec).metric("cosine").limit(3).to_list()
+                    active_by_id = {int(ef["id"]): ef for ef in existing_facts}
+                    for top_match in sim_res:
+                        if top_match.get("id") == "init_id":
+                            continue
+                        m_id_str = str(top_match.get("id", ""))
+                        if not m_id_str.isdigit():
+                            continue
+                        m_id = int(m_id_str)
+                        active_row = active_by_id.get(m_id)
+                        if not active_row:
+                            continue
+                        dist = float(top_match.get("_distance", 1.0))
+                        if dist < 0.15:
+                            logger.info(
+                                f"Semantic duplicate ignored (cosine dist={dist:.3f}): "
+                                f"'{clean_fact}' ~ '{top_match.get('text')}'"
+                            )
+                            return m_id
+                        if 0.15 <= dist <= 0.36 and norm_category != "general":
+                            if (active_row.get("category") or "general") == norm_category:
+                                superseded_ids.append(m_id)
+            except Exception as e:
+                logger.debug(f"Semantic deduplication skipped: {e}")
+
+        # 4. Insert new active fact into SQLite and supersede outdated ones atomically
         date_str = datetime.now().strftime("%d.%m.%Y")
         row_id = -1
         try:
             with self._get_connection() as conn:
-                cursor = conn.execute("INSERT INTO user_memory (fact, created_at) VALUES (?, ?);", (clean_fact, date_str))
-                conn.commit()
+                cursor = conn.execute(
+                    "INSERT INTO user_memory (fact, created_at, category, slot_key, status, superseded_by, updated_at, confidence) "
+                    "VALUES (?, ?, ?, ?, 'active', NULL, ?, ?);",
+                    (clean_fact, date_str, norm_category, norm_slot, now_iso, norm_conf),
+                )
                 row_id = cursor.lastrowid
-                logger.info(f"Saved new unique fact [ID: {row_id}]: '{clean_fact}'")
+                if superseded_ids:
+                    placeholders = ",".join("?" for _ in superseded_ids)
+                    conn.execute(
+                        f"UPDATE user_memory SET status = 'superseded', superseded_by = ?, updated_at = ? "
+                        f"WHERE id IN ({placeholders});",
+                        [row_id, now_iso, *superseded_ids],
+                    )
+                self._set_dossier_dirty_conn(conn, dirty=True)
+                conn.commit()
+                logger.info(
+                    f"Saved new unique fact [ID: {row_id}, cat={norm_category}, slot={norm_slot}]: '{clean_fact}'"
+                    + (f" (superseded={superseded_ids})" if superseded_ids else "")
+                )
         except Exception as e:
             logger.error(f"Error saving fact to SQLite: {e}")
             return -1
 
-        # 4. Insert into LanceDB
+        # 5. Update LanceDB (remove superseded IDs, insert new vector)
+        if superseded_ids:
+            self._delete_ids_from_lance(superseded_ids)
         try:
             embed_model, table, _ = _get_embedding_engine()
             if embed_model and table:
@@ -680,52 +899,220 @@ class MemoryDB:
         except Exception as e:
             logger.warning(f"LanceDB insert error: {e}")
 
+        self._invalidate_bm25_index()
         return row_id
 
-    def search_relevant_facts(self, query: str, top_k: int = 5, max_distance: float = 0.64) -> List[str]:
+    def _invalidate_bm25_index(self) -> None:
+        """Сбрасывает кэшированный BM25 индекс для ленивого перестроения."""
+        with self._bm25_lock:
+            self._bm25_index = None
+            self._bm25_doc_ids = []
+
+    def _get_or_build_bm25_index(self):
+        """Потокобезопасно возвращает ленивый BM25Index по всем активным фактам."""
+        with self._bm25_lock:
+            if self._bm25_index is not None:
+                return self._bm25_index, self._bm25_doc_ids
+            from services.hybrid_search import BM25Index
+
+            idx = BM25Index()
+            doc_ids: List[int] = []
+            texts: List[str] = []
+            try:
+                with self._get_connection() as conn:
+                    rows = conn.execute(
+                        "SELECT id, fact FROM user_memory "
+                        "WHERE COALESCE(status, 'active') = 'active' ORDER BY id ASC;"
+                    ).fetchall()
+                for r in rows:
+                    if r["fact"] and str(r["fact"]).strip():
+                        doc_ids.append(int(r["id"]))
+                        texts.append(str(r["fact"]).strip())
+            except Exception as e:
+                logger.warning(f"[MemoryDB] Ошибка чтения фактов для BM25: {e}")
+            idx.index(texts)
+            self._bm25_index = idx
+            self._bm25_doc_ids = doc_ids
+            return self._bm25_index, self._bm25_doc_ids
+
+    @staticmethod
+    def _is_recent_fact(updated_at: Optional[str], created_at: Optional[str], days: int = 7) -> bool:
+        """Проверяет, является ли факт свежим (моложе `days` дней)."""
+        now = datetime.now()
+        for raw, fmt in ((updated_at, None), (created_at, "%d.%m.%Y")):
+            if not raw:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(raw).strip()) if fmt is None else datetime.strptime(str(raw).strip(), fmt)
+                if (now - dt).total_seconds() <= days * 86400:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def get_active_facts_for_consolidation(self, limit: int = 30) -> List[Dict[str, Any]]:
+        """Возвращает активные факты (свежие сверху) для фоновой консолидации портрета."""
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT id, fact, category, slot_key, updated_at, created_at "
+                    "FROM user_memory WHERE COALESCE(status, 'active') = 'active' "
+                    "ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT ?;",
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [
+                    {
+                        "id": int(r["id"]),
+                        "fact": r["fact"],
+                        "category": r["category"] or "general",
+                        "slot_key": r["slot_key"],
+                        "updated_at": r["updated_at"] or r["created_at"],
+                    }
+                    for r in rows
+                    if r["fact"]
+                ]
+        except Exception as e:
+            logger.error(f"[MemoryDB] Ошибка выборки фактов для консолидации: {e}")
+            return []
+
+    def search_relevant_facts(
+        self,
+        query: str,
+        top_k: int = 5,
+        max_distance: float = 0.64,
+        use_hybrid: bool = True,
+    ) -> List[str]:
         """
-        Возвращает только семантически релевантные факты (порог косинусной дистанции max_distance=0.64).
-        Если совпадений нет, возвращает пустой список, исключая галлюцинации контекста.
+        Возвращает релевантные и активные (status='active') факты.
+        При use_hybrid=True объединяет LanceDB (cosine <= max_distance) и BM25Index
+        через Weighted Normalized RRF (k=60, w_dense=0.6, w_bm25=0.4) с бонусом свежести +0.08.
         """
         if not query or not query.strip():
             return []
+
+        dense_ranks: Dict[int, int] = {}
+        best_dist = 1.0
         try:
             embed_model, table, _ = _get_embedding_engine()
             if embed_model and table:
                 with _LANCE_LOCK:
                     raw_v = list(embed_model.embed([query.strip()]))[0]
                     query_vec = _normalize_l2(raw_v.tolist() if hasattr(raw_v, "tolist") else raw_v)
-                    res = table.search(query_vec).metric("cosine").limit(top_k).to_list()
-                # Фильтрация по косинусной дистанции: отсекаем семантический шум
+                    res = table.search(query_vec).metric("cosine").limit(max(top_k * 3, 15)).to_list()
                 valid_res = [r for r in res if r.get("id") != "init_id"]
                 best_dist = min((float(r.get("_distance", 1.0)) for r in valid_res), default=1.0)
-                relevant = [
-                    r["text"] for r in valid_res 
-                    if float(r.get("_distance", 1.0)) <= max_distance
+                dense_candidates = [
+                    r for r in valid_res
+                    if float(r.get("_distance", 1.0)) <= max_distance and str(r.get("id", "")).isdigit()
                 ]
-                if relevant:
-                    logger.info(
-                        f"[MemoryDB] Поиск: найдено {len(relevant)} факт(ов), best_dist={best_dist:.3f} по запросу «{query[:40]}...»"
-                    )
-                else:
-                    logger.info(
-                        f"[MemoryDB] Поиск: найдено 0 факт(ов), best_dist={best_dist:.3f} (порог {max_distance}) по запросу «{query[:40]}...»"
-                    )
-                return relevant
-            else:
+                dense_candidates.sort(key=lambda r: float(r.get("_distance", 1.0)))
+                for rank, r in enumerate(dense_candidates, start=1):
+                    dense_ranks[int(str(r["id"]))] = rank
+            elif not use_hybrid:
                 logger.warning(
                     f"[MemoryDB] Движок памяти недоступен для поиска: embed_model={bool(embed_model)}, table={bool(table)}"
                 )
         except Exception as e:
             logger.warning(f"Search error in LanceDB: {e}")
 
-        return []
+        bm25_ranks: Dict[int, int] = {}
+        if use_hybrid:
+            try:
+                from services.hybrid_search import is_conversational_query
+                bm25_idx, doc_ids = self._get_or_build_bm25_index()
+                if is_conversational_query(query, bm25_index=bm25_idx):
+                    return []
+                bm25_hits = bm25_idx.search(query, top_k=max(top_k * 3, 15))
+                for rank, (doc_idx, sc) in enumerate(bm25_hits, start=1):
+                    if sc > 0.0 and 0 <= doc_idx < len(doc_ids):
+                        bm25_ranks[doc_ids[doc_idx]] = rank
+            except Exception as e_bm25:
+                logger.debug(f"[MemoryDB] BM25 search skipped: {e_bm25}")
+
+        candidate_ids = list(set(dense_ranks.keys()) | set(bm25_ranks.keys()))
+        if not candidate_ids:
+            logger.info(
+                f"[MemoryDB] Поиск: найдено 0 факт(ов), best_dist={best_dist:.3f} (порог {max_distance}) по запросу «{query[:40]}...»"
+            )
+            return []
+
+        # Пост-фильтрация по SQLite status='active' (гарантия против рассинхрона LanceDB)
+        active_rows: Dict[int, Dict[str, Any]] = {}
+        try:
+            with self._get_connection() as conn:
+                placeholders = ",".join("?" for _ in candidate_ids)
+                rows = conn.execute(
+                    f"SELECT id, fact, updated_at, created_at FROM user_memory "
+                    f"WHERE id IN ({placeholders}) AND COALESCE(status, 'active') = 'active';",
+                    candidate_ids,
+                ).fetchall()
+                for row in rows:
+                    active_rows[int(row["id"])] = {
+                        "fact": row["fact"],
+                        "updated_at": row["updated_at"],
+                        "created_at": row["created_at"],
+                    }
+        except Exception as e_sql:
+            logger.warning(f"[MemoryDB] Ошибка SQLite пост-фильтрации: {e_sql}")
+            return []
+
+        if not active_rows:
+            logger.info(
+                f"[MemoryDB] Поиск: найдено 0 активных факт(ов), best_dist={best_dist:.3f} (порог {max_distance}) по запросу «{query[:40]}...»"
+            )
+            return []
+
+        if not use_hybrid:
+            ordered = sorted(
+                active_rows.keys(),
+                key=lambda fid: dense_ranks.get(fid, 10**9),
+            )
+            relevant = [active_rows[fid]["fact"] for fid in ordered[:top_k]]
+        else:
+            rrf_k = 60.0
+            w_dense = 0.6
+            w_bm25 = 0.4
+            norm_factor = rrf_k + 1.0
+            scored: List[Tuple[float, int, str]] = []
+            for fid, info in active_rows.items():
+                r_d = dense_ranks.get(fid)
+                r_b = bm25_ranks.get(fid)
+                rrf_score = (
+                    (w_dense / (rrf_k + r_d) if r_d is not None else 0.0)
+                    + (w_bm25 / (rrf_k + r_b) if r_b is not None else 0.0)
+                ) * norm_factor
+                if self._is_recent_fact(info.get("updated_at"), info.get("created_at"), days=7):
+                    rrf_score += 0.08
+                scored.append((rrf_score, -fid, info["fact"]))
+            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            relevant = [item[2] for item in scored[:top_k]]
+
+        logger.info(
+            f"[MemoryDB] Поиск (hybrid={use_hybrid}): найдено {len(relevant)} факт(ов), "
+            f"best_dist={best_dist:.3f}, bm25_hits={len(bm25_ranks)} по запросу «{query[:40]}...»"
+        )
+        return relevant
 
     def get_all_facts(self) -> List[Dict[str, Any]]:
         try:
             with self._get_connection() as conn:
-                cursor = conn.execute("SELECT id, fact, created_at FROM user_memory ORDER BY id ASC;")
-                return [{"id": r["id"], "fact": r["fact"], "date": r["created_at"]} for r in cursor.fetchall() if r["fact"]]
+                cursor = conn.execute(
+                    "SELECT id, fact, created_at, category, slot_key, updated_at, confidence "
+                    "FROM user_memory WHERE COALESCE(status, 'active') = 'active' ORDER BY id ASC;"
+                )
+                return [
+                    {
+                        "id": r["id"],
+                        "fact": r["fact"],
+                        "date": r["created_at"],
+                        "category": r["category"] or "general",
+                        "slot_key": r["slot_key"],
+                        "updated_at": r["updated_at"],
+                        "confidence": r["confidence"] if r["confidence"] is not None else 1.0,
+                    }
+                    for r in cursor.fetchall()
+                    if r["fact"]
+                ]
         except Exception as e:
             logger.error(f"Error fetching facts: {e}")
             return []
@@ -735,16 +1122,15 @@ class MemoryDB:
 
     def get_all_memories_formatted(self) -> str:
         """
-        Форматирование вывода списка фактов строго от 1 по порядку
+        Форматирование вывода списка активных фактов строго от 1 по порядку
         без вывода технических ID базы.
         """
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-                try:
-                    cursor.execute("SELECT id, fact FROM memories ORDER BY id ASC;")
-                except sqlite3.OperationalError:
-                    cursor.execute("SELECT id, fact FROM user_memory ORDER BY id ASC;")
+                cursor.execute(
+                    "SELECT id, fact FROM user_memory WHERE COALESCE(status, 'active') = 'active' ORDER BY id ASC;"
+                )
                 rows = cursor.fetchall()
                 lines = [f"{idx}. {row['fact']}" for idx, row in enumerate(rows, start=1)]
                 return "\n".join(lines) if lines else "Я пока ничего о вас не знаю."
@@ -754,7 +1140,7 @@ class MemoryDB:
 
     def delete_fact_by_number(self, n: int | str) -> str:
         """
-        Детерминированное удаление по порядковому номеру через OFFSET
+        Детерминированное удаление активного факта по порядковому номеру через OFFSET
         с fallback-поиском по id.
         """
         try:
@@ -766,29 +1152,27 @@ class MemoryDB:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 row = None
-                table_name = "memories"
-                try:
-                    conn.execute("SELECT 1 FROM memories LIMIT 1;")
-                except sqlite3.OperationalError:
-                    table_name = "user_memory"
 
-                # 1. Сначала ищем запись по порядковому номеру (OFFSET N-1)
+                # 1. Сначала ищем активную запись по порядковому номеру (OFFSET N-1)
                 if n_int >= 1:
                     cursor.execute(
-                        f"SELECT id, fact FROM {table_name} ORDER BY id ASC LIMIT 1 OFFSET ?",
+                        "SELECT id, fact FROM user_memory WHERE COALESCE(status, 'active') = 'active' "
+                        "ORDER BY id ASC LIMIT 1 OFFSET ?",
                         (n_int - 1,)
                     )
                     row = cursor.fetchone()
 
                 # 2. Если запись по смещению не найдена, пробуем прямой поиск по id (fallback)
                 if not row:
-                    cursor.execute(f"SELECT id, fact FROM {table_name} WHERE id = ?", (n_int,))
+                    cursor.execute(
+                        "SELECT id, fact FROM user_memory WHERE id = ? AND COALESCE(status, 'active') = 'active'",
+                        (n_int,)
+                    )
                     row = cursor.fetchone()
 
                 if row:
                     target_id = row["id"]
                     deleted_fact = row["fact"]
-                    # Удаляем из SQLite и LanceDB по target_id
                     self.delete_fact_by_id(target_id)
                     return f"Забыла: «{deleted_fact}»."
                 else:
@@ -802,19 +1186,16 @@ class MemoryDB:
         try:
             with self._get_connection() as conn:
                 cursor = conn.execute("DELETE FROM user_memory WHERE id = ?;", (fact_id,))
-                conn.commit()
                 deleted = cursor.rowcount > 0
+                if deleted:
+                    self._set_dossier_dirty_conn(conn, dirty=True)
+                conn.commit()
         except Exception as e:
             logger.error(f"Error deleting fact #{fact_id}: {e}")
 
-        try:
-            _, table, _ = _get_embedding_engine()
-            if table:
-                safe_id = str(fact_id).replace("'", "''")
-                with _LANCE_LOCK:
-                    table.delete(f"id = '{safe_id}'")
-        except Exception as e_del:
-            logger.warning(f"Error deleting fact #{fact_id} from LanceDB: {e_del}")
+        self._delete_ids_from_lance([fact_id])
+        if deleted:
+            self._invalidate_bm25_index()
         return deleted
 
     def delete_fact(self, fact_id: int) -> bool:
@@ -878,6 +1259,7 @@ class MemoryDB:
         try:
             with self._get_connection() as conn:
                 conn.execute("DELETE FROM user_memory;")
+                conn.execute("DELETE FROM user_dossier;")
                 try:
                     conn.execute("DELETE FROM sqlite_sequence WHERE name = 'user_memory';")
                 except Exception:
@@ -889,6 +1271,7 @@ class MemoryDB:
                 with _LANCE_LOCK:
                     table.delete("id != 'init_id'")
             _maybe_cleanup_lance_tables()
+            self._invalidate_bm25_index()
             return True
         except Exception as e:
             logger.error(f"Error clearing memory: {e}")
