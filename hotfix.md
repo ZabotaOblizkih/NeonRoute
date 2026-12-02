@@ -1,45 +1,46 @@
 # История изменений и релизов NeonRoute
 
-## Hotfix: Единая изоляция модальных диалогов (IsolatedFramelessDialog) (2026-12-02)
+## v0.9.9.3-beta (2026-12-02)
 
-> **Ключевое обновление:** все модальные диалоги приложения переведены на единый базовый класс `IsolatedFramelessDialog`, полностью исключающий DWM-рассинхрон главного окна при сворачивании и разворачивании после открытия любых вложенных окон из «Параметров и настроек» и боковой панели.
+> **Ключевое обновление:** сквозная модернизация долговременной памяти Ассистента и ролевой памяти РП-чата с гибридным поиском `BM25 + Dense + RRF`, версионированием фактов по слотам, фоновой консолидацией портрета в простое и ручным редактированием знаний в настройках («О себе» / «Знания о вас»), единая изоляция всех модальных диалогов (`IsolatedFramelessDialog`) без DWM-сдвига главного окна и корректные пропорции плейсхолдера генерации изображений в JSON-режиме.
 
 ### Что изменилось
 
-- **Единый базовый класс `IsolatedFramelessDialog`:** выделен общий базовый класс, который инициализирует `FramelessDialog` с `parent=None` и `Qt.WindowModality.ApplicationModal` (без Win32 owner-связи `GWLP_HWNDPARENT` с `MainWindow`), сохраняет логического родителя для адаптивной палитры и центрирования, а также гарантированно сбрасывает `overrideCursor` при закрытии.
-- **Устранение бага во всех разделах настроек:** на `IsolatedFramelessDialog` переведены все дочерние окна меню «Параметры и настройки» (включая «Настройка движка ЛЛМ», «Выбор моделей по режимам», «SD Forge», «Модели генерации», «Галерея персонажей», настройки пользователя, базу знаний, очистку кэша, обои, параметры сэмплирования, медиагалерею, зависимости, консоль логов, справку, «О программе», обновления и баг-репорты).
-- **Обновлено архитектурное правило:** в `ARCHITECTURE.md` зафиксировано обязательное требование использовать `IsolatedFramelessDialog` для всех новых модальных окон.
+#### Долговременная память, персонализация и ролевая память (`roleplay`)
+
+- **Умная долговременная память и разрешение конфликтов (`user_memory`, `user_dossier`):** устаревшие факты больше не копятся как противоречащие дубли — при обновлении сведений в закрытых слотах (`ALLOWED_MEMORY_SLOTS`: GPU, ОС, стек, проект, стиль и др.) старые записи автоматически помечаются `superseded` и исключаются из активного индекса.
+- **Гибридный поиск с учётом свежести:** поиск фактов как в режиме Ассистента, так и в РП-чате теперь сочетает семантические векторы (L2-нормализованный `cosine`) и точный лексический индекс `BM25Index` (с учётом редких технических токенов, имён NPC и артефактов) через RRF.
+- **Фоновый консолидатор портрета в простое (`MemoryConsolidator`):** во время бездействия пользователя (`90` с, строго при `GPUOwner.LLM` и пустой очереди, без выгрузки Forge) система аккуратно синтезирует накопленные факты в компактный портрет `<UserDossier>` (общий бюджет персонализации в `<TurnContext>` не превышает 400 токенов). При возврате пользователя фоновый запрос мгновенно прерывается через локальный `abort_event` без порчи состояния LLM-клиента.
+- **Адаптация под стиль и ручное редактирование в настройках:** добавлен CPU-трекер стиля общения пользователя (`assistant`), а в окне «Настройки профиля и Эларии» поле «Контекст о вас» переименовано в **«О себе»**, под ним появился блок **«Знания о вас»** для просмотра и ручной правки накопленного портрета.
+- **Укрепление ролевой памяти и паритет Mobile Gateway:** починен вызов `RPCastExtractor` в мобильном сервере, добавлена инъекция `<ActiveCast>` в `messages[-1]`, сохранена 100% неизменность системного промпта (`messages[0]`) при `RECALL_TRIGGERS`, внедрено приоритетное вытеснение в `rp_memory` (сохраняющее сюжетные вехи и отношения) и сброс состояния персонажа игрока при смене персоны в сессии.
+
+#### Интерфейс, модальные окна и генерация изображений
+
+- **Единая изоляция всех модальных диалогов (`IsolatedFramelessDialog`):** все дочерние окна из меню «Параметры и настройки» и боковой панели переведены на единый базовый класс с изоляцией Win32 owner HWND (`parent=None` + `ApplicationModal`), что полностью исключило визуальный сдвиг главного окна при сворачивании и разворачивании.
+- **Корректные пропорции окна «СИНТЕЗ КАДРА // GENERATING» в JSON-режиме:** при потоковом ответе модели в формате Structured JSON плейсхолдер ожидания кадра больше не открывается «вслепую» в горизонтальном размере на первом символе `{`, а дожидается поля `aspect_ratio` (`portrait`, `square`, `wide`, `ultrawide` и др.) и плавно перестраивает размеры без скачков макета и залипания ширины бабла.
 
 ---
 
 ### Технический список изменений (Changelog)
 
-- **Базовый класс (`ui/common/isolated_frameless_dialog.py`):**
+- **Прерываемый LLM-клиент и сервисная телеметрия (`services/lm_studio.py`, `services/task_queue.py`):**
+  - В `LMStudioClient.chat_completion()` добавлены параметры `purpose`, `abort_event`, `abort_reason`, локальный daemon-watcher на `resp.close()`, короткий таймаут `(3.0, 45.0)` для фоновых вызовов, структурированные логи `[LMS-SERVICE] START / DONE / ABORTED` и преобразование сетевых ошибок при отмене по `abort_event` в `InterruptedError` без сброса `_is_model_unloaded` и `is_oom_failure`.
+  - В `TaskQueueWorker` добавлены `abort_current_if_type()` и защита `exclude_types` по умолчанию в `abort_tasks_by_type()`, обновление `notify_user_activity()` для пользовательских задач и планирование `schedule_idle_consolidation()` при опустошении очереди.
+- **Хранилище, гибридный поиск и фоновая консолидация памяти (`services/memory_db.py`, `services/memory_extractor.py`, `services/memory_consolidator.py`, `services/user_profile_manager.py`, `services/vram_arbiter.py`, `ui/workers/shutdown_worker.py`):**
+  - В `MemoryDB._init_db()` добавлена идемпотентная миграция `user_memory` (`category`, `slot_key`, `status`, `superseded_by`, `updated_at`, `confidence`), `rp_memory` (`category`) и таблица `user_dossier`.
+  - Реализованы `BM25Index + LanceDB cosine RRF` в `search_relevant_facts()` (с бонусом свежести `+0.08`) и `search_rp_memories()`, приоритетное вытеснение в `add_rp_memory()`, а также `get_editable_knowledge_summary()` / `save_manual_knowledge_summary()`.
+  - В `MemoryExtractor._run_extraction()` подключены `stream=True`, `enable_thinking=False`, `id_slot=None`, `purpose="memory_fact_extraction"`, объектная JSON-схема и CPU-функция `update_user_style_metrics()`.
+  - Создан `MemoryConsolidator` с TOCTOU-защитой и Non-Destructive Merge; в `VRAMArbiter` добавлены `notify_user_activity()`, `schedule_idle_consolidation()` и `cancel_idle_consolidation()` (очистка подключена в `ShutdownWorker`).
+- **Контекст, UI настроек и Mobile Gateway (`services/assistant_prompt_builder.py`, `services/context_window_builder.py`, `services/assistant_flow.py`, `ui/dialogs/user_settings_dialog.py`, `ui/controllers/task_lifecycle_controller.py`, `mobile_server/`, `services/rp_cast_extractor.py`, `services/rp_cast_manager.py`):**
+  - В `AssistantPromptBuilder.build_turn_context()` добавлен `<UserDossier>`, дедупликация фактов и лимит `<= 400` токенов; в `ContextWindowBuilder` — иммутабельное обновление `messages[-1]`, инъекция `<ActiveCast>` в РП и сохранение `messages[0]` при `RECALL_TRIGGERS`.
+  - В `UserSettingsDialog` добавлены «О себе» и «Знания о вас» с кнопкой обновления и защитой от холостой перезаписи `user_dossier`.
+  - В `mobile_server/routes/chat.py` добавлен перехват `handle_memory_command()` до запуска LLM, трекинг активности и стиля; в `mobile_server/services/chat_service.py` исправлен вызов `RPCastExtractor.extract_cast_async()`; в `RPCastExtractor` добавлены `_last_turn_signatures` по `session_id` и потоковая отмена, а в `RPCastManager` — сброс `player_state` и `relationship_context` при смене `active_persona_key`.
+- **Единая изоляция модальных диалогов (`ui/common/isolated_frameless_dialog.py`, `ui/dialogs/*`, `ui/log_console.py`, `ui/models_manager_dialog.py`):**
   - Реализован `IsolatedFramelessDialog(FramelessDialog)` с `self._parent_ref`, `logical_parent()`, однократным центрированием в `showEvent()` и очисткой `QApplication.restoreOverrideCursor()` в `reject()` / `accept()`.
-- **Миграция диалогов (`ui/dialogs/*`, `ui/log_console.py`, `ui/models_manager_dialog.py`):**
-  - На `IsolatedFramelessDialog` и `self.logical_parent()` переведены: `LLMEngineSettingsDialog`, `EngineerSettingsDialog` (`ModeModelSettingsDialog`), `ForgeSettingsDialog`, `UserSettingsDialog`, `KnowledgeManagerDialog`, `CleanCacheDialog`, `BackgroundSettingsDialog`, `ModelSamplingDialog`, `ChatMediaGalleryDialog`, `DependencyDialog`, `HelpDialog`, `AboutDialog`, `UpdatesDialog`, `CharactersGalleryDialog`, `BugReportDialog`, `LogConsoleDialog` и `ModelsManagerDialog`.
-- **Документация (`ARCHITECTURE.md`):**
-  - Обновлён инвариант №8 («Чистые миксины UI и модальная безопасность») и раздел топологии `ui/common/`.
-- **Верификация (`tests/`):**
-  - `tests/ui/test_settings_dialog.py`, `tests/ui/test_llm_engine_settings_dialog.py`, `tests/ui/test_mode_model_settings_dialog.py`, `tests/ui/test_user_settings_dialog.py`, `tests/ui/test_background_dialog.py`, `tests/ui/test_dialogs_smoke.py`, `tests/smoke/test_forge_settings_dialog_smoke.py` (`52 passed`).
-
-## Патч-лог (2026-12-01)
-
-> **Ключевое обновление:** исправление пропорций плейсхолдера «СИНТЕЗ КАДРА // GENERATING» при генерации изображений по JSON-схеме без скачков макета и залипания ширины бабла.
-
-### Что изменилось
-
-#### Корректные пропорции окна «СИНТЕЗ КАДРА // GENERATING» в JSON-режиме
-
-- **Устранение дефолтного горизонтального размера при выдаче JSON-схемы:** при потоковом ответе модели в формате Structured JSON плейсхолдер ожидания кадра больше не создаётся «вслепую» на первом символе `{` до прихода поля `aspect_ratio`. Теперь он открывается сразу в нужных пропорциях будущего кадра (`portrait`, `square`, `wide`, `ultrawide` и др.), а при уточнении параметров после завершения стриминга или второго прохода аккуратно перестраивает свой размер и ширину бабла без визуальных рывков и сбоев анимации.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Отображение и ресайз плейсхолдера синтеза кадра (`ui/controllers/chat_flow_controller.py`, `ui/components/assistant_chat_bubble.py`):**
-  - В `ChatFlowControllerMixin._flush_stream_buffer()` при `art_filter.is_json_stream == True` из буфера стриминга извлекается поле `aspect_ratio` перед вызовом `bubble.show_art_loading_placeholder()`; до его получения показ плейсхолдера откладывается до появления поля или финализации `VisualIntent` в `_handle_assistant_llm_response()`.
-  - В `AssistantChatMessageWidget.show_art_loading_placeholder()` добавлено обновление размеров уже существующего `CyberpunkArtPlaceholderWidget` (`target_width`, `target_height`, `setFixedWidth()`, `bubble_container.setMinimumWidth()`, обновление `endValue` у `_placeholder_height_anim` или `setFixedHeight()`) и восстановление исходной ширины `_pre_placeholder_min_width` в `hide_art_loading_placeholder()`.
+  - На `IsolatedFramelessDialog` и `self.logical_parent()` переведены 17 модальных окон (`LLMEngineSettingsDialog`, `ModeModelSettingsDialog`, `ForgeSettingsDialog`, `UserSettingsDialog`, `KnowledgeManagerDialog`, `CleanCacheDialog`, `BackgroundSettingsDialog`, `ModelSamplingDialog`, `ChatMediaGalleryDialog`, `DependencyDialog`, `HelpDialog`, `AboutDialog`, `UpdatesDialog`, `CharactersGalleryDialog`, `BugReportDialog`, `LogConsoleDialog`, `ModelsManagerDialog`).
+- **Пропорции плейсхолдера синтеза кадра в JSON-режиме (`ui/controllers/chat_flow_controller.py`, `ui/components/assistant_chat_bubble.py`):**
+  - В `ChatFlowControllerMixin._flush_stream_buffer()` при `art_filter.is_json_stream == True` из буфера стриминга извлекается `aspect_ratio` перед вызовом `bubble.show_art_loading_placeholder()`.
+  - В `AssistantChatMessageWidget.show_art_loading_placeholder()` реализовано динамическое обновление геометрии существующего `CyberpunkArtPlaceholderWidget` (`target_width`, `target_height`, `setFixedWidth()`, `bubble_container.setMinimumWidth()`, `_placeholder_height_anim`) и восстановление `_pre_placeholder_min_width` в `hide_art_loading_placeholder()`.
 
 ## v0.9.9.2-beta (2026-12-01)
 

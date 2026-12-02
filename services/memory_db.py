@@ -352,10 +352,14 @@ class MemoryDB:
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         session_id TEXT NOT NULL,
                         fact TEXT NOT NULL,
-                        created_at TEXT NOT NULL
+                        created_at TEXT NOT NULL,
+                        category TEXT DEFAULT 'general'
                     );
                     """
                 )
+                rp_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rp_memory);").fetchall()}
+                if "category" not in rp_cols:
+                    conn.execute("ALTER TABLE rp_memory ADD COLUMN category TEXT DEFAULT 'general';")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_rp_memory_sess ON rp_memory(session_id);")
                 conn.execute("CREATE VIEW IF NOT EXISTS memories AS SELECT id, fact, created_at FROM user_memory;")
                 conn.commit()
@@ -517,22 +521,33 @@ class MemoryDB:
         """Штатное закрытие MemoryDB с оптимизацией таблиц."""
         self.cleanup()
 
-    def add_rp_memory(self, session_id: str, text: str) -> int:
+    _RP_PRIORITY_CATEGORIES = frozenset({"story_milestone", "relationship_shift"})
+
+    def add_rp_memory(
+        self,
+        session_id: str,
+        text: str,
+        category: str = "general",
+        max_per_session: int = 100,
+    ) -> int:
         """
         Сохраняет сюжетную веху в векторную память конкретной сессии.
-        Проверяет дедупликацию и удерживает лимит до 100 воспоминаний на сессию.
+        Проверяет дедупликацию (L2-нормализация + cosine) и удерживает лимит до max_per_session
+        с приоритетным сохранением story_milestone / relationship_shift.
         """
         if not session_id or not text or not text.strip():
             return -1
 
         clean_text = text.strip()
         clean_lower = clean_text.lower()
+        norm_cat = (str(category).strip().lower() if category else "general") or "general"
 
-        # 1. Проверка дубликатов в SQLite для этой сессии
+        # 1. Проверка дубликатов и приоритетное вытеснение в SQLite для этой сессии
         try:
             with self._get_connection() as conn:
                 cursor = conn.execute(
-                    "SELECT id, fact FROM rp_memory WHERE session_id = ? ORDER BY id DESC;",
+                    "SELECT id, fact, COALESCE(category, 'general') AS category FROM rp_memory "
+                    "WHERE session_id = ? ORDER BY id DESC;",
                     (session_id,)
                 )
                 existing = cursor.fetchall()
@@ -541,9 +556,16 @@ class MemoryDB:
                     if clean_lower in f_low or f_low in clean_lower:
                         return ef["id"]
 
-                # Скользящий лимит: максимум 100 воспоминаний на диалог (для длинных сюжетов)
-                if len(existing) >= 100:
-                    oldest_id = existing[-1]["id"]
+                # Приоритетное вытеснение при достижении лимита записей на сессию
+                if len(existing) >= max(1, int(max_per_session)):
+                    evict_row = None
+                    for row in reversed(existing):
+                        if (row["category"] or "general") not in self._RP_PRIORITY_CATEGORIES:
+                            evict_row = row
+                            break
+                    if evict_row is None:
+                        evict_row = existing[-1]
+                    oldest_id = evict_row["id"]
                     conn.execute("DELETE FROM rp_memory WHERE id = ?;", (oldest_id,))
                     _, _, rp_table = _get_embedding_engine()
                     if rp_table:
@@ -556,19 +578,20 @@ class MemoryDB:
         except Exception as e:
             logger.error(f"[RPMemory] Ошибка проверки дубликатов: {e}")
 
-        # 2. Семантическая проверка в LanceDB
+        # 2. Семантическая проверка в LanceDB (L2-нормализация + cosine)
         try:
             embed_model, _, rp_table = _get_embedding_engine()
             if embed_model and rp_table:
                 safe_sid = str(session_id).replace("'", "''")
                 with _LANCE_LOCK:
-                    vec = list(embed_model.embed([clean_text]))[0].tolist()
-                    sim_res = rp_table.search(vec).where(f"session_id = '{safe_sid}'").limit(1).to_list()
+                    raw_v = list(embed_model.embed([clean_text]))[0]
+                    vec = _normalize_l2(raw_v.tolist() if hasattr(raw_v, "tolist") else raw_v)
+                    sim_res = rp_table.search(vec).metric("cosine").where(f"session_id = '{safe_sid}'").limit(1).to_list()
                 if sim_res:
                     top_m = sim_res[0]
-                    dist = top_m.get("_distance", 1.0)
+                    dist = float(top_m.get("_distance", 1.0))
                     if top_m.get("id") != "init_id" and dist < 0.20:
-                        return int(top_m.get("id")) if top_m.get("id", "").isdigit() else -1
+                        return int(top_m.get("id")) if str(top_m.get("id", "")).isdigit() else -1
         except Exception:
             pass
 
@@ -578,22 +601,25 @@ class MemoryDB:
         try:
             with self._get_connection() as conn:
                 cur = conn.execute(
-                    "INSERT INTO rp_memory (session_id, fact, created_at) VALUES (?, ?, ?);",
-                    (session_id, clean_text, date_str)
+                    "INSERT INTO rp_memory (session_id, fact, created_at, category) VALUES (?, ?, ?, ?);",
+                    (session_id, clean_text, date_str, norm_cat)
                 )
                 conn.commit()
                 row_id = cur.lastrowid
-                logger.info(f"[NeonRoute.RPMemory] Сохранена сюжетная веха [Сессия {session_id[:8]} | ID {row_id}]: «{clean_text}»")
+                logger.info(
+                    f"[NeonRoute.RPMemory] Сохранена сюжетная веха [Сессия {session_id[:8]} | ID {row_id} | {norm_cat}]: «{clean_text}»"
+                )
         except Exception as e:
             logger.error(f"[RPMemory] Ошибка сохранения в SQLite: {e}")
             return -1
 
-        # 4. Сохранение в LanceDB
+        # 4. Сохранение в LanceDB с L2-нормализацией
         try:
             embed_model, _, rp_table = _get_embedding_engine()
             if embed_model and rp_table:
                 with _LANCE_LOCK:
-                    vec = list(embed_model.embed([clean_text]))[0].tolist()
+                    raw_v = list(embed_model.embed([clean_text]))[0]
+                    vec = _normalize_l2(raw_v.tolist() if hasattr(raw_v, "tolist") else raw_v)
                     rp_table.add([{
                         "id": str(row_id),
                         "session_id": str(session_id),
@@ -607,47 +633,131 @@ class MemoryDB:
         _maybe_cleanup_lance_tables()
         return row_id
 
-    def search_rp_memories(self, session_id: str, query: str, top_k: int = 4, max_distance: float = 0.42) -> List[str]:
+    def search_rp_memories(
+        self,
+        session_id: str,
+        query: str,
+        top_k: int = 4,
+        max_distance: float = 0.42,
+        use_hybrid: bool = True,
+    ) -> List[str]:
         """
-        Ищет семантически релевантные воспоминания строго внутри активной сессии.
-        Логирует совпадения и дистанции.
+        Ищет релевантные воспоминания строго внутри активной сессии:
+        объединяет LanceDB (metric='cosine', _normalize_l2) и BM25Index
+        через Weighted Normalized RRF (k=60, w_dense=0.6, w_bm25=0.4)
+        с обязательной пост-фильтрацией по SQLite rp_memory.
         """
         if not session_id or not query or not query.strip():
             return []
 
+        active_rows: Dict[int, str] = {}
+        ordered_ids: List[int] = []
+        ordered_texts: List[str] = []
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT id, fact FROM rp_memory WHERE session_id = ? ORDER BY id ASC;",
+                    (session_id,),
+                ).fetchall()
+            for r in rows:
+                if r["fact"] and str(r["fact"]).strip():
+                    fid = int(r["id"])
+                    txt = str(r["fact"]).strip()
+                    active_rows[fid] = txt
+                    ordered_ids.append(fid)
+                    ordered_texts.append(txt)
+        except Exception as e_sql:
+            logger.debug(f"[RPMemory] Ошибка чтения SQLite rp_memory: {e_sql}")
+            return []
+
+        if not active_rows:
+            return []
+
+        dense_ranks: Dict[int, int] = {}
+        dense_dists: Dict[int, float] = {}
         try:
             embed_model, _, rp_table = _get_embedding_engine()
             if embed_model and rp_table:
                 safe_sid = str(session_id).replace("'", "''")
                 with _LANCE_LOCK:
-                    query_vec = list(embed_model.embed([query.strip()]))[0].tolist()
-                    res = rp_table.search(query_vec).where(f"session_id = '{safe_sid}'").limit(top_k * 2).to_list()
-                
-                relevant = []
+                    raw_v = list(embed_model.embed([query.strip()]))[0]
+                    query_vec = _normalize_l2(raw_v.tolist() if hasattr(raw_v, "tolist") else raw_v)
+                    res = (
+                        rp_table.search(query_vec)
+                        .metric("cosine")
+                        .where(f"session_id = '{safe_sid}'")
+                        .limit(max(top_k * 3, 12))
+                        .to_list()
+                    )
+                valid_dense = []
                 for r in res:
                     if r.get("id") == "init_id":
                         continue
-                    dist = r.get("_distance", 1.0)
+                    rid_str = str(r.get("id", ""))
+                    if not rid_str.isdigit():
+                        continue
+                    fid = int(rid_str)
+                    if fid not in active_rows:
+                        continue
+                    dist = float(r.get("_distance", 1.0))
                     if dist <= max_distance:
-                        relevant.append((r["text"], dist))
-
-                if relevant:
-                    # Сортировка по минимальной дистанции и срез top_k
-                    relevant.sort(key=lambda x: x[1])
-                    top_matches = relevant[:top_k]
-                    
-                    log_hits = "\n".join(f"  • (dist={d:.3f}): «{txt}»" for txt, d in top_matches)
-                    logger.info(
-                        f"[NeonRoute.RPMemory] [Recall-Hit] Сессия [{session_id[:8]}]: "
-                        f"найдено {len(top_matches)} воспоминаний по запросу «{query[:40]}...»:\n{log_hits}"
-                    )
-                    return [txt for txt, _ in top_matches]
-                else:
-                    logger.debug(f"[NeonRoute.RPMemory] Сессия [{session_id[:8]}]: воспоминаний не найдено (порог <= {max_distance}).")
+                        valid_dense.append((fid, dist))
+                valid_dense.sort(key=lambda x: x[1])
+                for rank, (fid, dist) in enumerate(valid_dense, start=1):
+                    dense_ranks[fid] = rank
+                    dense_dists[fid] = dist
         except Exception as e:
-            logger.debug(f"[RPMemory] Ошибка поиска: {e}")
+            logger.debug(f"[RPMemory] Ошибка поиска в LanceDB: {e}")
 
-        return []
+        bm25_ranks: Dict[int, int] = {}
+        if use_hybrid:
+            try:
+                from services.hybrid_search import BM25Index
+                bm25 = BM25Index()
+                bm25.index(ordered_texts)
+                bm25_hits = bm25.search(query.strip(), top_k=max(top_k * 3, 12))
+                for rank, (doc_idx, sc) in enumerate(bm25_hits, start=1):
+                    if sc > 0.0 and 0 <= doc_idx < len(ordered_ids):
+                        bm25_ranks[ordered_ids[doc_idx]] = rank
+            except Exception as e_bm25:
+                logger.debug(f"[RPMemory] Ошибка BM25 поиска: {e_bm25}")
+
+        candidate_ids = list(set(dense_ranks.keys()) | set(bm25_ranks.keys()))
+        if not candidate_ids:
+            logger.debug(f"[NeonRoute.RPMemory] Сессия [{session_id[:8]}]: воспоминаний не найдено (порог <= {max_distance}).")
+            return []
+
+        if not use_hybrid:
+            ordered = sorted(candidate_ids, key=lambda fid: dense_ranks.get(fid, 10**9))
+            top_ids = ordered[:top_k]
+        else:
+            rrf_k = 60.0
+            w_dense = 0.6
+            w_bm25 = 0.4
+            norm_factor = rrf_k + 1.0
+            scored: List[Tuple[float, int]] = []
+            for fid in candidate_ids:
+                r_d = dense_ranks.get(fid)
+                r_b = bm25_ranks.get(fid)
+                rrf_score = (
+                    (w_dense / (rrf_k + r_d) if r_d is not None else 0.0)
+                    + (w_bm25 / (rrf_k + r_b) if r_b is not None else 0.0)
+                ) * norm_factor
+                scored.append((rrf_score, fid))
+            scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+            top_ids = [fid for _, fid in scored[:top_k]]
+
+        top_texts = [active_rows[fid] for fid in top_ids if fid in active_rows]
+        if top_texts:
+            log_hits = "\n".join(
+                f"  • (dist={dense_dists.get(fid, -1.0):.3f}, bm25_rank={bm25_ranks.get(fid, '-')}): «{active_rows[fid]}»"
+                for fid in top_ids if fid in active_rows
+            )
+            logger.info(
+                f"[NeonRoute.RPMemory] [Recall-Hit] Сессия [{session_id[:8]}]: "
+                f"найдено {len(top_texts)} воспоминаний по запросу «{query[:40]}...»:\n{log_hits}"
+            )
+        return top_texts
 
     def clear_rp_session_memory(self, session_id: str):
         """Очищает всю память сессии при удалении диалога."""

@@ -455,11 +455,11 @@ def apply_scene_updates_to_cast(
             ws.append(clean_ms)
             modified = True
 
-        memory_db.add_rp_memory(session_id, clean_ms)
+        memory_db.add_rp_memory(session_id, clean_ms, category="story_milestone")
 
     rel_event = updates.get("relationship_shift") or updates.get("intimacy_milestone")
     if rel_event and str(rel_event).strip().lower() not in ("null", "none", ""):
-        memory_db.add_rp_memory(session_id, f"Веха отношений: {str(rel_event).strip()}")
+        memory_db.add_rp_memory(session_id, f"Веха отношений: {str(rel_event).strip()}", category="relationship_shift")
 
     if modified:
         RPCastManager.save_cast(session_id, cast_data)

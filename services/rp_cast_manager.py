@@ -413,8 +413,10 @@ class RPCastManager:
     def load_cast(session_id: Optional[str], user_name: str = "Игрок", companion_name: str = "Спутница") -> Dict[str, Any]:
         cur_focus_default = companion_name or "Спутница"
         comp_key_default = re.sub(r'[^a-zA-Z0-9_\-а-яА-ЯёЁ]', '_', cur_focus_default.lower().strip())
+        persona_key = (user_name or "Игрок").strip().lower() or "игрок"
         default_data = {
             "session_id": session_id or "",
+            "active_persona_key": persona_key,
             "focus_companion": cur_focus_default,
             "current_location": "",
             "active_quest": "",
@@ -576,6 +578,29 @@ class RPCastManager:
                                 if eid.lower().strip() in forbidden or c_name in forbidden:
                                     del entities[eid]
                                     purged = True
+                            prev_persona_key = str(data.get("active_persona_key") or "").strip().lower()
+                            if not prev_persona_key:
+                                data["active_persona_key"] = persona_key
+                            elif user_name and user_name.strip() and persona_key != prev_persona_key:
+                                logger.info(
+                                    f"[RPCast] Смена персоны игрока в сессии [{str(session_id)[:8]}]: "
+                                    f"'{prev_persona_key}' -> '{persona_key}'. Сброс player_state и relationship_context."
+                                )
+                                data["active_persona_key"] = persona_key
+                                data["player_state"] = {
+                                    "vital_status": "alive",
+                                    "visual_dna": "",
+                                    "mutations": [],
+                                    "current_outfit": "",
+                                }
+                                data["relationship_context"] = {
+                                    "dynamic_tone": "",
+                                    "foundation": "",
+                                    "current_bond": "",
+                                }
+                                data["relationship_state"] = ""
+                                purged = True
+
                             if purged:
                                 RPCastManager.save_cast(session_id, data)
 

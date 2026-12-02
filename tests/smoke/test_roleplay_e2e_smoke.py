@@ -767,3 +767,64 @@ def test_scenario_7_session_isolation_and_persistence(smoke_isolation_guard):
     if prod_history.exists():
         leaked = list(prod_history.glob(f"*{sess_a_id}*")) + list(prod_history.glob(f"*{sess_b_id}*"))
         assert_diag(len(leaked) == 0, scen, "Production leak detector", "0 leaked files", leaked)
+
+
+def test_scenario_6_rp_memory_hybrid_priority_eviction_and_persona_isolation(tmp_path, monkeypatch):
+    """
+    Сценарий 6 (Шаг 2):
+    - Гибридный поиск BM25 + cosine RRF в search_rp_memories() (точные имена NPC/артефактов, изоляция session_id).
+    - Приоритетное вытеснение в add_rp_memory() (general вытесняется раньше story_milestone / relationship_shift).
+    - Per-session _last_turn_signatures в RPCastExtractor и сброс player_state/relationship_context при смене персоны в RPCastManager.
+    """
+    from services.memory_db import MemoryDB
+    from services.rp_cast_extractor import RPCastExtractor
+    from services.rp_cast_manager import RPCastManager
+
+    mdb = MemoryDB(db_path=tmp_path / "rp_mem.db")
+    with patch("services.memory_db._get_embedding_engine", return_value=(None, None, None)):
+        # 1. Приоритетное вытеснение при лимите 3 записи на сессию
+        id_ms = mdb.add_rp_memory("sess_rp_1", "Герой получил Клинок Рассвета от кузнеца Торина", category="story_milestone", max_per_session=3)
+        id_gen1 = mdb.add_rp_memory("sess_rp_1", "В таверне подали горячий эль", category="general", max_per_session=3)
+        id_rel = mdb.add_rp_memory("sess_rp_1", "Веха отношений: Лира доверила герою свой секрет", category="relationship_shift", max_per_session=3)
+        # 4-я запись должна вытеснить id_gen1 (general), сохранив id_ms и id_rel
+        mdb.add_rp_memory("sess_rp_1", "Начался мелкий дождь на площади", category="general", max_per_session=3)
+        # Другая сессия изолирована
+        mdb.add_rp_memory("sess_rp_2", "Архимаг Валор исчез в портале", category="story_milestone", max_per_session=3)
+
+        with mdb._get_connection() as conn:
+            ids_s1 = {r["id"] for r in conn.execute("SELECT id FROM rp_memory WHERE session_id = 'sess_rp_1';").fetchall()}
+        assert id_ms in ids_s1 and id_rel in ids_s1 and id_gen1 not in ids_s1
+
+        # 2. Гибридный поиск (BM25 + SQLite пост-фильтрация) и изоляция session_id
+        hits_s1 = mdb.search_rp_memories("sess_rp_1", "Клинок Рассвета Торина", top_k=3, use_hybrid=True)
+        assert hits_s1 == ["Герой получил Клинок Рассвета от кузнеца Торина"]
+        assert mdb.search_rp_memories("sess_rp_1", "Архимаг Валор", top_k=3, use_hybrid=True) == []
+        assert mdb.search_rp_memories("sess_rp_2", "Архимаг Валор", top_k=3, use_hybrid=True) == ["Архимаг Валор исчез в портале"]
+
+    # 3. Per-session _last_turn_signatures в RPCastExtractor
+    monkeypatch.setattr("services.rp_cast_manager.HISTORY_DIR", tmp_path)
+    monkeypatch.setattr("services.rp_cast_extractor.HISTORY_DIR", tmp_path)
+    RPCastExtractor._last_turn_signatures.clear()
+
+    hist_a = [{"role": "user", "content": "Мы входим в замок"}, {"role": "assistant", "content": "Стража у ворот."}]
+    hist_b = [{"role": "user", "content": "Мы спускаемся в подземелье"}, {"role": "assistant", "content": "Темно и сыро."}]
+
+    with patch("services.rp_cast_extractor.get_task_queue", return_value=MagicMock()) as mock_tq_get:
+        RPCastExtractor.extract_cast_async(hist_a, session_id="sess_a", user_name="Рыцарь", companion_name="Лира")
+        RPCastExtractor.extract_cast_async(hist_b, session_id="sess_b", user_name="Маг", companion_name="Лира")
+        # Повторный вызов для sess_a с тем же ходом отсекается, но sess_b не затёр sess_a
+        RPCastExtractor.extract_cast_async(hist_a, session_id="sess_a", user_name="Рыцарь", companion_name="Лира")
+        assert mock_tq_get.return_value.enqueue.call_count == 2
+
+    # 4. Сброс player_state и relationship_context при смене персоны игрока внутри той же сессии
+    cast_p1 = RPCastManager.load_cast("sess_persona_switch", user_name="Артур", companion_name="Лира")
+    cast_p1["current_location"] = "Цитадель Света"
+    cast_p1["player_state"]["mutations"] = ["Шрам на плече"]
+    cast_p1["relationship_context"] = {"dynamic_tone": "близость", "foundation": "союз", "current_bond": "возлюбленные"}
+    RPCastManager.save_cast("sess_persona_switch", cast_p1)
+
+    cast_p2 = RPCastManager.load_cast("sess_persona_switch", user_name="Каэль", companion_name="Лира")
+    assert cast_p2["active_persona_key"] == "каэль"
+    assert cast_p2["current_location"] == "Цитадель Света"
+    assert cast_p2["player_state"]["mutations"] == []
+    assert cast_p2["relationship_context"] == {"dynamic_tone": "", "foundation": "", "current_bond": ""}

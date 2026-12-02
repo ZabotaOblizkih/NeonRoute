@@ -179,7 +179,8 @@ CAST_EXTRACTOR_SYSTEM_PROMPT = build_cast_extraction_spec(
 class RPCastExtractor:
     _lock = threading.Lock()
     _active_sessions = set()
-    _last_turn_signature = ""
+    _last_turn_signatures: Dict[str, str] = {}
+    _MAX_TURN_SIGNATURES: int = 64
 
     @staticmethod
     def extract_cast_async(
@@ -232,9 +233,12 @@ class RPCastExtractor:
 
         turn_sig = f"{session_id}:{len(messages_history)}:{combined_text[:60]}"
         with RPCastExtractor._lock:
-            if turn_sig == RPCastExtractor._last_turn_signature:
+            if RPCastExtractor._last_turn_signatures.get(session_id) == turn_sig:
                 return
-            RPCastExtractor._last_turn_signature = turn_sig
+            RPCastExtractor._last_turn_signatures[session_id] = turn_sig
+            while len(RPCastExtractor._last_turn_signatures) > RPCastExtractor._MAX_TURN_SIGNATURES:
+                oldest_sid = next(iter(RPCastExtractor._last_turn_signatures))
+                RPCastExtractor._last_turn_signatures.pop(oldest_sid, None)
 
         tq = get_task_queue()
         task_args = (messages_history[-4:], session_id, lm_client, context, p_name, c_name, is_environment)

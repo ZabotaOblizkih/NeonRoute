@@ -96,7 +96,7 @@ def test_build_gallery_art_prompt_sd15():
         architecture="sd15"
     )
     assert "[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]" in prompt
-    assert "15 to 30 comma-separated English keyword tags" in prompt
+    assert "21 to 36 comma-separated English keyword tags" in prompt
     assert "hand anchor" in prompt.lower()
     assert "hands on hips" in prompt
     assert '"suggested_model": "dreamshaper_8"' in prompt

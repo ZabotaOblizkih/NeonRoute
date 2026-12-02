@@ -1481,7 +1481,7 @@ classDiagram
 6. **Static Prefix Anchoring в Roleplay (РП-чат)**:
    - **Проблема мутации `messages[0]`**: в исходной логике `RoleplayPromptBuilder.build` блок `recalled_lore_block` (статьи лорбука, динамически найденные по ключевым словам из последнего сообщения пользователя через `RPCastManager.scan_and_tick`) конкатенировался прямо в тело системного промпта `messages[0]`. Поскольку список ключевых слов и найденных статей менялся на каждом ходе, размер и состав `messages[0]` постоянно изменялись. Это сдвигало токенные смещения последующих реплик (`messages[1]` — `first_mes`, реплики диалога), вызывая 100% сброс KV-кэша (`KV hit: 0 tok`), пересчёт `eval` на 7k–10k токенов и рост TTFT до 12.6 с.
    - **Изоляция системного промпта**: в `RoleplayPromptBuilder.build` добавлен параметр `include_dynamic_lore: bool = False`. Системный промпт `messages[0]` строится строго из неизменных констант сессии (ролевая идентичность, архетип, анкета карточки, сценарий, правила отыгрыша, профиль игрока). Его длина, токены и MD5-хэш префикса остаются 100% стабильными на протяжении всего диалога.
-   - **Инъекция динамического лора в контекст текущего хода**: в `ContextWindowBuilder.get_lm_studio_messages` динамические блоки (`recalled_lore_block`, `meta_context_block`, `scene_memory`) вынесены из `messages[0]` и инжектируются во временную поверхностную копию последнего сообщения пользователя (`messages[-1]`) в тегах `<RecalledLore>`, `<SceneContext>`, `<SceneMemory>`.
+   - **Инъекция динамического лора и активного каста в контекст текущего хода**: в `ContextWindowBuilder.get_lm_studio_messages` динамические блоки (`active_cast_block`, `recalled_lore_block`, `meta_context_block`, `scene_memory`) вынесены из `messages[0]` и инжектируются во временную новую копию последнего сообщения пользователя (`{**messages[-1], ...}`) в тегах `<ActiveCast>`, `<RecalledLore>`, `<SceneContext>`, `<SceneMemory>`. При срабатывании `RECALL_TRIGGERS` по `deep_history` системный промпт `messages[0]` не перекомпилируется.
    - **Сохранение чистоты истории**: база данных сессии (`SessionManager`), системный промпт `messages[0]` (Якорь 1) и канонический `first_mes` (`messages[1]`, Якорь 2) остаются побитово неизменными. В результате статический префикс диалога (~1500–3000 токенов) гарантированно попадает в KV-кэш на каждом ходе.
 7. **Диагностический контур KV-кэша (`[KV-DIAG]`)**:
    - `services/lm_studio.py` (`chat_completion`): сквозное логирование `id_slot`, имени вызывающей функции (`caller`) и количества сообщений для выявления несанкционированного затирания слота 0 фоновыми службами (`MemoryExtractor`, генерация тегов).
@@ -1674,6 +1674,16 @@ flowchart TD
 3. **Разделение контуров в `UserSettingsDialog` («О себе» vs «Знания о вас»)**:
    - Поле **«О себе»** (`asst_bio_input`) хранится в `UserProfileManager` (`data/user_profiles.json`) и попадает в статичный `<UserInfo>` (`messages[0]`).
    - Поле **«Знания о вас»** (`asst_knowledge_input`) загружает срез `get_editable_knowledge_summary()` с кнопкой обновления `btn_refresh_knowledge` и сохраняет ручные правки через `save_manual_knowledge_summary()` со сбросом `dossier_dirty` (строго при реальном изменении текста, без холостой перезаписи при смене имени/аватара).
+
+#### 6.5.9. Эпизодическая память ролевого режима (`rp_memory` / `rp_memories`, `RPCastExtractor`, `RPCastManager`)
+1. **Векторная память сессии (`MemoryDB.add_rp_memory`, `search_rp_memories`)**:
+   - Таблица `rp_memory` в SQLite включает колонку `category TEXT DEFAULT 'general'` (автомиграция через `PRAGMA table_info`).
+   - Поиск и запись в LanceDB `rp_memories` используют `_normalize_l2()` и `.metric("cosine")` с гибридным объединением (`BM25Index` + Dense RRF, `k=60`, `w_dense=0.6`, `w_bm25=0.4`) и обязательной пост-фильтрацией по активным строкам `rp_memory` для данного `session_id`.
+   - При достижении лимита записей на сессию (`max_per_session=100`) приоритетно вытесняются самые старые записи с категорией не из `("story_milestone", "relationship_shift")`.
+2. **Изоляция сессий и смен персон в РП**:
+   - В `RPCastExtractor` используется ограниченный словарь подписей последнего хода по сессиям (`_last_turn_signatures: Dict[str, str]`, до 64 `session_id`), а вызов LLM работает в прерываемом потоковом режиме (`stream=True`, `purpose="rp_cast_extraction"`, `abort_event=task.is_aborted`).
+   - В `mobile_server/services/chat_service.py` (`_trigger_rp_cast_extractor`) вызов `RPCastExtractor.extract_cast_async()` синхронизирован с десктопом.
+   - В `RPCastManager.load_cast()` отслеживается `active_persona_key`: при смене персоны игрока внутри той же сессии автоматически сбрасываются `player_state` и `relationship_context` с сохранением локации, мира и общего каста сцены.
 
 ### 6.6. Архитектура генерации арта сцены в РП-чате и дата-дривен диалекты (Data-Driven Prompt Dialect Resolution)
 

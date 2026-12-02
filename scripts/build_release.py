@@ -1079,6 +1079,31 @@ def publish_github_release(
         total_size = asset_path.stat().st_size
         total_mb = total_size / (1024 * 1024)
 
+        class _ProgressFileReader:
+            def __init__(self, file_obj):
+                self._file = file_obj
+                self._sent = 0
+                self._last_print = 0.0
+
+            def __len__(self) -> int:
+                return total_size
+
+            def read(self, size: int = -1) -> bytes:
+                read_size = chunk_size if size is None or size < 0 else min(size, chunk_size)
+                chunk = self._file.read(read_size)
+                if chunk:
+                    self._sent += len(chunk)
+                    now = time.monotonic()
+                    if self._sent == total_size or (now - self._last_print) >= 0.2:
+                        pct = (self._sent * 100.0 / total_size) if total_size > 0 else 100.0
+                        print(
+                            f"\r  [UPLOAD] {asset_name}: {pct:5.1f}% ({self._sent / (1024 * 1024):.1f}/{total_mb:.1f} MB)",
+                            end="",
+                            flush=True,
+                        )
+                        self._last_print = now
+                return chunk
+
         for attempt in range(1, max_attempts + 1):
             print(f"  [INFO] Загрузка ассета {asset_name} ({total_size} байт, попытка {attempt}/{max_attempts})...")
             up_headers = dict(headers)
@@ -1087,29 +1112,10 @@ def publish_github_release(
 
             try:
                 with open(asset_path, "rb") as f:
-                    def _iter_chunks():
-                        sent = 0
-                        last_print = 0.0
-                        while True:
-                            chunk = f.read(chunk_size)
-                            if not chunk:
-                                break
-                            sent += len(chunk)
-                            now = time.monotonic()
-                            if sent == total_size or (now - last_print) >= 0.2:
-                                pct = (sent * 100.0 / total_size) if total_size > 0 else 100.0
-                                print(
-                                    f"\r  [UPLOAD] {asset_name}: {pct:5.1f}% ({sent / (1024 * 1024):.1f}/{total_mb:.1f} MB)",
-                                    end="",
-                                    flush=True,
-                                )
-                                last_print = now
-                            yield chunk
-
                     up_resp = requests_mod.post(
                         upload_url,
                         headers=up_headers,
-                        data=_iter_chunks(),
+                        data=_ProgressFileReader(f),
                         timeout=300,
                     )
                 print()

@@ -96,14 +96,14 @@ def test_gallery_dialog_adaptive_palette_and_fallback(qapp, make_gallery_dialog)
     # Проверка обновления палитры с цветным изображением
     pixmap = QPixmap(100, 100)
     pixmap.fill(QColor("#0F2027"))
-    dialog.parent().background_pixmap = pixmap
+    dialog.logical_parent().background_pixmap = pixmap
 
     dialog.update_adaptive_palette()
     assert dialog._current_palette is not None
     assert dialog._current_palette["bg"].startswith("#")
 
     # Проверка палитры при null pixmap (безопасный fallback)
-    dialog.parent().background_pixmap = QPixmap()
+    dialog.logical_parent().background_pixmap = QPixmap()
     dialog.update_adaptive_palette()
     assert "bg" in dialog._current_palette
     assert "text_primary" in dialog._current_palette
