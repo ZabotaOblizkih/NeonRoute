@@ -320,10 +320,6 @@ class KnowledgeManagerDialog(IsolatedFramelessDialog):
         self.title_label.setStyleSheet("color: #00F0FF; font-size: 20px; font-weight: 700;")
         header_text_layout.addWidget(self.title_label)
 
-        self.caption_label = CaptionLabel("0 документов • 0 триггеров", self)
-        self.caption_label.setStyleSheet("color: #94A3B8; font-size: 12px;")
-        header_text_layout.addWidget(self.caption_label)
-
         header_layout.addLayout(header_text_layout, 1)
 
         root_layout.addLayout(header_layout)
@@ -343,6 +339,10 @@ class KnowledgeManagerDialog(IsolatedFramelessDialog):
         docs_layout = QVBoxLayout(self.docs_page)
         docs_layout.setContentsMargins(0, 6, 0, 0)
         docs_layout.setSpacing(10)
+
+        self.caption_label = CaptionLabel("0 документов • 0 триггеров", self.docs_page)
+        self.caption_label.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        docs_layout.addWidget(self.caption_label)
 
         toolbar_layout = QHBoxLayout()
         toolbar_layout.setSpacing(10)
