@@ -247,6 +247,7 @@ class RPCastExtractor:
                 priority=PRIORITY_LOW,
                 metadata={"silent": True, "session_id": session_id}
             )
+            task.kwargs["abort_event"] = task.is_aborted
             if hasattr(context, "_active_tasks"):
                 context._active_tasks[task.id] = task
             tq.enqueue(task)
@@ -266,7 +267,8 @@ class RPCastExtractor:
         context: Optional[Any] = None,
         user_name: Optional[str] = None,
         companion_name: Optional[str] = None,
-        is_environment: bool = False
+        is_environment: bool = False,
+        abort_event: Optional[threading.Event] = None,
     ) -> Optional[Dict[str, Any]]:
         ext_key = f"{session_id}_{is_environment}"
         with RPCastExtractor._lock:
@@ -403,20 +405,26 @@ class RPCastExtractor:
             from services.assistant_flow import resolve_effective_thinking
             eff_thinking = resolve_effective_thinking("roleplay", active_loaded_model, active_skill="gallery", explicit_override=False)
 
-            raw_resp = client.chat_completion(
-                messages=req_messages,
-                model=active_loaded_model,
-                temperature=0.0,
-                max_tokens=1400,
-                context_length=active_loaded_ctx,
-                is_roleplay=True,
-                stream=False,
-                emit_signal=False,
-                enable_thinking=eff_thinking,
-                cache_prompt=False,
-                id_slot=None,
-                response_format=schema_payload
-            )
+            try:
+                raw_resp = client.chat_completion(
+                    messages=req_messages,
+                    model=active_loaded_model,
+                    temperature=0.0,
+                    max_tokens=1400,
+                    context_length=active_loaded_ctx,
+                    is_roleplay=True,
+                    stream=True,
+                    emit_signal=False,
+                    enable_thinking=eff_thinking,
+                    cache_prompt=False,
+                    id_slot=None,
+                    purpose="rp_cast_extraction",
+                    abort_event=abort_event,
+                    response_format=schema_payload
+                )
+            except InterruptedError:
+                logger.info("[RPCastExtractor] Анализ сцены прерван по abort_event.")
+                return None
 
             from services.regex_filter import TextRegexFilter
             raw_stripped = TextRegexFilter.strip_thought_blocks(str(raw_resp or ""), mask_code=True)

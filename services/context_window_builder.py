@@ -911,30 +911,6 @@ class ContextWindowBuilder:
 
                         if max_overlap >= 1 and best_match_text:
                             scene_memory = (best_match_text[:250].strip() + "...") if len(best_match_text) > 250 else best_match_text
-                            # Перекомпиляция системного промпта с найденным воспоминанием
-                            system_prompt = ContextWindowBuilder.build_system_prompt(
-                                is_roleplay=True,
-                                character_card=character_card,
-                                is_excel=False,
-                                is_word=False,
-                                user_name=effective_user_name,
-                                include_memory=include_memory,
-                                session_persona_id=session_persona_id,
-                                is_engineer=False,
-                                relevant_facts=[],
-                                world_facts=effective_world_facts,
-                                scene_memory=scene_memory,
-                                has_vision=bool(vision_content),
-                                art_guidance=art_guidance,
-                                active_cast_block=active_cast_block,
-                                recalled_lore_block=recalled_lore_block,
-                                meta_context_block=meta_context_block,
-                                session_id=session_id,
-                                is_dm_mode=is_dm_mode,
-                                task_text=last_query
-                            )
-                            system_content = system_prompt.replace("{user_name}", safe_user_name)
-                            system_message = {"role": "system", "content": system_content}
 
             messages: List[Dict[str, Any]] = [system_message]
 
@@ -1136,11 +1112,18 @@ class ContextWindowBuilder:
                         break
 
         # ── Dynamic Context Injection для режима Roleplay ──
-        # Прикрепляет динамический контекст сцены и лорбука (<RecalledLore>, <SceneContext>)
-        # исключительно к временной поверхностной копии последнего сообщения пользователя (messages[-1]),
+        # Прикрепляет динамический контекст сцены, активного каста и лорбука
+        # (<ActiveCast>, <RecalledLore>, <SceneContext>, <SceneMemory>)
+        # исключительно к новой поверхностной копии последнего сообщения пользователя (messages[-1]),
         # сохраняя messages[0] и историю в БД статичными для стабильности префикса KV-кэша.
         if is_roleplay and messages:
             rp_turn_blocks = []
+            if active_cast_block and active_cast_block.strip():
+                cast_stripped = active_cast_block.strip()
+                if "<ActiveCast>" in cast_stripped:
+                    rp_turn_blocks.append(cast_stripped)
+                else:
+                    rp_turn_blocks.append(f"<ActiveCast>\n{cast_stripped}\n</ActiveCast>")
             if recalled_lore_block and recalled_lore_block.strip():
                 rp_turn_blocks.append(recalled_lore_block.strip())
             if meta_context_block and meta_context_block.strip():
@@ -1153,25 +1136,25 @@ class ContextWindowBuilder:
                 for idx in range(len(messages) - 1, -1, -1):
                     if messages[idx].get("role") == "user":
                         final_messages = list(messages)
-                        last_u = dict(final_messages[idx])
-                        c = last_u.get("content", "")
+                        c = final_messages[idx].get("content", "")
                         if isinstance(c, str):
-                            last_u["content"] = f"{rp_context_str}\n\n{c}".strip()
+                            new_content = f"{rp_context_str}\n\n{c}".strip()
                         elif isinstance(c, list):
                             new_parts = []
                             text_prepended = False
                             for part in c:
                                 if isinstance(part, dict) and part.get("type") == "text" and not text_prepended:
-                                    p_copy = dict(part)
-                                    p_copy["text"] = f"{rp_context_str}\n\n{p_copy.get('text', '')}".strip()
+                                    p_copy = {**part, "text": f"{rp_context_str}\n\n{part.get('text', '')}".strip()}
                                     new_parts.append(p_copy)
                                     text_prepended = True
                                 else:
                                     new_parts.append(part)
                             if not text_prepended:
                                 new_parts.insert(0, {"type": "text", "text": f"{rp_context_str}\n\n"})
-                            last_u["content"] = new_parts
-                        final_messages[idx] = last_u
+                            new_content = new_parts
+                        else:
+                            new_content = c
+                        final_messages[idx] = {**final_messages[idx], "content": new_content}
                         messages = final_messages
                         break
 

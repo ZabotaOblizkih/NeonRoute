@@ -503,11 +503,18 @@ def _trigger_rp_cast_extractor(
 ) -> None:
     def _rp_extractor_worker():
         try:
+            sess_persona_id = session.get("user_persona_id") if isinstance(session, dict) else None
+            active_p = SessionManager.get_active_user_persona(is_roleplay=True, session_persona_id=sess_persona_id)
+            u_name = active_p.get("name") or "Игрок"
+            c_name = getattr(card_obj, "name", None) or (session.get("character_data") or {}).get("name", "Спутница")
+            is_env = bool(getattr(card_obj, "is_environment", False)) if card_obj else False
+            recent_msgs = (session.get("chat_history") or session.get("messages") or [])[-4:]
             RPCastExtractor.extract_cast_async(
+                messages_history=recent_msgs,
                 session_id=session_id,
-                recent_turns=session.get("chat_history", [])[-4:],
-                companion_name=(session.get("character_data") or {}).get("name", "Элария"),
-                character_card=card_obj,
+                user_name=u_name,
+                companion_name=c_name,
+                is_environment=is_env,
             )
         except Exception as e_rpc:
             logger.debug(f"[ChatStream] RPCastExtractor error: {e_rpc}")

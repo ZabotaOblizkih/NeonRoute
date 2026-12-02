@@ -220,3 +220,100 @@ def test_lm_studio_client_parses_final_sse_chunk_with_timings_and_usage(caplog):
     assert "prompt_tokens=1500" in t_log
     assert "KV hit: 1420 tok" in t_log
     assert "eval: 80 tok" in t_log
+
+
+def test_roleplay_static_prefix_on_recall_triggers_and_active_cast_in_last_msg():
+    """
+    Проверяет:
+    1) При срабатывании RECALL_TRIGGERS в deep_history messages[0] остаётся побитово статичным;
+    2) <ActiveCast> и <SceneMemory> инжектируются исключительно в эфемерный messages[-1] без мутации history.
+    """
+    import hashlib
+    from services.context_window_builder import ContextWindowBuilder
+
+    history = [{"role": "assistant", "content": "Начало приключения у ворот крепости."}]
+    for i in range(16):
+        history.append({"role": "user", "content": f"Ход {i}: проверяем старый тайник и стражника Марка."})
+        history.append({"role": "assistant", "content": f"Ответ {i}: стражник Марк кивает."})
+    history.append({"role": "user", "content": "Помнишь, что говорил стражник Марк у ворот?"})
+    orig_last = dict(history[-1])
+
+    msgs_normal = ContextWindowBuilder.get_lm_studio_messages(
+        history=history[:-1] + [{"role": "user", "content": "Идем дальше."}],
+        mode="roleplay",
+        max_context_tokens=900,
+        active_cast_block="",
+        recalled_lore_block="",
+        meta_context_block="",
+    )
+    msgs_recall = ContextWindowBuilder.get_lm_studio_messages(
+        history=history,
+        mode="roleplay",
+        max_context_tokens=900,
+        active_cast_block="• Стражник Марк: стоит у ворот",
+        recalled_lore_block="",
+        meta_context_block="",
+    )
+
+    assert hashlib.md5(msgs_normal[0]["content"].encode()).hexdigest() == hashlib.md5(msgs_recall[0]["content"].encode()).hexdigest()
+    assert "<ActiveCast>" in msgs_recall[-1]["content"]
+    assert "Стражник Марк" in msgs_recall[-1]["content"]
+    assert "<SceneMemory>" in msgs_recall[-1]["content"]
+    assert history[-1] == orig_last
+
+
+def test_mobile_rp_cast_extractor_call_and_streaming_abort(tmp_path):
+    """
+    Проверяет:
+    1) _trigger_rp_cast_extractor в mobile_server вызывает extract_cast_async с валидной сигнатурой (без TypeError);
+    2) RPCastExtractor._run_extraction корректно перехватывает InterruptedError по abort_event.
+    """
+    import threading
+    from mobile_server.services.chat_service import _trigger_rp_cast_extractor
+    from services.rp_cast_extractor import RPCastExtractor
+
+    sess = {
+        "id": "mob-rp-1",
+        "character_data": {"name": "Лира", "is_environment": False},
+        "chat_history": [
+            {"role": "user", "content": "Привет, Лира!"},
+            {"role": "assistant", "content": "Здравствуй!"},
+        ],
+    }
+
+    with patch.object(RPCastExtractor, "extract_cast_async") as mock_ext:
+        _trigger_rp_cast_extractor("mob-rp-1", sess, None)
+        # Даем daemon-потоку выполнить вызов
+        for _ in range(40):
+            if mock_ext.called:
+                break
+            import time
+            time.sleep(0.02)
+
+    mock_ext.assert_called_once()
+    call_kw = mock_ext.call_args.kwargs
+    assert call_kw["session_id"] == "mob-rp-1"
+    assert call_kw["companion_name"] == "Лира"
+    assert "recent_turns" not in call_kw
+    assert "character_card" not in call_kw
+
+    # Проверка прерывания _run_extraction по abort_event
+    abort_evt = threading.Event()
+    abort_evt.set()
+    mock_client = MagicMock()
+    mock_client.chat_completion.side_effect = InterruptedError("aborted")
+
+    with patch("services.rp_cast_manager.RPCastManager.load_cast", return_value={"entities": {}, "focus_companion": "Лира"}), \
+         patch("services.rp_cast_extractor.HISTORY_DIR", tmp_path):
+        res = RPCastExtractor._run_extraction(
+            recent_history=sess["chat_history"],
+            session_id="mob-rp-1",
+            lm_client=mock_client,
+            companion_name="Лира",
+            abort_event=abort_evt,
+        )
+
+    assert res is None
+    assert mock_client.chat_completion.call_args.kwargs["stream"] is True
+    assert mock_client.chat_completion.call_args.kwargs["purpose"] == "rp_cast_extraction"
+    assert mock_client.chat_completion.call_args.kwargs["abort_event"] is abort_evt

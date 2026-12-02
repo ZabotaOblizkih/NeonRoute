@@ -113,7 +113,7 @@ def run_roleplay_inference_deferred(
         is_engineer=False,
         world_facts=effective_world_facts,
         art_guidance=kwargs.get("art_guidance"),
-        active_cast_block="",
+        active_cast_block=active_cast_block,
         recalled_lore_block=recalled_lore_block,
         meta_context_block=meta_context_block,
         is_dm_mode=is_dm,
