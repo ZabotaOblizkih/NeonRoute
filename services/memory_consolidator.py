@@ -173,9 +173,16 @@ class MemoryConsolidator:
         facts_block = "\n".join(
             f"- [{f.get('category', 'general')}] {f.get('fact', '')}" for f in facts if f.get("fact")
         )
+        existing_summary = db.get_editable_knowledge_summary()
+        user_payload = f"Активные факты о пользователе:\n{facts_block}"
+        if existing_summary:
+            user_payload = (
+                f"Текущее сохранённое досье (возьми за основу и аккуратно актуализируй, "
+                f"не теряя важные ручные детали):\n{existing_summary}\n\n{user_payload}"
+            )
         req_messages = [
             {"role": "system", "content": CONSOLIDATION_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Активные факты о пользователе:\n{facts_block}"},
+            {"role": "user", "content": user_payload},
         ]
 
         try:

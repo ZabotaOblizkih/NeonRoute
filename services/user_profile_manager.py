@@ -208,6 +208,7 @@ class UserProfileManager:
             ("stack_hardware", "Стек и железо"),
             ("projects_goals", "Проекты и цели"),
             ("preferences_taboos", "Предпочтения"),
+            ("manual_summary", "Дополнительно"),
         )
         for key, label in section_labels:
             raw_val = (entries.get(key) or {}).get("value")
@@ -242,6 +243,24 @@ class UserProfileManager:
                 break
 
         return "\n".join(result_lines) if result_lines else None
+
+    @staticmethod
+    def get_editable_knowledge_summary(memory_db_instance: Optional[Any] = None) -> str:
+        """Прокси к MemoryDB.get_editable_knowledge_summary() для UI настроек."""
+        from services.memory_db import memory_db as global_memory_db
+        target_db = memory_db_instance or global_memory_db
+        if target_db is None:
+            return ""
+        return target_db.get_editable_knowledge_summary()
+
+    @staticmethod
+    def save_manual_knowledge_summary(raw_text: str, memory_db_instance: Optional[Any] = None) -> None:
+        """Прокси к MemoryDB.save_manual_knowledge_summary() для UI настроек."""
+        from services.memory_db import memory_db as global_memory_db
+        target_db = memory_db_instance or global_memory_db
+        if target_db is None:
+            return
+        target_db.save_manual_knowledge_summary(raw_text)
 
 
 __all__ = ["USER_PROFILES_FILE", "DEFAULT_USER_PROFILES", "UserProfileManager"]

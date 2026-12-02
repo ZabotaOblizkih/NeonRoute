@@ -1,9 +1,9 @@
 {
   "persona_default": {
     "name": "Игрок",
+    "gender": "male",
     "avatar_path": null,
     "bio": "",
-    "gender": "male",
     "personality": "",
     "backstory": "",
     "inventory": "",

@@ -41,6 +41,7 @@ from qfluentwidgets import (
     PushButton,
     PrimaryPushButton,
     TransparentPushButton,
+    TransparentToolButton,
     LineEdit,
     TextEdit,
     ComboBox,
@@ -510,6 +511,10 @@ class UserSettingsDialog(IsolatedFramelessDialog):
     # Вкладка 1: «⚡ Ассистент»
     # =========================================================================
     def _create_assistant_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -555,18 +560,42 @@ class UserSettingsDialog(IsolatedFramelessDialog):
         layout.addWidget(self.asst_name_input)
 
         # 3. Bio Context (<UserInfo>)
-        lbl_bio = QLabel("КОНТЕКСТ О ВАС (ПОМНИТЬ ВСЕГДА):")
-        lbl_bio.setProperty("class", "field_label")
-        layout.addWidget(lbl_bio)
+        self.lbl_bio = QLabel("О СЕБЕ:")
+        self.lbl_bio.setProperty("class", "field_label")
+        layout.addWidget(self.lbl_bio)
 
         self.asst_bio_input = TextEdit(widget)
-        self.asst_bio_input.setFixedHeight(110)
+        self.asst_bio_input.setFixedHeight(96)
         self.asst_bio_input.setPlaceholderText(
-            "Постоянный био-контекст, который всегда инжектируется в системный блок <UserInfo>.\n"
+            "Постоянная информация о вас, которую вы задаёте сами (всегда передаётся в <UserInfo>).\n"
             "Например:\n"
             "Разработчик Python/C++. Предпочитаю краткие ответы без лишней вводной вежливости."
         )
         layout.addWidget(self.asst_bio_input)
+
+        # 3.5. Editable Long-Term Knowledge Summary (<UserDossier>)
+        knowledge_hdr = QHBoxLayout()
+        knowledge_hdr.setContentsMargins(0, 0, 0, 0)
+        knowledge_hdr.setSpacing(6)
+        self.lbl_knowledge = QLabel("ЗНАНИЯ О ВАС:")
+        self.lbl_knowledge.setProperty("class", "field_label")
+        knowledge_hdr.addWidget(self.lbl_knowledge)
+        knowledge_hdr.addStretch()
+
+        self.btn_refresh_knowledge = TransparentToolButton(FIF.SYNC, widget)
+        self.btn_refresh_knowledge.setFixedSize(24, 24)
+        self.btn_refresh_knowledge.setToolTip("Обновить срез из долговременной памяти")
+        self.btn_refresh_knowledge.clicked.connect(self._refresh_knowledge_summary)
+        knowledge_hdr.addWidget(self.btn_refresh_knowledge)
+        layout.addLayout(knowledge_hdr)
+
+        self.asst_knowledge_input = TextEdit(widget)
+        self.asst_knowledge_input.setFixedHeight(96)
+        self.asst_knowledge_input.setPlaceholderText(
+            "Здесь будут накапливаться факты и портрет, которые Элария запоминает из диалогов. "
+            "Вы можете отредактировать их вручную..."
+        )
+        layout.addWidget(self.asst_knowledge_input)
 
         # 4. Model Selection for Elaria
         lbl_model = QLabel("МОДЕЛЬ ДЛЯ ЭЛАРИИ (LM STUDIO):")
@@ -592,7 +621,21 @@ class UserSettingsDialog(IsolatedFramelessDialog):
         self.rb_art_auto = _RadioCompat(self.art_mode_segmented, "auto")
 
         layout.addStretch()
-        return widget
+        scroll.setWidget(widget)
+        return scroll
+
+    def _refresh_knowledge_summary(self):
+        """Перезагружает читаемый срез знаний о пользователе из MemoryDB."""
+        try:
+            from services.user_profile_manager import UserProfileManager
+            summary = UserProfileManager.get_editable_knowledge_summary()
+        except Exception as e:
+            logger.debug(f"Не удалось загрузить срез знаний: {e}")
+            summary = ""
+        self._initial_knowledge_snapshot = summary.strip()
+        self.asst_knowledge_input.blockSignals(True)
+        self.asst_knowledge_input.setPlainText(summary)
+        self.asst_knowledge_input.blockSignals(False)
 
     def _load_assistant_fields(self):
         asst = self.profiles.get("assistant_user", {})
@@ -600,6 +643,7 @@ class UserSettingsDialog(IsolatedFramelessDialog):
             asst = {}
         self.asst_name_input.setText(asst.get("name", "Пользователь"))
         self.asst_bio_input.setPlainText(asst.get("bio", ""))
+        self._refresh_knowledge_summary()
         self._update_assistant_avatar_preview()
 
         cfg = ConfigManager.load_config()
@@ -1107,6 +1151,18 @@ class UserSettingsDialog(IsolatedFramelessDialog):
 
         # 1. Сохранение основного файла профилей
         SessionManager.save_user_profiles(self.profiles)
+
+        # 1.5. Сохранение ручного среза «Знания о вас» строго при реальном изменении текста
+        if hasattr(self, "asst_knowledge_input"):
+            current_knowledge = self.asst_knowledge_input.toPlainText()
+            initial_snapshot = getattr(self, "_initial_knowledge_snapshot", "")
+            if current_knowledge.strip() != initial_snapshot.strip():
+                try:
+                    from services.user_profile_manager import UserProfileManager
+                    UserProfileManager.save_manual_knowledge_summary(current_knowledge)
+                    self._initial_knowledge_snapshot = current_knowledge.strip()
+                except Exception as e:
+                    logger.warning(f"Не удалось сохранить ручной срез знаний: {e}")
 
         # 2. Сохранение персон в data/user_personas.json
         try:

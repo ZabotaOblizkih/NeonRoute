@@ -476,7 +476,8 @@ class MemoryDB:
 
     def optimize_tables(self):
         """Выполняет объединение мелких фрагментов и очистку устаревших версий."""
-        for table_name, table in [("facts", self.table), ("rp_memories", self.rp_table)]:
+        _, facts_t, rp_t = _get_embedding_engine()
+        for table_name, table in [("facts", facts_t), ("rp_memories", rp_t)]:
             if table is None:
                 continue
             try:
@@ -769,6 +770,115 @@ class MemoryDB:
                 conn.execute("DELETE FROM user_dossier;")
         except Exception as e:
             logger.error(f"Error resetting user_dossier: {e}")
+
+    def get_editable_knowledge_summary(self) -> str:
+        """
+        Формирует читаемый, структурированный срез знаний о пользователе для редактирования в UI:
+        - Если в user_dossier есть секции (stack_hardware, projects_goals, preferences_taboos, manual_summary),
+          собирает их в читаемые строки с префиксами.
+        - Иначе, если есть активные факты в user_memory, формирует список '- ...'.
+        - Иначе возвращает ''.
+        """
+        entries = self.get_dossier_entries()
+        section_labels = (
+            ("stack_hardware", "Стек и железо"),
+            ("projects_goals", "Проекты и цели"),
+            ("preferences_taboos", "Предпочтения"),
+            ("manual_summary", "Дополнительно"),
+        )
+        lines: List[str] = []
+        for key, label in section_labels:
+            raw_val = (entries.get(key) or {}).get("value")
+            text_val = ""
+            if isinstance(raw_val, dict):
+                text_val = str(raw_val.get("text") or "").strip()
+            elif isinstance(raw_val, str):
+                text_val = raw_val.strip()
+            if text_val:
+                if key == "manual_summary" and not any(
+                    text_val.lower().startswith(lbl.lower() + ":") for _, lbl in section_labels
+                ):
+                    lines.append(f"{label}: {text_val}")
+                else:
+                    lines.append(f"{label}: {text_val}")
+
+        if lines:
+            return "\n".join(lines)
+
+        active_facts = self.get_all_facts()
+        if active_facts:
+            return "\n".join(f"- {f['fact']}" for f in active_facts[-20:] if f.get("fact"))
+
+        return ""
+
+    def save_manual_knowledge_summary(self, raw_text: str) -> None:
+        """
+        Сохраняет отредактированный пользователем срез знаний в user_dossier
+        и сбрасывает dossier_dirty, чтобы фоновый консолидатор не затёр ручную правку.
+        """
+        cleaned = (raw_text or "").strip()
+        editable_keys = ("stack_hardware", "projects_goals", "preferences_taboos", "manual_summary")
+        now_iso = datetime.now().isoformat(timespec="seconds")
+
+        try:
+            with self._get_connection() as conn:
+                placeholders = ",".join("?" for _ in editable_keys)
+                conn.execute(
+                    f"DELETE FROM user_dossier WHERE key IN ({placeholders});",
+                    editable_keys,
+                )
+
+                if cleaned:
+                    prefix_map = {
+                        "стек и железо:": "stack_hardware",
+                        "проекты и цели:": "projects_goals",
+                        "предпочтения:": "preferences_taboos",
+                        "дополнительно:": "manual_summary",
+                    }
+                    sections: Dict[str, List[str]] = {}
+                    manual_lines: List[str] = []
+
+                    for raw_line in cleaned.splitlines():
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        low = line.lower()
+                        matched_key = None
+                        for pfx, target_key in prefix_map.items():
+                            if low.startswith(pfx):
+                                val = line[len(pfx):].strip()
+                                if val:
+                                    sections.setdefault(target_key, []).append(val)
+                                matched_key = target_key
+                                break
+                        if matched_key is None:
+                            manual_lines.append(line)
+
+                    if manual_lines:
+                        joined_manual = "; ".join(l.lstrip("-• ").strip() for l in manual_lines if l.lstrip("-• ").strip())
+                        if joined_manual:
+                            sections.setdefault("manual_summary", []).append(joined_manual)
+
+                    for key, parts in sections.items():
+                        limit = 400 if key == "manual_summary" else 240
+                        text_val = "; ".join(parts).strip()[:limit]
+                        if text_val:
+                            payload = json.dumps({"text": text_val}, ensure_ascii=False)
+                            conn.execute(
+                                """
+                                INSERT INTO user_dossier (key, value_json, updated_at)
+                                VALUES (?, ?, ?)
+                                ON CONFLICT(key) DO UPDATE SET
+                                    value_json = excluded.value_json,
+                                    updated_at = excluded.updated_at;
+                                """,
+                                (key, payload, now_iso),
+                            )
+
+                self._set_dossier_dirty_conn(conn, dirty=False)
+                conn.commit()
+        except Exception as e:
+            logger.error(f"Error saving manual knowledge summary: {e}")
 
     def add_fact(
         self,

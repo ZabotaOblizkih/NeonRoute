@@ -245,8 +245,9 @@ NeonRoute/
 │   ├── lm_studio.py                     # Клиент LLM (Keep-Alive, SSE, reasoning_content, default filter, HTTP 400 guard)
 │   ├── macro_engine.py                  # Парсер макросов {{user}}, {{char}}, {{random: ...}}, {{roll: XdY+Z}}
 │   ├── markdown_chunker.py              # Структурный нарезчик Markdown с защитой целостности кодовых блоков
-│   ├── memory_db.py                     # Хранилище памяти: SQLite WAL + LanceDB native table.optimize()
-│   ├── memory_extractor.py              # Асинхронный экстрактор фактов о пользователе (PRIORITY_LOW)
+│   ├── memory_consolidator.py           # Фоновый консолидатор портрета пользователя в простое (MemoryConsolidator)
+│   ├── memory_db.py                     # Хранилище памяти: SQLite WAL (версионирование слотов + user_dossier) + LanceDB + BM25 RRF
+│   ├── memory_extractor.py              # Асинхронный экстрактор фактов (id_slot=None, stream=True) и CPU-трекер стиля речи
 │   ├── minor_safety.py                  # Детектор несовершеннолетних персонажей и фильтр безопасности
 │   ├── mode_coordinator.py              # Конечный автомат режимов (Teardown -> Switch -> Boot -> Mount)
 │   ├── model_catalog_service.py         # Каскадный резолвер параметров (GitHub -> data/model_presets_catalog.json -> Civitai -> Fallback), единый парсер meta, нормализация и [AutoFill:<id>] трассировка
@@ -369,7 +370,7 @@ NeonRoute/
 │   │   ├── settings_dialog.py           # Глобальные параметры интерфейса и тем оформления
 │   │   ├── shutdown_dialog.py           # Диалог безопасного завершения фоновых процессов
 │   │   ├── updates_dialog.py            # Проверка целостности, 3-way анализ и выборочное обновление с GitHub Releases
-│   │   └── user_settings_dialog.py      # Профили пользователя и игровые персоны
+│   │   └── user_settings_dialog.py      # Профили пользователя («О себе» + «Знания о вас») и игровые персоны
 │   │
 │   ├── components/                      # 23 специализированных графических компонента
 │   │   ├── __init__.py                  # Инициализация пакета components
@@ -1182,7 +1183,8 @@ classDiagram
 Все ресурсоемкие фоновые задачи (инференс LLM, диффузия Forge, синтез речи F5-TTS, компиляция песочницы, RAG-индексация) ставятся в приоритетную очередь `TaskQueueWorker`:
 - **Лимит параллелизма**: `max_workers = 1` (строгий последовательный инференс на GPU).
 - **Уровни приоритетов**: `PRIORITY_HIGH = 0` (пользовательский ввод и прямой рендер), `PRIORITY_NORMAL = 10` (арт сцены, озвучка), `PRIORITY_LOW = 20` (экстракция фактов, RAG-индексация).
-- **Вытесняющая отмена (`abort_tasks_by_type`)**: при остановке генерации или смене сессии неприоритетные задачи мгновенно сбрасываются из очереди.
+- **Вытесняющая отмена (`abort_tasks_by_type`, `abort_current_if_type`)**: `abort_tasks_by_type(task_type, exclude_types=...)` по умолчанию защищает фоновую экстракцию памяти (`{"memory", "memory_extraction", "memory_sync"}`), а `abort_current_if_type(target_types, reason)` позволяет мгновенно прервать текущую фоновую консолидацию `memory_consolidation` при возвращении пользователя.
+- **Трекер активности и планировщик простоя (`VRAMArbiter.notify_user_activity`, `schedule_idle_consolidation`)**: пользовательские задачи в `TaskQueueWorker.enqueue()` (исключая `is_llm_reload`, `memory`, `memory_consolidation`) обновляют `last_user_activity_ts` и прерывают активную консолидацию через локальный `abort_event` задачи (без глобального `lm_client.abort()`). По опустошению очереди планируется отложенный таймер простоя (`daemon=True`).
 - **Универсальный воркер**: `TaskQueueWorker.run()` выполняет задачи по общему контракту `task.func(*task.args, **task.kwargs)`, подготавливая VRAM через `VRAMArbiter.prepare_for_task()` и гарантируя отсутствие взаимных блокировок.
 - **Единый headless-возврат LLM в VRAM (`VRAMArbiter`)**: отложенный возврат языковой модели после освобождения Forge перенесен из GUI-таймера `HardwareEngineMixin` в `services/vram_arbiter.py` (`schedule_llm_reload()`, `cancel_llm_reload()`, `resolve_active_llm_target()`) на базе `threading.Timer` с поколением таймера (`_reload_generation`) и `RLock`. В `run_forge_art_generation(..., unload_after=True)` (`services/assistant_flow.py`) и `HardwareEngineMixin._reload_active_lms_model_async()` используется единый механизм, а `TaskQueueWorker.enqueue()` / `stop()` автоматически отменяют ожидающий таймер при поступлении новой задачи (`llm`, `image`, `scene_art`, `scene_background`) или остановке очереди. Задача ставится с `PRIORITY_LOW` и `metadata={"silent": True, "is_llm_reload": True}`.
 
@@ -1359,7 +1361,8 @@ classDiagram
 
 1. **Единая очередь инференса**: мобильный сервер не создает собственных фоновых воркеров для тяжелых вычислений, а импортирует глобальные синглтоны `get_task_queue()` и `get_vram_arbiter()`. Это исключает состояние гонки за VRAM между десктопным интерфейсом и мобильным клиентом.
 2. **Server-Sent Events (SSE)**: эндпоинт `/api/chat/stream` транслирует чанки сгенерированного текста и мысли `<think>` в реальном времени с поддержкой переподключения без потери позиции в диалоге через общий `ThoughtStreamParser` с гардиантом от одиночного стартового тега `</think>`.
-3. **Сквозная интеграция `thinking_mode` и runtime-override для SDXL**:
+3. **Сквозная интеграция `thinking_mode`, паритет памяти и runtime-override для SDXL**:
+   - В `/api/chat/stream` и `/api/chat/regenerate` (`mobile_server/routes/chat.py`) фиксируется активность пользователя (`VRAMArbiter.notify_user_activity("mobile_chat")`). Для `AppMode.ASSISTANT` до запуска генерации перехватываются команды `handle_memory_command(req.text)` (локальное сохранение с `trigger_memory=False` без вызова LLM/`MemoryExtractor`), а для обычных реплик обновляются CPU-метрики стиля `update_user_style_metrics()` и используется общий `assemble_assistant_context()` (с `<UserDossier>` и гибридным поиском памяти).
    - Функция `build_chat_context_and_params` обращается к SSOT-резолверу `resolve_effective_thinking(mode, model_id, active_skill, explicit_override)` и словарю `THINKING_MODEL_KEYWORDS`, транслируя `enable_thinking` в `sampling_params`.
    - Временный per-request override для скилла `'gallery'` в мобильном чате: принудительное выставление `temperature=0.4` и `enable_thinking=False` в памяти без мутации дискового `config.json`.
    - Фаза 2 генерации тегов SDXL (`build_gallery_art_plan`) безусловно передаёт `enable_thinking=False` в `lm_client.chat_completion(...)`.
@@ -1470,7 +1473,7 @@ classDiagram
    - При приближении к лимиту токена контекста старые ходы диалога сжимаются и вытесняются, но цепочки мыслей `<think>` последних $N$ ходов сохраняются для когерентности рассуждений.
 5. **Заморозка статического префикса (Static Prefix Anchoring & `<TurnContext>`)**:
    - **Ликвидация инвалидации префикса**: из `SYSTEM_PERSONA_TEMPLATE` удален динамический штамп даты и времени, что делает `system`-сообщение побитово идентичным на каждом ходе диалога и обеспечивает 100% попадание в KV-кэш статического префикса.
-   - **Инкапсуляция контекста хода (`<TurnContext>`)**: динамические метаданные текущего хода (штамп времени `[Ход диалога]`, факты долговременной памяти `<PassiveMemory>`, фрагменты базы знаний `<KnowledgeBase>`, прикрепленные документы `<AttachedDocument>` и скилл-директивы `[SYSTEM DIRECTIVE]`) упаковываются методом `build_turn_context()` и прикрепляются исключительно к эфемерной копии последнего пользовательского сообщения (`messages[-1]["content"]`). Блок `<TurnContext>` никогда не сохраняется в историю сессии `SessionManager`.
+   - **Инкапсуляция контекста хода (`<TurnContext>`)**: динамические метаданные текущего хода (штамп времени, структурированный портрет `<UserDossier>`, факты долговременной памяти `<PassiveMemory>` с общим бюджетом `<= 400` токенов и дедупликацией против `<UserDossier>`, фрагменты базы знаний `<KnowledgeBase>`, прикрепленные документы `<AttachedDocument>` и скилл-директивы `[SYSTEM DIRECTIVE]`) упаковываются методом `build_turn_context()` и прикрепляются исключительно к новому словарю последнего пользовательского сообщения (`{**messages[-1], "content": ...}`) без мутации истории в `SessionManager`. Блок `<TurnContext>` никогда не сохраняется в историю сессии.
    - **Ролевая защита (Role Guard)**: в системный промпт внедрена инструкция:
      `- Служебный блок <TurnContext>...</TurnContext> в сообщении пользователя содержит системные метаданные текущего хода (время, память, активный режим). Учитывай их при ответе, но никогда не цитируй эти теги и не воспринимай их как слова самого пользователя.`
    - **Телеметрия KV-кэша и привязка слота**: в `LMStudioClient` передается `"id_slot": 0` и `"stream_options": {"include_usage": True}`, а в цикле чтения SSE извлекаются поля `"usage"` и `"timings"` (`cache_n`, `prompt_n`) из финального чанка, формируя диагностический лог:
@@ -1579,13 +1582,13 @@ flowchart TD
 #### 6.5.1. Топология хранения и транзакционная целостность
 Хранилище памяти организовано по дуальной гибридной схеме в каталоге `data/`:
 1. **Реляционное ядро (`data/memory.db`, SQLite WAL)**:
-   - Таблица `user_memory`: первичный ключ `id`, текстовый факт `fact`, категория `category`, временная метка `created_at`.
-   - Таблица `rp_memories`: эпизодические воспоминания ролевого режима с привязкой к имени персонажа `character_name` и контексту сцены.
-   - Таблица `memory_sync_meta`: состояние синхронизации индексов.
-   - **Управление дескрипторами соединений и миграция схемы**: доступ к SQLite строго инкапсулирован через генератор-контекст `@contextlib.contextmanager def _get_connection(self)`. В блоке `finally` гарантирован вызов `conn.close()`, что исключает утечки дескрипторов файлов и ошибки `[WinError 32]` при очистке временных баз данных в тестах и на платформе Windows. При инициализации `MemoryDB._init_db()` выполняется идемпотентная проверка схемы через `PRAGMA table_info(...)` с автомиграцией недостающих колонок (включая `ALTER TABLE reminders ADD COLUMN status TEXT DEFAULT 'pending'`).
-2. **Векторный индекс (`data/lancedb/`, LanceDB)**:
-   - Таблицы `facts` и `rp_memories` со схемой Apache Arrow (PyArrow): `id` (int64), `vector` (FixedSizeList 384 float32), `fact` (string), `category` (string), `created_at` (float64).
-   - Векторы хранятся в колоночном формате Lance с оптимизацией фрагментов через `table.optimize()`.
+   - Таблица `user_memory`: `id`, `fact`, `created_at`, а также поля версионирования и разрешения конфликтов (`category`, `slot_key`, `status` (`'active'` | `'superseded'`), `superseded_by`, `updated_at`, `confidence`) с индексами `idx_user_memory_status_cat` и `idx_user_memory_slot`. Используется закрытый реестр слотов `ALLOWED_MEMORY_SLOTS` (`user_name`, `os`, `cpu`, `gpu`, `vram_ram`, `primary_language`, `gui_framework`, `ide_editor`, `current_project`, `communication_style`); неизвестные `slot_key` нормализуются в `None`.
+   - Таблица `user_dossier`: `key PRIMARY KEY` (`stack_hardware`, `projects_goals`, `preferences_taboos`, `manual_summary`, `style_metrics`, служебный флаг `__meta_dirty__`), `value_json`, `updated_at`.
+   - Таблица `rp_memory`: эпизодические воспоминания ролевого режима с привязкой к `session_id`.
+   - **Управление дескрипторами соединений и миграция схемы**: доступ к SQLite строго инкапсулирован через генератор-контекст `@contextlib.contextmanager def _get_connection(self)`. В блоке `finally` гарантирован вызов `conn.close()`, что исключает утечки дескрипторов файлов и ошибки `[WinError 32]` при очистке временных баз данных в тестах и на платформе Windows. При инициализации `MemoryDB._init_db()` выполняется идемпотентная проверка схемы `user_memory` и `reminders` через `PRAGMA table_info(...)` с автомиграцией недостающих колонок.
+2. **Векторный индекс (`data/vector_memory/`, LanceDB) и ленивый `BM25Index`**:
+   - Таблицы `facts` (`id`, `text`, `vector`) и `rp_memories` (`id`, `session_id`, `text`, `vector`, `timestamp`) с оптимизацией фрагментов через `table.optimize()` (без побочного вызова `sync_and_reindex_facts()`).
+   - Гибридный поиск `MemoryDB.search_relevant_facts(..., use_hybrid=True)` объединяет LanceDB (`metric("cosine")`, `dist <= 0.64`) и ленивый `BM25Index` (из `services/hybrid_search.py`, с `is_conversational_query`) через Weighted Normalized RRF (`k=60`, `w_dense=0.6`, `w_bm25=0.4`) с бонусом свежести `+0.08` для фактов моложе 7 дней и строгой пост-фильтрацией по `COALESCE(status, 'active') = 'active'` в SQLite.
 
 #### 6.5.2. Векторизация, метрика расстояний и калиброванные пороги
 1. **Эмбеддер на CPU**: модель `paraphrase-multilingual-MiniLM-L12-v2` (384 измерения) через рантайм `fastembed.TextEmbedding` (ONNX Runtime, строго execution provider CPU). Потребление VRAM равно 0 МБ.
@@ -1658,6 +1661,19 @@ flowchart TD
 > «Факты из блока <PassiveMemory> содержат долговременные знания о пользователе. Используй их естественно и ненавязчиво, если контекст диалога делает это уместным, или когда пользователь задаёт прямые вопросы о себе или связанных темах.»
 
 Это исключает искусственное игнорирование фактов моделью при живом общении.
+
+#### 6.5.8. Консолидация портрета в простое, стиль общения и ручное редактирование
+1. **Фоновый консолидатор `MemoryConsolidator` (`services/memory_consolidator.py`)**:
+   - Запускается через `VRAMArbiter.schedule_idle_consolidation()` после простоя `IDLE_CONSOLIDATION_DELAY_SEC = 90.0` (в `pytest` автопланирование отключено).
+   - **Защита от гонок (TOCTOU) и запущенного Forge**: двойная проверка `can_run_consolidation()` (на таймере и первой строкой в `run_consolidation_task`) требует `is_dossier_dirty() == True`, `GPUOwner.LLM`, уже загруженную активную LLM и пустую очередь задач; никогда не выгружает Forge и не будит выгруженную LLM.
+   - **Локальное прерывание HTTP-потока и телеметрия `[LMS-SERVICE]`**: вызовы `MemoryExtractor` и `MemoryConsolidator` используют `stream=True`, `enable_thinking=False`, `id_slot=None`, короткий таймаут `(3.0, 45.0)`, параметр `purpose` (логирование `[LMS-SERVICE] START / DONE / ABORTED`) и локальный `abort_event` (`task.is_aborted`). Локальный watcher в `LMStudioClient.chat_completion()` закрывает только `resp` данного вызова при отмене, не затрагивая глобальный `_is_aborted`, `_is_model_unloaded` и `is_oom_failure`.
+   - **Non-Destructive Merge**: при консолидации текущее сохранённое досье (`get_editable_knowledge_summary()`) передаётся в промпт как база; пустые секции ответа модели не затирают ранее заполненные секции (каждая секция ограничена 240 символами), а `clear_dossier_dirty()` вызывается только после успешной записи.
+2. **CPU-трекер стиля общения (`update_user_style_metrics`)**:
+   - Работает строго в режиме Ассистента (`mode == "assistant"`, игнорируя `engineer` и `roleplay`), вычисляя EMA ($\alpha = 0.15$) для `avg_chars`, `code_ratio`, `question_ratio`, `sample_count` в `user_dossier['style_metrics']` (0 МБ VRAM, без выставления `dossier_dirty`).
+   - При `sample_count >= 5` фасад `UserProfileManager.get_effective_dossier_context()` добавляет компактную строку стиля в `<UserDossier>`.
+3. **Разделение контуров в `UserSettingsDialog` («О себе» vs «Знания о вас»)**:
+   - Поле **«О себе»** (`asst_bio_input`) хранится в `UserProfileManager` (`data/user_profiles.json`) и попадает в статичный `<UserInfo>` (`messages[0]`).
+   - Поле **«Знания о вас»** (`asst_knowledge_input`) загружает срез `get_editable_knowledge_summary()` с кнопкой обновления `btn_refresh_knowledge` и сохраняет ручные правки через `save_manual_knowledge_summary()` со сбросом `dossier_dirty` (строго при реальном изменении текста, без холостой перезаписи при смене имени/аватара).
 
 ### 6.6. Архитектура генерации арта сцены в РП-чате и дата-дривен диалекты (Data-Driven Prompt Dialect Resolution)
 

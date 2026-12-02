@@ -262,3 +262,66 @@ def test_interactive_avatar_widget_seamless_and_depth(qapp):
 
     widget.close()
     widget.deleteLater()
+
+
+def test_knowledge_summary_labels_load_manual_edit_and_noop_guard(qapp, dummy_window, tmp_path, monkeypatch):
+    """Проверяет заголовки «О себе» и «Знания о вас», загрузку среза, ручное сохранение и защиту от холостой перезаписи."""
+    from services.memory_db import MemoryDB
+    from services.user_profile_manager import UserProfileManager
+    from services.context_window_builder import ContextWindowBuilder
+    from ui.dialogs.user_settings_dialog import UserSettingsDialog
+
+    mdb = MemoryDB(db_path=tmp_path / "ui_knowledge.db")
+    with patch("services.memory_db._get_embedding_engine", return_value=(None, None, None)):
+        mdb.add_fact("Пользователь использует RTX 5050 и PyQt6", category="hardware", slot_key="gpu")
+    assert mdb.is_dossier_dirty() is True
+
+    monkeypatch.setattr("services.memory_db.memory_db", mdb)
+
+    dialog = UserSettingsDialog(initial_tab=0, parent=dummy_window)
+
+    # 1. Проверка заголовков «О себе» и «Знания о вас»
+    assert "О СЕБЕ" in dialog.lbl_bio.text()
+    assert "ЗНАНИЯ О ВАС" in dialog.lbl_knowledge.text()
+    assert hasattr(dialog, "asst_knowledge_input")
+    assert hasattr(dialog, "btn_refresh_knowledge")
+
+    # 2. Загрузка активных фактов при открытии, если досье ещё не консолидировано
+    loaded_text = dialog.asst_knowledge_input.toPlainText()
+    assert "RTX 5050" in loaded_text
+
+    # 3. Если пользователь поменял только имя (не трогая «Знания о вас»), save_manual_knowledge_summary НЕ вызывается
+    dialog.asst_name_input.setText("Алексей")
+    with patch("services.session_manager.SessionManager.save_user_profiles"), \
+         patch("utils.config_manager.ConfigManager.save_config"), \
+         patch("utils.config_manager.ConfigManager.load_config", return_value={}), \
+         patch("services.user_profile_manager.UserProfileManager.save_manual_knowledge_summary") as mock_save_manual:
+        dialog._save_all_profiles()
+    mock_save_manual.assert_not_called()
+    assert mdb.is_dossier_dirty() is True
+
+    # 4. Ручное редактирование «Знания о вас» -> сохранение в user_dossier, сброс dossier_dirty, попадание в <UserDossier>
+    dialog.asst_knowledge_input.setPlainText("Стек и железо: Python, PyQt6, RTX 5050\nПредпочтения: Без воды")
+    with patch("services.session_manager.SessionManager.save_user_profiles"), \
+         patch("utils.config_manager.ConfigManager.save_config"), \
+         patch("utils.config_manager.ConfigManager.load_config", return_value={}):
+        dialog._save_all_profiles()
+
+    assert mdb.is_dossier_dirty() is False
+    entries = mdb.get_dossier_entries()
+    assert entries["stack_hardware"]["value"]["text"] == "Python, PyQt6, RTX 5050"
+    assert entries["preferences_taboos"]["value"]["text"] == "Без воды"
+
+    dossier_ctx = UserProfileManager.get_effective_dossier_context(is_roleplay=False, memory_db_instance=mdb)
+    assert dossier_ctx and "Python, PyQt6, RTX 5050" in dossier_ctx
+
+    msgs = ContextWindowBuilder.get_lm_studio_messages(
+        history=[{"role": "user", "content": "Привет"}],
+        mode="assistant",
+        user_dossier=dossier_ctx,
+    )
+    assert "<UserDossier>" in msgs[-1]["content"]
+    assert "Python, PyQt6, RTX 5050" in msgs[-1]["content"]
+
+    dialog.close()
+    dialog.deleteLater()
