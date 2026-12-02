@@ -11,7 +11,8 @@ import logging
 from typing import Optional, Dict, Any
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QObject, pyqtSignal
+from PyQt6 import sip
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QVBoxLayout,
@@ -40,7 +41,7 @@ from qfluentwidgets import (
 import config
 from services.layer_budgeter import LayerBudgeter
 from services.server_config import ServerConfigResolver
-from services.llama_downloader import is_llama_server_installed, download_and_extract_llama_server
+from services.llama_downloader import is_llama_server_installed, get_llama_download_manager
 from ui.common.palette_utils import extract_adaptive_palette
 from ui.common.toast_helper import toast_success, toast_error, toast_info
 from utils.config_manager import ConfigManager
@@ -48,20 +49,10 @@ from utils.config_manager import ConfigManager
 logger = logging.getLogger("NeonRoute.LLMEngineSettingsDialog")
 
 
-class _LlamaDownloadThread(QThread):
+class _LlamaDownloadQtBridge(QObject):
+    """Безопасный мост сигналов из фонового потока LlamaDownloadManager в UI-поток диалога."""
     progress_signal = pyqtSignal(str, int, int)
-    finished_signal = pyqtSignal(bool, str)
-
-    def __init__(self, parent=None, profile: str = "standard"):
-        super().__init__(parent)
-        self.profile = profile
-
-    def run(self):
-        def _prog(msg, cur, tot):
-            self.progress_signal.emit(msg, cur, tot)
-
-        ok, res_str = download_and_extract_llama_server(progress_callback=_prog, profile=self.profile)
-        self.finished_signal.emit(ok, res_str)
+    finished_signal = pyqtSignal(str, bool, str)
 
 
 class LLMEngineSettingsDialog(FramelessDialog):
@@ -158,13 +149,17 @@ class LLMEngineSettingsDialog(FramelessDialog):
             self.titleBar.closeBtn.clicked.connect(self.reject)
 
         self._current_palette: Dict[str, str] = {}
-        self._dl_thread: Optional[_LlamaDownloadThread] = None
+        self._dl_bridge = _LlamaDownloadQtBridge(self)
+        self._dl_bridge.progress_signal.connect(self._on_download_progress)
+        self._dl_bridge.finished_signal.connect(self._on_download_finished)
+        self._dl_attached: bool = False
 
         self._load_current_settings()
         self._init_ui()
         self.update_adaptive_palette()
         self._sync_with_current_config()
         self._refresh_engine_status()
+        self._attach_download_manager()
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         """Ищет активные обои в иерархии родительских окон для адаптивной палитры."""
@@ -931,24 +926,97 @@ class LLMEngineSettingsDialog(FramelessDialog):
                 if parent_win and hasattr(parent_win, "_refresh_models"):
                     parent_win._refresh_models()
 
-    def _start_server_download(self, profile: str):
-        """Запускает фоновое скачивание и распаковку llama-server для указанного профиля."""
-        if self._dl_thread and self._dl_thread.isRunning():
+    def _on_bg_download_progress(self, msg: str, cur: int, tot: int):
+        if sip.isdeleted(self) or sip.isdeleted(self._dl_bridge):
             return
+        self._dl_bridge.progress_signal.emit(msg, cur, tot)
 
+    def _on_bg_download_finished(self, profile: str, success: bool, msg: str):
+        if sip.isdeleted(self) or sip.isdeleted(self._dl_bridge):
+            return
+        self._dl_bridge.finished_signal.emit(profile, success, msg)
+
+    def _apply_downloading_ui(self, profile: str, status_text: str = "", cur: int = 0, tot: int = 0):
         self._active_dl_profile = profile
         self.btn_download_server.setEnabled(False)
         self.btn_download_prism_server.setEnabled(False)
         target_btn = self.btn_download_prism_server if profile == "prismml" else self.btn_download_server
         target_lbl = self.lbl_prism_status if profile == "prismml" else self.lbl_server_status
         target_btn.setText("Скачивание...")
-        target_lbl.setText(f"⏳ Загрузка {profile} с GitHub...")
         target_lbl.setStyleSheet("color: #38BDF8; font-weight: 600;")
+        if status_text:
+            self._on_download_progress(status_text, cur, tot)
+        else:
+            target_lbl.setText(f"⏳ Загрузка {profile} с GitHub...")
 
-        self._dl_thread = _LlamaDownloadThread(self, profile=profile)
-        self._dl_thread.progress_signal.connect(self._on_download_progress)
-        self._dl_thread.finished_signal.connect(self._on_download_finished)
-        self._dl_thread.start()
+    def _attach_download_manager(self):
+        mgr = get_llama_download_manager()
+        if not self._dl_attached:
+            mgr.subscribe(
+                on_progress=self._on_bg_download_progress,
+                on_finished=self._on_bg_download_finished,
+            )
+            self._dl_attached = True
+
+        state = mgr.get_state()
+        if state.get("is_running"):
+            prof = state.get("profile") or "standard"
+            cur = int(state.get("current_bytes") or 0)
+            tot = int(state.get("total_bytes") or 0)
+            pct = (cur / tot * 100.0) if tot > 0 else 0.0
+            logger.info(f"[LLMEngineDialog] ATTACH_ACTIVE_DOWNLOAD profile={prof} progress={pct:.0f}%")
+            self._apply_downloading_ui(prof, state.get("status_text") or "", cur, tot)
+        elif state.get("last_success") is False and state.get("last_message"):
+            prof = state.get("profile") or "standard"
+            target_lbl = self.lbl_prism_status if prof == "prismml" else self.lbl_server_status
+            target_lbl.setText(f"❌ {state['last_message']}")
+            target_lbl.setStyleSheet("color: #F87171; font-weight: 600;")
+
+    def _detach_download_manager(self):
+        if getattr(self, "_dl_attached", False):
+            get_llama_download_manager().unsubscribe(
+                on_progress=self._on_bg_download_progress,
+                on_finished=self._on_bg_download_finished,
+            )
+            self._dl_attached = False
+            logger.info("[LLMEngineDialog] DETACH_ON_CLOSE")
+
+    def _start_server_download(self, profile: str):
+        """Запускает фоновое скачивание и распаковку llama-server через LlamaDownloadManager."""
+        mgr = get_llama_download_manager()
+        if mgr.get_state().get("is_running"):
+            return
+
+        self._attach_download_manager()
+        started = mgr.start_download(profile=profile)
+        if started:
+            self._apply_downloading_ui(profile)
+
+            # Уведомление в главном окне, если диалог закроют до завершения загрузки
+            parent_win = getattr(self, "_parent_ref", None) or self.parent()
+            if parent_win is not None and isinstance(parent_win, QObject):
+                toast_bridge = _LlamaDownloadQtBridge(parent_win)
+
+                def _bg_notify(_prof: str, ok: bool, msg: str):
+                    mgr.unsubscribe(on_finished=_bg_notify)
+                    if not sip.isdeleted(toast_bridge):
+                        toast_bridge.finished_signal.emit(_prof, ok, msg)
+
+                def _ui_notify(_prof: str, ok: bool, msg: str):
+                    try:
+                        if not sip.isdeleted(self) and self.isVisible():
+                            return
+                    except Exception:
+                        pass
+                    if not sip.isdeleted(parent_win):
+                        if ok:
+                            toast_success(parent_win, "llama-server", msg)
+                        else:
+                            toast_error(parent_win, "Ошибка загрузки llama-server", msg)
+                    toast_bridge.deleteLater()
+
+                toast_bridge.finished_signal.connect(_ui_notify)
+                mgr.subscribe(on_finished=_bg_notify)
 
     def _on_download_server_clicked(self):
         """Запускает фоновое скачивание и распаковку основного llama-server."""
@@ -959,6 +1027,8 @@ class LLMEngineSettingsDialog(FramelessDialog):
         self._start_server_download("prismml")
 
     def _on_download_progress(self, msg: str, cur: int, tot: int):
+        if sip.isdeleted(self):
+            return
         profile = getattr(self, "_active_dl_profile", "standard")
         target_lbl = self.lbl_prism_status if profile == "prismml" else self.lbl_server_status
         if tot > 0:
@@ -967,7 +1037,9 @@ class LLMEngineSettingsDialog(FramelessDialog):
         else:
             target_lbl.setText(f"⏳ {msg}")
 
-    def _on_download_finished(self, success: bool, msg: str):
+    def _on_download_finished(self, profile: str, success: bool, msg: str):
+        if sip.isdeleted(self):
+            return
         self.btn_download_server.setEnabled(True)
         self.btn_download_prism_server.setEnabled(True)
         self.btn_download_server.setText("Скачать / обновить")
@@ -976,6 +1048,9 @@ class LLMEngineSettingsDialog(FramelessDialog):
         if success:
             toast_success(self, "llama-server", msg)
         else:
+            target_lbl = self.lbl_prism_status if profile == "prismml" else self.lbl_server_status
+            target_lbl.setText(f"❌ {msg}")
+            target_lbl.setStyleSheet("color: #F87171; font-weight: 600;")
             toast_error(self, "Ошибка загрузки", msg)
 
     def showEvent(self, event):
@@ -1000,13 +1075,19 @@ class LLMEngineSettingsDialog(FramelessDialog):
                 geo.moveCenter(avail.center())
                 self.move(geo.topLeft())
 
+    def closeEvent(self, event):
+        self._detach_download_manager()
+        super().closeEvent(event)
+
     def reject(self):
+        self._detach_download_manager()
         from PyQt6.QtWidgets import QApplication
         while QApplication.overrideCursor() is not None:
             QApplication.restoreOverrideCursor()
         super().reject()
 
     def accept(self):
+        self._detach_download_manager()
         from PyQt6.QtWidgets import QApplication
         while QApplication.overrideCursor() is not None:
             QApplication.restoreOverrideCursor()

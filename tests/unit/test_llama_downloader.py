@@ -421,3 +421,57 @@ def test_download_and_extract_vulkan_fallback_to_cpu_on_illegal_instruction(tmp_
         assert not old_dll.exists()
         assert (tmp_path / "cpu_backend.dll").is_file()
         assert (tmp_path / "llama-server.exe").is_file()
+
+
+def test_format_llama_download_error_human_readable():
+    import urllib.error
+    import zipfile
+    from services.llama_downloader import format_llama_download_error
+
+    err_403 = urllib.error.HTTPError("https://api.github.com", 403, "Forbidden", {}, None)
+    assert "ограничил запросы" in format_llama_download_error(err_403)
+    assert "повреждён" in format_llama_download_error(zipfile.BadZipFile("bad"), asset_name="llama.zip")
+    assert "обрыв соединения" in format_llama_download_error(TimeoutError("timed out"))
+    assert "занят работающим процессом" in format_llama_download_error(PermissionError("locked"))
+
+
+def test_llama_download_manager_persists_progress_and_deduplicates():
+    import threading
+    from services.llama_downloader import LlamaDownloadManager
+
+    mgr = LlamaDownloadManager()
+    gate = threading.Event()
+    finished_evt = threading.Event()
+
+    def fake_dl(target_dir=None, vendor=None, progress_callback=None, profile="standard"):
+        if progress_callback:
+            progress_callback("Загрузка llama.zip...", 50, 100)
+        gate.wait(timeout=3.0)
+        return False, "Не удалось скачать движок с GitHub (обрыв соединения)"
+
+    mgr.subscribe(on_finished=lambda _p, _ok, _m: finished_evt.set())
+    with patch("services.llama_downloader.download_and_extract_llama_server", side_effect=fake_dl):
+        assert mgr.start_download(profile="standard") is True
+        # Дублирующий запуск должен быть отклонён
+        assert mgr.start_download(profile="standard") is False
+
+        # Ждём обновления прогресса
+        for _ in range(50):
+            st = mgr.get_state()
+            if st["current_bytes"] == 50:
+                break
+            threading.Event().wait(0.02)
+
+        st = mgr.get_state()
+        assert st["is_running"] is True
+        assert st["profile"] == "standard"
+        assert st["current_bytes"] == 50
+        assert st["total_bytes"] == 100
+
+        gate.set()
+        assert finished_evt.wait(timeout=3.0)
+
+        end_st = mgr.get_state()
+        assert end_st["is_running"] is False
+        assert end_st["last_success"] is False
+        assert "обрыв соединения" in end_st["last_message"]

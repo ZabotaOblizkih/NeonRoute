@@ -7,14 +7,18 @@ services/llama_downloader.py
 скачивает и распаковывает в bin/, проверяя работоспособность.
 """
 
+import errno
 import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -408,6 +412,46 @@ def verify_llama_server_binary(target_dir: Path) -> Tuple[bool, str]:
     return True, ver_info
 
 
+def format_llama_download_error(exc: BaseException, stage: str = "download", asset_name: str = "") -> str:
+    """Классифицирует ошибку загрузки/распаковки llama-server в понятное сообщение для пользователя."""
+    target_label = f" ({asset_name})" if asset_name else ""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in (403, 429):
+            return f"GitHub временно ограничил запросы (HTTP {exc.code}). Попробуйте повторить загрузку через несколько минут."
+        return f"Сервер GitHub вернул ошибку HTTP {exc.code}{target_label}: {exc.reason}"
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError)):
+        return f"Не удалось скачать движок с GitHub{target_label} (обрыв соединения или таймаут). Проверьте сеть и повторите попытку."
+    if isinstance(exc, zipfile.BadZipFile):
+        return f"Скачанный архив{target_label} повреждён или загружен не полностью. Повторите загрузку."
+    if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 32:
+        return "Файл llama-server.exe занят работающим процессом. Остановите LLM-сервер и повторите обновление."
+    if isinstance(exc, OSError):
+        if getattr(exc, "errno", None) == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
+            return "Недостаточно свободного места на диске для скачивания или распаковки движка."
+        return f"Ошибка файловой системы при этапе '{stage}'{target_label}: {exc}"
+    if stage == "download":
+        return f"Ошибка при скачивании{target_label}: {exc}"
+    if stage == "extract":
+        return f"Ошибка при распаковке{target_label}: {exc}"
+    return f"Ошибка на этапе '{stage}'{target_label}: {exc}"
+
+
+def _record_download_failure(stage: str, exc_or_msg: Any, exc_obj: Optional[BaseException] = None) -> None:
+    """Фиксирует ошибку загрузки в лог и буфер баг-репорта."""
+    logger.error(f"[LlamaDownloader] FAILED stage={stage} error={exc_or_msg}", exc_info=exc_obj is not None)
+    try:
+        from services.bug_report_service import record_last_error
+        import traceback as _tb
+        tb_str = "".join(_tb.format_exception(type(exc_obj), exc_obj, exc_obj.__traceback__)) if exc_obj else ""
+        record_last_error(
+            summary=f"LlamaDownloader ({stage}): {exc_or_msg}",
+            traceback_text=tb_str,
+            source="llama_downloader",
+        )
+    except Exception:
+        pass
+
+
 def download_and_extract_llama_server(
     target_dir: Optional[Path] = None,
     vendor: Optional[str] = None,
@@ -418,21 +462,28 @@ def download_and_extract_llama_server(
     Главная функция: определяет сборку под конфигурацию ПК, скачивает архивы для профиля
     ('standard' или 'prismml'), распаковывает в target_dir и проверяет запуск.
     """
+    t_start = time.perf_counter()
     prof_cfg = get_profile_config(profile)
     dest_dir = target_dir or prof_cfg["target_dir"]
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     build_type = resolve_required_build(vendor)
-    logger.info(f"[LlamaDownloader] ({profile}) Целевая сборка: {build_type.upper()} -> {dest_dir}")
+    logger.info(f"[LlamaDownloader] START profile={profile} build={build_type.upper()} target={dest_dir}")
 
     try:
         tag, assets = fetch_release_assets(profile=profile)
     except Exception as e:
-        return False, f"Ошибка доступа к GitHub Releases ({profile}): {e}"
+        msg = format_llama_download_error(e, stage="fetch")
+        _record_download_failure("fetch", msg, e)
+        return False, msg
 
     urls = select_download_urls(assets, build_type)
     if not urls:
-        return False, f"Не удалось найти URL для сборки {build_type} в релизе {tag}"
+        msg = f"Не удалось найти URL для сборки {build_type} в релизе {tag}"
+        _record_download_failure("select_assets", msg)
+        return False, msg
+
+    logger.info(f"[LlamaDownloader] Resolved release tag={tag} assets={[name for name, _ in urls]}")
 
     cache_dir = Path(tempfile.gettempdir()) / "neonroute_llama_download"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -441,7 +492,7 @@ def download_and_extract_llama_server(
         downloaded_archives: List[Tuple[str, Path]] = []
         for asset_name, url in target_urls:
             local_archive = cache_dir / asset_name
-            logger.info(f"[LlamaDownloader] Загрузка {asset_name}{status_suffix} ...")
+            logger.info(f"[LlamaDownloader] STAGE=download asset={asset_name}{status_suffix} url={url} -> {local_archive}")
             if progress_callback:
                 progress_callback(f"Загрузка {asset_name}{status_suffix}...", 0, 100)
 
@@ -449,24 +500,33 @@ def download_and_extract_llama_server(
                 if progress_callback:
                     progress_callback(f"Загрузка {aname}{status_suffix}...", cur, tot)
 
+            t_dl = time.perf_counter()
             try:
                 download_file(url, local_archive, _prog)
+                dl_sec = max(0.01, time.perf_counter() - t_dl)
+                size_mb = (local_archive.stat().st_size / (1024 * 1024)) if local_archive.exists() else 0.0
+                logger.info(f"[LlamaDownloader] DOWNLOAD_DONE asset={asset_name} size={size_mb:.1f}MB time={dl_sec:.1f}s speed={size_mb / dl_sec:.1f}MB/s")
                 downloaded_archives.append((asset_name, local_archive))
             except Exception as e:
-                return False, f"Ошибка при скачивании {asset_name}: {e}"
+                msg = format_llama_download_error(e, stage="download", asset_name=asset_name)
+                _record_download_failure("download", msg, e)
+                return False, msg
 
         for asset_name, local_archive in downloaded_archives:
-            logger.info(f"[LlamaDownloader] Распаковка {asset_name}{status_suffix} ...")
+            logger.info(f"[LlamaDownloader] STAGE=extract asset={asset_name}{status_suffix} -> {dest_dir}")
             if progress_callback:
                 progress_callback(f"Распаковка {asset_name}{status_suffix}...", 0, 100)
             try:
                 extract_binaries(local_archive, dest_dir)
             except Exception as e:
-                return False, f"Ошибка при распаковке {asset_name}: {e}"
+                msg = format_llama_download_error(e, stage="extract", asset_name=asset_name)
+                _record_download_failure("extract", msg, e)
+                return False, msg
         return True, ""
 
     ok_dl, err_dl = _download_and_extract_archives(urls)
     if not ok_dl:
+        logger.info(f"[LlamaDownloader] DONE ok=False duration={time.perf_counter() - t_start:.1f}s")
         return False, err_dl
 
     # Проверка бинарника
@@ -486,7 +546,9 @@ def download_and_extract_llama_server(
 
         fallback_urls = select_download_urls(assets, "cpu", cpu_avx2=False)
         if not fallback_urls:
-            return False, f"llama-server не поддерживает AVX2 (0xC000001D), но подходящая CPU-сборка без AVX2 не найдена в релизе {tag}"
+            msg = f"llama-server не поддерживает AVX2 (0xC000001D), но подходящая CPU-сборка без AVX2 не найдена в релизе {tag}"
+            _record_download_failure("fallback_select", msg)
+            return False, msg
 
         ok_fb, err_fb = _download_and_extract_archives(fallback_urls, " (CPU без AVX2)")
         if not ok_fb:
@@ -494,7 +556,135 @@ def download_and_extract_llama_server(
 
         ok, ver_info = verify_llama_server_binary(dest_dir)
 
+    total_sec = time.perf_counter() - t_start
+    logger.info(f"[LlamaDownloader] DONE ok={ok} duration={total_sec:.1f}s info={ver_info}")
     if ok:
         return True, f"llama-server успешно установлен ({ver_info})"
     else:
-        return False, f"llama-server установлен, но не прошел проверку запуска: {ver_info}"
+        msg = f"llama-server установлен, но не прошел проверку запуска: {ver_info}"
+        _record_download_failure("verify", msg)
+        return False, msg
+
+
+class LlamaDownloadManager:
+    """
+    Потокобезопасный синглтон фоновой загрузки llama-server, независимый от жизненного цикла UI-диалогов.
+    Позволяет закрывать и повторно открывать LLMEngineSettingsDialog с восстановлением прогресса/ошибки.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._is_running: bool = False
+        self._profile: Optional[str] = None
+        self._status_text: str = ""
+        self._current_bytes: int = 0
+        self._total_bytes: int = 0
+        self._last_success: Optional[bool] = None
+        self._last_message: Optional[str] = None
+        self._progress_listeners: List[Callable[[str, int, int], None]] = []
+        self._finished_listeners: List[Callable[[str, bool, str], None]] = []
+
+    def get_state(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "is_running": self._is_running,
+                "profile": self._profile,
+                "status_text": self._status_text,
+                "current_bytes": self._current_bytes,
+                "total_bytes": self._total_bytes,
+                "last_success": self._last_success,
+                "last_message": self._last_message,
+            }
+
+    def subscribe(
+        self,
+        on_progress: Optional[Callable[[str, int, int], None]] = None,
+        on_finished: Optional[Callable[[str, bool, str], None]] = None,
+    ) -> None:
+        with self._lock:
+            if on_progress is not None and on_progress not in self._progress_listeners:
+                self._progress_listeners.append(on_progress)
+            if on_finished is not None and on_finished not in self._finished_listeners:
+                self._finished_listeners.append(on_finished)
+
+    def unsubscribe(
+        self,
+        on_progress: Optional[Callable[[str, int, int], None]] = None,
+        on_finished: Optional[Callable[[str, bool, str], None]] = None,
+    ) -> None:
+        with self._lock:
+            if on_progress is not None and on_progress in self._progress_listeners:
+                self._progress_listeners.remove(on_progress)
+            if on_finished is not None and on_finished in self._finished_listeners:
+                self._finished_listeners.remove(on_finished)
+
+    def start_download(
+        self,
+        profile: str = "standard",
+        target_dir: Optional[Path] = None,
+        vendor: Optional[str] = None,
+    ) -> bool:
+        with self._lock:
+            if self._is_running:
+                logger.info(f"[LlamaDownloader] SKIP duplicate download (already running: profile={self._profile})")
+                return False
+            self._is_running = True
+            self._profile = profile
+            self._status_text = f"Загрузка {profile} с GitHub..."
+            self._current_bytes = 0
+            self._total_bytes = 0
+            self._last_success = None
+            self._last_message = None
+
+        def _on_progress(msg: str, cur: int, tot: int) -> None:
+            with self._lock:
+                self._status_text = msg
+                self._current_bytes = int(cur or 0)
+                self._total_bytes = int(tot or 0)
+                listeners = list(self._progress_listeners)
+            for cb in listeners:
+                try:
+                    cb(msg, cur, tot)
+                except Exception:
+                    pass
+
+        def _worker() -> None:
+            ok = False
+            res_str = ""
+            try:
+                ok, res_str = download_and_extract_llama_server(
+                    target_dir=target_dir,
+                    vendor=vendor,
+                    progress_callback=_on_progress,
+                    profile=profile,
+                )
+            except Exception as exc:
+                res_str = format_llama_download_error(exc, stage="worker")
+                _record_download_failure("worker", res_str, exc)
+                ok = False
+            finally:
+                with self._lock:
+                    self._is_running = False
+                    self._last_success = bool(ok)
+                    self._last_message = res_str
+                    listeners = list(self._finished_listeners)
+                for cb in listeners:
+                    try:
+                        cb(profile, bool(ok), res_str)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, daemon=True, name=f"LlamaDownload_{profile}").start()
+        return True
+
+
+_DOWNLOAD_MANAGER: Optional[LlamaDownloadManager] = None
+_DOWNLOAD_MANAGER_LOCK = threading.Lock()
+
+
+def get_llama_download_manager() -> LlamaDownloadManager:
+    global _DOWNLOAD_MANAGER
+    with _DOWNLOAD_MANAGER_LOCK:
+        if _DOWNLOAD_MANAGER is None:
+            _DOWNLOAD_MANAGER = LlamaDownloadManager()
+        return _DOWNLOAD_MANAGER
