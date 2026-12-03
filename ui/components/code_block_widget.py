@@ -57,6 +57,8 @@ _LANG_DISPLAY_NAMES = {
     "markdown": "Markdown",
     "txt": "Text",
     "text": "Text",
+    "prompt": "Prompt",
+    "negative prompt": "Negative Prompt",
 }
 
 _FENCE_OPEN_RE = re.compile(r'^[ \t]*```([a-zA-Z0-9_+#.-]*)[ \t]*$')
@@ -195,14 +197,24 @@ class CodeBlockWidget(QFrame):
     тёмный фон, плавные скруглённые углы, заголовок языка и аккуратная иконка копирования.
     """
 
-    def __init__(self, code: str = "", lang: str = "", font_size: int = 13, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        code: str = "",
+        lang: str = "",
+        font_size: int = 13,
+        parent: Optional[QWidget] = None,
+        highlight: bool = True,
+        max_browser_height: Optional[int] = None,
+    ):
         super().__init__(parent)
         self.setObjectName("CodeBlockWidget")
         self._code = ""
         self._lang = ""
+        self._highlight = bool(highlight)
+        self._max_browser_height = max_browser_height
         self._font_size = max(10, int(font_size) - 1)
 
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setStyleSheet("""
             QFrame#CodeBlockWidget {
                 background-color: #080B11;
@@ -288,6 +300,29 @@ class CodeBlockWidget(QFrame):
                 selection-background-color: #00F0FF;
                 selection-color: #000000;
             }}
+            QTextBrowser#CodeBlockBrowser QScrollBar:vertical {{
+                border: none;
+                background: transparent;
+                width: 6px;
+                margin: 2px 0px;
+            }}
+            QTextBrowser#CodeBlockBrowser QScrollBar::handle:vertical {{
+                background-color: #334155;
+                min-height: 20px;
+                border-radius: 3px;
+            }}
+            QTextBrowser#CodeBlockBrowser QScrollBar::handle:vertical:hover {{
+                background-color: #00F0FF;
+            }}
+            QTextBrowser#CodeBlockBrowser QScrollBar::add-line:vertical,
+            QTextBrowser#CodeBlockBrowser QScrollBar::sub-line:vertical {{
+                height: 0px;
+                background: none;
+            }}
+            QTextBrowser#CodeBlockBrowser QScrollBar::add-page:vertical,
+            QTextBrowser#CodeBlockBrowser QScrollBar::sub-page:vertical {{
+                background: none;
+            }}
         """)
 
     def set_font_size(self, bubble_font_size: int):
@@ -305,7 +340,15 @@ class CodeBlockWidget(QFrame):
         self._code = norm_code
         self._lang = norm_lang
         self.lang_label.setText(format_code_language_label(norm_lang))
-        self.code_browser.setHtml(highlight_code_to_html(norm_code))
+        if self._highlight:
+            self.code_browser.setHtml(highlight_code_to_html(norm_code))
+        else:
+            escaped = html.escape(norm_code)
+            self.code_browser.setHtml(
+                "<div style=\"font-family:'Cascadia Code','Consolas','JetBrains Mono',monospace; "
+                "line-height:1.42; color:#E2E8F0; white-space:pre-wrap; margin:0; padding:0;\">"
+                f"{escaped}</div>"
+            )
         self.adjust_height()
 
     def adjust_height(self, target_width: Optional[int] = None):
@@ -319,6 +362,11 @@ class CodeBlockWidget(QFrame):
         doc.setTextWidth(max(120, w))
         ideal_h = int(doc.documentLayout().documentSize().height())
         final_h = max(ideal_h + 10, 28)
+        if self._max_browser_height is not None and final_h > self._max_browser_height:
+            final_h = self._max_browser_height
+            self.code_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        else:
+            self.code_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         if abs(self.code_browser.height() - final_h) > 2:
             self.code_browser.setFixedHeight(final_h)
         self.updateGeometry()

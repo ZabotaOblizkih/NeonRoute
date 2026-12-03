@@ -195,6 +195,27 @@ class ImagePreviewDialog(FramelessDialog):
                 font-weight: 500;
                 padding: 4px 10px;
             }}
+            #ImagePreviewDialog QScrollBar:vertical {{
+                border: none;
+                background: transparent;
+                width: 6px;
+                margin: 2px 0px;
+            }}
+            #ImagePreviewDialog QScrollBar::handle:vertical {{
+                background-color: {palette['border']};
+                min-height: 24px;
+                border-radius: 3px;
+            }}
+            #ImagePreviewDialog QScrollBar::handle:vertical:hover {{
+                background-color: {palette['accent']};
+            }}
+            #ImagePreviewDialog QScrollBar::add-line:vertical,
+            #ImagePreviewDialog QScrollBar::sub-line:vertical,
+            #ImagePreviewDialog QScrollBar::add-page:vertical,
+            #ImagePreviewDialog QScrollBar::sub-page:vertical {{
+                height: 0px;
+                background: none;
+            }}
         """)
 
         if hasattr(self, "gen_info_widget") and self.gen_info_widget:
@@ -279,8 +300,22 @@ class ImagePreviewDialog(FramelessDialog):
         hdr_layout.addStretch()
         body_layout.addLayout(hdr_layout)
 
+        # 2. Scrollable Content Area (Image + Gen Info) keeping bottom actions always pinned
+        self.content_scroll = QScrollArea(self.body_widget)
+        self.content_scroll.setWidgetResizable(True)
+        self.content_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.content_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.content_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.content_scroll.setStyleSheet("background: transparent; border: none;")
+
+        scroll_inner = QWidget(self.content_scroll)
+        scroll_inner.setStyleSheet("background: transparent;")
+        scroll_layout = QVBoxLayout(scroll_inner)
+        scroll_layout.setContentsMargins(0, 0, 2, 0)
+        scroll_layout.setSpacing(10)
+
         # 2. Image Container Frame
-        img_frame = QFrame(self.body_widget)
+        img_frame = QFrame(scroll_inner)
         img_frame.setObjectName("ImageFrameContainer")
         img_frame_layout = QVBoxLayout(img_frame)
         img_frame_layout.setContentsMargins(6, 6, 6, 6)
@@ -321,8 +356,10 @@ class ImagePreviewDialog(FramelessDialog):
                 scaled = self._img_pixmap
             self.img_label.setPixmap(scaled)
             extra_h = 130 if self.generation_params else 110
-            target_w = max(560, min(scaled.width() + 48, max_w))
+            min_w = 900 if self.generation_params else 560
+            target_w = max(min_w, min(max(scaled.width() + 48, min_w), max_w))
             target_h = max(380, min(scaled.height() + extra_h, max_h))
+            self.setMinimumWidth(target_w)
             self.resize(target_w, target_h)
         else:
             self.img_label.setText("Не удалось загрузить изображение")
@@ -330,17 +367,23 @@ class ImagePreviewDialog(FramelessDialog):
             self.resize(560, 420)
 
         img_frame_layout.addWidget(self.img_label)
-        body_layout.addWidget(img_frame, stretch=1)
+        scroll_layout.addWidget(img_frame, stretch=1)
 
         # 2.5. Перенесённое меню «Инфо генерации»
         self.gen_info_widget: Optional[GenerationInfoAccordionWidget] = None
         if self.generation_params:
             self.gen_info_widget = GenerationInfoAccordionWidget(
                 self.generation_params,
-                parent=self.body_widget
+                parent=scroll_inner
             )
             self.gen_info_widget.toggled.connect(self._on_gen_info_toggled)
-            body_layout.addWidget(self.gen_info_widget)
+            scroll_layout.addWidget(self.gen_info_widget)
+
+        self.content_scroll.setWidget(scroll_inner)
+        if not self._img_pixmap.isNull():
+            base_scroll_h = self.img_label.pixmap().height() + 18 + (42 if self.generation_params else 0)
+            self.content_scroll.setMinimumHeight(min(base_scroll_h, max_h - 110))
+        body_layout.addWidget(self.content_scroll, stretch=1)
 
         # 3. Actions Row
         btn_layout = QHBoxLayout()
@@ -392,9 +435,9 @@ class ImagePreviewDialog(FramelessDialog):
                 geo.moveCenter(avail_rect.center())
                 self.move(geo.topLeft())
         else:
-            # Раскрываем контент вниз без раздувания ширины окна
+            # Раскрываем контент вниз без уменьшения изображения и без выхода за экран
             content_h = self.gen_info_widget.content_frame.sizeHint().height() if self.gen_info_widget else 200
-            max_screen_h = (avail_rect.height() - 24) if avail_rect else 900
+            max_screen_h = (avail_rect.height() - 32) if avail_rect else 880
             new_h = min(self._base_dialog_size.height() + max(180, content_h) + 12, max_screen_h)
             self.resize(self._base_dialog_size.width(), new_h)
 

@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QApplication, QSizePolicy
 )
 from qfluentwidgets import SmoothScrollDelegate
+from ui.components.code_block_widget import CodeBlockWidget
 
 def _get_selectable_text_browser():
     from ui.components.chat_bubble import SelectableTextBrowser
@@ -285,23 +286,23 @@ class GenerationInfoAccordionWidget(QWidget):
         layout.setSpacing(4)
         layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
-        self.toggle_btn = QPushButton("ℹ️ Инфо генерации ▸", self)
+        self.toggle_btn = QPushButton("Инфо генерации ▸", self)
         self.toggle_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.toggle_btn.setStyleSheet("""
             QPushButton {
-                background-color: rgba(18, 24, 38, 0.65);
-                color: #38BDF8;
-                border: 1px solid rgba(56, 189, 248, 0.3);
-                border-radius: 4px;
-                padding: 3px 8px;
+                background-color: rgba(18, 24, 38, 0.72);
+                color: #CBD5E1;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 10px;
+                padding: 5px 12px;
                 font-size: 11px;
                 font-weight: 600;
                 text-align: left;
             }
             QPushButton:hover {
-                background-color: rgba(56, 189, 248, 0.18);
+                background-color: rgba(56, 189, 248, 0.14);
                 color: #00F0FF;
-                border-color: #00F0FF;
+                border-color: rgba(0, 240, 255, 0.35);
             }
         """)
         self.toggle_btn.clicked.connect(self._toggle_collapse)
@@ -311,22 +312,21 @@ class GenerationInfoAccordionWidget(QWidget):
         self.content_frame.setObjectName("GenInfoContent")
         self.content_frame.setStyleSheet("""
             QFrame#GenInfoContent {
-                background-color: rgba(10, 14, 23, 0.90);
-                border: 1px solid rgba(0, 240, 255, 0.25);
-                border-left: 3px solid #00F0FF;
-                border-radius: 6px;
-                padding: 4px;
+                background-color: #0B0F17;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 12px;
+                padding: 6px;
             }
             QLabel {
-                color: #CBD5E1;
+                color: #94A3B8;
                 font-size: 11px;
                 background: transparent;
                 border: none;
             }
         """)
         cf_layout = QVBoxLayout(self.content_frame)
-        cf_layout.setContentsMargins(8, 6, 8, 6)
-        cf_layout.setSpacing(4)
+        cf_layout.setContentsMargins(10, 8, 10, 10)
+        cf_layout.setSpacing(6)
 
         ckpt = self.params.get("checkpoint", "SD Forge")
         seed = self.params.get("seed", -1)
@@ -335,117 +335,46 @@ class GenerationInfoAccordionWidget(QWidget):
         denoise = self.params.get("denoising_strength", 0.35)
         prompt = self.params.get("positive_prompt", "").strip()
 
-        lbl_ckpt = QLabel(f"🎨 <b>Модель:</b> {ckpt}", self.content_frame)
-        lbl_ckpt.setStyleSheet("color: #38BDF8; font-size: 11px;")
+        lbl_ckpt = QLabel(f"<span style='color:#94A3B8;'>Модель:</span> <b style='color:#38BDF8;'>{ckpt}</b>", self.content_frame)
         lbl_ckpt.setWordWrap(True)
         cf_layout.addWidget(lbl_ckpt)
 
-        lbl_seed = QLabel(f"🌱 <b>Сид:</b> {seed}", self.content_frame)
+        lbl_seed = QLabel(f"<span style='color:#94A3B8;'>Сид:</span> <span style='color:#E2E8F0;'>{seed}</span>", self.content_frame)
         lbl_seed.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         cf_layout.addWidget(lbl_seed)
 
-        lbl_settings = QLabel(f"⚙️ <b>Сэмплер:</b> {sampler} • {steps} steps • Denoise {denoise}", self.content_frame)
+        lbl_settings = QLabel(
+            f"<span style='color:#94A3B8;'>Сэмплер:</span> "
+            f"<span style='color:#E2E8F0;'>{sampler} • {steps} steps • Denoise {denoise}</span>",
+            self.content_frame
+        )
         lbl_settings.setWordWrap(True)
         cf_layout.addWidget(lbl_settings)
 
         if prompt:
-            p_header = QHBoxLayout()
-            p_header.setSpacing(4)
-            lbl_p_title = QLabel("📝 <b>Prompt:</b>", self.content_frame)
-            lbl_p_title.setStyleSheet("color: #F8FAFC; font-weight: bold; font-size: 11px;")
-            p_header.addWidget(lbl_p_title)
-            p_header.addStretch()
-
-            self.btn_copy_prompt = QPushButton("📋 Копировать", self.content_frame)
-            self.btn_copy_prompt.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            self.btn_copy_prompt.setStyleSheet("""
-                QPushButton {
-                    background-color: rgba(30, 41, 59, 0.8);
-                    color: #00F0FF;
-                    border: 1px solid rgba(0, 240, 255, 0.4);
-                    border-radius: 3px;
-                    padding: 2px 6px;
-                    font-size: 10px;
-                }
-                QPushButton:hover {
-                    background-color: #00F0FF;
-                    color: #050B14;
-                }
-            """)
-            self.btn_copy_prompt.clicked.connect(self._copy_prompt)
-            p_header.addWidget(self.btn_copy_prompt)
-            cf_layout.addLayout(p_header)
-
-            browser_cls = _get_selectable_text_browser()
-            self.prompt_browser = browser_cls(self.content_frame)
-            self.prompt_browser.setReadOnly(True)
-            self.prompt_browser.setPlainText(prompt)
-            self.prompt_browser.setStyleSheet("""
-                QTextBrowser {
-                    background-color: rgba(14, 20, 32, 0.8);
-                    color: #94A3B8;
-                    font-family: Consolas, 'Courier New', monospace;
-                    font-size: 10px;
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                    border-radius: 4px;
-                    padding: 4px;
-                }
-            """)
-            self.prompt_browser.setMinimumHeight(55)
-            self.prompt_browser.setMaximumHeight(110)
-            self.prompt_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            self._prompt_scroll_delegate = SmoothScrollDelegate(self.prompt_browser)
-            cf_layout.addWidget(self.prompt_browser)
+            self.prompt_card = CodeBlockWidget(
+                code=prompt,
+                lang="Prompt",
+                font_size=12,
+                parent=self.content_frame,
+                highlight=False,
+                max_browser_height=96,
+            )
+            self.prompt_browser = self.prompt_card.code_browser
+            cf_layout.addWidget(self.prompt_card)
 
         neg_prompt = self.params.get("negative_prompt", "").strip()
         if neg_prompt:
-            np_header = QHBoxLayout()
-            np_header.setSpacing(4)
-            lbl_np_title = QLabel("🚫 <b>Negative Prompt:</b>", self.content_frame)
-            lbl_np_title.setStyleSheet("color: #FB7185; font-weight: bold; font-size: 11px;")
-            np_header.addWidget(lbl_np_title)
-            np_header.addStretch()
-
-            self.btn_copy_neg = QPushButton("📋 Копировать", self.content_frame)
-            self.btn_copy_neg.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            self.btn_copy_neg.setStyleSheet("""
-                QPushButton {
-                    background-color: rgba(30, 41, 59, 0.8);
-                    color: #FB7185;
-                    border: 1px solid rgba(251, 113, 133, 0.4);
-                    border-radius: 3px;
-                    padding: 2px 6px;
-                    font-size: 10px;
-                }
-                QPushButton:hover {
-                    background-color: #FB7185;
-                    color: #050B14;
-                }
-            """)
-            self.btn_copy_neg.clicked.connect(self._copy_negative_prompt)
-            np_header.addWidget(self.btn_copy_neg)
-            cf_layout.addLayout(np_header)
-
-            browser_cls = _get_selectable_text_browser()
-            self.neg_browser = browser_cls(self.content_frame)
-            self.neg_browser.setReadOnly(True)
-            self.neg_browser.setPlainText(neg_prompt)
-            self.neg_browser.setStyleSheet("""
-                QTextBrowser {
-                    background-color: rgba(14, 20, 32, 0.8);
-                    color: #94A3B8;
-                    font-family: Consolas, 'Courier New', monospace;
-                    font-size: 10px;
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                    border-radius: 4px;
-                    padding: 4px;
-                }
-            """)
-            self.neg_browser.setMinimumHeight(55)
-            self.neg_browser.setMaximumHeight(110)
-            self.neg_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            self._neg_scroll_delegate = SmoothScrollDelegate(self.neg_browser)
-            cf_layout.addWidget(self.neg_browser)
+            self.neg_card = CodeBlockWidget(
+                code=neg_prompt,
+                lang="Negative Prompt",
+                font_size=12,
+                parent=self.content_frame,
+                highlight=False,
+                max_browser_height=76,
+            )
+            self.neg_browser = self.neg_card.code_browser
+            cf_layout.addWidget(self.neg_card)
 
         layout.addWidget(self.content_frame)
         self.content_frame.setVisible(False)
@@ -453,8 +382,14 @@ class GenerationInfoAccordionWidget(QWidget):
     def _toggle_collapse(self):
         self.is_expanded = not self.is_expanded
         self.content_frame.setVisible(self.is_expanded)
+        if self.is_expanded:
+            target_w = max(280, self.width() - 40)
+            if hasattr(self, "prompt_card") and self.prompt_card:
+                self.prompt_card.adjust_height(target_w)
+            if hasattr(self, "neg_card") and self.neg_card:
+                self.neg_card.adjust_height(target_w)
         arrow = "▾" if self.is_expanded else "▸"
-        self.toggle_btn.setText(f"ℹ️ Инфо генерации {arrow}")
+        self.toggle_btn.setText(f"Инфо генерации {arrow}")
         self.updateGeometry()
         self.toggled.emit(self.is_expanded)
 
@@ -466,16 +401,15 @@ class GenerationInfoAccordionWidget(QWidget):
         accent = palette.get("accent", "#00F0FF")
         card_border = palette.get("card_border", "#334155")
         text_sec = palette.get("text_secondary", "#94A3B8")
-        text_pri = palette.get("text_primary", "#F8FAFC")
-        term_bg = palette.get("terminal_bg", "#0F172A")
+        term_bg = palette.get("terminal_bg", "#0B0F17")
 
         self.toggle_btn.setStyleSheet(f"""
             QPushButton {{
                 background-color: {card_bg};
                 color: {accent};
                 border: 1px solid {card_border};
-                border-radius: 6px;
-                padding: 4px 10px;
+                border-radius: 10px;
+                padding: 5px 12px;
                 font-size: 11px;
                 font-weight: 600;
                 text-align: left;
@@ -489,8 +423,7 @@ class GenerationInfoAccordionWidget(QWidget):
             QFrame#GenInfoContent {{
                 background-color: {term_bg};
                 border: 1px solid {card_border};
-                border-left: 3px solid {accent};
-                border-radius: 8px;
+                border-radius: 12px;
                 padding: 6px;
             }}
             QLabel {{
@@ -500,52 +433,11 @@ class GenerationInfoAccordionWidget(QWidget):
                 border: none;
             }}
         """)
-        btn_copy_qss = f"""
-            QPushButton {{
-                background-color: {card_bg};
-                color: {accent};
-                border: 1px solid {card_border};
-                border-radius: 4px;
-                padding: 2px 8px;
-                font-size: 10px;
-                font-weight: 500;
-            }}
-            QPushButton:hover {{
-                background-color: {card_hover};
-                border-color: {accent};
-            }}
-        """
-        if hasattr(self, "btn_copy_prompt") and self.btn_copy_prompt:
-            self.btn_copy_prompt.setStyleSheet(btn_copy_qss)
-        if hasattr(self, "btn_copy_neg") and self.btn_copy_neg:
-            self.btn_copy_neg.setStyleSheet(btn_copy_qss)
-
-        browser_qss = f"""
-            QTextBrowser {{
-                background-color: rgba(10, 14, 23, 0.7);
-                color: {text_pri};
-                font-family: Consolas, 'Courier New', monospace;
-                font-size: 11px;
-                border: 1px solid {card_border};
-                border-radius: 6px;
-                padding: 6px;
-            }}
-        """
-        if hasattr(self, "prompt_browser") and self.prompt_browser:
-            self.prompt_browser.setStyleSheet(browser_qss)
-        if hasattr(self, "neg_browser") and self.neg_browser:
-            self.neg_browser.setStyleSheet(browser_qss)
 
     def _copy_prompt(self):
-        prompt = self.params.get("positive_prompt", "")
-        if prompt:
-            QApplication.clipboard().setText(prompt)
-            self.btn_copy_prompt.setText("✔ Скопировано")
-            QTimer.singleShot(1800, lambda: self.btn_copy_prompt.setText("📋 Копировать"))
+        if hasattr(self, "prompt_card") and self.prompt_card:
+            self.prompt_card._on_copy_clicked()
 
     def _copy_negative_prompt(self):
-        neg_prompt = self.params.get("negative_prompt", "")
-        if neg_prompt:
-            QApplication.clipboard().setText(neg_prompt)
-            self.btn_copy_neg.setText("✔ Скопировано")
-            QTimer.singleShot(1800, lambda: self.btn_copy_neg.setText("📋 Копировать"))
+        if hasattr(self, "neg_card") and self.neg_card:
+            self.neg_card._on_copy_clicked()
