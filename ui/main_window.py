@@ -1070,12 +1070,18 @@ class MainWindow(
     def _on_shutdown_finished(self):
         logger.info("Graceful shutdown completed. Exiting application.")
         self._shutdown_completed = True
-        if hasattr(self, "_shutdown_dialog") and self._shutdown_dialog:
+        if getattr(self, "_shutdown_worker", None) is not None:
             try:
-                self._shutdown_dialog.close()
-                self._shutdown_dialog.deleteLater()
+                self._shutdown_worker.wait(2000)
             except Exception:
                 pass
+            self._shutdown_worker = None
+        if getattr(self, "_shutdown_dialog", None) is not None:
+            try:
+                self._shutdown_dialog.close()
+            except Exception:
+                pass
+            self._shutdown_dialog = None
         QApplication.quit()
 
     def _on_reminder_triggered(self, text: str):

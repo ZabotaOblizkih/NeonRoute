@@ -163,6 +163,7 @@ flowchart TD
 6. **System Entry Point & Logging Hygiene (`main.py`)**:
    - `pythonw.exe` Guard: автоматическое перенаправление `sys.stdout` в `logs/stdout.log` и `sys.stderr` в `logs/stderr.log` при запуске приложения без консоли (`pythonw.exe`), предотвращающее аварийные падения библиотек инференса (`'NoneType' object has no attribute 'write'`).
    - Изоляция сбоев и аварийный дамп: регистрация обработчиков `sys.excepthook`, `threading.excepthook` и активация `faulthandler.enable(file=crash_file)` для гарантированной фиксации трассировок всех потоков в `logs/crash.log` при непредвиденных исключениях и сбоях уровня C-рантайма.
+   - Детерминированное завершение работы: управляемая остановка сторожевого потока `ShutdownWorker` (`threading.Event`), ожидание `ShutdownWorker.wait(2000)` в `MainWindow._on_shutdown_finished()` и явное освобождение `app._main_window`/`splash` + `gc.collect()` после `app.exec()` до разрушения C++-экземпляра `QApplication` (защита от `0xC0000005` при выходе).
 
 ---
 
@@ -1171,8 +1172,8 @@ classDiagram
 ```
 
 - **Предотвращение коллизий sip.wrappertype**: все 13 миксинов контроллеров являются чистыми классами Python без прямого наследования от `QObject` или `QWidget`. Точкой входа в метакласс Qt выступает сам `MainWindow`.
-- **Выделенные Presenter-классы**:
-  - `ReminderController`: полностью инкапсулирует опрос SQLite-базы напоминаний, показ всплывающих карточек `ReminderToast` и имеет явный метод жизненного цикла `cleanup()` для предотвращения утечек таймеров при закрытии окна.
+- **Выделенные Presenter-классы и автономные напоминания**:
+  - `ReminderController`: полностью инкапсулирует опрос SQLite-базы напоминаний, показ всплывающих карточек `ReminderToast`, безопасный PowerShell Windows Toast (`NR_TOAST_TEXT` с проверкой stderr/кода возврата в daemon-потоке), сквозное `[Reminder]`-логирование и метод жизненного цикла `cleanup()` для предотвращения утечек таймеров при закрытии окна. Создание напоминаний в режиме Ассистента переведено на автономный вызов LLM `<<TOOL:set_reminder ...>>` (инструкция в статическом ядре `AssistantPromptBuilder`, удержание незавершённого тега в `_flush_stream_buffer()`, однопроходное выполнение и очистка в `AssistantFlowControllerMixin._handle_assistant_llm_response()`, автокоррекция перехода через полночь `<24ч` в `ToolEngine.set_reminder()` и идемпотентность `±60 с` в `MemoryDB.add_reminder()`).
   - `HeaderStateController`: управляет динамическим состоянием шапки окна, светодиодными индикаторами, прогресс-баром генерации Forge и синхронизацией визуальной темы режимов.
 - **Инкапсуляция кинематики скролла**: логика мягкой автопрокрутки, флаг залипания внизу (`_is_at_bottom`) и обработка плавающей кнопки `FloatingScrollDownButton` инкапсулированы в `ChatFlowControllerMixin`, исключив захламление основного класса окна.
 - **Шина событий (EventBus)**: слабосвязанное взаимодействие между слоями через типизированные сигналы PyQt6 (`lms_status_changed`, `forge_status_changed`, `action_completed`, `model_installed`, `hardware_stats`).
@@ -1671,9 +1672,10 @@ flowchart TD
 2. **CPU-трекер стиля общения (`update_user_style_metrics`)**:
    - Работает строго в режиме Ассистента (`mode == "assistant"`, игнорируя `engineer` и `roleplay`), вычисляя EMA ($\alpha = 0.15$) для `avg_chars`, `code_ratio`, `question_ratio`, `sample_count` в `user_dossier['style_metrics']` (0 МБ VRAM, без выставления `dossier_dirty`).
    - При `sample_count >= 5` фасад `UserProfileManager.get_effective_dossier_context()` добавляет компактную строку стиля в `<UserDossier>`.
-3. **Разделение контуров в `UserSettingsDialog` («О себе» vs «Знания о вас»)**:
+3. **Разделение контуров в `UserSettingsDialog` («О себе» vs «Знания о вас») и единые скроллбары**:
    - Поле **«О себе»** (`asst_bio_input`) хранится в `UserProfileManager` (`data/user_profiles.json`) и попадает в статичный `<UserInfo>` (`messages[0]`).
    - Поле **«Знания о вас»** (`asst_knowledge_input`) загружает срез `get_editable_knowledge_summary()` с кнопкой обновления `btn_refresh_knowledge` и сохраняет ручные правки через `save_manual_knowledge_summary()` со сбросом `dossier_dirty` (строго при реальном изменении текста, без холостой перезаписи при смене имени/аватара).
+   - Устаревшие дубли выбора модели LM Studio и режима автогенерации арта удалены со вкладки «Ассистент», а для всех областей прокрутки (`#UserSettingsDialog QScrollBar`) применена единая адаптивная стилизация.
 
 #### 6.5.9. Эпизодическая память ролевого режима (`rp_memory` / `rp_memories`, `RPCastExtractor`, `RPCastManager`)
 1. **Векторная память сессии (`MemoryDB.add_rp_memory`, `search_rp_memories`)**:

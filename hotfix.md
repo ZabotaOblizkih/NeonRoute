@@ -1,5 +1,45 @@
 # История изменений и релизов NeonRoute
 
+## Текущие изменения (2026-12-03)
+
+> **Ключевое обновление:** перевод напоминаний в режиме Ассистента на автономный вызов LLM (`<<TOOL:set_reminder ...>>`) со сквозным `[Reminder]`-логированием, защитой от дублей и безопасным Windows Toast; полировка интерфейсов «Настройки профиля и Эларии», «Знания Эларии» и «Модели генерации»; устранение нативного сбоя `access violation (0xC0000005)` при выходе из приложения.
+
+### Что изменилось
+
+#### Автономные напоминания, надёжность уведомлений и диагностика
+- **Автономный вызов `<<TOOL:set_reminder>>` в режиме Ассистента:** удалён жёсткий входной regex-перехватчик (`напомни...`), спецификация инструмента добавлена в статическое ядро системного промпта Эларии, при стриминге незавершённый тег `<<TOOL` / `<<` скрывается в буфере, а при финализации ответа выполняется в один проход с очисткой тега и выводом статусной строки.
+- **Защита времени, идемпотентность и безопасный Windows Toast:** добавлена автокоррекция перехода через полночь (`<24 ч` → `+1 день`), отсечение дат в далёком прошлом, защита от дублей в SQLite (`±60 с` для `pending`), передача текста в PowerShell через переменную окружения `NR_TOAST_TEXT` (без поломок на кавычках и `$`) с проверкой кода возврата/stderr в фоне, а также сквозное `[Reminder]`-логирование на всех этапах.
+
+#### Интерфейс настроек, «Знания Эларии» и «Модели генерации»
+- **Настройки профиля и Эларии:** убраны устаревшие поля выбора модели LM Studio и режима автогенерации арта со вкладки «Ассистент»; добавлена единая адаптивная стилизация скроллбаров для всех областей прокрутки диалога (включая «Ролевой чат»).
+- **Знания Эларии:** счётчик проиндексированных документов и триггеров перенесён из общей шапки внутрь вкладки «База знаний» (отображается только при открытой базе знаний).
+- **Модели генерации:** увеличена минимальная ширина кнопки «Проверить выбор» (без обрезки текста), а в полях «Файл чекпоинта Forge» и «Триггеры стиля» длинный текст теперь отображается с начала строки.
+
+#### Чистое завершение работы приложения
+- **Устранение `access violation (0xC0000005)` при выходе:** сторожевой поток `ShutdownWorker` переведён на управляемую остановку через `threading.Event`, перед `QApplication.quit()` выполняется ожидание завершения `ShutdownWorker` и синхронное закрытие диалога прогресса, а в `main.py` главное окно и сплэш явно освобождаются до разрушения `QApplication`.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Автономные напоминания и сквозное логирование (`services/assistant_prompt_builder.py`, `services/tool_engine.py`, `services/memory_db.py`, `ui/controllers/chat_flow_controller.py`, `ui/controllers/assistant_flow_controller.py`, `ui/controllers/reminder_controller.py`):**
+  - В `AssistantPromptBuilder` (`SYSTEM_PERSONA_TEMPLATE`) добавлена компактная секция `### ИНСТРУМЕНТ НАПОМИНАНИЙ` в статическом префиксе.
+  - В `ChatFlowControllerMixin._on_send_clicked()` удалён входной regex-перехватчик `r'^\s*(?:элария,?\s*)?напомни\b'`; в `_flush_stream_buffer()` добавлено удержание хвоста `<<TOOL|<<$` до завершения генерации.
+  - В `AssistantFlowControllerMixin._handle_assistant_llm_response()` реализовано однопроходное выполнение `set_reminder` через `ToolEngine.execute_tool_call()`, очистка тегов через `ToolEngine.strip_tool_tags()` и добавление статусной строки `⏰` / `⚠️`.
+  - В `ToolEngine.set_reminder()` добавлены автокоррекция перехода через полночь (`<24h`), отказ при далёком прошлом и логирование `[Reminder]`; в `MemoryDB.add_reminder()` — идемпотентность в окне `±60` с.
+  - В `ReminderController._dispatch_toast()` текст передаётся в PowerShell через `NR_TOAST_TEXT` (`$env:NR_TOAST_TEXT`), добавлена фоновая проверка кода возврата/stderr (`_monitor_powershell_toast`) и логирование `[Reminder]` по всем 3 каналам уведомлений.
+- **Полировка диалогов UI (`ui/dialogs/user_settings_dialog.py`, `ui/dialogs/knowledge_manager_dialog.py`, `ui/models_manager_dialog.py`, `ui/models_manager/mixins.py`):**
+  - В `UserSettingsDialog` удалены `combo_asst_model`, `art_mode_segmented`, `_RadioCompat` и CSS `ComboBox`; добавлены правила `#UserSettingsDialog QScrollBar:vertical/horizontal` в `update_adaptive_palette()`.
+  - В `KnowledgeManagerDialog` виджет `self.caption_label` перенесён в `self.docs_page` (`docs_layout`) над панелью кнопок.
+  - В `ModelsManagerDialog` для `btn_test_match` `setFixedWidth(150)` заменён на `setMinimumWidth(175)`; в `mixins.py` добавлен `_reset_cursor_start()` для `combo_checkpoint` и `edit_style_triggers`.
+- **Жизненный цикл завершения работы (`ui/workers/shutdown_worker.py`, `ui/main_window.py`, `main.py`):**
+  - В `ShutdownWorker` добавлен `self._stop_watchdog = threading.Event()` (`wait(8.0)` + `finally: set()`).
+  - В `MainWindow._on_shutdown_finished()` добавлено `self._shutdown_worker.wait(2000)` и закрытие `_shutdown_dialog` без `.deleteLater()` перед `QApplication.quit()`.
+  - В `main.py` после `app.exec()` выполняются отвязка `app._main_window` / `splash`, `gc.collect()`, `logging.shutdown()` и `sys.exit(exit_code)`.
+- **Тесты (`tests/test_reminders.py`, `tests/ui/test_user_settings_dialog.py`):**
+  - Добавлен `tests/test_reminders.py` (парсинг/вырезание `<<TOOL:set_reminder>>`, точный и относительный форматы времени, переход через полночь, отклонение прошлого/невалидного времени, идемпотентность `MemoryDB.add_reminder()` и `get_due_reminders()`).
+  - Обновлён `tests/ui/test_user_settings_dialog.py` под удаление легаси-полей.
+
 ## Текущие изменения (2026-12-02)
 
 > **Ключевое обновление:** повышена надёжность проверки обновлений на GitHub Releases — добавлены раздельные таймауты, автоматические повторы, обход проблемного системного прокси, прямой fallback в обход `api.github.com` и безопасное завершение фоновых воркеров при закрытии окна обновлений.

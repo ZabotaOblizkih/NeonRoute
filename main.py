@@ -4,6 +4,7 @@ Optimized for 8 GB VRAM (RTX 5050 Laptop / MSI Cyborg 15)
 Main Entry Point
 """
 
+import gc
 import os
 import sys
 import logging
@@ -277,7 +278,20 @@ def main():
     # 15 ms delay gives the event loop one full paint cycle so the splash
     # frame is composited on-screen before the blocking import starts.
     QTimer.singleShot(15, _boot_main_window)
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    win = getattr(app, "_main_window", None)
+    app._main_window = None
+    if win is not None:
+        del win
+    if splash is not None:
+        try:
+            splash.close()
+        except Exception:
+            pass
+        del splash
+    gc.collect()
+    logging.shutdown()
+    sys.exit(exit_code)
     # --- End splash integration ---
 
 
