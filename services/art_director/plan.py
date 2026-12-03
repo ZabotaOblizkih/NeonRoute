@@ -96,6 +96,8 @@ class GenerationPlan:
     adetailer_hands_source: Optional[str] = None
     archetype: str = "unknown"
     raw_prompt: Optional[str] = None
+    init_image_path: Optional[str] = None
+    edit_mode: str = "new"
 
     def __post_init__(self):
         if self.prompt and not self.positive_prompt:
@@ -158,6 +160,8 @@ class GenerationPlan:
             "adetailer_hands_prompt": self.adetailer_hands_prompt,
             "adetailer_hands_negative_prompt": self.adetailer_hands_negative_prompt,
             "ad_mask_blur": self.ad_mask_blur,
+            "init_image_path": self.init_image_path,
+            "edit_mode": self.edit_mode,
             "output_dir": output_dir,
             "session_id": session_id
         }
@@ -179,7 +183,12 @@ class GenerationPlan:
             face_ad_prompt = self.ad_prompt if self.ad_prompt is not None else (self.prompt or self.positive_prompt or "")
             face_ad_negative = self.ad_negative_prompt if self.ad_negative_prompt is not None else (self.negative_prompt or "")
 
-            hand_ad_prompt = self.adetailer_hands_prompt if self.adetailer_hands_prompt is not None else face_ad_prompt
+            if self.adetailer_hands_prompt is not None:
+                hand_ad_prompt = self.adetailer_hands_prompt
+            elif face_ad_prompt == "[SKIP]":
+                hand_ad_prompt = self.prompt or self.positive_prompt or ""
+            else:
+                hand_ad_prompt = face_ad_prompt
             hand_ad_negative = self.adetailer_hands_negative_prompt if self.adetailer_hands_negative_prompt is not None else face_ad_negative
 
             face_model_name = getattr(self, "adetailer_face_model", "face_yolov8m.pt")

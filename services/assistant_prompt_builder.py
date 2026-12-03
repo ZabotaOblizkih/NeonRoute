@@ -30,6 +30,11 @@ ART_DIRECTOR_ASSISTANT_JSON_SCHEMA = {
                     "type": "string",
                     "description": "1 short, natural conversational reply from Elaria in Russian for the chat bubble (e.g., 'Секунду, перевожу образ в кадр...')."
                 },
+                "edit_mode": {
+                    "type": "string",
+                    "enum": ["new", "edit_image", "fix_hands"],
+                    "description": "'new' for a fresh image; 'edit_image' to modify colors/outfit/details of the last generated image while keeping pose and background; 'fix_hands' to polish only fingers/hands without altering the rest of the image."
+                },
                 "scene_prompt": {
                     "type": "string",
                     "description": "14 to 22 comma-separated English visual tags/phrases for the full scene (NO CLI flags like --ar, --model, --neg, --self). Must include an expressive camera angle (e.g., 3/4 view, slightly low angle), subject appearance/outfit details, a self-contained hand pose (never resting hands on tables/furniture in thigh-up shots), and physically consistent directional lighting."
@@ -62,6 +67,7 @@ ART_DIRECTOR_ASSISTANT_JSON_SCHEMA = {
             },
             "required": [
                 "reply_ru",
+                "edit_mode",
                 "scene_prompt",
                 "face_prompt",
                 "hands_prompt",
@@ -311,13 +317,14 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "   - `is_self_portrait`: set to `true` ONLY when the user asks to see YOU ('покажи себя', 'селфи'). "
     "When `true` — completely omit gender, age, hair, eyes and facial features from ALL prompt fields.\n\n"
 
-    "5. **Follow-up Edits:**\n"
-    "   Keep previous scene context and apply only the requested changes. "
+    "5. **Follow-up Edits & `edit_mode`:**\n"
+    "   If `[LastArt: available=true]` is present in `<TurnContext>` and the user asks to tweak colors/outfit/details of the previous image, reuse the previous prompt from history with the targeted change and set `\"edit_mode\": \"edit_image\"`. If the user asks to fix/polish fingers or hands on the previous image, reuse the previous prompt and set `\"edit_mode\": \"fix_hands\"`. Otherwise set `\"edit_mode\": \"new\"`. "
     "When zooming in — remove distant framing (`wide shot`, `full body`) and lower-body tags (`pants`, `skirt`, `shoes`, `legs`).\n\n"
 
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
+    '  "edit_mode": "new" | "edit_image" | "fix_hands",\n'
     '  "scene_prompt": "21-36 English tags for full scene (no brackets or --flags)",\n'
     '  "face_prompt": "8-17 tags STRICTLY for face ADetailer (eyes, gaze, hair, expression, skin, light; NO clothes/hands/background; empty string if face is hidden)",\n'
     '  "hands_prompt": "7-15 tags STRICTLY for hands ADetailer (anatomical fingers, natural hand pose, realistic skin texture, light; do NOT name held items so ADetailer does not duplicate objects onto both hands; NO face/hair/background; empty string if hands are hidden or no humans)",\n'
@@ -369,13 +376,14 @@ GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
     "   - `is_self_portrait`: set to `true` ONLY when the user asks to show YOU ('покажи себя', 'селфи', 'ты' in self-referential context). "
     "When `true` — completely omit gender, age, hair, eyes and facial features from ALL prompt fields.\n\n"
 
-    "5. **Follow-up Edits:**\n"
-    "   Keep previous scene context and apply only the requested changes. "
+    "5. **Follow-up Edits & `edit_mode`:**\n"
+    "   If `[LastArt: available=true]` is present in `<TurnContext>` and the user asks to tweak colors/outfit/details of the previous image, reuse the previous prompt from history with the targeted change and set `\"edit_mode\": \"edit_image\"`. If the user asks to fix/polish fingers or hands on the previous image, reuse the previous prompt and set `\"edit_mode\": \"fix_hands\"`. Otherwise set `\"edit_mode\": \"new\"`. "
     "When zooming in — remove distant framing (`wide shot`, `full-length shot`) and lower-body clothing/items (`pants`, `skirt`, `boots`, `legs`).\n\n"
 
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
+    '  "edit_mode": "new" | "edit_image" | "fix_hands",\n'
     '  "scene_prompt": "25-45 English descriptive phrases for full scene (no brackets, booru tags, or --flags)",\n'
     '  "face_prompt": "7-14 phrases STRICTLY for face crop (eyes, gaze, hair, expression, skin, light; NO clothes/hands/background; empty string if face is hidden)",\n'
     '  "hands_prompt": "6-12 phrases STRICTLY for hands crop (anatomical fingers, natural hand pose, realistic skin texture, light; do NOT name held items or grips so ADetailer does not duplicate objects; NO face/hair/background; empty string if hands are hidden or no people)",\n'
@@ -404,10 +412,11 @@ CINEMATIC_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "   - `aspect_ratio`: DEFAULT `\"cinematic\"` (16:9). Use `\"ultrawide\"` (21:9) for `21:9`/`ultrawide`/`анаморф`/panoramas. Use `\"portrait\"` or `\"square\"` ONLY if explicitly demanded.\n"
     "   - **Strict Negative Prompt Rule:** `negative_prompt` MUST be `\"\"` (empty string) by default. NEVER add standard quality/anatomy negative tags (`bad anatomy`, `worst quality`, `lowres`, `extra fingers`, `watermark`, etc.) or textual inversions on your own. Populate `negative_prompt` ONLY if the user explicitly asks to exclude or remove something (e.g., 'без X', 'убери X', 'no X')—in that case, omit X from `scene_prompt` and list ONLY those excluded English tags in `negative_prompt` (for 'без людей': keep `no humans` in `scene_prompt`, put `people, humans` in `negative_prompt`).\n"
     "   - `is_self_portrait`: `true` ONLY when asked to show YOU ('покажи себя/селфи'). When `true`, OMIT gender, age, hair, eyes, and facial features from ALL prompt fields.\n"
-    "5. **Follow-up Edits:** Keep previous scene context, apply only requested edits. When zooming in, strip distant framing (`wide shot`, `full body`) and lower-body tags (`pants`, `skirt`, `boots`, `legs`).\n\n"
+    "5. **Follow-up Edits & `edit_mode`:** If `[LastArt: available=true]` is present in `<TurnContext>` and the user asks to tweak colors/outfit/details of the previous image, reuse the previous prompt with the targeted change and set `\"edit_mode\": \"edit_image\"`; if asked to fix/polish fingers or hands, set `\"edit_mode\": \"fix_hands\"`; otherwise `\"new\"`. When zooming in, strip distant framing (`wide shot`, `full body`) and lower-body tags (`pants`, `skirt`, `boots`, `legs`).\n\n"
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
+    '  "edit_mode": "new" | "edit_image" | "fix_hands",\n'
     '  "scene_prompt": "21-36 English keyword tags for widescreen movie still (no brackets or --flags)",\n'
     '  "face_prompt": "8-16 tags STRICTLY for face ADetailer (eyes, gaze, hair, expression, skin, light; NO clothes/hands/bg; \'\' if face hidden)",\n'
     '  "hands_prompt": "9-15 tags STRICTLY for hands ADetailer (anatomical fingers, natural hand pose, realistic skin texture, light; avoid naming held items or grips so ADetailer does not duplicate objects onto both hands; NO face/hair/bg; \'\' if hands hidden/no humans)",\n'
@@ -436,10 +445,11 @@ CINEMATIC_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
     "   - `aspect_ratio`: DEFAULT `\"cinematic\"` (16:9). Use `\"ultrawide\"` (21:9) for `21:9`/`ultrawide`/`анаморф`/panoramas. Use `\"portrait\"` or `\"square\"` ONLY if explicitly demanded.\n"
     "   - **Strict Negative Prompt Rule:** `negative_prompt` MUST be `\"\"` (empty string) by default. NEVER add standard quality/anatomy negatives (`bad anatomy`, `blurry`, `extra fingers`, `watermark`, etc.) on your own. Populate `negative_prompt` ONLY if the user explicitly asks to exclude or remove something (e.g., 'без X', 'убери X', 'no X')—in that case, omit X from `scene_prompt` and list ONLY those excluded English phrases in `negative_prompt`.\n"
     "   - `is_self_portrait`: `true` ONLY when asked to show YOU ('покажи себя/селфи'). When `true`, OMIT gender, age, hair, eyes, and facial features from ALL prompt fields.\n"
-    "5. **Follow-up Edits:** Keep previous scene context, apply only requested edits. When zooming in, strip distant framing (`wide establishing shot`, `wide shot`, `full-length shot`) and lower-body items (`pants`, `skirt`, `boots`, `legs`).\n\n"
+    "5. **Follow-up Edits & `edit_mode`:** If `[LastArt: available=true]` is present in `<TurnContext>` and the user asks to tweak colors/outfit/details of the previous image, reuse the previous prompt with the targeted change and set `\"edit_mode\": \"edit_image\"`; if asked to fix/polish fingers or hands, set `\"edit_mode\": \"fix_hands\"`; otherwise `\"new\"`. When zooming in, strip distant framing (`wide establishing shot`, `wide shot`, `full-length shot`) and lower-body items (`pants`, `skirt`, `boots`, `legs`).\n\n"
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
     "{{\n"
     '  "reply_ru": "1 короткая живая фраза Эларии на русском для бабла чата",\n'
+    '  "edit_mode": "new" | "edit_image" | "fix_hands",\n'
     '  "scene_prompt": "24-36 English descriptive phrases for widescreen movie still (no brackets, booru tags, or --flags)",\n'
     '  "face_prompt": "8-17 phrases STRICTLY for face crop (eyes, gaze, hair, expression, skin, light; NO clothes/hands/bg; \'\' if face hidden)",\n'
     '  "hands_prompt": "7-15 phrases STRICTLY for hands crop (anatomical fingers, natural hand pose, realistic skin texture, light; avoid naming held items or grips so ADetailer does not duplicate objects onto both hands; NO face/hair/bg; \'\' if hands hidden/no people)",\n'
@@ -1121,14 +1131,28 @@ class AssistantPromptBuilder:
         reason = ""
 
         session_metadata = kwargs.get("session_metadata")
-        if not session_metadata and kwargs.get("session_id"):
+        sess_obj = None
+        if kwargs.get("session_id"):
             try:
                 from services.session_manager import SessionManager
-                sess = SessionManager._sessions_cache.get(str(kwargs.get("session_id"))) or SessionManager.load_session(str(kwargs.get("session_id")))
-                if sess and isinstance(sess, dict):
-                    session_metadata = sess.get("metadata", {})
+                sess_obj = SessionManager._sessions_cache.get(str(kwargs.get("session_id"))) or SessionManager.load_session(str(kwargs.get("session_id")))
+                if not session_metadata and isinstance(sess_obj, dict):
+                    session_metadata = sess_obj.get("metadata", {})
             except Exception:
                 pass
+
+        last_art_available = bool(kwargs.get("last_art_available", False))
+        if not last_art_available:
+            last_gen_cand = kwargs.get("last_generation") or (sess_obj.get("last_generation") if isinstance(sess_obj, dict) else None)
+            if isinstance(last_gen_cand, dict):
+                cand_img = last_gen_cand.get("image_path")
+                if cand_img:
+                    try:
+                        from pathlib import Path
+                        last_art_available = Path(str(cand_img)).is_file()
+                    except Exception:
+                        last_art_available = False
+        last_art_section = "[LastArt: available=true]\n\n" if last_art_available else ""
 
         manual_skill = (
             kwargs.get("active_assistant_skill")
@@ -1172,6 +1196,7 @@ class AssistantPromptBuilder:
             passive_memory_block,
             knowledge_section,
             attached_section,
+            last_art_section,
             skill_section
         ]
         body = "".join(part for part in turn_parts if part).strip()
@@ -1402,7 +1427,8 @@ class AssistantPromptBuilder:
         target_model_id: str = "realistic",
         target_model_desc: str = "",
         architecture: Optional[str] = None,
-        skill_name: str = "gallery"
+        skill_name: str = "gallery",
+        last_art_available: bool = False,
     ) -> str:
         if not architecture:
             architecture = resolve_model_architecture(target_model_id)
@@ -1413,4 +1439,5 @@ class AssistantPromptBuilder:
             model_hint=model_hint,
             target_model_id=target_model_id
         )
-        return f"{user_query.strip()}{directive}"
+        prefix = "<TurnContext>\n[LastArt: available=true]\n</TurnContext>\n\n" if last_art_available else ""
+        return f"{prefix}{user_query.strip()}{directive}"

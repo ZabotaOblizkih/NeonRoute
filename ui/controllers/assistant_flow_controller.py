@@ -571,7 +571,10 @@ class AssistantFlowControllerMixin:
                 "seed": last_seed,
                 "prompt": last_prompt,
                 "positive_prompt": gen_params.get("positive_prompt", ""),
-                "checkpoint": gen_params.get("checkpoint", "")
+                "checkpoint": gen_params.get("checkpoint", ""),
+                "image_path": str(img_path) if img_path else gen_params.get("image_path"),
+                "width": gen_params.get("width"),
+                "height": gen_params.get("height"),
             }
             self._last_art_meta = last_meta
             if getattr(self, "current_session", None) and isinstance(self.current_session, dict):

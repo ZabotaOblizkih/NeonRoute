@@ -1239,6 +1239,28 @@ class ArtDirector:
         width = arch_cfg["width"]
         height = arch_cfg["height"]
 
+        eff_edit_mode = getattr(intent, "edit_mode", "new") or "new"
+        init_img_path = getattr(intent, "init_image_path", None)
+        is_img2img_mode = bool(
+            init_img_path
+            and Path(str(init_img_path)).is_file()
+            and eff_edit_mode in ("edit_image", "fix_hands")
+        )
+        if not is_img2img_mode and eff_edit_mode in ("edit_image", "fix_hands"):
+            eff_edit_mode = "new"
+            init_img_path = None
+
+        if is_img2img_mode:
+            try:
+                from PIL import Image
+                with Image.open(str(init_img_path)) as _src_im:
+                    src_w, src_h = _src_im.size
+                if src_w > 0 and src_h > 0:
+                    width = int(src_w)
+                    height = int(src_h)
+            except Exception as _e_dim:
+                logger.debug(f"[ArtDirector] Не удалось прочитать размеры init_image '{init_img_path}': {_e_dim}")
+
         # Настройка Hi-Res Fix и единый резолвинг ADetailer (SSOT)
         is_bg = bool(intent.is_scene_background)
         _is_xl_v = bool(arch_cfg.get("is_xl") or "xl" in str(arch_cfg.get("architecture", "")).lower() or is_sdxl_checkpoint(target_ckpt))
@@ -1247,12 +1269,15 @@ class ArtDirector:
             canon=canon,
             is_bg=is_bg,
             is_xl=_is_xl_v,
-            wants_hands=False,
+            wants_hands=(eff_edit_mode == "fix_hands"),
         )
         enable_ad = ad_cfg["enable_adetailer"]
         hands_enabled = ad_cfg["hands_enabled"]
 
-        if "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
+        if is_img2img_mode:
+            req_enable_hr = False
+            req_hr_scale = 1.0
+        elif "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
             req_enable_hr = bool(model_pipeline["enable_hr"]) and not is_bg
             req_hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if req_enable_hr else 1.0
         else:
@@ -1265,7 +1290,16 @@ class ArtDirector:
 
         default_upscaler = "R-ESRGAN 4x+"
         hr_upscaler = model_pipeline.get("hires_upscaler") or model_pipeline.get("hr_upscaler") or default_upscaler
-        denoising_strength = float(model_pipeline.get("hires_denoise", 0.35))
+        if is_img2img_mode:
+            if eff_edit_mode == "fix_hands":
+                denoising_strength = float(intent.denoising_strength) if intent.denoising_strength is not None else 0.02
+            else:
+                if intent.denoising_strength is not None:
+                    denoising_strength = float(intent.denoising_strength)
+                else:
+                    denoising_strength = 0.48 if steps <= 12 else 0.35
+        else:
+            denoising_strength = float(model_pipeline.get("hires_denoise", 0.35))
         configured_hr_steps = model_pipeline.get("hr_second_pass_steps")
         hr_second_pass_steps = resolve_hires_second_pass_steps(
             base_steps=steps,
@@ -1274,22 +1308,26 @@ class ArtDirector:
         )
 
         # Адаптивный резолвер Hires.fix под реальный бюджет VRAM с диагностическим паспортом
-        hires_res = self._resolve_hires_policy_for_plan(
-            width=width,
-            height=height,
-            architecture=arch_cfg.get("architecture") or ("sdxl" if arch_cfg.get("is_xl") else "sd15"),
-            checkpoint=target_ckpt,
-            enable_adetailer=enable_ad,
-            enable_hand_adetailer=hands_enabled,
-            requested_enable_hr=req_enable_hr,
-            requested_hr_scale=req_hr_scale,
-            hr_upscaler=hr_upscaler,
-            ad_inpaint_size=ad_cfg.get("face_inpaint_size", 512),
-            active_lora_count=len(all_loras_in_prompt) if "all_loras_in_prompt" in locals() else 0,
-        )
+        if is_img2img_mode:
+            enable_hr = False
+            hr_scale = 1.0
+        else:
+            hires_res = self._resolve_hires_policy_for_plan(
+                width=width,
+                height=height,
+                architecture=arch_cfg.get("architecture") or ("sdxl" if arch_cfg.get("is_xl") else "sd15"),
+                checkpoint=target_ckpt,
+                enable_adetailer=enable_ad,
+                enable_hand_adetailer=hands_enabled,
+                requested_enable_hr=req_enable_hr,
+                requested_hr_scale=req_hr_scale,
+                hr_upscaler=hr_upscaler,
+                ad_inpaint_size=ad_cfg.get("face_inpaint_size", 512),
+                active_lora_count=len(all_loras_in_prompt) if "all_loras_in_prompt" in locals() else 0,
+            )
 
-        enable_hr = bool(hires_res.get("allowed", False))
-        hr_scale = float(hires_res.get("effective_scale", 1.0)) if enable_hr else 1.0
+            enable_hr = bool(hires_res.get("allowed", False))
+            hr_scale = float(hires_res.get("effective_scale", 1.0)) if enable_hr else 1.0
 
         custom_base_neg = (
             (model_pipeline.get("negative_prompt") if isinstance(model_pipeline, dict) else "")
@@ -1402,6 +1440,16 @@ class ArtDirector:
         else:
             resolved_hands_neg = final_negative
 
+        if eff_edit_mode == "fix_hands":
+            enable_ad = True
+            hands_enabled = True
+            face_source = "fix_hands_skip"
+            resolved_face_prompt = "[SKIP]"
+            ad_cfg["hands_denoise"] = 0.42
+            if resolved_hands_prompt == "[SKIP]" or not str(resolved_hands_prompt or "").strip():
+                hands_source = "fix_hands_fallback"
+                resolved_hands_prompt = final_positive or "detailed hands, natural fingers, anatomically correct hands"
+
         plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
         plan_model_title = router_profile.get("name", selected_profile.title) if router_profile else selected_profile.title
 
@@ -1452,6 +1500,8 @@ class ArtDirector:
             ad_source=face_source,
             adetailer_hands_source=hands_source,
             archetype=archetype,
+            init_image_path=str(init_img_path) if is_img2img_mode else None,
+            edit_mode=eff_edit_mode,
         )
 
         # Формирование информативного блока ADetailer для лога
@@ -1469,17 +1519,19 @@ class ArtDirector:
         p_steps = getattr(plan, "steps", 20)
         p_cfg = getattr(plan, "cfg_scale", 7.0)
         p_denoise = getattr(plan, "denoising_strength", 0.35)
-        p_denoise_str = f"{p_denoise}" if getattr(plan, "enable_hr", False) else "N/A"
+        p_edit_mode = getattr(plan, "edit_mode", "new") or "new"
+        p_denoise_str = f"{p_denoise}" if (getattr(plan, "enable_hr", False) or p_edit_mode != "new") else "N/A"
         p_sampler = getattr(plan, "sampler_name", "DPM++ 2M")
         p_sched = getattr(plan, "scheduler", "Karras")
         p_clip = getattr(plan, "clip_skip", 1)
         p_seed = getattr(plan, "seed", -1)
         p_hr_steps = getattr(plan, "hr_second_pass_steps", hr_second_pass_steps)
-        hires_diag = (
-            f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))}, steps={p_hr_steps}, denoise={p_denoise})"
-            if getattr(plan, "enable_hr", False)
-            else f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))})"
-        )
+        if p_edit_mode != "new":
+            hires_diag = f" (IMG2IMG edit_mode={p_edit_mode}, denoise={p_denoise})"
+        elif getattr(plan, "enable_hr", False):
+            hires_diag = f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))}, steps={p_hr_steps}, denoise={p_denoise})"
+        else:
+            hires_diag = f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))})"
 
         logger.info(
             f"\n================ [ART DIRECTOR: PLAN FROM VISUAL INTENT] ================\n"
@@ -2005,17 +2057,19 @@ class ArtDirector:
         p_steps = getattr(plan, "steps", 20)
         p_cfg = getattr(plan, "cfg_scale", 7.0)
         p_denoise = getattr(plan, "denoising_strength", 0.35)
-        p_denoise_str = f"{p_denoise}" if getattr(plan, "enable_hr", False) else "N/A"
+        p_edit_mode = getattr(plan, "edit_mode", "new") or "new"
+        p_denoise_str = f"{p_denoise}" if (getattr(plan, "enable_hr", False) or p_edit_mode != "new") else "N/A"
         p_sampler = getattr(plan, "sampler_name", "DPM++ 2M")
         p_sched = getattr(plan, "scheduler", "Karras")
         p_clip = getattr(plan, "clip_skip", 1)
         p_seed = getattr(plan, "seed", -1)
         p_hr_steps = getattr(plan, "hr_second_pass_steps", hr_second_pass_steps)
-        hires_diag = (
-            f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))}, steps={p_hr_steps}, denoise={p_denoise})"
-            if getattr(plan, "enable_hr", False)
-            else f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))})"
-        )
+        if p_edit_mode != "new":
+            hires_diag = f" (IMG2IMG edit_mode={p_edit_mode}, denoise={p_denoise})"
+        elif getattr(plan, "enable_hr", False):
+            hires_diag = f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))}, steps={p_hr_steps}, denoise={p_denoise})"
+        else:
+            hires_diag = f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))})"
 
         logger.info(
             f"\n======================= [ART DIRECTOR: PLAN GENERATION] =======================\n"

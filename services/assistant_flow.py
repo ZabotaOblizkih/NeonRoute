@@ -10,6 +10,7 @@ import re
 import json
 import time
 import logging
+from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
 from services.session_manager import SessionManager
@@ -755,12 +756,17 @@ def build_gallery_art_plan(
     )
     target_temperature = resolve_gallery_art_temperature(session=session, req=req, profile=profile)
 
+    last_gen_info = session.get("last_generation", {}) if isinstance(session, dict) else {}
+    last_img_cand = last_gen_info.get("image_path") if isinstance(last_gen_info, dict) else None
+    has_last_art = bool(last_img_cand and Path(str(last_img_cand)).is_file())
+
     art_llm_prompt = AssistantPromptBuilder.build_gallery_art_prompt(
         user_query=user_query,
         target_model_id=best_model_id,
         target_model_desc=best_desc,
         architecture=target_arch,
         skill_name=active_skill,
+        last_art_available=has_last_art,
     )
 
     if previous_image_prompt is None and session and isinstance(session, dict):
@@ -803,7 +809,14 @@ def build_gallery_art_plan(
             parsed_model_style=sug_model,
             selected_forge_checkpoint=selected_forge_checkpoint,
         ) or sug_model or best_model_id
-        target_seed = resolve_seed_lock(user_query, session=session)
+        raw_edit_mode = str(parsed_json.get("edit_mode") or "new").strip().lower()
+        cont = resolve_art_continuation(
+            edit_mode=raw_edit_mode,
+            user_query=user_query,
+            session=session,
+        )
+        if cont.get("init_image_path") and cont.get("checkpoint") and not selected_forge_checkpoint:
+            llm_style = cont["checkpoint"]
         v_intent = VisualIntent(
             prompt=sp,
             face_prompt=fp,
@@ -811,10 +824,12 @@ def build_gallery_art_plan(
             target_subject=TargetSubject.ELARIA if is_self_portrait else TargetSubject.SCENE_OBJECT,
             user_neg=neg,
             suggested_model=llm_style,
-            seed=target_seed,
+            seed=cont["seed"],
             aspect_ratio=ar,
             session_id=session_id,
             mode=mode,
+            init_image_path=cont["init_image_path"],
+            edit_mode=cont["edit_mode"],
         )
     else:
         if "[IMAGE_PROMPT" not in clean_tags:
@@ -1088,6 +1103,52 @@ def resolve_effective_art_style(
     return None
 
 
+def resolve_art_continuation(
+    edit_mode: str = "new",
+    user_query: str = "",
+    last_art_meta: Optional[Dict[str, Any]] = None,
+    session: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    SSOT-резолвер продолжения/доработки последнего арта (img2img / fix_hands / Seed Lock).
+    Проверяет существование файла init_image_path на диске; при отсутствии файла безопасно
+    откатывается в edit_mode='new' и init_image_path=None.
+    """
+    norm_mode = str(edit_mode or "new").strip().lower()
+    if norm_mode not in ("new", "edit_image", "fix_hands"):
+        norm_mode = "new"
+
+    last_gen = last_art_meta or (
+        session.get("last_generation", {}) if isinstance(session, dict) else {}
+    )
+    seed_val = resolve_seed_lock(user_query=user_query, last_art_meta=last_art_meta, session=session)
+
+    if norm_mode in ("edit_image", "fix_hands") and isinstance(last_gen, dict):
+        img_path = last_gen.get("image_path")
+        if img_path and Path(str(img_path)).is_file():
+            return {
+                "edit_mode": norm_mode,
+                "init_image_path": str(img_path),
+                "checkpoint": last_gen.get("checkpoint"),
+                "width": last_gen.get("width"),
+                "height": last_gen.get("height"),
+                "seed": seed_val,
+            }
+        logger.warning(
+            f"[ArtContinuation] Запрошен режим '{norm_mode}', но исходный файл '{img_path}' не найден на диске. "
+            "Безопасный фоллбэк на edit_mode='new' (txt2img)."
+        )
+
+    return {
+        "edit_mode": "new",
+        "init_image_path": None,
+        "checkpoint": None,
+        "width": None,
+        "height": None,
+        "seed": seed_val,
+    }
+
+
 def resolve_seed_lock(
     user_query: str = "",
     last_art_meta: Optional[Dict[str, Any]] = None,
@@ -1153,11 +1214,15 @@ def prepare_assistant_art_dispatch(
             parsed_model_style=sug_model,
             selected_forge_checkpoint=selected_forge_checkpoint,
         )
-        target_seed = resolve_seed_lock(
+        raw_edit_mode = str(parsed_json.get("edit_mode") or "new").strip().lower()
+        cont = resolve_art_continuation(
+            edit_mode=raw_edit_mode,
             user_query=user_query,
             last_art_meta=last_art_meta,
             session=session,
         )
+        if cont.get("init_image_path") and cont.get("checkpoint") and not selected_forge_checkpoint:
+            effective_style = cont["checkpoint"]
         resolved_sid = session_id or (session.get("id") if isinstance(session, dict) else None)
         v_intent = VisualIntent(
             prompt=sp,
@@ -1166,10 +1231,12 @@ def prepare_assistant_art_dispatch(
             target_subject=TargetSubject.ELARIA if is_self else TargetSubject.SCENE_OBJECT,
             user_neg=neg,
             suggested_model=effective_style or sug_model,
-            seed=target_seed,
+            seed=cont["seed"],
             aspect_ratio=ar,
             session_id=resolved_sid,
             mode="assistant",
+            init_image_path=cont["init_image_path"],
+            edit_mode=cont["edit_mode"],
         )
         target_char = "Элария" if is_self else None
         return v_intent, effective_style or sug_model, is_self, target_char
@@ -1303,8 +1370,18 @@ def run_forge_art_generation(
         forge_kwargs.update(override_params)
 
     img_path = None
+    init_img_arg = forge_kwargs.get("init_image_path")
+    edit_mode_arg = str(forge_kwargs.get("edit_mode") or "new").strip().lower()
+    use_img2img = bool(
+        init_img_arg
+        and Path(str(init_img_arg)).is_file()
+        and edit_mode_arg in ("edit_image", "fix_hands")
+    )
     try:
-        img_path = forge_client.text_to_image(**forge_kwargs)
+        if use_img2img:
+            img_path = forge_client.image_to_image(**forge_kwargs)
+        else:
+            img_path = forge_client.text_to_image(**forge_kwargs)
     finally:
         if unload_after and forge_client is not None:
             arbiter = VRAMArbiter.get_instance()
@@ -1320,11 +1397,23 @@ def run_forge_art_generation(
 
     forge_info = getattr(forge_client, "last_generation_info", None) or {}
     actual_seed = forge_info.get("seed", getattr(plan, "seed", -1))
+    actual_w = getattr(plan, "width", None)
+    actual_h = getattr(plan, "height", None)
+    if img_path and Path(img_path).is_file():
+        try:
+            from PIL import Image
+            with Image.open(img_path) as _im_out:
+                actual_w, actual_h = _im_out.size
+        except Exception:
+            pass
     last_meta = {
         "seed": actual_seed if actual_seed is not None else -1,
         "prompt": prompt_label if prompt_label is not None else (getattr(visual_intent, "prompt", None) or raw_prompt or ""),
         "positive_prompt": getattr(plan, "positive_prompt", ""),
         "checkpoint": getattr(plan, "target_checkpoint", "") or "",
+        "image_path": str(img_path) if img_path else None,
+        "width": actual_w,
+        "height": actual_h,
     }
     return {
         "image_path": Path(img_path) if img_path else None,

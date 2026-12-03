@@ -50,6 +50,9 @@ class VisualIntent:
     status: str = "ready"
     face_prompt: Optional[str] = None
     hands_prompt: Optional[str] = None
+    init_image_path: Optional[str] = None
+    denoising_strength: Optional[float] = None
+    edit_mode: str = "new"
 
     @property
     def is_self_portrait(self) -> bool:
@@ -115,6 +118,16 @@ class VisualIntent:
         raw_hands = data.get("hands_prompt")
         hands_prompt = str(raw_hands).strip() if raw_hands is not None else None
 
+        raw_edit_mode = str(data.get("edit_mode") or "new").strip().lower()
+        if raw_edit_mode not in ("new", "edit_image", "fix_hands"):
+            raw_edit_mode = "new"
+
+        raw_denoise = data.get("denoising_strength")
+        denoising_strength = float(raw_denoise) if raw_denoise is not None else None
+
+        raw_init_img = data.get("init_image_path")
+        init_image_path = str(raw_init_img).strip() if raw_init_img else None
+
         return cls(
             prompt=str(data.get("prompt") or "").strip(),
             target_subject=subject,
@@ -136,4 +149,7 @@ class VisualIntent:
             status=str(data.get("status", "ready")),
             face_prompt=face_prompt,
             hands_prompt=hands_prompt,
+            init_image_path=init_image_path,
+            denoising_strength=denoising_strength,
+            edit_mode=raw_edit_mode,
         )

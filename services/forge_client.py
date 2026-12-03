@@ -956,6 +956,160 @@ class ForgeClient(QObject):
         and optional ADetailer face recovery (face_yolov8n.pt, denoising 0.35, confidence 0.3)
         with automatic multi-tier fallback (strips ADetailer first, then falls back to enable_hr=False on memory errors).
         """
+        for _hr_k in ("enable_hr", "hr_scale", "hr_upscaler", "hr_second_pass_steps"):
+            kwargs.pop(_hr_k, None)
+
+        return self._run_sdapi_pipeline(
+            endpoint="/sdapi/v1/txt2img",
+            tab="txt2img",
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            steps=steps,
+            width=width,
+            height=height,
+            cfg_scale=cfg_scale,
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            checkpoint=checkpoint,
+            seed=seed,
+            clip_skip=clip_skip,
+            enable_hr=enable_hr,
+            hr_scale=hr_scale,
+            hr_upscaler=hr_upscaler,
+            denoising_strength=denoising_strength,
+            hr_second_pass_steps=hr_second_pass_steps,
+            enable_adetailer=enable_adetailer,
+            enable_hand_adetailer=enable_hand_adetailer,
+            ad_denoising_strength=ad_denoising_strength,
+            ad_prompt=ad_prompt,
+            ad_negative_prompt=ad_negative_prompt,
+            ad_mask_blur=ad_mask_blur,
+            output_dir=output_dir,
+            session_id=session_id,
+            **kwargs,
+        )
+
+    def image_to_image(
+        self,
+        init_image_path: Path | str,
+        prompt: str,
+        negative_prompt: Optional[str] = None,
+        steps: Optional[int] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        cfg_scale: Optional[float] = None,
+        sampler_name: Optional[str] = None,
+        scheduler: Optional[str] = None,
+        checkpoint: Optional[str] = None,
+        seed: int = -1,
+        clip_skip: int = 1,
+        denoising_strength: float = 0.35,
+        resize_mode: int = 0,
+        enable_adetailer: Optional[bool] = None,
+        enable_hand_adetailer: bool = True,
+        ad_denoising_strength: Optional[float] = None,
+        ad_prompt: Optional[str] = None,
+        ad_negative_prompt: Optional[str] = None,
+        ad_mask_blur: Optional[int] = None,
+        output_dir: Optional[Path | str] = None,
+        session_id: Optional[str] = None,
+        **kwargs
+    ) -> Path:
+        """
+        Generates an edited image via Forge img2img (/sdapi/v1/img2img) using init_image_path.
+        Reuses VRAM/FP8/ADetailer/Watchdog pipeline without txt2img Hires.fix fields.
+        """
+        src_path = Path(init_image_path)
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Исходное изображение для img2img не найдено: {src_path}")
+
+        raw_bytes = src_path.read_bytes()
+        b64_img = base64.b64encode(raw_bytes).decode("utf-8")
+
+        if not width or not height:
+            try:
+                from PIL import Image
+                with Image.open(src_path) as im:
+                    w_src, h_src = im.size
+                width = width or w_src
+                height = height or h_src
+            except Exception:
+                width = width or 512
+                height = height or 512
+
+        clean_denoise = float(denoising_strength) if denoising_strength is not None else 0.35
+        extra_payload = {
+            "init_images": [b64_img],
+            "resize_mode": int(resize_mode),
+            "denoising_strength": clean_denoise,
+        }
+
+        for _hr_k in ("enable_hr", "hr_scale", "hr_upscaler", "hr_second_pass_steps"):
+            kwargs.pop(_hr_k, None)
+
+        return self._run_sdapi_pipeline(
+            endpoint="/sdapi/v1/img2img",
+            tab="img2img",
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            steps=steps,
+            width=width,
+            height=height,
+            cfg_scale=cfg_scale,
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            checkpoint=checkpoint,
+            seed=seed,
+            clip_skip=clip_skip,
+            enable_hr=False,
+            hr_scale=1.0,
+            hr_upscaler=None,
+            denoising_strength=clean_denoise,
+            hr_second_pass_steps=0,
+            enable_adetailer=enable_adetailer,
+            enable_hand_adetailer=enable_hand_adetailer,
+            ad_denoising_strength=ad_denoising_strength,
+            ad_prompt=ad_prompt,
+            ad_negative_prompt=ad_negative_prompt,
+            ad_mask_blur=ad_mask_blur,
+            output_dir=output_dir,
+            session_id=session_id,
+            extra_payload=extra_payload,
+            **kwargs,
+        )
+
+    def _run_sdapi_pipeline(
+        self,
+        endpoint: str = "/sdapi/v1/txt2img",
+        tab: str = "txt2img",
+        prompt: str = "",
+        negative_prompt: Optional[str] = None,
+        steps: Optional[int] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        cfg_scale: Optional[float] = None,
+        sampler_name: Optional[str] = None,
+        scheduler: Optional[str] = None,
+        checkpoint: Optional[str] = None,
+        seed: int = -1,
+        clip_skip: int = 1,
+        enable_hr: Optional[bool] = None,
+        hr_scale: Optional[float] = None,
+        hr_upscaler: Optional[str] = None,
+        denoising_strength: float = 0.35,
+        hr_second_pass_steps: int = 16,
+        enable_adetailer: Optional[bool] = None,
+        enable_hand_adetailer: bool = True,
+        ad_denoising_strength: Optional[float] = None,
+        ad_prompt: Optional[str] = None,
+        ad_negative_prompt: Optional[str] = None,
+        ad_mask_blur: Optional[int] = None,
+        output_dir: Optional[Path | str] = None,
+        session_id: Optional[str] = None,
+        extra_payload: Optional[Dict[str, Any]] = None,
+        **kwargs
+    ) -> Path:
+        """Общее ядро инференса SD WebUI Forge для /sdapi/v1/txt2img и /sdapi/v1/img2img."""
         self._is_aborted = False
 
         # Fast pre-flight check
@@ -1003,23 +1157,35 @@ class ForgeClient(QObject):
         clean_width = max(64, (target_w // 64) * 64)
         clean_height = max(64, (target_h // 64) * 64)
 
-        # Resolve Hires.fix parameters (Dynamic Safe Check)
-        is_hr_enabled = DEFAULT_SD_SETTINGS.get("enable_hr", True) if enable_hr is None else enable_hr
-        scale_hr = DEFAULT_SD_SETTINGS.get("hr_scale", 1.30) if hr_scale is None else hr_scale
-        steps_hr = DEFAULT_SD_SETTINGS.get("hr_second_pass_steps", 16) if hr_second_pass_steps is None else hr_second_pass_steps
+        is_img2img = (tab == "img2img")
 
-        safe_upscaler, safe_denoise = self.resolve_safe_hires_settings(
-            requested_upscaler=hr_upscaler or DEFAULT_SD_SETTINGS.get("hr_upscaler", "R-ESRGAN 4x+"),
-            requested_denoising=denoising_strength if denoising_strength is not None else DEFAULT_SD_SETTINGS.get("denoising_strength", 0.35)
-        )
-
+        # Resolve Hires.fix parameters (Dynamic Safe Check) — только для txt2img с активным Hires.fix
+        if is_img2img:
+            is_hr_enabled = False
+            scale_hr = 1.0
+            steps_hr = 0
+            safe_upscaler = "None"
+            safe_denoise = float(denoising_strength) if denoising_strength is not None else 0.35
+        else:
+            is_hr_enabled = DEFAULT_SD_SETTINGS.get("enable_hr", True) if enable_hr is None else bool(enable_hr)
+            scale_hr = DEFAULT_SD_SETTINGS.get("hr_scale", 1.30) if hr_scale is None else hr_scale
+            steps_hr = DEFAULT_SD_SETTINGS.get("hr_second_pass_steps", 16) if hr_second_pass_steps is None else hr_second_pass_steps
+            req_denoise = float(denoising_strength) if denoising_strength is not None else DEFAULT_SD_SETTINGS.get("denoising_strength", 0.35)
+            if is_hr_enabled:
+                safe_upscaler, safe_denoise = self.resolve_safe_hires_settings(
+                    requested_upscaler=hr_upscaler or DEFAULT_SD_SETTINGS.get("hr_upscaler", "R-ESRGAN 4x+"),
+                    requested_denoising=req_denoise,
+                )
+            else:
+                safe_upscaler = hr_upscaler or DEFAULT_SD_SETTINGS.get("hr_upscaler", "R-ESRGAN 4x+")
+                safe_denoise = req_denoise
 
         # Строгая валидация числовых типов параметров сэмплинга
         clean_seed = int(seed) if seed is not None else -1
         clean_steps = max(1, int(steps)) if steps is not None else 20
         clean_cfg = float(cfg_scale) if cfg_scale is not None else 7.0
 
-        # 1, 2, 4. Full payload with WebUI reference parameters and safe Latent Hires.fix
+        # 1, 2, 4. Full payload
         payload = {
             "prompt": clean_prompt,
             "negative_prompt": clean_negative,
@@ -1035,17 +1201,20 @@ class ForgeClient(QObject):
             "clip_skip": clip_skip,
             "send_images": True,
             "save_images": False,
-            "enable_hr": is_hr_enabled,
-            "hr_scale": scale_hr,
-            "hr_upscaler": safe_upscaler,
             "denoising_strength": safe_denoise,
-            "hr_second_pass_steps": steps_hr
         }
 
-        # Защита от TypeError в Forge (processing.py:1405): при активном Hires.fix передаём пустой список,
-        # исключая попадание None из Pydantic-схемы Forge в проверку 'Use same choices' not in self.hr_additional_modules
-        if is_hr_enabled:
-            payload["hr_additional_modules"] = kwargs.get("hr_additional_modules") if kwargs.get("hr_additional_modules") is not None else []
+        if not is_img2img:
+            payload["enable_hr"] = is_hr_enabled
+            payload["hr_scale"] = scale_hr
+            payload["hr_upscaler"] = safe_upscaler
+            payload["hr_second_pass_steps"] = steps_hr
+            # Защита от TypeError в Forge (processing.py:1405): при активном Hires.fix передаём пустой список,
+            # исключая попадание None из Pydantic-схемы Forge в проверку 'Use same choices' not in self.hr_additional_modules
+            if is_hr_enabled:
+                payload["hr_additional_modules"] = kwargs.get("hr_additional_modules") if kwargs.get("hr_additional_modules") is not None else []
+        elif isinstance(extra_payload, dict):
+            payload.update(extra_payload)
 
         override_dict = {
             "CLIP_stop_at_last_layers": clip_skip,
@@ -1117,8 +1286,8 @@ class ForgeClient(QObject):
         # Если скрипта нет, Forge отклоняет весь запрос: HTTP 422 {"detail":"Script 'ADetailer' not found"}.
         # Вырезаем ADetailer только при достоверно полученном ответе от /sdapi/v1/scripts.
         if isinstance(payload.get("alwayson_scripts"), dict) and "ADetailer" in payload["alwayson_scripts"]:
-            _ = self.has_script("ADetailer", tab="txt2img")
-            if isinstance(self._cached_scripts, dict) and not self.has_script("ADetailer", tab="txt2img"):
+            _ = self.has_script("ADetailer", tab=tab)
+            if isinstance(self._cached_scripts, dict) and not self.has_script("ADetailer", tab=tab):
                 logger.warning(
                     "[ForgeClient] ADetailer запрошен, но расширение не установлено в Forge (/sdapi/v1/scripts). "
                     "Скрипт удалён из запроса, генерация продолжится без прохода по лицу/рукам."
@@ -1233,15 +1402,17 @@ class ForgeClient(QObject):
                 enable_hr = False
 
             if offload_pol.get("disable_secondary_adetailer") and has_ad and len(ad_args) > 3:
-                payload["alwayson_scripts"]["ADetailer"]["args"] = list(ad_args[:3])
-                ad_args = payload["alwayson_scripts"]["ADetailer"]["args"]
+                slot1_model = ad_args[2].get("ad_model") if isinstance(ad_args[2], dict) else None
+                if slot1_model != "None":
+                    payload["alwayson_scripts"]["ADetailer"]["args"] = list(ad_args[:3])
+                    ad_args = payload["alwayson_scripts"]["ADetailer"]["args"]
 
             if "want_vae_tiling" in kwargs:
                 want_vae_tiling = bool(kwargs["want_vae_tiling"])
             else:
                 want_vae_tiling = bool(FORGE_ENABLE_VAE_TILING or offload_pol.get("enable_vae_tiling", False))
             if want_vae_tiling or getattr(self, "_never_oom_vae_active", False):
-                if self.has_script("Never OOM Integrated", tab="txt2img"):
+                if self.has_script("Never OOM Integrated", tab=tab):
                     scripts_map = payload.setdefault("alwayson_scripts", {})
                     if "Never OOM Integrated" not in scripts_map:
                         scripts_map["Never OOM Integrated"] = {"args": [False, want_vae_tiling]}
@@ -1273,7 +1444,7 @@ class ForgeClient(QObject):
                 logger.info(f"[ForgeClient.ADetailer] Активные слоты в payload: {' | '.join(slots_summary)}")
 
         logger.info(
-            f"[SD Forge] Старт txt2img: {clean_width}x{clean_height}, шаги={clean_steps}, CFG={clean_cfg}, "
+            f"[SD Forge] Старт {tab}: {clean_width}x{clean_height}, шаги={clean_steps}, CFG={clean_cfg}, "
             f"Hires.fix={enable_hr}, ADetailer={has_ad}, VRAMMode={offload_pol.get('mode')}"
         )
 
@@ -1358,7 +1529,7 @@ class ForgeClient(QObject):
                 self._checkpoint_unloaded = False
                 t0 = time.time()
                 resp = self._current_session.post(
-                    f"{self.base_url}/sdapi/v1/txt2img",
+                    f"{self.base_url}{endpoint}",
                     json=copy.deepcopy(p),
                     timeout=120
                 )
@@ -1625,5 +1796,6 @@ class ForgeClient(QObject):
             except Exception as _e_clean:
                 logger.debug(f"[ForgeClient] Не удалось выполнить автозачистку VRAM: {_e_clean}")
 
-    # Alias txt2img for text_to_image
+    # Alias txt2img / img2img
     txt2img = text_to_image
+    img2img = image_to_image

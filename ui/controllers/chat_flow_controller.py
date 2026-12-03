@@ -1159,6 +1159,19 @@ class ChatFlowControllerMixin:
         if "denoising_strength" in forge_info:
             denoise = forge_info.get("denoising_strength", denoise)
 
+        raw_img_path = result.get("image_path")
+        actual_w = getattr(plan, "width", None) if plan else None
+        actual_h = getattr(plan, "height", None) if plan else None
+        if raw_img_path:
+            try:
+                p_img = Path(raw_img_path)
+                if p_img.is_file():
+                    from PIL import Image
+                    with Image.open(p_img) as _im_out:
+                        actual_w, actual_h = _im_out.size
+            except Exception:
+                pass
+
         return {
             "checkpoint": str(checkpoint),
             "seed": seed,
@@ -1168,6 +1181,9 @@ class ChatFlowControllerMixin:
             "sampler_name": sampler,
             "cfg_scale": cfg,
             "denoising_strength": denoise,
+            "image_path": str(raw_img_path) if raw_img_path else None,
+            "width": actual_w,
+            "height": actual_h,
         }
 
     def _on_task_finished(self, task_id: str, result: any):
@@ -1252,7 +1268,10 @@ class ChatFlowControllerMixin:
                     "seed": last_seed,
                     "prompt": last_prompt,
                     "positive_prompt": gen_params.get("positive_prompt", ""),
-                    "checkpoint": gen_params.get("checkpoint", "")
+                    "checkpoint": gen_params.get("checkpoint", ""),
+                    "image_path": str(img_path) if img_path else gen_params.get("image_path"),
+                    "width": gen_params.get("width"),
+                    "height": gen_params.get("height"),
                 }
                 self._last_art_meta = last_meta
                 if self.current_session and isinstance(self.current_session, dict):
