@@ -721,6 +721,12 @@ class MainWindow(
         logger.info("[StartupBarrier] All startup milestones verified. Emitting startup_ready signal.")
         self.startup_ready.emit()
 
+        try:
+            from services.vram_arbiter import VRAMArbiter
+            VRAMArbiter.get_instance().schedule_idle_consolidation_if_dirty()
+        except Exception as e:
+            logger.debug(f"[MemoryConsolidator] Ошибка отложенного запуска при старте: {e}")
+
         # Run deferred startup dialogs once MainWindow is visible
         from utils.config_manager import ConfigManager
         cfg = ConfigManager.load_config()

@@ -1,5 +1,63 @@
 # История изменений и релизов NeonRoute
 
+## Текущие изменения (2026-12-03, доработка логики экстрактора и консолидатора памяти)
+
+> **Ключевое обновление:** устранён цикл потери фоновой консолидации досье (включая самоблокировку `task_queue_busy`, взвод таймера при старте с `__meta_dirty__` и перепланирование при отказе), добавлена защита слотов `slot_key = "none"` и семантическая проверка вытеснения, введена единая универсальная схема из 4 секций досье и обеспечено честное удаление фактов при редактировании поля «Знания о вас».
+
+### Что изменилось
+
+#### Надёжный цикл консолидации портрета в простое
+- **Устранение самоблокировки `task_queue_busy`:** задача `memory_consolidation` больше не блокирует сама себя внутри `TaskQueueWorker.run()`, но продолжает уступать другим активным или ожидающим задачам.
+- **Перепланирование и старт с незавершённой консолидацией:** если в момент проверки `GPUOwner != LLM` или модель занята/ещё не готова, причина логируется на уровне `INFO`, а таймер простоя автоматически перепланируется. При старте приложения при наличии `__meta_dirty__ == True` таймер взводится автоматически.
+- **Полное формирование ответа:** лимит `max_tokens` консолидатора увеличен до `500`, чтобы портрет по 4 секциям не обрывался при большом числе фактов.
+
+#### Чистые слоты памяти и универсальные полки досье
+- **Защита от ложного вытеснения фактов:** в JSON-схему и промпт экстрактора добавлен явный дефолт `slot_key = "none"` (нормализуется в `None`), а при совпадении `slot_key` выполняется семантическая проверка совместимости (`cosine dist <= 0.65`) — несвязанные события больше не перетирают друг друга.
+- **Универсальные секции досье (SSOT):** вместо узких технических категорий введены 4 универсальные секции (`Профиль и среда:`, `Дела и планы:`, `Интересы и предпочтения:`, `Дополнительно:`) с запретом переносить хобби/игры в профиль и прозрачной обратной совместимостью со старыми ключами БД.
+
+#### Полный вывод и честное удаление в «Знания о вас»
+- **Отображение всех фактов:** наличие записи в `Дополнительно:` больше не скрывает остальные активные факты из `user_memory`.
+- **Сквозное удаление:** удаление строк фактов или полная очистка поля «Знания о вас» в «Настройках Эларии» синхронно удаляет записи из SQLite `user_memory`, `LanceDB` (`facts`), сбрасывает индекс BM25 и обновляет `user_dossier`.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Цикл простоя и консолидатор (`services/vram_arbiter.py`, `services/memory_consolidator.py`, `ui/main_window.py`):**
+  - В `VRAMArbiter` добавлен `schedule_idle_consolidation_if_dirty()` (вызывается в `MainWindow._release_startup_barrier()`), а в `_on_idle_timer()` при отказе `can_run_consolidation()` выполняется `INFO`-логирование и безопасное перепланирование с учётом `_idle_generation`.
+  - В `MemoryConsolidator.can_run_consolidation()` добавлен параметр `current_task=None` (передаётся из `run_consolidation_task(task)`), исключающий ложный `task_queue_busy` для самой выполняемой задачи `memory_consolidation`; `max_tokens` увеличен с `350` до `500`.
+  - Обновлены `CONSOLIDATION_SYSTEM_PROMPT`, `CONSOLIDATION_JSON_SCHEMA`, `_parse_dossier_json()` и `Non-Destructive Merge` под 4 канонические секции (`profile_context`, `goals_plans`, `interests_preferences`, `manual_summary`) с миграцией и очисткой legacy-ключей (`stack_hardware`, `projects_goals`, `preferences_taboos`).
+- **Экстрактор, БД памяти и профиль (`services/memory_extractor.py`, `services/memory_db.py`, `services/user_profile_manager.py`):**
+  - В `MemoryExtractor` для `slot_key` задано `enum = ["none"] + sorted(ALLOWED_MEMORY_SLOTS)` и правило в `EXTRACTION_SYSTEM_PROMPT`.
+  - В `MemoryDB` добавлены `DOSSIER_SECTION_LABELS`, `LEGACY_DOSSIER_KEY_MAP`, `extract_canonical_dossier_sections()`, `normalize_memory_slot()`, `delete_dossier_keys()`, семантическая проверка совместимости слотов в `add_fact()` (`cosine dist <= 0.65`), полный вывод активных фактов в `get_editable_knowledge_summary()` и сквозная синхронизация удаления (`user_memory` + `LanceDB` + `_invalidate_bm25_index()` + `clear_all()`) в `save_manual_knowledge_summary()`.
+  - `UserProfileManager.get_effective_dossier_context()` переведён на общий SSOT-маппинг `DOSSIER_SECTION_LABELS`.
+- **Тесты (`tests/smoke/test_memory_personalization_e2e_smoke.py`, `tests/ui/test_user_settings_dialog.py`):**
+  - Добавлены проверки перепланирования при отказе и старта с `__meta_dirty__`, реального `TaskQueueWorker` без самоблокировки `task_queue_busy`, нормализации `"none"` и защиты слота от несовместимого вытеснения, полного среза и сквозного удаления из «Знания о вас», а также маппинга legacy-ключей.
+
+## Текущие изменения (2026-12-03, обновление интерфейса арта)
+
+> **Ключевое обновление:** модернизировано окно просмотра сгенерированных изображений и блок «Инфо генерации» (переиспользование карточек `CodeBlockWidget`, широкое окно без сжатия картинки, закреплённые нижние кнопки и единые скроллбары), а также отключено создание пустого плейсхолдера «СИНТЕЗ КАДРА // GENERATING» при выключенном SD Forge.
+
+### Что изменилось
+
+#### Окно просмотра изображений и блок «Инфо генерации»
+- **Современный вид блоков `Prompt` и `Negative Prompt`:** вместо устаревших рамок и кнопок «📋 Копировать» внутри «Инфо генерации» теперь используются карточки `CodeBlockWidget` в едином стиле чата — с закруглёнными углами, компактной иконкой копирования и тонкими скроллбарами.
+- **Удобное масштабирование и видимость кнопок:** при наличии параметров генерации окно предпросмотра открывается шире (`900 px`) без уменьшения самой картинки, а область с изображением и параметрами прокручивается отдельно — нижние кнопки («Открыть оригинал в Windows», «Показать в папке», «Закрыть») всегда остаются на экране.
+
+#### Логика чат-бабла при выключенном SD Forge
+- **Без зависшего плейсхолдера «СИНТЕЗ КАДРА // GENERATING»:** если SD Forge не запущен, при получении арт-тега в чате больше не создаётся пустое окно ожидания рендера — отображается только кнопка «🎨 Сгенерировать иллюстрацию», а сам плейсхолдер появляется только после запуска Forge и клика по кнопке.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Модернизация `GenerationInfoAccordionWidget`, `CodeBlockWidget` и `ImagePreviewDialog` (`ui/components/code_block_widget.py`, `ui/components/bubbles/workspace_cards.py`, `ui/components/bubbles/image_preview_dialog.py`):**
+  - В `CodeBlockWidget` добавлены параметр `highlight: bool = True` (вывод промптов через `html.escape` без подсветки кода), `max_browser_height` с переключением `ScrollBarAsNeeded`, вертикальная политика `QSizePolicy.Policy.Fixed`, метки `Prompt` / `Negative Prompt` в `_LANG_DISPLAY_NAMES` и единая стилизация `QScrollBar:vertical` (`6px`) в `QTextBrowser#CodeBlockBrowser`.
+  - В `GenerationInfoAccordionWidget` блоки `Prompt` (`max_browser_height=96`) и `Negative Prompt` (`max_browser_height=76`) переведены на `CodeBlockWidget`, обновлена стилизация `#GenInfoContent` (`border-radius: 12px`, без левой полосы) и `toggle_btn` (`border-radius: 10px`), добавлен пересчёт `adjust_height()` при раскрытии.
+  - В `ImagePreviewDialog` задана минимальная ширина `900 px` при наличии `generation_params` (`setMinimumWidth`), изображение и `gen_info_widget` обёрнуты в `content_scroll` (`QScrollArea` со стилизованным `QScrollBar`), а `btn_layout` закреплён внизу окна.
+- **Защита от создания плейсхолдера при оффлайн-Forge (`ui/controllers/chat_flow_controller.py`, `ui/controllers/assistant_flow_controller.py`):**
+  - В `_flush_stream_buffer()` и `_handle_assistant_llm_response()` добавлена проверка `pill_forge.is_online`: при `is_online == False` метод `show_art_loading_placeholder()` не вызывается.
+
 ## Текущие изменения (2026-12-03)
 
 > **Ключевое обновление:** перевод напоминаний в режиме Ассистента на автономный вызов LLM (`<<TOOL:set_reminder ...>>`) со сквозным `[Reminder]`-логированием, защитой от дублей и безопасным Windows Toast; полировка интерфейсов «Настройки профиля и Эларии», «Знания Эларии» и «Модели генерации»; устранение нативного сбоя `access violation (0xC0000005)` при выходе из приложения.

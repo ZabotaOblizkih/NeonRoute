@@ -189,7 +189,11 @@ class UserProfileManager:
         if is_roleplay:
             return None
 
-        from services.memory_db import memory_db as global_memory_db
+        from services.memory_db import (
+            DOSSIER_SECTION_LABELS,
+            extract_canonical_dossier_sections,
+            memory_db as global_memory_db,
+        )
         from services.token_budget_manager import TokenBudgetManager
 
         target_db = memory_db_instance or global_memory_db
@@ -204,19 +208,9 @@ class UserProfileManager:
         manual_bio_lower = str(persona.get("bio") or "").strip().lower()
 
         lines: list[str] = []
-        section_labels = (
-            ("stack_hardware", "Стек и железо"),
-            ("projects_goals", "Проекты и цели"),
-            ("preferences_taboos", "Предпочтения"),
-            ("manual_summary", "Дополнительно"),
-        )
-        for key, label in section_labels:
-            raw_val = (entries.get(key) or {}).get("value")
-            text_val = ""
-            if isinstance(raw_val, dict):
-                text_val = str(raw_val.get("text") or "").strip()
-            elif isinstance(raw_val, str):
-                text_val = raw_val.strip()
+        sections = extract_canonical_dossier_sections(entries)
+        for key, label in DOSSIER_SECTION_LABELS:
+            text_val = sections.get(key, "")
             if not text_val:
                 continue
             if manual_bio_lower and text_val.lower() in manual_bio_lower:

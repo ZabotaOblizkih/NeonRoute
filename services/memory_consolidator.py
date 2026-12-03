@@ -11,7 +11,13 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from services.memory_db import MemoryDB, memory_db as global_memory_db
+from services.memory_db import (
+    DOSSIER_SECTION_LABELS,
+    LEGACY_DOSSIER_KEY_MAP,
+    MemoryDB,
+    extract_canonical_dossier_sections,
+    memory_db as global_memory_db,
+)
 from services.task_queue import InferenceTask, get_task_queue
 from services.vram_arbiter import GPUOwner, VRAMArbiter
 
@@ -20,10 +26,15 @@ logger = logging.getLogger("NeonRoute.MemoryConsolidator")
 CONSOLIDATION_SYSTEM_PROMPT = (
     "Ты — аналитический модуль консолидации профиля пользователя. "
     "На основе списка активных фактов о пользователе сформируй предельно краткое, ёмкое структурированное досье "
-    "в JSON-формате с тремя полями: stack_hardware, projects_goals, preferences_taboos. "
-    "Пиши на русском языке, телеграфным стилем, без воды и вводных слов. "
-    "Каждое поле — максимум 1–2 коротких предложения (до 240 символов). "
-    "Если по какой-то категории фактов нет, верни пустую строку \"\"."
+    "в JSON-формате с четырьмя полями: profile_context, goals_plans, interests_preferences, manual_summary. "
+    "Категории: "
+    "1) profile_context («Профиль и среда»): профессия, график работы/дня, город/быт, ОС/устройства/инструменты — строго если явно упоминались; "
+    "2) goals_plans («Дела и планы»): текущие задачи, проекты, поездки, цели; "
+    "3) interests_preferences («Интересы и предпочтения»): вкусы, хобби, игры, книги, эстетика, привычки, табу; "
+    "4) manual_summary («Дополнительно»): личные заметки, особенности и ручные заметки пользователя. "
+    "Пиши на русском языке, телеграфным стилем, без воды и вводных слов (максимум 1–2 коротких предложения, до 240 символов на поле). "
+    "Если по какой-либо из 4 категорий в фактах нет прямых сведений — оставь поле пустым (\"\"). "
+    "Не переноси игры, хобби или бытовые привычки в \"Профиль и среда\"."
 )
 
 CONSOLIDATION_JSON_SCHEMA = {
@@ -34,11 +45,12 @@ CONSOLIDATION_JSON_SCHEMA = {
         "schema": {
             "type": "object",
             "properties": {
-                "stack_hardware": {"type": "string"},
-                "projects_goals": {"type": "string"},
-                "preferences_taboos": {"type": "string"},
+                "profile_context": {"type": "string"},
+                "goals_plans": {"type": "string"},
+                "interests_preferences": {"type": "string"},
+                "manual_summary": {"type": "string"},
             },
-            "required": ["stack_hardware", "projects_goals", "preferences_taboos"],
+            "required": ["profile_context", "goals_plans", "interests_preferences", "manual_summary"],
             "additionalProperties": False,
         },
     },
@@ -74,7 +86,11 @@ class MemoryConsolidator:
     def _get_db(self) -> MemoryDB:
         return self._db or global_memory_db
 
-    def can_run_consolidation(self, ignore_idle_timer: bool = False) -> Tuple[bool, str]:
+    def can_run_consolidation(
+        self,
+        ignore_idle_timer: bool = False,
+        current_task: Optional[InferenceTask] = None,
+    ) -> Tuple[bool, str]:
         """
         Проверяет все инварианты безопасности перед запуском фоновой консолидации:
         - dirty-флаг в SQLite
@@ -109,8 +125,14 @@ class MemoryConsolidator:
         tq = get_task_queue()
         if tq is None or not getattr(tq, "_running", True):
             return False, "task_queue_unavailable"
-        if tq.current_task is not None:
-            return False, "task_queue_busy"
+        active_task = getattr(tq, "current_task", None)
+        if active_task is not None:
+            is_self_task = current_task is not None and (
+                active_task is current_task
+                or getattr(active_task, "task_type", None) == "memory_consolidation"
+            )
+            if not is_self_task:
+                return False, "task_queue_busy"
         if tq.has_pending_tasks(_PENDING_BLOCKING_TASK_TYPES):
             return False, "pending_tasks_present"
 
@@ -143,18 +165,26 @@ class MemoryConsolidator:
             return {}
 
         out: Dict[str, str] = {}
-        for key in ("stack_hardware", "projects_goals", "preferences_taboos"):
+        for key, _ in DOSSIER_SECTION_LABELS:
             val = parsed.get(key)
             if isinstance(val, str):
                 out[key] = val.strip()
+        for legacy_key, canonical_key in LEGACY_DOSSIER_KEY_MAP.items():
+            if not out.get(canonical_key) and isinstance(parsed.get(legacy_key), str):
+                out[canonical_key] = parsed[legacy_key].strip()
         return out
 
     def run_consolidation_task(self, task: InferenceTask) -> None:
         """Выполняет фоновую консолидацию досье в потоке TaskQueueWorker с TOCTOU-защитой."""
         t0 = time.monotonic()
-        ok, skip_reason = self.can_run_consolidation(ignore_idle_timer=True)
-        if not ok or task.is_aborted.is_set():
-            logger.debug(f"[MemoryConsolidator] Пропуск задачи на старте: {skip_reason}")
+        ok, skip_reason = self.can_run_consolidation(ignore_idle_timer=True, current_task=task)
+        if task.is_aborted.is_set():
+            return
+        if not ok:
+            logger.info(f"[MemoryConsolidator] Пропуск задачи на старте: {skip_reason}")
+            tq = get_task_queue()
+            if tq is not None and getattr(tq, "_running", True) and self._get_db().is_dossier_dirty():
+                VRAMArbiter.get_instance().schedule_idle_consolidation()
             return
 
         db = self._get_db()
@@ -189,7 +219,7 @@ class MemoryConsolidator:
             raw_resp = lm_client.chat_completion(
                 messages=req_messages,
                 temperature=0.2,
-                max_tokens=350,
+                max_tokens=500,
                 stream=True,
                 emit_signal=False,
                 enable_thinking=False,
@@ -221,21 +251,19 @@ class MemoryConsolidator:
             return
 
         existing_entries = db.get_dossier_entries()
-        for key in ("stack_hardware", "projects_goals", "preferences_taboos"):
+        existing_sections = extract_canonical_dossier_sections(existing_entries)
+        for key, _ in DOSSIER_SECTION_LABELS:
+            limit = 400 if key == "manual_summary" else 240
             new_text = str(parsed_sections.get(key) or "").strip()
             if new_text:
-                db.upsert_dossier_entry(key, {"text": new_text[:240]})
+                db.upsert_dossier_entry(key, {"text": new_text[:limit]})
             else:
-                # Non-Destructive Merge: сохраняем прежнее непустое значение
-                prev_raw = (existing_entries.get(key) or {}).get("value")
-                prev_text = ""
-                if isinstance(prev_raw, dict):
-                    prev_text = str(prev_raw.get("text") or "").strip()
-                elif isinstance(prev_raw, str):
-                    prev_text = prev_raw.strip()
+                # Non-Destructive Merge: сохраняем прежнее непустое значение (включая legacy)
+                prev_text = existing_sections.get(key, "")
                 if prev_text:
-                    db.upsert_dossier_entry(key, {"text": prev_text[:240]})
+                    db.upsert_dossier_entry(key, {"text": prev_text[:limit]})
 
+        db.delete_dossier_keys(tuple(LEGACY_DOSSIER_KEY_MAP.keys()))
         db.clear_dossier_dirty()
         elapsed = time.monotonic() - t0
         logger.info(f"[MemoryConsolidator] Портрет обновлён за {elapsed:.2f}s")

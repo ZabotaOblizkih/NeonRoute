@@ -297,7 +297,7 @@ def test_knowledge_summary_labels_load_manual_edit_and_noop_guard(qapp, dummy_wi
     assert mdb.is_dossier_dirty() is True
 
     # 4. Ручное редактирование «Знания о вас» -> сохранение в user_dossier, сброс dossier_dirty, попадание в <UserDossier>
-    dialog.asst_knowledge_input.setPlainText("Стек и железо: Python, PyQt6, RTX 5050\nПредпочтения: Без воды")
+    dialog.asst_knowledge_input.setPlainText("Профиль и среда: Python, PyQt6, RTX 5050\nИнтересы и предпочтения: Без воды")
     with patch("services.session_manager.SessionManager.save_user_profiles"), \
          patch("utils.config_manager.ConfigManager.save_config"), \
          patch("utils.config_manager.ConfigManager.load_config", return_value={}):
@@ -305,8 +305,8 @@ def test_knowledge_summary_labels_load_manual_edit_and_noop_guard(qapp, dummy_wi
 
     assert mdb.is_dossier_dirty() is False
     entries = mdb.get_dossier_entries()
-    assert entries["stack_hardware"]["value"]["text"] == "Python, PyQt6, RTX 5050"
-    assert entries["preferences_taboos"]["value"]["text"] == "Без воды"
+    assert entries["profile_context"]["value"]["text"] == "Python, PyQt6, RTX 5050"
+    assert entries["interests_preferences"]["value"]["text"] == "Без воды"
 
     dossier_ctx = UserProfileManager.get_effective_dossier_context(is_roleplay=False, memory_db_instance=mdb)
     assert dossier_ctx and "Python, PyQt6, RTX 5050" in dossier_ctx

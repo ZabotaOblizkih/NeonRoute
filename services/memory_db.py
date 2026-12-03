@@ -42,6 +42,53 @@ ALLOWED_MEMORY_SLOTS = frozenset({
     "communication_style",
 })
 
+DOSSIER_SECTION_LABELS: Tuple[Tuple[str, str], ...] = (
+    ("profile_context", "Профиль и среда"),
+    ("goals_plans", "Дела и планы"),
+    ("interests_preferences", "Интересы и предпочтения"),
+    ("manual_summary", "Дополнительно"),
+)
+
+LEGACY_DOSSIER_KEY_MAP: Dict[str, str] = {
+    "stack_hardware": "profile_context",
+    "projects_goals": "goals_plans",
+    "preferences_taboos": "interests_preferences",
+}
+
+
+def _extract_dossier_text(raw_val: Any) -> str:
+    if isinstance(raw_val, dict):
+        return str(raw_val.get("text") or "").strip()
+    if isinstance(raw_val, str):
+        return raw_val.strip()
+    return ""
+
+
+def extract_canonical_dossier_sections(entries: Dict[str, Any]) -> Dict[str, str]:
+    """Извлекает значения 4 канонических секций досье с прозрачным маппингом legacy-ключей."""
+    result: Dict[str, str] = {}
+    for canonical_key, _ in DOSSIER_SECTION_LABELS:
+        text_val = _extract_dossier_text((entries.get(canonical_key) or {}).get("value"))
+        if not text_val:
+            for legacy_key, mapped_key in LEGACY_DOSSIER_KEY_MAP.items():
+                if mapped_key == canonical_key:
+                    text_val = _extract_dossier_text((entries.get(legacy_key) or {}).get("value"))
+                    if text_val:
+                        break
+        if text_val:
+            result[canonical_key] = text_val
+    return result
+
+
+def normalize_memory_slot(slot_key: Optional[str]) -> Optional[str]:
+    """Нормализует slot_key: 'none', пустые и неизвестные значения приводятся к None."""
+    if slot_key is None:
+        return None
+    norm = str(slot_key).strip().lower()
+    if not norm or norm in ("none", "null", "n/a"):
+        return None
+    return norm if norm in ALLOWED_MEMORY_SLOTS else None
+
 def _normalize_l2(vector: List[float]) -> List[float]:
     """Выполняет L2-нормализацию вектора (приведение к единичной евклидовой норме)."""
     try:
@@ -881,38 +928,40 @@ class MemoryDB:
         except Exception as e:
             logger.error(f"Error resetting user_dossier: {e}")
 
+    def delete_dossier_keys(self, keys: Tuple[str, ...]) -> None:
+        """Удаляет указанные ключи из таблицы user_dossier."""
+        if not keys:
+            return
+        try:
+            with self._get_connection() as conn:
+                placeholders = ",".join("?" for _ in keys)
+                conn.execute(f"DELETE FROM user_dossier WHERE key IN ({placeholders});", keys)
+                conn.commit()
+        except Exception as e:
+            logger.debug(f"Error deleting user_dossier keys {keys}: {e}")
+
     def get_editable_knowledge_summary(self) -> str:
         """
         Формирует читаемый, структурированный срез знаний о пользователе для редактирования в UI:
-        - Если в user_dossier есть секции (stack_hardware, projects_goals, preferences_taboos, manual_summary),
-          собирает их в читаемые строки с префиксами.
-        - Иначе, если есть активные факты в user_memory, формирует список '- ...'.
+        - Собирает канонические секции user_dossier (с поддержкой legacy-ключей).
+        - Всегда добавляет активные факты из user_memory, не покрытые уже выведенным текстом.
         - Иначе возвращает ''.
         """
         entries = self.get_dossier_entries()
-        section_labels = (
-            ("stack_hardware", "Стек и железо"),
-            ("projects_goals", "Проекты и цели"),
-            ("preferences_taboos", "Предпочтения"),
-            ("manual_summary", "Дополнительно"),
-        )
+        sections = extract_canonical_dossier_sections(entries)
         lines: List[str] = []
-        for key, label in section_labels:
-            raw_val = (entries.get(key) or {}).get("value")
-            text_val = ""
-            if isinstance(raw_val, dict):
-                text_val = str(raw_val.get("text") or "").strip()
-            elif isinstance(raw_val, str):
-                text_val = raw_val.strip()
+        for key, label in DOSSIER_SECTION_LABELS:
+            text_val = sections.get(key, "")
             if text_val:
-                if key == "manual_summary" and not any(
-                    text_val.lower().startswith(lbl.lower() + ":") for _, lbl in section_labels
-                ):
-                    lines.append(f"{label}: {text_val}")
-                else:
-                    lines.append(f"{label}: {text_val}")
+                lines.append(f"{label}: {text_val}")
 
         if lines:
+            existing_lower = "\n".join(lines).lower()
+            active_facts = self.get_all_facts()
+            for f in active_facts[-20:]:
+                fact_text = str(f.get("fact") or "").strip()
+                if fact_text and fact_text.lower() not in existing_lower:
+                    lines.append(f"- {fact_text}")
             return "\n".join(lines)
 
         active_facts = self.get_all_facts()
@@ -923,12 +972,81 @@ class MemoryDB:
 
     def save_manual_knowledge_summary(self, raw_text: str) -> None:
         """
-        Сохраняет отредактированный пользователем срез знаний в user_dossier
+        Сохраняет отредактированный пользователем срез знаний в user_dossier,
+        синхронно удаляет убранные пользователем факты из user_memory/LanceDB/BM25
         и сбрасывает dossier_dirty, чтобы фоновый консолидатор не затёр ручную правку.
         """
         cleaned = (raw_text or "").strip()
-        editable_keys = ("stack_hardware", "projects_goals", "preferences_taboos", "manual_summary")
+        if not cleaned:
+            self.clear_all()
+            self.clear_dossier_dirty()
+            return
+
+        editable_keys = tuple(k for k, _ in DOSSIER_SECTION_LABELS) + tuple(LEGACY_DOSSIER_KEY_MAP.keys())
+        consolidated_keys = ("profile_context", "goals_plans", "interests_preferences")
         now_iso = datetime.now().isoformat(timespec="seconds")
+
+        prev_entries = self.get_dossier_entries()
+        prev_sections = extract_canonical_dossier_sections(prev_entries)
+        prev_consolidated_lower = "\n".join(
+            prev_sections[k] for k in consolidated_keys if prev_sections.get(k)
+        ).lower()
+
+        active_facts = self.get_all_facts()
+        displayed_facts = active_facts[-20:] if active_facts else []
+
+        prefix_map = {
+            "профиль и среда:": "profile_context",
+            "дела и планы:": "goals_plans",
+            "интересы и предпочтения:": "interests_preferences",
+            "дополнительно:": "manual_summary",
+            # Legacy prefixes for backward compatibility
+            "стек и железо:": "profile_context",
+            "проекты и цели:": "goals_plans",
+            "предпочтения:": "interests_preferences",
+        }
+        sections: Dict[str, List[str]] = {}
+        manual_lines: List[str] = []
+
+        for raw_line in cleaned.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            low = line.lower()
+            matched_key = None
+            for pfx, target_key in prefix_map.items():
+                if low.startswith(pfx):
+                    val = line[len(pfx):].strip()
+                    if val:
+                        sections.setdefault(target_key, []).append(val)
+                    matched_key = target_key
+                    break
+            if matched_key is None:
+                norm_manual = line.lstrip("-• ").strip()
+                if norm_manual:
+                    manual_lines.append(norm_manual)
+
+        kept_manual_lower = {ml.lower() for ml in manual_lines}
+        deleted_ids: List[int] = []
+        remaining_fact_texts_lower: set[str] = set()
+        for f in displayed_facts:
+            f_text = str(f.get("fact") or "").strip()
+            if not f_text:
+                continue
+            f_low = f_text.lower()
+            if f_low in prev_consolidated_lower:
+                remaining_fact_texts_lower.add(f_low)
+                continue
+            if f_low not in kept_manual_lower:
+                deleted_ids.append(int(f["id"]))
+            else:
+                remaining_fact_texts_lower.add(f_low)
+
+        new_manual_lines = [ml for ml in manual_lines if ml.lower() not in remaining_fact_texts_lower]
+        if new_manual_lines:
+            joined_manual = "; ".join(new_manual_lines)
+            if joined_manual:
+                sections.setdefault("manual_summary", []).append(joined_manual)
 
         try:
             with self._get_connection() as conn:
@@ -938,57 +1056,38 @@ class MemoryDB:
                     editable_keys,
                 )
 
-                if cleaned:
-                    prefix_map = {
-                        "стек и железо:": "stack_hardware",
-                        "проекты и цели:": "projects_goals",
-                        "предпочтения:": "preferences_taboos",
-                        "дополнительно:": "manual_summary",
-                    }
-                    sections: Dict[str, List[str]] = {}
-                    manual_lines: List[str] = []
+                for key, parts in sections.items():
+                    limit = 400 if key == "manual_summary" else 240
+                    text_val = "; ".join(parts).strip()[:limit]
+                    if text_val:
+                        payload = json.dumps({"text": text_val}, ensure_ascii=False)
+                        conn.execute(
+                            """
+                            INSERT INTO user_dossier (key, value_json, updated_at)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(key) DO UPDATE SET
+                                value_json = excluded.value_json,
+                                updated_at = excluded.updated_at;
+                            """,
+                            (key, payload, now_iso),
+                        )
 
-                    for raw_line in cleaned.splitlines():
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        low = line.lower()
-                        matched_key = None
-                        for pfx, target_key in prefix_map.items():
-                            if low.startswith(pfx):
-                                val = line[len(pfx):].strip()
-                                if val:
-                                    sections.setdefault(target_key, []).append(val)
-                                matched_key = target_key
-                                break
-                        if matched_key is None:
-                            manual_lines.append(line)
-
-                    if manual_lines:
-                        joined_manual = "; ".join(l.lstrip("-• ").strip() for l in manual_lines if l.lstrip("-• ").strip())
-                        if joined_manual:
-                            sections.setdefault("manual_summary", []).append(joined_manual)
-
-                    for key, parts in sections.items():
-                        limit = 400 if key == "manual_summary" else 240
-                        text_val = "; ".join(parts).strip()[:limit]
-                        if text_val:
-                            payload = json.dumps({"text": text_val}, ensure_ascii=False)
-                            conn.execute(
-                                """
-                                INSERT INTO user_dossier (key, value_json, updated_at)
-                                VALUES (?, ?, ?)
-                                ON CONFLICT(key) DO UPDATE SET
-                                    value_json = excluded.value_json,
-                                    updated_at = excluded.updated_at;
-                                """,
-                                (key, payload, now_iso),
-                            )
+                if deleted_ids:
+                    del_ph = ",".join("?" for _ in deleted_ids)
+                    conn.execute(
+                        f"DELETE FROM user_memory WHERE id IN ({del_ph});",
+                        deleted_ids,
+                    )
 
                 self._set_dossier_dirty_conn(conn, dirty=False)
                 conn.commit()
         except Exception as e:
             logger.error(f"Error saving manual knowledge summary: {e}")
+            return
+
+        if deleted_ids:
+            self._delete_ids_from_lance(deleted_ids)
+            self._invalidate_bm25_index()
 
     def add_fact(
         self,
@@ -1008,7 +1107,7 @@ class MemoryDB:
         clean_fact = normalize_fact_text(raw_fact)
         clean_fact_lower = clean_fact.lower()
         norm_category = (str(category).strip().lower() if category else "general") or "general"
-        norm_slot = slot_key if slot_key in ALLOWED_MEMORY_SLOTS else None
+        norm_slot = normalize_memory_slot(slot_key)
         try:
             norm_conf = float(confidence)
         except (TypeError, ValueError):
@@ -1020,6 +1119,7 @@ class MemoryDB:
         # 1. Slot-based versioning (строгий приоритет над общим поиском дублей)
         if norm_slot is not None:
             try:
+                candidate_rows: List[Tuple[int, str]] = []
                 with self._get_connection() as conn:
                     slot_rows = conn.execute(
                         "SELECT id, fact FROM user_memory "
@@ -1027,16 +1127,49 @@ class MemoryDB:
                         (norm_slot,),
                     ).fetchall()
                     for sr in slot_rows:
-                        if str(sr["fact"]).strip().lower() == clean_fact_lower:
+                        sr_fact = str(sr["fact"]).strip()
+                        if sr_fact.lower() == clean_fact_lower:
                             conn.execute(
                                 "UPDATE user_memory SET updated_at = ?, confidence = ? WHERE id = ?;",
                                 (now_iso, norm_conf, sr["id"]),
                             )
                             return sr["id"]
-                        superseded_ids.append(int(sr["id"]))
+                        candidate_rows.append((int(sr["id"]), sr_fact))
+
+                if candidate_rows:
+                    slot_compatible = True
+                    try:
+                        embed_model, _, _ = _get_embedding_engine()
+                        if embed_model is not None and hasattr(embed_model, "embed"):
+                            texts = [clean_fact] + [row_fact for _, row_fact in candidate_rows]
+                            vecs = [
+                                np.array(
+                                    _normalize_l2(v.tolist() if hasattr(v, "tolist") else v),
+                                    dtype=np.float32,
+                                )
+                                for v in embed_model.embed(texts)
+                            ]
+                            new_vec = vecs[0]
+                            for idx, (cand_id, cand_fact) in enumerate(candidate_rows, start=1):
+                                cos_dist = float(1.0 - np.dot(new_vec, vecs[idx]))
+                                if cos_dist > 0.65:
+                                    logger.warning(
+                                        f"[MemoryDB] Слот '{norm_slot}' отклонён для несовместимого факта "
+                                        f"(cosine dist={cos_dist:.3f}): '{clean_fact}' vs '{cand_fact}'"
+                                    )
+                                    slot_compatible = False
+                                    break
+                    except Exception as e_sem:
+                        logger.debug(f"[MemoryDB] Slot semantic check skipped: {e_sem}")
+
+                    if slot_compatible:
+                        superseded_ids.extend(cand_id for cand_id, _ in candidate_rows)
+                    else:
+                        norm_slot = None
             except Exception as e:
                 logger.warning(f"[MemoryDB] Slot lookup error for '{norm_slot}': {e}")
-        else:
+
+        if norm_slot is None:
             # 2. Exact duplicate check in SQLite (strictly active facts)
             existing_facts = self.get_all_facts()
             for ef in existing_facts:

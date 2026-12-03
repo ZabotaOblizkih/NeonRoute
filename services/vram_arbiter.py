@@ -462,13 +462,34 @@ class VRAMArbiter:
                 except Exception:
                     pass
             gen = self._idle_generation
-            timer = threading.Timer(wait_s, self._on_idle_timer, args=(gen,))
+            timer = threading.Timer(wait_s, self._on_idle_timer, args=(gen, delay))
             timer.daemon = True
             self._idle_timer = timer
             timer.start()
             return True
 
-    def _on_idle_timer(self, expected_gen: int) -> None:
+    def schedule_idle_consolidation_if_dirty(
+        self,
+        delay: Optional[float] = None,
+        memory_db_instance: Optional[Any] = None,
+    ) -> bool:
+        """Взводит таймер консолидации при старте, если в БД уже выставлен __meta_dirty__."""
+        if delay is None and os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+
+        try:
+            if memory_db_instance is not None:
+                db = memory_db_instance
+            else:
+                from services.memory_db import memory_db as global_memory_db
+                db = global_memory_db
+            if db is not None and db.is_dossier_dirty():
+                return self.schedule_idle_consolidation(delay=delay)
+        except Exception as e:
+            logger.debug(f"[MemoryConsolidator] Ошибка проверки dirty при старте: {e}")
+        return False
+
+    def _on_idle_timer(self, expected_gen: int, retry_delay: Optional[float] = None) -> None:
         """Ставит задачу консолидации в TaskQueueWorker, если все инварианты соблюдены."""
         with self._lock:
             if expected_gen != self._idle_generation:
@@ -479,11 +500,19 @@ class VRAMArbiter:
         from services.task_queue import get_task_queue, InferenceTask, PRIORITY_LOW
 
         consolidator = MemoryConsolidator.get_instance()
-        ok, _ = consolidator.can_run_consolidation(ignore_idle_timer=True)
+        ok, skip_reason = consolidator.can_run_consolidation(ignore_idle_timer=True)
+        tq = get_task_queue()
+
         if not ok:
+            logger.info(f"[MemoryConsolidator] Отложено планирование в простое: {skip_reason}")
+            is_running = tq is not None and getattr(tq, "_running", True)
+            if is_running and consolidator._get_db().is_dossier_dirty():
+                with self._lock:
+                    if expected_gen != self._idle_generation:
+                        return
+                self.schedule_idle_consolidation(delay=retry_delay)
             return
 
-        tq = get_task_queue()
         if tq is None or not getattr(tq, "_running", True):
             return
 

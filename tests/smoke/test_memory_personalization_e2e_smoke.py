@@ -108,7 +108,7 @@ def test_e2e_conflicts_hybrid_search_and_forget_commands(isolated_memory_env):
         assert mdb.is_dossier_dirty() is True
 
         # Команда «Очисти память» сбрасывает факты и досье
-        mdb.upsert_dossier_entry("stack_hardware", {"text": "PyQt6"})
+        mdb.upsert_dossier_entry("profile_context", {"text": "PyQt6"})
         handled_clr, reply_clr = handle_memory_command("Очисти память", db=mdb)
         assert handled_clr is True and "Очистила" in reply_clr
         assert mdb.get_all_facts() == []
@@ -129,7 +129,7 @@ def test_e2e_style_static_prefix_budget_and_mode_isolation(isolated_memory_env):
     assert mdb.get_dossier_entries()["style_metrics"]["value"]["sample_count"] == 5
     assert mdb.is_dossier_dirty() is False
 
-    mdb.upsert_dossier_entry("stack_hardware", {"text": "Python, PyQt6, RTX 4060"})
+    mdb.upsert_dossier_entry("profile_context", {"text": "Python, PyQt6, RTX 4060"})
     dossier_ctx = UserProfileManager.get_effective_dossier_context(is_roleplay=False, max_tokens=180, memory_db_instance=mdb)
     assert dossier_ctx and "Python, PyQt6, RTX 4060" in dossier_ctx and "Стиль общения:" in dossier_ctx
     assert UserProfileManager.get_effective_dossier_context(is_roleplay=True, memory_db_instance=mdb) is None
@@ -151,7 +151,7 @@ def test_e2e_style_static_prefix_budget_and_mode_isolation(isolated_memory_env):
         msgs_a = ContextWindowBuilder.get_lm_studio_messages(
             history=history, mode="assistant", relevant_facts=long_facts[:3], user_name="Алексей"
         )
-    with patch("services.context_window_builder.UserProfileManager.get_effective_dossier_context", return_value="- Стек и железо: Rust, Linux"):
+    with patch("services.context_window_builder.UserProfileManager.get_effective_dossier_context", return_value="- Профиль и среда: Rust, Linux"):
         msgs_b = ContextWindowBuilder.get_lm_studio_messages(
             history=history, mode="assistant", relevant_facts=long_facts, user_name="Алексей"
         )
@@ -217,10 +217,11 @@ def test_e2e_forge_guard_idle_consolidation_preemptive_abort_and_logs(isolated_m
     assert ok_art is False
     fake_tq.has_pending_tasks.return_value = False
 
-    # Сценарий А: Успешная консолидация с Non-Destructive Merge и [LMS-SERVICE] DONE
+    # Сценарий А: Успешная консолидация с Non-Destructive Merge (включая legacy-ключ) и [LMS-SERVICE] DONE
     mdb.upsert_dossier_entry("preferences_taboos", {"text": "Не любит воду в ответах"})
+    assert "Интересы и предпочтения: Не любит воду в ответах" in mdb.get_editable_knowledge_summary()
     sse_ok = [
-        b'data: {"choices":[{"delta":{"content":"{\\"stack_hardware\\": \\"Windows 11, PyQt6\\", \\"projects_goals\\": \\"NeonRoute\\", \\"preferences_taboos\\": \\"\\"}"}}]}',
+        b'data: {"choices":[{"delta":{"content":"{\\"profile_context\\": \\"Windows 11, PyQt6\\", \\"goals_plans\\": \\"NeonRoute\\", \\"interests_preferences\\": \\"\\", \\"manual_summary\\": \\"\\"}"}}]}',
         b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":18},"timings":{"cache_n":0,"prompt_n":40}}',
         b"data: [DONE]",
     ]
@@ -236,7 +237,9 @@ def test_e2e_forge_guard_idle_consolidation_preemptive_abort_and_logs(isolated_m
             consolidator.run_consolidation_task(task_ok)
 
     assert mdb.is_dossier_dirty() is False
-    assert mdb.get_dossier_entries()["preferences_taboos"]["value"]["text"] == "Не любит воду в ответах"
+    entries_after = mdb.get_dossier_entries()
+    assert entries_after["interests_preferences"]["value"]["text"] == "Не любит воду в ответах"
+    assert "preferences_taboos" not in entries_after
     logs_ok = "\n".join(r.getMessage() for r in caplog.records)
     assert "[LMS-SERVICE] START purpose='memory_dossier_consolidation'" in logs_ok
     assert "[LMS-SERVICE] DONE purpose='memory_dossier_consolidation'" in logs_ok
@@ -260,7 +263,7 @@ def test_e2e_forge_guard_idle_consolidation_preemptive_abort_and_logs(isolated_m
     fake_tq.abort_current_if_type.side_effect = _abort_if_type
 
     def _iter_and_preempt(decode_unicode=False):
-        yield b'data: {"choices":[{"delta":{"content":"{\\"stack_hardware\\": "}}]}'
+        yield b'data: {"choices":[{"delta":{"content":"{\\"profile_context\\": "}}]}'
         arbiter.notify_user_activity(reason="user_prompt_desktop")
         # Даем локальному watcher'у закрыть resp или имитируем обрыв сокета
         raise ConnectionError("closed by local abort watcher")
@@ -331,3 +334,186 @@ def test_e2e_mobile_parity_and_service_task_non_reset(isolated_memory_env):
     mock_lm.chat_completion.assert_not_called()
     assert mock_save.call_args.args[-1] is False
     assert any("PyQt6" in f["fact"] for f in mdb.get_all_facts())
+
+
+def test_e2e_idle_reschedule_slot_none_and_full_editable_summary(isolated_memory_env, monkeypatch, caplog):
+    """5. Перепланирование простоя при отказе, старт с dirty, слот 'none'/защита вытеснения и полный срез в UI."""
+    mdb, arbiter = isolated_memory_env
+
+    # 1. Слот 'none' -> None и защита от ошибочного вытеснения по семантике
+    with patch("services.memory_db._get_embedding_engine", return_value=(None, None, None)):
+        id_name = mdb.add_fact("Пользователя зовут Алексей", category="personal", slot_key="user_name")
+        id_tea = mdb.add_fact("Пользователь любит пить чай", category="preference", slot_key="none")
+
+    with mdb._get_connection() as conn:
+        row_tea = conn.execute("SELECT slot_key, status FROM user_memory WHERE id = ?;", (id_tea,)).fetchone()
+        row_name = conn.execute("SELECT slot_key, status FROM user_memory WHERE id = ?;", (id_name,)).fetchone()
+    assert row_tea["slot_key"] is None and row_tea["status"] == "active"
+    assert row_name["slot_key"] == "user_name" and row_name["status"] == "active"
+
+    # Несовместимый факт с ошибочным slot_key='user_name' при наличии эмбеддера не вытесняет имя
+    fake_embed = MagicMock()
+    fake_embed.embed.side_effect = lambda texts: [[1.0, 0.0, 0.0] if "перелет" in t.lower() else [0.0, 1.0, 0.0] for t in texts]
+    with patch("services.memory_db._get_embedding_engine", return_value=(fake_embed, None, None)):
+        id_flight = mdb.add_fact("У пользователя запланирован перелет 04.12.2026", category="personal", slot_key="user_name")
+
+    with mdb._get_connection() as conn:
+        row_name_after = conn.execute("SELECT status FROM user_memory WHERE id = ?;", (id_name,)).fetchone()
+        row_flight = conn.execute("SELECT slot_key, status FROM user_memory WHERE id = ?;", (id_flight,)).fetchone()
+    assert row_name_after["status"] == "active"
+    assert row_flight["slot_key"] is None and row_flight["status"] == "active"
+
+    # 2. Полный срез «Знания о вас»: manual_summary не скрывает активные факты из user_memory
+    mdb.save_manual_knowledge_summary("Дополнительно: Пользователь любит читать книги")
+    with patch("services.memory_db._get_embedding_engine", return_value=(None, None, None)):
+        mdb.add_fact("Пользователь работает над проектом NeonRoute", category="project", slot_key="current_project")
+    summary_text = mdb.get_editable_knowledge_summary()
+    assert "Дополнительно: Пользователь любит читать книги" in summary_text
+    assert "- Пользователь работает над проектом NeonRoute" in summary_text
+    assert mdb.is_dossier_dirty() is True
+
+    # 3. Старт с __meta_dirty__ == True, отказ при DIFFUSION с INFO-логом и перепланирование до успеха на LLM
+    LMStudioClient._instance = None
+    lm = LMStudioClient("http://127.0.0.1:1234/v1")
+    lm._last_loaded_model_id = "qwen-7b"
+    lm._is_model_unloaded = False
+    monkeypatch.setattr(lm, "is_model_loaded", MagicMock(return_value=True))
+    sse_ok = [
+        b'data: {"choices":[{"delta":{"content":"{\\"profile_context\\": \\"\\", \\"goals_plans\\": \\"NeonRoute\\", \\"interests_preferences\\": \\"\\", \\"manual_summary\\": \\"\\"}"}}]}',
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":14},"timings":{"cache_n":0,"prompt_n":30}}',
+        b"data: [DONE]",
+    ]
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.iter_lines.return_value = iter(sse_ok)
+    lm._persistent_session = MagicMock()
+    lm._persistent_session.post.return_value = mock_resp
+
+    arbiter.set_clients(lm, None)
+    arbiter._current_owner = GPUOwner.DIFFUSION
+
+    enqueued_event = threading.Event()
+    enqueued_tasks = []
+    fake_tq = MagicMock()
+    fake_tq._running = True
+    fake_tq.current_task = None
+    fake_tq.has_pending_tasks.return_value = False
+    fake_tq.enqueue.side_effect = lambda t: (enqueued_tasks.append(t), enqueued_event.set())
+
+    with caplog.at_level(logging.INFO), \
+         patch("services.memory_consolidator.get_task_queue", return_value=fake_tq), \
+         patch("services.task_queue.get_task_queue", return_value=fake_tq):
+        started = arbiter.schedule_idle_consolidation_if_dirty(delay=0.06, memory_db_instance=mdb)
+        assert started is True
+        import time
+        time.sleep(0.14)
+        assert not enqueued_tasks
+        arbiter._current_owner = GPUOwner.LLM
+        assert enqueued_event.wait(timeout=1.5) is True
+        enqueued_tasks[0].func(enqueued_tasks[0])
+
+    arbiter.cancel_idle_consolidation()
+    assert arbiter._idle_timer is None
+    assert mdb.is_dossier_dirty() is False
+    logs_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "[MemoryConsolidator] Отложено планирование в простое: gpu_owner_is_diffusion" in logs_text
+    assert "[MemoryConsolidator] Портрет обновлён" in logs_text
+
+
+def test_e2e_manual_summary_deletion_syncs_memory_and_lance(isolated_memory_env):
+    """6. Честное удаление строк фактов и полная очистка из «Знания о вас» синхронизируются с user_memory/LanceDB/BM25."""
+    mdb, _ = isolated_memory_env
+    mock_lance_table = MagicMock()
+
+    with patch("services.memory_db._get_embedding_engine", return_value=(None, mock_lance_table, None)):
+        mdb.save_manual_knowledge_summary("Дополнительно: Пользователь любит читать книги")
+        mdb.add_fact("Пользователь любит чай", category="preference", slot_key="none")
+        mdb.add_fact("Пользователь работает ночью", category="personal", slot_key="none")
+
+        summary_before = mdb.get_editable_knowledge_summary()
+        assert "Дополнительно: Пользователь любит читать книги" in summary_before
+        assert "- Пользователь любит чай" in summary_before
+        assert "- Пользователь работает ночью" in summary_before
+
+        # Удаляем строку про чай и сохраняем
+        updated_text = "\n".join(
+            line for line in summary_before.splitlines()
+            if "Пользователь любит чай" not in line
+        )
+        mdb.save_manual_knowledge_summary(updated_text)
+
+        remaining_facts = [f["fact"] for f in mdb.get_all_facts()]
+        assert "Пользователь любит чай" not in remaining_facts
+        assert "Пользователь работает ночью" in remaining_facts
+        assert mdb.search_relevant_facts("чай", top_k=5, use_hybrid=True) == []
+        mock_lance_table.delete.assert_called()
+
+        summary_after = mdb.get_editable_knowledge_summary()
+        assert "Пользователь любит чай" not in summary_after
+        assert "Дополнительно: Пользователь любит читать книги" in summary_after
+        assert "- Пользователь работает ночью" in summary_after
+        assert mdb.is_dossier_dirty() is False
+
+        # Полная очистка поля удаляет и user_dossier, и активные факты user_memory
+        mdb.save_manual_knowledge_summary("")
+        assert mdb.get_all_facts() == []
+        assert mdb.get_dossier_entries() == {}
+        assert mdb.get_editable_knowledge_summary() == ""
+        assert mdb.is_dossier_dirty() is False
+
+
+def test_e2e_real_task_queue_worker_consolidation_no_self_block(isolated_memory_env, monkeypatch, caplog):
+    """7. Реальный TaskQueueWorker: задача memory_consolidation не блокирует сама себя через task_queue_busy."""
+    mdb, arbiter = isolated_memory_env
+
+    with patch("services.memory_db._get_embedding_engine", return_value=(None, None, None)):
+        mdb.add_fact("Пользователь использует Python и PyQt6", category="stack", slot_key="gui_framework")
+    assert mdb.is_dossier_dirty() is True
+
+    LMStudioClient._instance = None
+    lm = LMStudioClient("http://127.0.0.1:1234/v1")
+    lm._last_loaded_model_id = "qwen-7b"
+    lm._is_model_unloaded = False
+    monkeypatch.setattr(lm, "is_model_loaded", MagicMock(return_value=True))
+    sse_ok = [
+        b'data: {"choices":[{"delta":{"content":"{\\"profile_context\\": \\"Python, PyQt6\\", \\"goals_plans\\": \\"\\", \\"interests_preferences\\": \\"\\", \\"manual_summary\\": \\"\\"}"}}]}',
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":12},"timings":{"cache_n":0,"prompt_n":20}}',
+        b"data: [DONE]",
+    ]
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.iter_lines.return_value = iter(sse_ok)
+    lm._persistent_session = MagicMock()
+    lm._persistent_session.post.return_value = mock_resp
+
+    arbiter.set_clients(lm, None)
+    arbiter._current_owner = GPUOwner.LLM
+
+    from PyQt6.QtCore import Qt
+    tq = TaskQueueWorker()
+    done_event = threading.Event()
+    tq.task_finished.connect(lambda _tid, _res: done_event.set(), Qt.ConnectionType.DirectConnection)
+
+    # Проверяем, что чужая активная задача всё ещё даёт task_queue_busy
+    consolidator = MemoryConsolidator.get_instance()
+    other_task = InferenceTask(name="other", task_type="llm", func=lambda: None)
+    tq._current_task = other_task
+    ok_other, reason_other = consolidator.can_run_consolidation(ignore_idle_timer=True, current_task=None)
+    assert ok_other is False and reason_other == "task_queue_busy"
+    tq._current_task = None
+
+    tq.start()
+    try:
+        with caplog.at_level(logging.INFO):
+            started = arbiter.schedule_idle_consolidation_if_dirty(delay=0.05, memory_db_instance=mdb)
+            assert started is True
+            assert done_event.wait(timeout=3.0) is True
+    finally:
+        arbiter.cancel_idle_consolidation()
+        tq.stop()
+
+    assert mdb.is_dossier_dirty() is False
+    assert mdb.get_dossier_entries()["profile_context"]["value"]["text"] == "Python, PyQt6"
+    logs_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "task_queue_busy" not in logs_text
+    assert "[MemoryConsolidator] Портрет обновлён" in logs_text
