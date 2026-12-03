@@ -116,6 +116,63 @@ def pytest_configure(config):
     _apply_airgap_paths(_AIRGAP_TEMP_ROOT)
 
 
+_REAL_TIMER = threading.Timer
+_REAL_EVENT = threading.Event
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    """Ограничивает время выполнения каждого теста, чтобы зависший тест не блокировал общий прогон."""
+    try:
+        base_timeout = float(os.environ.get("NEONROUTE_TEST_TIMEOUT", "45.0"))
+    except ValueError:
+        base_timeout = 45.0
+    if base_timeout <= 0:
+        yield
+        return
+
+    timeout_s = max(base_timeout, 60.0) if item.get_closest_marker("slow") else base_timeout
+    main_tid = threading.get_ident()
+    finished = _REAL_EVENT()
+
+    def _hard_abort():
+        if finished.is_set():
+            return
+        import faulthandler
+        sys.stderr.write(f"\n[PYTEST-TIMEOUT] Hard abort after {timeout_s}s in {item.nodeid}\n")
+        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        sys.stderr.flush()
+        os._exit(2)
+
+    def _on_test_timeout():
+        if finished.is_set():
+            return
+        import ctypes
+        sys.stderr.write(f"\n[PYTEST-TIMEOUT] Test '{item.nodeid}' exceeded {timeout_s:.1f}s!\n")
+        sys.stderr.flush()
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(main_tid),
+            ctypes.py_object(TimeoutError),
+        )
+        hard_timer = _REAL_TIMER(3.0, _hard_abort)
+        hard_timer.name = "PytestHardAbort"
+        hard_timer.daemon = True
+        hard_timer.start()
+
+    timer = _REAL_TIMER(timeout_s, _on_test_timeout)
+    if not getattr(timer, "_initialized", False):
+        yield
+        return
+    timer.name = "PytestTimeoutGuard"
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        timer.cancel()
+
+
 def pytest_unconfigure(config):
     mdb = sys.modules.get("services.memory_db")
     if mdb and hasattr(mdb, "memory_db") and hasattr(mdb.memory_db, "close"):
@@ -181,6 +238,19 @@ def check_sandbox_state_leak(request):
     yield
 
     _apply_airgap_paths(_AIRGAP_TEMP_ROOT)
+
+    # Flush deferred Qt deleteLater()/timer events at the end of each test
+    # so dangling C++ objects cannot accumulate and crash later nested exec() loops.
+    try:
+        from PyQt6.QtCore import QEvent
+        from PyQt6.QtWidgets import QApplication
+        qt_app = QApplication.instance()
+        if qt_app is not None:
+            qt_app.processEvents()
+            qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            qt_app.processEvents()
+    except Exception:
+        pass
 
     # Очистка висящих фоновых таймеров роутера между тестами
     mr_mod = sys.modules.get("services.model_router")

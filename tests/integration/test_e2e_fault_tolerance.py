@@ -386,6 +386,8 @@ def test_e2e_ui_race_abort_session_switch_and_concurrent_tasks(qapp, tmp_path, m
     monkeypatch.setattr("services.lm_studio.LMStudioClient.check_health", lambda self: True)
     monkeypatch.setattr("services.layer_budgeter.LayerBudgeter.detect_gpu_topology", lambda: "PURE COMPUTE")
     monkeypatch.setattr("ui.main_window.MainWindow._start_background_services", lambda self: None)
+    monkeypatch.setattr("ui.main_window.MainWindow._release_startup_barrier", lambda self: None)
+    monkeypatch.setattr("ui.main_window.MainWindow._load_initial_background", lambda self: None)
     monkeypatch.setattr("services.environment_doctor.EnvironmentDoctor.check_missing", lambda: [])
     monkeypatch.setattr("services.process_manager.ProcessManager.start_lm_studio_async", lambda *a, **kw: None)
 
@@ -439,9 +441,22 @@ def test_e2e_ui_race_abort_session_switch_and_concurrent_tasks(qapp, tmp_path, m
         from services.tool_engine import ToolEngine
         SandboxManager.set_active_session_id(None)
         ToolEngine.set_active_session_id(None)
+        if hasattr(win, "_startup_watchdog_timer") and win._startup_watchdog_timer:
+            win._startup_watchdog_timer.stop()
+        if hasattr(win, "reminder_controller") and win.reminder_controller:
+            win.reminder_controller.cleanup()
+        if hasattr(win, "health_worker") and win.health_worker:
+            win.health_worker.stop()
+            win.health_worker.wait(1000)
+        if hasattr(win, "system_monitor") and win.system_monitor:
+            win.system_monitor.stop()
+            win.system_monitor.wait(1000)
         if hasattr(win, "task_queue") and win.task_queue:
             win.task_queue.stop()
             win.task_queue.wait(1000)
+        qapp._kept_windows = getattr(qapp, "_kept_windows", [])
+        qapp._kept_windows.append(win)
+        qapp.processEvents()
 
 
 # =============================================================================

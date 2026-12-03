@@ -1,127 +1,49 @@
 # История изменений и релизов NeonRoute
 
-## Текущие изменения (2026-12-03, доработка логики экстрактора и консолидатора памяти)
+## v0.9.9.4-beta (2026-12-03)
 
-> **Ключевое обновление:** устранён цикл потери фоновой консолидации досье (включая самоблокировку `task_queue_busy`, взвод таймера при старте с `__meta_dirty__` и перепланирование при отказе), добавлена защита слотов `slot_key = "none"` и семантическая проверка вытеснения, введена единая универсальная схема из 4 секций досье и обеспечено честное удаление фактов при редактировании поля «Знания о вас».
+> **Ключевое обновление:** перевод напоминаний в режиме Ассистента на автономный вызов нейросети (`<<TOOL:set_reminder>>`) со сквозной диагностикой и безопасным Windows Toast, устранение потери фоновой консолидации портрета в простое, универсальная схема из 4 секций досье с честным удалением фактов в «Знания о вас», модернизация окна просмотра сгенерированных картинок и блока «Инфо генерации», отказоустойчивая проверка обновлений с обходом системного прокси и устранение сбоя `access violation (0xC0000005)` при закрытии программы.
 
 ### Что изменилось
 
-#### Надёжный цикл консолидации портрета в простое
-- **Устранение самоблокировки `task_queue_busy`:** задача `memory_consolidation` больше не блокирует сама себя внутри `TaskQueueWorker.run()`, но продолжает уступать другим активным или ожидающим задачам.
-- **Перепланирование и старт с незавершённой консолидацией:** если в момент проверки `GPUOwner != LLM` или модель занята/ещё не готова, причина логируется на уровне `INFO`, а таймер простоя автоматически перепланируется. При старте приложения при наличии `__meta_dirty__ == True` таймер взводится автоматически.
-- **Полное формирование ответа:** лимит `max_tokens` консолидатора увеличен до `500`, чтобы портрет по 4 секциям не обрывался при большом числе фактов.
+#### Автономные напоминания, память и консолидация портрета
 
-#### Чистые слоты памяти и универсальные полки досье
-- **Защита от ложного вытеснения фактов:** в JSON-схему и промпт экстрактора добавлен явный дефолт `slot_key = "none"` (нормализуется в `None`), а при совпадении `slot_key` выполняется семантическая проверка совместимости (`cosine dist <= 0.65`) — несвязанные события больше не перетирают друг друга.
-- **Универсальные секции досье (SSOT):** вместо узких технических категорий введены 4 универсальные секции (`Профиль и среда:`, `Дела и планы:`, `Интересы и предпочтения:`, `Дополнительно:`) с запретом переносить хобби/игры в профиль и прозрачной обратной совместимостью со старыми ключами БД.
+- **Автономный вызов напоминаний (`<<TOOL:set_reminder>>`) в режиме Ассистента:** убран жёсткий входной перехватчик по слову «напомни» — теперь нейросеть сама формирует структурированный вызов инструмента прямо из статического ядра системного промпта. Добавлены автокоррекция перехода через полночь (`<24 ч` → `+1 день`), защита от дублей в окне `±60` с, безопасная передача текста в Windows Toast через переменную окружения `NR_TOAST_TEXT` (без поломок на кавычках и символе `$`) и сквозное `[Reminder]`-логирование.
+- **Надёжная фоновая консолидация портрета в простое:** устранена самоблокировка задачи `memory_consolidation` внутри очереди (`task_queue_busy`), добавлен автоматический запуск таймера простоя при старте приложения с незавершённой консолидацией (`__meta_dirty__`) и перепланирование при временной занятости GPU; лимит генерации увеличен до `500` токенов.
+- **Чистые слоты памяти и единые 4 секции досье:** введён явный дефолт `slot_key = "none"` и семантическая проверка совместимости при вытеснении (`cosine dist <= 0.65`), чтобы несвязанные события не перетирали друг друга. Досье приведено к 4 универсальным полкам (`Профиль и среда:`, `Дела и планы:`, `Интересы и предпочтения:`, `Дополнительно:`) с отображением всех активных фактов и их честным сквозным удалением из SQLite и векторного индекса при редактировании поля «Знания о вас».
 
-#### Полный вывод и честное удаление в «Знания о вас»
-- **Отображение всех фактов:** наличие записи в `Дополнительно:` больше не скрывает остальные активные факты из `user_memory`.
-- **Сквозное удаление:** удаление строк фактов или полная очистка поля «Знания о вас» в «Настройках Эларии» синхронно удаляет записи из SQLite `user_memory`, `LanceDB` (`facts`), сбрасывает индекс BM25 и обновляет `user_dossier`.
+#### Просмотр изображений, генерация и полировка интерфейса
+
+- **Обновлённое окно просмотра картинок и блок «Инфо генерации»:** блоки `Prompt` и `Negative Prompt` переведены на современные карточки `CodeBlockWidget` со скруглёнными краями и кнопкой копирования в углу; при наличии параметров генерации окно предпросмотра открывается шире (`900 px`) без сжатия самой картинки, а нижние кнопки действий всегда остаются закреплёнными на экране.
+- **Без зависшего плейсхолдера «СИНТЕЗ КАДРА // GENERATING» при выключенном SD Forge:** если SD Forge не запущен, при появлении арт-тега в чате больше не создаётся пустое окно ожидания рендера — отображается только кнопка «🎨 Сгенерировать иллюстрацию».
+- **Полировка диалогов настроек, знаний и моделей генерации:** на вкладке «Ассистент» убраны устаревшие поля выбора модели и автогенерации арта и добавлены адаптивные скроллбары; в «Знаниях Эларии» счётчик проиндексированных документов и триггеров перенесён внутрь вкладки «База знаний»; в «Моделях генерации» расширена кнопка «Проверить выбор» без обрезки текста, а длинные строки в полях чекпоинта и триггеров показываются с начала строки.
+
+#### Отказоустойчивые обновления и чистое завершение работы
+
+- **Проверка обновлений без сетевых таймаутов и зависаний прокси:** увеличены таймауты (`8 с` на соединение, `20 с` на чтение), добавлены автоматические повторы при сбоях, обход проблемного системного прокси (`trust_env=False`), прямой fallback загрузки `release_manifest.json` в обход `api.github.com` и безопасное закрытие окна обновлений во время активной загрузки.
+- **Устранение `access violation (0xC0000005)` при выходе из программы:** сторожевой поток завершения `ShutdownWorker` переведён на управляемую остановку с ожиданием завершения и синхронным закрытием диалога прогресса до разрушения `QApplication`.
 
 ---
 
 ### Технический список изменений (Changelog)
 
-- **Цикл простоя и консолидатор (`services/vram_arbiter.py`, `services/memory_consolidator.py`, `ui/main_window.py`):**
-  - В `VRAMArbiter` добавлен `schedule_idle_consolidation_if_dirty()` (вызывается в `MainWindow._release_startup_barrier()`), а в `_on_idle_timer()` при отказе `can_run_consolidation()` выполняется `INFO`-логирование и безопасное перепланирование с учётом `_idle_generation`.
-  - В `MemoryConsolidator.can_run_consolidation()` добавлен параметр `current_task=None` (передаётся из `run_consolidation_task(task)`), исключающий ложный `task_queue_busy` для самой выполняемой задачи `memory_consolidation`; `max_tokens` увеличен с `350` до `500`.
-  - Обновлены `CONSOLIDATION_SYSTEM_PROMPT`, `CONSOLIDATION_JSON_SCHEMA`, `_parse_dossier_json()` и `Non-Destructive Merge` под 4 канонические секции (`profile_context`, `goals_plans`, `interests_preferences`, `manual_summary`) с миграцией и очисткой legacy-ключей (`stack_hardware`, `projects_goals`, `preferences_taboos`).
-- **Экстрактор, БД памяти и профиль (`services/memory_extractor.py`, `services/memory_db.py`, `services/user_profile_manager.py`):**
-  - В `MemoryExtractor` для `slot_key` задано `enum = ["none"] + sorted(ALLOWED_MEMORY_SLOTS)` и правило в `EXTRACTION_SYSTEM_PROMPT`.
-  - В `MemoryDB` добавлены `DOSSIER_SECTION_LABELS`, `LEGACY_DOSSIER_KEY_MAP`, `extract_canonical_dossier_sections()`, `normalize_memory_slot()`, `delete_dossier_keys()`, семантическая проверка совместимости слотов в `add_fact()` (`cosine dist <= 0.65`), полный вывод активных фактов в `get_editable_knowledge_summary()` и сквозная синхронизация удаления (`user_memory` + `LanceDB` + `_invalidate_bm25_index()` + `clear_all()`) в `save_manual_knowledge_summary()`.
-  - `UserProfileManager.get_effective_dossier_context()` переведён на общий SSOT-маппинг `DOSSIER_SECTION_LABELS`.
-- **Тесты (`tests/smoke/test_memory_personalization_e2e_smoke.py`, `tests/ui/test_user_settings_dialog.py`):**
-  - Добавлены проверки перепланирования при отказе и старта с `__meta_dirty__`, реального `TaskQueueWorker` без самоблокировки `task_queue_busy`, нормализации `"none"` и защиты слота от несовместимого вытеснения, полного среза и сквозного удаления из «Знания о вас», а также маппинга legacy-ключей.
-
-## Текущие изменения (2026-12-03, обновление интерфейса арта)
-
-> **Ключевое обновление:** модернизировано окно просмотра сгенерированных изображений и блок «Инфо генерации» (переиспользование карточек `CodeBlockWidget`, широкое окно без сжатия картинки, закреплённые нижние кнопки и единые скроллбары), а также отключено создание пустого плейсхолдера «СИНТЕЗ КАДРА // GENERATING» при выключенном SD Forge.
-
-### Что изменилось
-
-#### Окно просмотра изображений и блок «Инфо генерации»
-- **Современный вид блоков `Prompt` и `Negative Prompt`:** вместо устаревших рамок и кнопок «📋 Копировать» внутри «Инфо генерации» теперь используются карточки `CodeBlockWidget` в едином стиле чата — с закруглёнными углами, компактной иконкой копирования и тонкими скроллбарами.
-- **Удобное масштабирование и видимость кнопок:** при наличии параметров генерации окно предпросмотра открывается шире (`900 px`) без уменьшения самой картинки, а область с изображением и параметрами прокручивается отдельно — нижние кнопки («Открыть оригинал в Windows», «Показать в папке», «Закрыть») всегда остаются на экране.
-
-#### Логика чат-бабла при выключенном SD Forge
-- **Без зависшего плейсхолдера «СИНТЕЗ КАДРА // GENERATING»:** если SD Forge не запущен, при получении арт-тега в чате больше не создаётся пустое окно ожидания рендера — отображается только кнопка «🎨 Сгенерировать иллюстрацию», а сам плейсхолдер появляется только после запуска Forge и клика по кнопке.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Модернизация `GenerationInfoAccordionWidget`, `CodeBlockWidget` и `ImagePreviewDialog` (`ui/components/code_block_widget.py`, `ui/components/bubbles/workspace_cards.py`, `ui/components/bubbles/image_preview_dialog.py`):**
-  - В `CodeBlockWidget` добавлены параметр `highlight: bool = True` (вывод промптов через `html.escape` без подсветки кода), `max_browser_height` с переключением `ScrollBarAsNeeded`, вертикальная политика `QSizePolicy.Policy.Fixed`, метки `Prompt` / `Negative Prompt` в `_LANG_DISPLAY_NAMES` и единая стилизация `QScrollBar:vertical` (`6px`) в `QTextBrowser#CodeBlockBrowser`.
-  - В `GenerationInfoAccordionWidget` блоки `Prompt` (`max_browser_height=96`) и `Negative Prompt` (`max_browser_height=76`) переведены на `CodeBlockWidget`, обновлена стилизация `#GenInfoContent` (`border-radius: 12px`, без левой полосы) и `toggle_btn` (`border-radius: 10px`), добавлен пересчёт `adjust_height()` при раскрытии.
-  - В `ImagePreviewDialog` задана минимальная ширина `900 px` при наличии `generation_params` (`setMinimumWidth`), изображение и `gen_info_widget` обёрнуты в `content_scroll` (`QScrollArea` со стилизованным `QScrollBar`), а `btn_layout` закреплён внизу окна.
-- **Защита от создания плейсхолдера при оффлайн-Forge (`ui/controllers/chat_flow_controller.py`, `ui/controllers/assistant_flow_controller.py`):**
-  - В `_flush_stream_buffer()` и `_handle_assistant_llm_response()` добавлена проверка `pill_forge.is_online`: при `is_online == False` метод `show_art_loading_placeholder()` не вызывается.
-
-## Текущие изменения (2026-12-03)
-
-> **Ключевое обновление:** перевод напоминаний в режиме Ассистента на автономный вызов LLM (`<<TOOL:set_reminder ...>>`) со сквозным `[Reminder]`-логированием, защитой от дублей и безопасным Windows Toast; полировка интерфейсов «Настройки профиля и Эларии», «Знания Эларии» и «Модели генерации»; устранение нативного сбоя `access violation (0xC0000005)` при выходе из приложения.
-
-### Что изменилось
-
-#### Автономные напоминания, надёжность уведомлений и диагностика
-- **Автономный вызов `<<TOOL:set_reminder>>` в режиме Ассистента:** удалён жёсткий входной regex-перехватчик (`напомни...`), спецификация инструмента добавлена в статическое ядро системного промпта Эларии, при стриминге незавершённый тег `<<TOOL` / `<<` скрывается в буфере, а при финализации ответа выполняется в один проход с очисткой тега и выводом статусной строки.
-- **Защита времени, идемпотентность и безопасный Windows Toast:** добавлена автокоррекция перехода через полночь (`<24 ч` → `+1 день`), отсечение дат в далёком прошлом, защита от дублей в SQLite (`±60 с` для `pending`), передача текста в PowerShell через переменную окружения `NR_TOAST_TEXT` (без поломок на кавычках и `$`) с проверкой кода возврата/stderr в фоне, а также сквозное `[Reminder]`-логирование на всех этапах.
-
-#### Интерфейс настроек, «Знания Эларии» и «Модели генерации»
-- **Настройки профиля и Эларии:** убраны устаревшие поля выбора модели LM Studio и режима автогенерации арта со вкладки «Ассистент»; добавлена единая адаптивная стилизация скроллбаров для всех областей прокрутки диалога (включая «Ролевой чат»).
-- **Знания Эларии:** счётчик проиндексированных документов и триггеров перенесён из общей шапки внутрь вкладки «База знаний» (отображается только при открытой базе знаний).
-- **Модели генерации:** увеличена минимальная ширина кнопки «Проверить выбор» (без обрезки текста), а в полях «Файл чекпоинта Forge» и «Триггеры стиля» длинный текст теперь отображается с начала строки.
-
-#### Чистое завершение работы приложения
-- **Устранение `access violation (0xC0000005)` при выходе:** сторожевой поток `ShutdownWorker` переведён на управляемую остановку через `threading.Event`, перед `QApplication.quit()` выполняется ожидание завершения `ShutdownWorker` и синхронное закрытие диалога прогресса, а в `main.py` главное окно и сплэш явно освобождаются до разрушения `QApplication`.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Автономные напоминания и сквозное логирование (`services/assistant_prompt_builder.py`, `services/tool_engine.py`, `services/memory_db.py`, `ui/controllers/chat_flow_controller.py`, `ui/controllers/assistant_flow_controller.py`, `ui/controllers/reminder_controller.py`):**
-  - В `AssistantPromptBuilder` (`SYSTEM_PERSONA_TEMPLATE`) добавлена компактная секция `### ИНСТРУМЕНТ НАПОМИНАНИЙ` в статическом префиксе.
-  - В `ChatFlowControllerMixin._on_send_clicked()` удалён входной regex-перехватчик `r'^\s*(?:элария,?\s*)?напомни\b'`; в `_flush_stream_buffer()` добавлено удержание хвоста `<<TOOL|<<$` до завершения генерации.
-  - В `AssistantFlowControllerMixin._handle_assistant_llm_response()` реализовано однопроходное выполнение `set_reminder` через `ToolEngine.execute_tool_call()`, очистка тегов через `ToolEngine.strip_tool_tags()` и добавление статусной строки `⏰` / `⚠️`.
-  - В `ToolEngine.set_reminder()` добавлены автокоррекция перехода через полночь (`<24h`), отказ при далёком прошлом и логирование `[Reminder]`; в `MemoryDB.add_reminder()` — идемпотентность в окне `±60` с.
-  - В `ReminderController._dispatch_toast()` текст передаётся в PowerShell через `NR_TOAST_TEXT` (`$env:NR_TOAST_TEXT`), добавлена фоновая проверка кода возврата/stderr (`_monitor_powershell_toast`) и логирование `[Reminder]` по всем 3 каналам уведомлений.
-- **Полировка диалогов UI (`ui/dialogs/user_settings_dialog.py`, `ui/dialogs/knowledge_manager_dialog.py`, `ui/models_manager_dialog.py`, `ui/models_manager/mixins.py`):**
-  - В `UserSettingsDialog` удалены `combo_asst_model`, `art_mode_segmented`, `_RadioCompat` и CSS `ComboBox`; добавлены правила `#UserSettingsDialog QScrollBar:vertical/horizontal` в `update_adaptive_palette()`.
-  - В `KnowledgeManagerDialog` виджет `self.caption_label` перенесён в `self.docs_page` (`docs_layout`) над панелью кнопок.
-  - В `ModelsManagerDialog` для `btn_test_match` `setFixedWidth(150)` заменён на `setMinimumWidth(175)`; в `mixins.py` добавлен `_reset_cursor_start()` для `combo_checkpoint` и `edit_style_triggers`.
-- **Жизненный цикл завершения работы (`ui/workers/shutdown_worker.py`, `ui/main_window.py`, `main.py`):**
-  - В `ShutdownWorker` добавлен `self._stop_watchdog = threading.Event()` (`wait(8.0)` + `finally: set()`).
-  - В `MainWindow._on_shutdown_finished()` добавлено `self._shutdown_worker.wait(2000)` и закрытие `_shutdown_dialog` без `.deleteLater()` перед `QApplication.quit()`.
-  - В `main.py` после `app.exec()` выполняются отвязка `app._main_window` / `splash`, `gc.collect()`, `logging.shutdown()` и `sys.exit(exit_code)`.
-- **Тесты (`tests/test_reminders.py`, `tests/ui/test_user_settings_dialog.py`):**
-  - Добавлен `tests/test_reminders.py` (парсинг/вырезание `<<TOOL:set_reminder>>`, точный и относительный форматы времени, переход через полночь, отклонение прошлого/невалидного времени, идемпотентность `MemoryDB.add_reminder()` и `get_due_reminders()`).
-  - Обновлён `tests/ui/test_user_settings_dialog.py` под удаление легаси-полей.
-
-## Текущие изменения (2026-12-02)
-
-> **Ключевое обновление:** повышена надёжность проверки обновлений на GitHub Releases — добавлены раздельные таймауты, автоматические повторы, обход проблемного системного прокси, прямой fallback в обход `api.github.com` и безопасное завершение фоновых воркеров при закрытии окна обновлений.
-
-### Что изменилось
-
-#### Надёжность проверки обновлений и стабильность интерфейса
-
-- **Устранение сетевых таймаутов при проверке обновлений:** увеличено время ожидания ответа от GitHub, добавлены автоматические повторные попытки при временных сбоях сети и автоматический обход зависшего системного прокси. Если `api.github.com` недоступен или сработал лимит запросов (`403`/`429`), проверка автоматически переключается на прямую загрузку `release_manifest.json` с `github.com/releases/latest/download/`.
-- **Безопасное закрытие окна «Обновления и целостность NeonRoute»:** при закрытии диалога во время активной сетевой проверки или загрузки обновления фоновые потоки корректно отменяются и безопасно удерживаются до завершения без риска падения интерфейса.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Отказоустойчивая загрузка релизного манифеста (`services/integrity_service.py`):**
-  - В `fetch_remote_release_manifest()` единый таймаут `8.0` с заменён на раздельный `DEFAULT_UPDATE_CHECK_TIMEOUT = (8.0, 20.0)` (`connect`, `read`) и добавлен параметр `cancel_check`.
-  - Реализованы `_build_update_session()` (`requests.Session` + `HTTPAdapter` с `Retry(total=2, connect=2, read=2, backoff_factor=0.5)` на коды `429, 500, 502, 503, 504`) и `_http_get_with_retry()` с автоматическим повтором при `ProxyError`/`Timeout` через `trust_env=False`, если в системе настроены прокси (`urllib.request.getproxies()`).
-  - Добавлены `_fetch_manifest_direct_fallback()` (прямая загрузка `release_manifest.json` через `github.com/{repo}/releases/latest/download/` в обход `api.github.com`) и `_format_network_error()` для понятных диагностических сообщений пользователю.
-- **Отмена фоновой проверки и жизненный цикл `UpdatesDialog` (`ui/workers/integrity_worker.py`, `ui/dialogs/updates_dialog.py`):**
-  - В `RemoteUpdateCheckWorker` убран жёсткий `timeout=8.0`, добавлен `cancel()` (`threading.Event`) и передача `cancel_check=self._cancel_event.is_set`.
-  - В `UpdatesDialog` добавлен флаг `_is_closing` в слотах `_on_check_finished`, `_on_apply_progress`, `_on_apply_finished`, `_on_rollback_finished` и метод `_detach_worker_if_running()` с удержанием активных `QThread` в `_DETACHED_WORKERS` до `finished` и `deleteLater()` в `closeEvent()`.
-- **Модульные тесты (`tests/unit/test_integrity_and_updates.py`):**
-  - Добавлены unit-тесты на прямой fallback при `ReadTimeout` и `HTTP 403`, итоговую ошибку при отказе всех источников, обход системного прокси (`trust_env=False`) и отмену через `cancel_check`.
+- **Автономные напоминания и Windows Toast (`services/assistant_prompt_builder.py`, `services/tool_engine.py`, `services/memory_db.py`, `ui/controllers/chat_flow_controller.py`, `ui/controllers/assistant_flow_controller.py`, `ui/controllers/reminder_controller.py`):**
+  - В `SYSTEM_PERSONA_TEMPLATE` добавлена секция `### ИНСТРУМЕНТ НАПОМИНАНИЙ`; из `_on_send_clicked()` удалён входной regex-перехватчик, а в `_flush_stream_buffer()` добавлено удержание хвоста `<<TOOL|<<$` до завершения стриминга.
+  - В `_handle_assistant_llm_response()` реализовано однопроходное выполнение `set_reminder` через `ToolEngine.execute_tool_call()`, очистка тегов `ToolEngine.strip_tool_tags()` и вывод статусной строки `⏰` / `⚠️`.
+  - В `ToolEngine.set_reminder()` добавлены автокоррекция перехода через полночь (`<24h`), отказ при далёком прошлом и логирование `[Reminder]`; в `MemoryDB.add_reminder()` — идемпотентность в окне `±60` с; в `ReminderController._dispatch_toast()` — передача текста через `$env:NR_TOAST_TEXT` и фоновая проверка результата `_monitor_powershell_toast`.
+- **Консолидатор досье, слоты памяти и «Знания о вас» (`services/vram_arbiter.py`, `services/memory_consolidator.py`, `services/memory_extractor.py`, `services/memory_db.py`, `services/user_profile_manager.py`, `ui/main_window.py`):**
+  - В `VRAMArbiter` добавлен `schedule_idle_consolidation_if_dirty()` (вызывается в `MainWindow._release_startup_barrier()`) и перепланирование при отказе в `_on_idle_timer()`.
+  - В `MemoryConsolidator.can_run_consolidation()` добавлен параметр `current_task=None` (исключает самоблокировку `task_queue_busy`), `max_tokens` увеличен до `500`, а схема досье переведена на 4 канонические секции (`profile_context`, `goals_plans`, `interests_preferences`, `manual_summary`) с миграцией legacy-ключей.
+  - В `MemoryExtractor` добавлен дефолт `slot_key = "none"`, а в `MemoryDB` реализованы семантическая проверка вытеснения (`cosine dist <= 0.65`), полный вывод активных фактов в `get_editable_knowledge_summary()` и сквозное удаление (`user_memory` + `LanceDB` + `_invalidate_bm25_index()` + `clear_all()`) в `save_manual_knowledge_summary()`.
+- **Окно просмотра изображений, «Инфо генерации» и оффлайн-Forge (`ui/components/code_block_widget.py`, `ui/components/bubbles/workspace_cards.py`, `ui/components/bubbles/image_preview_dialog.py`, `ui/controllers/chat_flow_controller.py`, `assistant_flow_controller.py`):**
+  - В `CodeBlockWidget` добавлены `highlight: bool = True`, `max_browser_height`, `ScrollBarAsNeeded` и метки `Prompt` / `Negative Prompt`; в `GenerationInfoAccordionWidget` блоки промптов переведены на `CodeBlockWidget`.
+  - В `ImagePreviewDialog` задана ширина `900 px` при наличии `generation_params`, область контента обёрнута в `content_scroll` (`QScrollArea`), а панель кнопок закреплена снизу.
+  - В `_flush_stream_buffer()` и `_handle_assistant_llm_response()` добавлена проверка `pill_forge.is_online` перед вызовом `show_art_loading_placeholder()`.
+- **Отказоустойчивая проверка обновлений (`services/integrity_service.py`, `ui/workers/integrity_worker.py`, `ui/dialogs/updates_dialog.py`):**
+  - В `fetch_remote_release_manifest()` установлен таймаут `DEFAULT_UPDATE_CHECK_TIMEOUT = (8.0, 20.0)`, добавлены `_build_update_session()` с `Retry`, `_http_get_with_retry()` с обходом прокси (`trust_env=False`), прямой fallback `_fetch_manifest_direct_fallback()` и поддержка `cancel_check` / `_detach_worker_if_running()` в `UpdatesDialog`.
+- **Полировка UI и чистое завершение работы (`ui/dialogs/user_settings_dialog.py`, `knowledge_manager_dialog.py`, `ui/models_manager_dialog.py`, `mixins.py`, `ui/workers/shutdown_worker.py`, `ui/main_window.py`, `main.py`):**
+  - В `UserSettingsDialog` удалены легаси-поля `combo_asst_model` и `art_mode_segmented`, добавлена стилизация скроллбаров; в `KnowledgeManagerDialog` перенесён `caption_label` на вкладку `docs_page`; в `ModelsManagerDialog` расширена `btn_test_match` (`setMinimumWidth(175)`) и добавлен `_reset_cursor_start()`.
+  - В `ShutdownWorker`, `MainWindow._on_shutdown_finished()` и `main.py` реализованы управляемая остановка сторожевого потока (`threading.Event`), синхронное закрытие `_shutdown_dialog` и явная очистка объектов до разрушения `QApplication`.
 
 ## v0.9.9.3-beta (2026-12-02)
 

@@ -103,11 +103,14 @@ class SpinBoxGeometryEventFilter(QObject):
         self.spinbox = spinbox
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.StyleChange, QEvent.Type.FontChange):
-            sync_spinbox_lineedit_geometry(self.spinbox)
-        elif watched is self.spinbox.lineEdit() and event.type() == QEvent.Type.Resize:
-            if watched.width() <= 20:
+        try:
+            if event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.StyleChange, QEvent.Type.FontChange):
                 sync_spinbox_lineedit_geometry(self.spinbox)
+            elif watched is self.spinbox.lineEdit() and event.type() == QEvent.Type.Resize:
+                if watched.width() <= 20:
+                    sync_spinbox_lineedit_geometry(self.spinbox)
+        except RuntimeError:
+            return False
         return False
 
 
