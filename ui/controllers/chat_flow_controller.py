@@ -955,7 +955,10 @@ class ChatFlowControllerMixin:
         chunk_to_render, has_art_trigger = art_filter.process_buffer(buf, prior_text=prior_text, force=force)
         self._stream_token_buffer = art_filter.buffer + held_tool_tail
 
-        if has_art_trigger and bubble is not None and hasattr(bubble, "show_art_loading_placeholder"):
+        pill_forge = getattr(self, "pill_forge", None)
+        forge_online = True if pill_forge is None else bool(getattr(pill_forge, "is_online", False))
+
+        if forge_online and has_art_trigger and bubble is not None and hasattr(bubble, "show_art_loading_placeholder"):
             extracted_prompt = None
             cast_ar = None
             if getattr(art_filter, "is_json_stream", False):

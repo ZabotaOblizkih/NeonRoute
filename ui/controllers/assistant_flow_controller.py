@@ -1104,8 +1104,10 @@ class AssistantFlowControllerMixin:
         if msg_widget is not None and v_intent is not None:
             msg_widget.visual_intent = v_intent
 
-        # Активация киберпанк-лоадера ожидания кадра в бабле (для [GALLERY] и [IMAGE_PROMPT])
-        if (has_gallery or extracted_image_prompt) and hasattr(msg_widget, "show_art_loading_placeholder"):
+        # Активация киберпанк-лоадера ожидания кадра в бабле (только при активном Forge)
+        pill_forge = getattr(self, "pill_forge", None)
+        forge_online = True if pill_forge is None else bool(getattr(pill_forge, "is_online", False))
+        if forge_online and (has_gallery or extracted_image_prompt) and hasattr(msg_widget, "show_art_loading_placeholder"):
             if v_intent is not None:
                 msg_widget.show_art_loading_placeholder(
                     aspect_ratio=v_intent.aspect_ratio,
