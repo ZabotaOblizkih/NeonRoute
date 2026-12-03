@@ -192,7 +192,7 @@ DEFAULT_SD_SETTINGS = {
 
 # Application UI Strings & Metadata
 APP_NAME = "NeonRoute"
-APP_VERSION = "0.9.9.3-beta"
+APP_VERSION = "0.9.9.4-beta"
 CODE_APP_VERSION = APP_VERSION  # Версия непосредственно файла config.py до наложения манифеста
 APP_TAGLINE = "Local AI Orchestrator • 8GB VRAM Optimized"
 
