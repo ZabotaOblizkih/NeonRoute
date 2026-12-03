@@ -1406,6 +1406,9 @@ class ForgeClient(QObject):
                 if slot1_model != "None":
                     payload["alwayson_scripts"]["ADetailer"]["args"] = list(ad_args[:3])
                     ad_args = payload["alwayson_scripts"]["ADetailer"]["args"]
+                    logger.warning("[Host-RAM-Guard] Дефицит RAM: вторичный слот рук удалён (оставлен только слот лица).")
+                else:
+                    logger.info("[Host-RAM-Guard] Слот лица отключён (Model=None) — сохранён единственный активный слот рук (ADetailer).")
 
             if "want_vae_tiling" in kwargs:
                 want_vae_tiling = bool(kwargs["want_vae_tiling"])
@@ -1443,10 +1446,19 @@ class ForgeClient(QObject):
             if slots_summary:
                 logger.info(f"[ForgeClient.ADetailer] Активные слоты в payload: {' | '.join(slots_summary)}")
 
-        logger.info(
-            f"[SD Forge] Старт {tab}: {clean_width}x{clean_height}, шаги={clean_steps}, CFG={clean_cfg}, "
-            f"Hires.fix={enable_hr}, ADetailer={has_ad}, VRAMMode={offload_pol.get('mode')}"
-        )
+        if is_img2img:
+            init_imgs = payload.get("init_images") or []
+            b64_first = str(init_imgs[0]) if init_imgs else ""
+            init_kb = round(len(b64_first) * 3 / 4 / 1024, 1) if b64_first else 0.0
+            logger.info(
+                f"[SD Forge] Старт {endpoint}: {clean_width}x{clean_height}, шаги={clean_steps}, CFG={clean_cfg}, "
+                f"denoise={payload.get('denoising_strength')}, init_img={init_kb}KB, ADetailer={has_ad}, VRAMMode={offload_pol.get('mode')}"
+            )
+        else:
+            logger.info(
+                f"[SD Forge] Старт {endpoint}: {clean_width}x{clean_height}, шаги={clean_steps}, CFG={clean_cfg}, "
+                f"Hires.fix={enable_hr}, ADetailer={has_ad}, VRAMMode={offload_pol.get('mode')}"
+            )
 
         stop_poller = threading.Event()
         watchdog_triggered = threading.Event()
@@ -1694,10 +1706,11 @@ class ForgeClient(QObject):
 
             # Детектор пустого/чёрного кадра (возможное NaN-переполнение в VAE) ДО сохранения на диск
             if len(image_bytes) < 10_000 and actual_w >= 512 and actual_h >= 512:
+                retry_mode_note = f"{tab}: seed=-1, denoise=0.32" if is_img2img else f"{tab}: seed=-1, enable_hr=False"
                 logger.warning(
                     f"[ForgeClient] Обнаружен пустой/чёрный кадр (возможное NaN-переполнение в VAE): "
                     f"размер файла всего {len(image_bytes)} байт при разрешении {actual_w}x{actual_h}. "
-                    "Выполняется автоматический восстановительный ретрай (seed=-1, enable_hr=False)..."
+                    f"Выполняется автоматический восстановительный ретрай ({retry_mode_note})..."
                 )
                 try:
                     self.free_vram(always_offload=False, inference_memory_mb=768)

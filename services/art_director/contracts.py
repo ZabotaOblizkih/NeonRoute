@@ -53,6 +53,7 @@ class VisualIntent:
     init_image_path: Optional[str] = None
     denoising_strength: Optional[float] = None
     edit_mode: str = "new"
+    source_checkpoint: Optional[str] = None
 
     @property
     def is_self_portrait(self) -> bool:
@@ -128,6 +129,9 @@ class VisualIntent:
         raw_init_img = data.get("init_image_path")
         init_image_path = str(raw_init_img).strip() if raw_init_img else None
 
+        raw_src_ckpt = data.get("source_checkpoint")
+        source_checkpoint = str(raw_src_ckpt).strip() if raw_src_ckpt else None
+
         return cls(
             prompt=str(data.get("prompt") or "").strip(),
             target_subject=subject,
@@ -152,4 +156,5 @@ class VisualIntent:
             init_image_path=init_image_path,
             denoising_strength=denoising_strength,
             edit_mode=raw_edit_mode,
+            source_checkpoint=source_checkpoint,
         )

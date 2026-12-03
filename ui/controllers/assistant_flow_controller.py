@@ -579,6 +579,10 @@ class AssistantFlowControllerMixin:
             self._last_art_meta = last_meta
             if getattr(self, "current_session", None) and isinstance(self.current_session, dict):
                 self.current_session["last_generation"] = last_meta
+            logger.info(
+                f"[LastArt] Saved: file={img_path.name}, size={last_meta['width']}x{last_meta['height']}, "
+                f"seed={last_seed}, ckpt='{last_meta['checkpoint']}'"
+            )
 
         # Поиск целевого бабла (target_widget с фолбэком на chat_layout)
         target_widget = task.metadata.get("target_widget") if (task and getattr(task, "metadata", None)) else None

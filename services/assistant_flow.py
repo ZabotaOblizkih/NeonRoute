@@ -122,7 +122,7 @@ def parse_structured_art_response(raw_text: str) -> Optional[Dict[str, Any]]:
             logger.info(
                 f"[StructuredArt] JSON parsed successfully: ar={data.get('aspect_ratio')}, "
                 f"face={bool(data.get('face_prompt'))}, hands={bool(data.get('hands_prompt'))}, "
-                f"self={bool(data.get('is_self_portrait'))}"
+                f"self={bool(data.get('is_self_portrait'))}, edit_mode={data.get('edit_mode', 'new')}"
             )
             return data
 
@@ -815,7 +815,8 @@ def build_gallery_art_plan(
             user_query=user_query,
             session=session,
         )
-        if cont.get("init_image_path") and cont.get("checkpoint") and not selected_forge_checkpoint:
+        from services.model_router import normalize_model_choice
+        if cont.get("init_image_path") and cont.get("checkpoint") and not normalize_model_choice(selected_forge_checkpoint):
             llm_style = cont["checkpoint"]
         v_intent = VisualIntent(
             prompt=sp,
@@ -830,6 +831,7 @@ def build_gallery_art_plan(
             mode=mode,
             init_image_path=cont["init_image_path"],
             edit_mode=cont["edit_mode"],
+            source_checkpoint=cont.get("checkpoint"),
         )
     else:
         if "[IMAGE_PROMPT" not in clean_tags:
@@ -1122,22 +1124,33 @@ def resolve_art_continuation(
         session.get("last_generation", {}) if isinstance(session, dict) else {}
     )
     seed_val = resolve_seed_lock(user_query=user_query, last_art_meta=last_art_meta, session=session)
+    raw_img_path = last_gen.get("image_path") if isinstance(last_gen, dict) else None
+    has_last_art = bool(raw_img_path and Path(str(raw_img_path)).is_file())
 
     if norm_mode in ("edit_image", "fix_hands") and isinstance(last_gen, dict):
-        img_path = last_gen.get("image_path")
-        if img_path and Path(str(img_path)).is_file():
+        if has_last_art:
+            w_val = last_gen.get("width")
+            h_val = last_gen.get("height")
+            dim_str = f" ({w_val}x{h_val})" if (w_val and h_val) else ""
+            logger.info(
+                f"[ArtContinuation] edit_mode={norm_mode} | has_last_art=True | "
+                f"source={Path(str(raw_img_path)).name}{dim_str}"
+            )
             return {
                 "edit_mode": norm_mode,
-                "init_image_path": str(img_path),
+                "init_image_path": str(raw_img_path),
                 "checkpoint": last_gen.get("checkpoint"),
-                "width": last_gen.get("width"),
-                "height": last_gen.get("height"),
+                "width": w_val,
+                "height": h_val,
                 "seed": seed_val,
             }
+        reason = "missing_init_image"
         logger.warning(
-            f"[ArtContinuation] Запрошен режим '{norm_mode}', но исходный файл '{img_path}' не найден на диске. "
-            "Безопасный фоллбэк на edit_mode='new' (txt2img)."
+            f"[ArtContinuation] edit_mode=new | has_last_art=False | fallback_reason={reason} "
+            f"(requested={norm_mode}, path='{raw_img_path}')"
         )
+    else:
+        logger.info(f"[ArtContinuation] edit_mode=new | has_last_art={has_last_art} | fallback_reason=none")
 
     return {
         "edit_mode": "new",
@@ -1221,7 +1234,8 @@ def prepare_assistant_art_dispatch(
             last_art_meta=last_art_meta,
             session=session,
         )
-        if cont.get("init_image_path") and cont.get("checkpoint") and not selected_forge_checkpoint:
+        from services.model_router import normalize_model_choice
+        if cont.get("init_image_path") and cont.get("checkpoint") and not normalize_model_choice(selected_forge_checkpoint):
             effective_style = cont["checkpoint"]
         resolved_sid = session_id or (session.get("id") if isinstance(session, dict) else None)
         v_intent = VisualIntent(
@@ -1237,6 +1251,7 @@ def prepare_assistant_art_dispatch(
             mode="assistant",
             init_image_path=cont["init_image_path"],
             edit_mode=cont["edit_mode"],
+            source_checkpoint=cont.get("checkpoint"),
         )
         target_char = "Элария" if is_self else None
         return v_intent, effective_style or sug_model, is_self, target_char
@@ -1406,15 +1421,21 @@ def run_forge_art_generation(
                 actual_w, actual_h = _im_out.size
         except Exception:
             pass
+    target_ckpt_val = getattr(plan, "target_checkpoint", "") or ""
     last_meta = {
         "seed": actual_seed if actual_seed is not None else -1,
         "prompt": prompt_label if prompt_label is not None else (getattr(visual_intent, "prompt", None) or raw_prompt or ""),
         "positive_prompt": getattr(plan, "positive_prompt", ""),
-        "checkpoint": getattr(plan, "target_checkpoint", "") or "",
+        "checkpoint": target_ckpt_val,
         "image_path": str(img_path) if img_path else None,
         "width": actual_w,
         "height": actual_h,
     }
+    if img_path:
+        logger.info(
+            f"[LastArt] Saved: file={Path(img_path).name}, size={actual_w}x{actual_h}, "
+            f"seed={last_meta['seed']}, ckpt='{target_ckpt_val}'"
+        )
     return {
         "image_path": Path(img_path) if img_path else None,
         "plan": plan,

@@ -137,6 +137,10 @@ def attach_art_to_session_message(
 
     if isinstance(last_meta, dict):
         sess["last_generation"] = last_meta
+        logger.info(
+            f"[LastArt] Saved: file={Path(image_path).name}, size={last_meta.get('width')}x{last_meta.get('height')}, "
+            f"seed={last_meta.get('seed')}, ckpt='{last_meta.get('checkpoint', '')}'"
+        )
 
     messages = sess.get("messages", [])
     target_msg = None

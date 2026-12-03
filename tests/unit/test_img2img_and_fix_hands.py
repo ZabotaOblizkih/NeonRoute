@@ -284,3 +284,80 @@ def test_art_director_img2img_dimensions_hires_and_denoise(tmp_path):
     assert plan_edit.height == 1152
     assert plan_edit.enable_hr is False
     assert plan_edit.denoising_strength == (0.48 if plan_edit.steps <= 12 else 0.35)
+
+
+def test_cross_architecture_guard_falls_back_to_txt2img(tmp_path):
+    src_img = _make_dummy_png(tmp_path / "sdxl_src.png", width=896, height=1152)
+    ad = ArtDirector()
+
+    vi = VisualIntent(
+        prompt="1girl, red jacket, neon city",
+        init_image_path=str(src_img),
+        edit_mode="edit_image",
+        source_checkpoint="ponyDiffusionV6XL.safetensors",
+        aspect_ratio="portrait",
+    )
+    plan = ad.plan_from_visual_intent(vi, preferred_style="realisticVisionV60.safetensors")
+
+    assert plan.init_image_path is None
+    assert plan.edit_mode == "new"
+    assert plan.width == 512
+    assert plan.height == 768
+    assert "realistic" in plan.target_checkpoint.lower()
+
+
+def test_same_architecture_manual_switch_preserves_img2img(tmp_path):
+    src_img = _make_dummy_png(tmp_path / "sdxl_src2.png", width=896, height=1152)
+    ad = ArtDirector()
+
+    vi = VisualIntent(
+        prompt="1girl, silver dress, neon city",
+        init_image_path=str(src_img),
+        edit_mode="edit_image",
+        source_checkpoint="ponyDiffusionV6XL.safetensors",
+    )
+    plan = ad.plan_from_visual_intent(vi, preferred_style="dreamshaperXL_lightningDPMSDE.safetensors")
+
+    assert plan.init_image_path == str(src_img)
+    assert plan.edit_mode == "edit_image"
+    assert plan.width == 896
+    assert plan.height == 1152
+    assert "dreamshaperxl" in plan.target_checkpoint.lower() or "xl" in plan.target_checkpoint.lower()
+
+
+def test_auto_checkpoint_inherits_source_checkpoint_on_edit_image(tmp_path):
+    src_img = _make_dummy_png(tmp_path / "auto_src.png", width=896, height=1152)
+    session = {
+        "id": "s_auto",
+        "last_generation": {
+            "seed": 321,
+            "checkpoint": "ponyDiffusionV6XL.safetensors",
+            "image_path": str(src_img),
+            "width": 896,
+            "height": 1152,
+        },
+    }
+    llm_json = json.dumps({
+        "reply_ru": "Меняю цвет!",
+        "edit_mode": "edit_image",
+        "scene_prompt": "1girl, blue jacket",
+        "face_prompt": "blue eyes",
+        "hands_prompt": "",
+        "negative_prompt": "",
+        "aspect_ratio": "portrait",
+        "suggested_model": "realistic",
+        "is_self_portrait": False,
+    })
+
+    for auto_val in ("auto", "✨ Арт-директор (Авто)"):
+        v_intent, effective_style, _, _ = prepare_assistant_art_dispatch(
+            extracted_image_prompt=llm_json,
+            user_query="поменяй куртку на синюю",
+            selected_forge_checkpoint=auto_val,
+            session=session,
+        )
+        assert v_intent.edit_mode == "edit_image"
+        assert v_intent.init_image_path == str(src_img)
+        assert v_intent.source_checkpoint == "ponyDiffusionV6XL.safetensors"
+        assert effective_style == "ponyDiffusionV6XL.safetensors"
+        assert v_intent.suggested_model == "ponyDiffusionV6XL.safetensors"

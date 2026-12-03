@@ -1250,6 +1250,24 @@ class ArtDirector:
             eff_edit_mode = "new"
             init_img_path = None
 
+        source_ckpt = getattr(intent, "source_checkpoint", None)
+        arch_fallback_reason = None
+        if is_img2img_mode and source_ckpt:
+            src_is_xl = is_sdxl_checkpoint(source_ckpt) or is_xl_model(source_ckpt)
+            tgt_is_xl = is_sdxl_checkpoint(target_ckpt) or is_xl_model(target_ckpt)
+            if src_is_xl != tgt_is_xl:
+                src_arch_lbl = "SDXL" if src_is_xl else "SD1.5"
+                tgt_arch_lbl = "SDXL" if tgt_is_xl else "SD1.5"
+                logger.warning(
+                    f"[Cross-Arch Guard] Несовместимость архитектур ({src_arch_lbl} -> {tgt_arch_lbl}: "
+                    f"'{source_ckpt}' -> '{target_ckpt}'). Откат img2img -> txt2img с нативными размерами "
+                    f"{arch_cfg['width']}x{arch_cfg['height']}."
+                )
+                arch_fallback_reason = f"cross_arch_guard ({src_arch_lbl}->{tgt_arch_lbl})"
+                is_img2img_mode = False
+                eff_edit_mode = "new"
+                init_img_path = None
+
         if is_img2img_mode:
             try:
                 from PIL import Image
@@ -1520,7 +1538,14 @@ class ArtDirector:
         p_cfg = getattr(plan, "cfg_scale", 7.0)
         p_denoise = getattr(plan, "denoising_strength", 0.35)
         p_edit_mode = getattr(plan, "edit_mode", "new") or "new"
-        p_denoise_str = f"{p_denoise}" if (getattr(plan, "enable_hr", False) or p_edit_mode != "new") else "N/A"
+        p_steps = getattr(plan, "steps", 20)
+        if p_edit_mode != "new":
+            eff_denoise_steps = max(1, int(p_steps * float(p_denoise)))
+            p_denoise_str = f"{p_denoise} (steps_eff=~{eff_denoise_steps}/{p_steps})"
+        elif getattr(plan, "enable_hr", False):
+            p_denoise_str = f"{p_denoise}"
+        else:
+            p_denoise_str = "N/A"
         p_sampler = getattr(plan, "sampler_name", "DPM++ 2M")
         p_sched = getattr(plan, "scheduler", "Karras")
         p_clip = getattr(plan, "clip_skip", 1)
@@ -1528,13 +1553,24 @@ class ArtDirector:
         p_hr_steps = getattr(plan, "hr_second_pass_steps", hr_second_pass_steps)
         if p_edit_mode != "new":
             hires_diag = f" (IMG2IMG edit_mode={p_edit_mode}, denoise={p_denoise})"
+            src_name = Path(str(init_img_path)).name if init_img_path else "none"
+            pipeline_mode_line = f"IMG2IMG (edit_mode={p_edit_mode}) | Source={src_name} -> Target={p_w}x{p_h}"
         elif getattr(plan, "enable_hr", False):
             hires_diag = f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))}, steps={p_hr_steps}, denoise={p_denoise})"
+            if arch_fallback_reason:
+                pipeline_mode_line = f"TXT2IMG (fallback_from={intent.edit_mode}, reason={arch_fallback_reason}) | Target={p_w}x{p_h}"
+            else:
+                pipeline_mode_line = f"TXT2IMG | Target={p_w}x{p_h}{hires_diag}"
         else:
             hires_diag = f" (Hires.fix {p_scale}x -> {int(round(p_w * p_scale))}x{int(round(p_h * p_scale))})"
+            if arch_fallback_reason:
+                pipeline_mode_line = f"TXT2IMG (fallback_from={intent.edit_mode}, reason={arch_fallback_reason}) | Target={p_w}x{p_h}"
+            else:
+                pipeline_mode_line = f"TXT2IMG | Target={p_w}x{p_h}{hires_diag}"
 
         logger.info(
             f"\n================ [ART DIRECTOR: PLAN FROM VISUAL INTENT] ================\n"
+            f"[PIPELINE MODE]   : {pipeline_mode_line}\n"
             f"[PROMPT CLEAN]    : \"{p_pos}\"\n"
             f"[NEGATIVE]        : \"{p_neg}\"\n"
             f"[PROFILE / CKPT]  : {p_title} ({p_style}) -> {p_ckpt}\n"
