@@ -277,7 +277,7 @@ def test_readme_direct_art_cli_flags_and_negative_edge_cases(smoke_isolation_gua
 # 5. СЦЕНАРИЙ: FAIL-FAST И ЗАЩИТА VRAM ПРИ ОТКЛЮЧЕННОМ FORGE (README.md Раздел 1 и 4)
 # =========================================================================
 
-def test_readme_art_generation_guard_when_forge_offline(smoke_isolation_guard, qapp):
+def test_readme_art_generation_guard_when_forge_offline(smoke_isolation_guard, qapp, monkeypatch):
     """
     Проверяет сценарий из README.md: при отключенном SD WebUI Forge генерация арта
     срабатывает по схеме Fail-Fast без выгрузки LLM из VRAM и без зависания интерфейса:
@@ -303,6 +303,7 @@ def test_readme_art_generation_guard_when_forge_offline(smoke_isolation_guard, q
             return self._status_bar_mock
 
     host = OfflineHardwareHost()
+    monkeypatch.setattr("services.forge_client.ForgeClient.get_instance", lambda: host.forge_client)
     try:
         # 5.1 Проверка доступности Forge
         assert_diag(not host._is_forge_available(), scen, "Проверка Forge доступности", False, host._is_forge_available())

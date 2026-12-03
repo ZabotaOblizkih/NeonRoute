@@ -504,6 +504,8 @@ def test_e2e_kv_slot_restore_failure_fallback_to_clean_prefill(mock_kv_dir, monk
     client.process_manager = pm
     client._is_model_unloaded = False
     client._last_loaded_model_id = "test-model"
+    client._current_loaded_ctx = 65536
+    monkeypatch.setattr(pm, "start_llama_server_sync", MagicMock(return_value=True))
 
     arbiter = VRAMArbiter.get_instance()
     arbiter.set_clients(client, mock_forge)

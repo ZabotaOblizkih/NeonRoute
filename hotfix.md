@@ -1,5 +1,28 @@
 # История изменений и релизов NeonRoute
 
+## Хотфикс: арбитраж VRAM и обновление `llama-server`
+
+> **Ключевое обновление:** устранена ложная задержка `2.5–2.8 с` на первом запросе к LLM после старта/рестарта `llama-server` из-за холостого ожидания стабилизации VRAM в `VRAMArbiter`, добавлена автоматическая очистка устаревших бинарников и DLL при обновлении `llama.cpp` в `LlamaDownloader`, а также доведена изоляция интеграционных и smoke-тестов.
+
+### Что изменилось
+
+- **Быстрый первый отклик LLM без ложного таймаута `VRAMArbiter`:** при переходе `GPUOwner.NONE -> GPUOwner.LLM` с неактивным SD Forge арбитр больше не ждёт `2.5 с` падения занятости VRAM ниже `1500 МБ`, если `llama-server` уже загружен в видеопамять. При реальном переключении после диффузии (`DIFFUSION -> LLM`) или активном Forge барьер стабилизации полностью сохранён.
+- **Чистое обновление движка `llama-server`:** при скачивании новой сборки `llama.cpp` устаревшие файлы (`ggml-*.dll`, `llama-*.exe`, `mtmd.dll` и др.) в корне целевого каталога автоматически удаляются перед распаковкой, не затрагивая профиль `bin/prismml/`, пользовательские файлы и CUDA runtime DLL (`cudart64_*`, `cublas*`), если runtime-архив не перекачивается.
+- **Полная изоляция тестового набора:** устранены внешние зависимости и утечки состояния синглтона `ForgeClient` в интеграционном и smoke-тестах.
+
+### Технический список изменений (Changelog)
+
+- **Арбитраж VRAM (`services/vram_arbiter.py`, `tests/integration/test_vram_arbitrage_flow.py`):**
+  - В `VRAMArbiter.prepare_for_task()` при смене владельца на `GPUOwner.LLM` в `_release_forge_vram()` передаётся флаг `was_diffusion=(old_owner == GPUOwner.DIFFUSION)`.
+  - В `VRAMArbiter._release_forge_vram()` вызов `_wait_for_vram_stabilization()` выполняется только при `is_ready=True` или `was_diffusion=True`.
+  - Добавлен регрессионный тест `test_vram_arbiter_skips_stabilization_on_none_to_llm_when_forge_inactive`.
+- **Загрузчик движка LLM (`services/llama_downloader.py`, `tests/unit/test_llama_downloader.py`):**
+  - Добавлен хелпер `_cleanup_stale_llama_binaries(target_dir, include_cudart=False)`, вызываемый в `download_and_extract_llama_server()` после успешного скачивания архивов и перед распаковкой.
+  - Добавлен тест `test_download_cleans_stale_binaries_preserves_prismml_and_cudart`.
+- **Изоляция тестов (`tests/integration/test_e2e_fault_tolerance.py`, `tests/smoke/test_readme_user_edge_cases_smoke.py`):**
+  - В `test_e2e_kv_slot_restore_failure_fallback_to_clean_prefill` задан `client._current_loaded_ctx = 65536` и замокан `pm.start_llama_server_sync`.
+  - В `test_readme_art_generation_guard_when_forge_offline` добавлен `monkeypatch` для `ForgeClient.get_instance`.
+
 ## v0.9.9.4-beta (2026-12-03)
 
 > **Ключевое обновление:** перевод напоминаний в режиме Ассистента на автономный вызов нейросети (`<<TOOL:set_reminder>>`) со сквозной диагностикой и безопасным Windows Toast, устранение потери фоновой консолидации портрета в простое, универсальная схема из 4 секций досье с честным удалением фактов в «Знания о вас», модернизация окна просмотра сгенерированных картинок и блока «Инфо генерации», отказоустойчивая проверка обновлений с обходом системного прокси и устранение сбоя `access violation (0xC0000005)` при закрытии программы.

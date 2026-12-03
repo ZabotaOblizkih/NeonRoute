@@ -182,3 +182,42 @@ def test_vram_arbiter_stabilization_plateau_at_780mb(monkeypatch):
     arbiter._wait_for_vram_stabilization(timeout_s=1.0, step_s=0.01, dwell_s=0.05)
     assert (time.monotonic() - start_t) < 0.5
 
+
+def test_vram_arbiter_skips_stabilization_on_none_to_llm_when_forge_inactive(monkeypatch):
+    """При переходе NONE -> LLM и неактивном Forge ожидание стабилизации VRAM не вызывается, а при DIFFUSION -> LLM вызывается."""
+    mock_lm = MagicMock()
+    mock_forge = MagicMock()
+    mock_forge._checkpoint_unloaded = False
+    mock_forge.is_server_ready.return_value = False
+
+    arbiter = VRAMArbiter(lm_client=mock_lm, forge_client=mock_forge)
+    wait_calls = []
+    monkeypatch.setattr(arbiter, "_wait_for_vram_stabilization", lambda *a, **kw: wait_calls.append((a, kw)))
+
+    # 1. NONE -> LLM при неактивном Forge (is_ready=False): стабилизация не нужна
+    arbiter.prepare_for_task("llm")
+    assert arbiter._current_owner == GPUOwner.LLM
+    assert len(wait_calls) == 0
+
+    # 2. NONE -> LLM при _checkpoint_unloaded=True и неактивном Forge: стабилизация не нужна
+    arbiter._current_owner = GPUOwner.NONE
+    mock_forge._checkpoint_unloaded = True
+    arbiter.prepare_for_task("llm")
+    assert arbiter._current_owner == GPUOwner.LLM
+    assert len(wait_calls) == 0
+
+    # 3. DIFFUSION -> LLM даже при _checkpoint_unloaded=True: стабилизация обязательна
+    arbiter._current_owner = GPUOwner.DIFFUSION
+    arbiter.prepare_for_task("llm")
+    assert arbiter._current_owner == GPUOwner.LLM
+    assert len(wait_calls) == 1
+
+    # 4. NONE -> LLM при активном Forge (is_ready=True): реальная выгрузка Forge требует стабилизации
+    arbiter._current_owner = GPUOwner.NONE
+    mock_forge._checkpoint_unloaded = False
+    mock_forge.is_server_ready.return_value = True
+    arbiter.prepare_for_task("llm")
+    assert arbiter._current_owner == GPUOwner.LLM
+    assert len(wait_calls) == 2
+
+

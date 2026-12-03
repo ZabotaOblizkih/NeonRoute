@@ -127,7 +127,10 @@ class VRAMArbiter:
                 if self._current_owner != GPUOwner.LLM:
                     old_owner = self._current_owner
                     t0 = time.monotonic()
-                    self._release_forge_vram(wait_stabilization=True)
+                    self._release_forge_vram(
+                        wait_stabilization=True,
+                        was_diffusion=(old_owner == GPUOwner.DIFFUSION),
+                    )
                     self._current_owner = GPUOwner.LLM
                     dt_ms = (time.monotonic() - t0) * 1000
                     from services.layer_budgeter import LayerBudgeter
@@ -184,12 +187,12 @@ class VRAMArbiter:
             )
             return True
 
-    def _release_forge_vram(self, force: bool = False, wait_stabilization: bool = True):
+    def _release_forge_vram(self, force: bool = False, wait_stabilization: bool = True, was_diffusion: bool = False):
         if not self.forge_client:
             return
         if not force and getattr(self.forge_client, "_checkpoint_unloaded", False) is True:
             logger.debug("[VRAMArbiter] Чекпоинт Forge уже выгружен (_checkpoint_unloaded=True) — пропуск повторного запроса.")
-            if wait_stabilization:
+            if wait_stabilization and was_diffusion:
                 self._wait_for_vram_stabilization()
             return
         is_ready = False
@@ -208,7 +211,7 @@ class VRAMArbiter:
                 logger.error(f"[VRAMArbiter] Критический сбой выгрузки Forge VRAM: {e}. Риск OOM при запуске LLM!")
                 raise
 
-        if wait_stabilization:
+        if wait_stabilization and (is_ready or was_diffusion):
             # Цикл стабилизации VRAM перед передачей GPU под LLM (до 2.5 с с шагом 0.1 с)
             self._wait_for_vram_stabilization()
 

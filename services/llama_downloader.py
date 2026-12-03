@@ -315,6 +315,41 @@ def download_file(
         raise last_error
 
 
+def _cleanup_stale_llama_binaries(target_dir: Path, include_cudart: bool = False) -> int:
+    """
+    Удаляет устаревшие бинарники и DLL llama.cpp только в корне target_dir,
+    не затрагивая подпапки (например, bin/prismml/) и пользовательские файлы.
+    CUDA runtime DLL (cudart64_*, cublas64_*, cublasLt64_*) удаляются только при include_cudart=True.
+    """
+    if not target_dir.is_dir():
+        return 0
+
+    removed = 0
+    for item in target_dir.iterdir():
+        if not item.is_file():
+            continue
+        name = item.name.lower()
+        is_llama_bin = (
+            (name.startswith("llama-") and (name.endswith(".exe") or name.endswith(".dll")))
+            or name in ("llama.exe", "llama.dll", "mtmd.dll", "libomp.dll")
+            or (name.startswith("ggml") and (name.endswith(".dll") or name.endswith(".exe")))
+        )
+        is_cudart_bin = include_cudart and (
+            (name.startswith("cudart64_") or name.startswith("cublas64_") or name.startswith("cublaslt64_"))
+            and name.endswith(".dll")
+        )
+        if not (is_llama_bin or is_cudart_bin):
+            continue
+        try:
+            item.unlink()
+            removed += 1
+        except Exception as e:
+            logger.debug(f"[LlamaDownloader] Не удалось удалить устаревший файл {item.name}: {e}")
+    if removed:
+        logger.info(f"[LlamaDownloader] Очищено устаревших файлов в {target_dir}: {removed}")
+    return removed
+
+
 def extract_binaries(zip_path: Path, target_dir: Path) -> int:
     """Распаковывает только исполняемые файлы и библиотеки (.exe, .dll) в target_dir."""
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -511,6 +546,9 @@ def download_and_extract_llama_server(
                 msg = format_llama_download_error(e, stage="download", asset_name=asset_name)
                 _record_download_failure("download", msg, e)
                 return False, msg
+
+        has_cudart_archive = any("cudart" in aname.lower() for aname, _ in downloaded_archives)
+        _cleanup_stale_llama_binaries(dest_dir, include_cudart=has_cudart_archive)
 
         for asset_name, local_archive in downloaded_archives:
             logger.info(f"[LlamaDownloader] STAGE=extract asset={asset_name}{status_suffix} -> {dest_dir}")

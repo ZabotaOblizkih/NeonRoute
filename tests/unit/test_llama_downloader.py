@@ -475,3 +475,65 @@ def test_llama_download_manager_persists_progress_and_deduplicates():
         assert end_st["is_running"] is False
         assert end_st["last_success"] is False
         assert "обрыв соединения" in end_st["last_message"]
+
+
+def test_download_cleans_stale_binaries_preserves_prismml_and_cudart(tmp_path):
+    """Обновление удаляет старые ggml/llama файлы, но сохраняет bin/prismml/, пользовательские файлы и cudart без cudart-архива."""
+    from services.llama_downloader import _cleanup_stale_llama_binaries
+
+    # Подготовка старых файлов, подпапки prismml и CUDA runtime
+    (tmp_path / "ggml-cpu-ssse3.dll").write_bytes(b"stale")
+    (tmp_path / "llama-batched.exe").write_bytes(b"stale")
+    (tmp_path / "mtmd.dll").write_bytes(b"stale")
+    (tmp_path / ".gitkeep").write_bytes(b"")
+    (tmp_path / "custom_user_note.txt").write_text("keep", encoding="utf-8")
+    (tmp_path / "cudart64_12.dll").write_bytes(b"keep_cuda")
+    (tmp_path / "cublas64_12.dll").write_bytes(b"keep_cublas")
+    (tmp_path / "cublasLt64_12.dll").write_bytes(b"keep_cublasLt")
+
+    prism_dir = tmp_path / "prismml"
+    prism_dir.mkdir()
+    (prism_dir / "llama-server.exe").write_bytes(b"prism_exe")
+    (prism_dir / "ggml-cuda.dll").write_bytes(b"prism_dll")
+
+    # 1. Без cudart-архива: старые llama/ggml удаляются, cudart и prismml сохраняются
+    removed = _cleanup_stale_llama_binaries(tmp_path, include_cudart=False)
+    assert removed == 3
+    assert not (tmp_path / "ggml-cpu-ssse3.dll").exists()
+    assert not (tmp_path / "llama-batched.exe").exists()
+    assert not (tmp_path / "mtmd.dll").exists()
+    assert (tmp_path / ".gitkeep").is_file()
+    assert (tmp_path / "custom_user_note.txt").is_file()
+    assert (tmp_path / "cudart64_12.dll").is_file()
+    assert (tmp_path / "cublas64_12.dll").is_file()
+    assert (tmp_path / "cublasLt64_12.dll").is_file()
+    assert (prism_dir / "llama-server.exe").is_file()
+    assert (prism_dir / "ggml-cuda.dll").is_file()
+
+    # 2. С cudart-архивом (include_cudart=True): старые cudart/cublas тоже очищаются, prismml не трогается
+    removed_cuda = _cleanup_stale_llama_binaries(tmp_path, include_cudart=True)
+    assert removed_cuda == 3
+    assert not (tmp_path / "cudart64_12.dll").exists()
+    assert not (tmp_path / "cublas64_12.dll").exists()
+    assert not (tmp_path / "cublasLt64_12.dll").exists()
+    assert (prism_dir / "llama-server.exe").is_file()
+
+    # 3. Полный прогон download_and_extract_llama_server удаляет старый файл перед распаковкой нового
+    (tmp_path / "ggml-cpu-old.dll").write_bytes(b"stale_before_dl")
+    fake_zip_bytes = io.BytesIO()
+    with zipfile.ZipFile(fake_zip_bytes, "w") as zf:
+        zf.writestr("llama-server.exe", b"MZ" + b"\x00" * 2048)
+        zf.writestr("ggml-cuda.dll", b"DLL" + b"\x00" * 1024)
+
+    def mock_download_file(url, dest_path, progress=None):
+        dest_path.write_bytes(fake_zip_bytes.getvalue())
+
+    with patch("services.llama_downloader.fetch_release_assets", return_value=("b12939", MOCK_ASSETS)), \
+         patch("services.llama_downloader.download_file", side_effect=mock_download_file), \
+         patch("services.llama_downloader.verify_llama_server_binary", return_value=(True, "b12939")):
+        ok, _ = download_and_extract_llama_server(target_dir=tmp_path, vendor="nvidia")
+        assert ok is True
+        assert not (tmp_path / "ggml-cpu-old.dll").exists()
+        assert (tmp_path / "llama-server.exe").is_file()
+        assert (prism_dir / "llama-server.exe").is_file()
+
