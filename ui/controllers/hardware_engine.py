@@ -364,6 +364,19 @@ class HardwareEngineMixin:
 
         has_headless = self.process_manager.has_headless_server()
         has_lms = bool(getattr(self.process_manager, "_lms_exe", None) or self.process_manager._locate_lm_studio_app())
+        if has_headless:
+            from utils.config_manager import ConfigManager
+            from services.server_config import ServerConfigResolver
+            cfg_periodic = ConfigManager.load_config()
+            selected_model = (
+                getattr(getattr(self.process_manager, "lm_client", None), "_last_loaded_model_id", None)
+                or cfg_periodic.get("assistant_model_name")
+                or cfg_periodic.get("active_model")
+                or ServerConfigResolver.load_ini().get("default_model", "")
+            )
+            if not str(selected_model or "").strip():
+                logger.debug("[HardwareEngine] Модель LLM не выбрана; периодический автозапуск пропущен.")
+                return
         if has_headless or has_lms:
             logger.info("[HardwareEngine] Обнаружен доступный рантайм LLM, попытка запуска start_lm_studio_async()...")
             self.process_manager.start_lm_studio_async()
@@ -948,6 +961,78 @@ class HardwareEngineMixin:
         if hasattr(self, "_reload_active_lms_model_async"):
             self._reload_active_lms_model_async(delay=1.2)
 
+    def _on_forge_image_saved(self, img_path_str: str):
+        """
+        GUI-thread slot invoked via QueuedConnection as soon as ForgeClient writes
+        and closes the PNG file on disk (before unload_checkpoint / _finalize_forge_generation).
+        """
+        if not img_path_str:
+            return
+        if getattr(self, "_is_switching_session", False):
+            return
+        img_path = Path(img_path_str)
+        if not img_path.exists():
+            return
+
+        cur_task = self.task_queue.current_task if (hasattr(self, "task_queue") and self.task_queue) else None
+        task_meta = getattr(cur_task, "metadata", None) if cur_task else None
+        task_sess_id = task_meta.get("session_id") if isinstance(task_meta, dict) else None
+        curr_sess = getattr(self, "current_session", None)
+        curr_sess_id = curr_sess.get("id") if isinstance(curr_sess, dict) else None
+        if task_sess_id and curr_sess_id and str(task_sess_id) != str(curr_sess_id):
+            return
+        is_scene_art = bool(
+            (isinstance(task_meta, dict) and task_meta.get("is_scene_art"))
+            or (cur_task and getattr(cur_task, "task_type", None) == "scene_art")
+        )
+        target_widget = task_meta.get("target_widget") if isinstance(task_meta, dict) else None
+        if target_widget is None:
+            target_widget = getattr(self, "_active_early_art_widget", None)
+
+        # Standalone !art without a target bubble creates its own bubble in _on_task_finished
+        if target_widget is None and not is_scene_art:
+            return
+
+        if target_widget is not None:
+            try:
+                from PyQt6 import sip
+                if sip.isdeleted(target_widget):
+                    target_widget = None
+            except Exception:
+                pass
+
+        if target_widget is None and is_scene_art and hasattr(self, "chat_layout") and self.chat_layout:
+            for i in reversed(range(self.chat_layout.count())):
+                item = self.chat_layout.itemAt(i)
+                w = item.widget() if item else None
+                if w and isinstance(w, ChatMessageWidget) and not getattr(w, "is_user", True):
+                    target_widget = w
+                    break
+
+        if target_widget is None:
+            self._pending_early_art_path = str(img_path)
+            if isinstance(task_meta, dict):
+                task_meta["pending_early_art_path"] = str(img_path)
+            return
+
+        try:
+            if hasattr(target_widget, "hide_art_loading_placeholder"):
+                target_widget.hide_art_loading_placeholder()
+            if hasattr(target_widget, "set_image"):
+                target_widget.set_image(str(img_path))
+            elif hasattr(target_widget, "attach_file"):
+                target_widget.attach_file(img_path)
+            else:
+                return
+            target_widget._early_mounted_path = str(img_path)
+            if hasattr(self, "_update_message_attachment"):
+                self._update_message_attachment(target_widget, img_path)
+            self._pending_early_art_path = None
+        except RuntimeError:
+            self._pending_early_art_path = str(img_path)
+            if isinstance(task_meta, dict):
+                task_meta["pending_early_art_path"] = str(img_path)
+
     def _scene_art_pipeline(
         self,
         v_payload: Optional[Any] = None,
@@ -960,6 +1045,8 @@ class HardwareEngineMixin:
             return {"image_path": None, "plan": None, "checkpoint": None, "skipped": True}
 
         self._cancel_lms_reload()
+        self._active_early_art_widget = widget
+        self._pending_early_art_path = None
         captured_mode = self.get_effective_mode() if hasattr(self, "get_effective_mode") else getattr(self, "current_mode", "assistant")
         captured_char = self.active_character if (captured_mode == "roleplay" and hasattr(self, "active_character")) else None
         active_char_name = getattr(captured_char, "name", None) if captured_char else None
@@ -990,6 +1077,7 @@ class HardwareEngineMixin:
                 ephemeral_prompt_fn=getattr(self, "_generate_ephemeral_rp_art_prompt", None),
             )
         finally:
+            self._active_early_art_widget = None
             if hasattr(self, "_finalize_forge_generation"):
                 self._finalize_forge_generation()
 

@@ -24,6 +24,7 @@ logger = logging.getLogger("NeonRoute.ServerConfig")
 
 _MMAP_ARGS_CACHE: Dict[str, List[str]] = {}
 _MTP_SUPPORT_CACHE: Dict[str, bool] = {}
+_CHECKPOINT_MIN_STEP_SUPPORT_CACHE: Dict[str, bool] = {}
 
 
 def _normalize_kv_type(val: Optional[str], default: str = "q8_0") -> str:
@@ -459,18 +460,32 @@ class ServerConfigResolver:
         return discovered
 
     @staticmethod
-    def resolve_model_path(model_identifier: Optional[str] = None) -> Optional[Path]:
+    def resolve_model_path(
+        model_identifier: Optional[str] = None,
+        allow_empty_fallback: bool = True,
+    ) -> Optional[Path]:
         """
         Resolves model identifier to an absolute Path:
         - If direct path exists on disk, returns it
         - Searches exact match by key, filename, stem, or parent folder
         - Fuzzy/slug match for compatible naming
-        - Fallback: default_model from INI -> first model in discover_gguf_models()
+        - When allow_empty_fallback=False and model_identifier is empty/None,
+          checks only explicit default_model from INI and returns None if unset
+          (never silently picks an arbitrary discovered model).
+        - Otherwise fallback: default_model from INI -> first model in discover_gguf_models()
         """
+        ident_clean = str(model_identifier).strip() if model_identifier is not None else ""
+        if not ident_clean and not allow_empty_fallback:
+            ini_cfg = ServerConfigResolver.load_ini()
+            default_model = ini_cfg.get("default_model", "").strip()
+            if default_model:
+                return ServerConfigResolver.resolve_model_path(default_model, allow_empty_fallback=False)
+            return None
+
         discovered = ServerConfigResolver.discover_gguf_models()
 
-        if model_identifier:
-            ident_str = str(model_identifier).strip()
+        if ident_clean:
+            ident_str = ident_clean
             # 1. Direct path check
             direct_p = Path(ident_str)
             if direct_p.is_file():
@@ -745,6 +760,41 @@ class ServerConfigResolver:
 
         eff_draft = max(1, min(8, int(draft_max or 3)))
         return ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(eff_draft)]
+
+    @staticmethod
+    def resolve_swa_checkpoint_args(
+        server_exe: Optional[Path | str] = None,
+        cuda_dir: Optional[Path | str] = None,
+        active_ctx: int = 14336,
+        is_swa: bool = False,
+    ) -> List[str]:
+        """
+        Probes llama-server --help for --checkpoint-min-step support and returns
+        adaptive checkpoint step args for SWA models (e.g. Gemma 3 / Gemma 4).
+        """
+        if not is_swa or not server_exe:
+            return []
+
+        exe_path = Path(server_exe)
+        try:
+            norm_key = str(exe_path.resolve()).lower()
+        except Exception:
+            norm_key = str(exe_path).lower()
+
+        supported = _CHECKPOINT_MIN_STEP_SUPPORT_CACHE.get(norm_key)
+        if supported is None:
+            norm_key, help_text = ServerConfigResolver._probe_server_help(server_exe, cuda_dir)
+            if not help_text.strip():
+                return []
+            supported = "--checkpoint-min-step" in help_text
+            _CHECKPOINT_MIN_STEP_SUPPORT_CACHE[norm_key] = supported
+
+        if not supported:
+            return []
+
+        ctx_val = max(1, int(active_ctx or 14336))
+        step = max(512, min(2048, ctx_val // 16))
+        return ["--checkpoint-min-step", str(step)]
 
 
 if __name__ == "__main__":

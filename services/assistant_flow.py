@@ -1333,6 +1333,7 @@ def run_forge_art_generation(
     output_dir: Optional[Any] = None,
     unload_after: bool = True,
     prompt_label: Optional[str] = None,
+    on_image_saved: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Единый headless-исполнитель генерации изображения в SD WebUI Forge:
@@ -1383,6 +1384,8 @@ def run_forge_art_generation(
     forge_kwargs = plan.to_forge_kwargs(output_dir=target_dir, session_id=session_id)
     if override_params and isinstance(override_params, dict):
         forge_kwargs.update(override_params)
+    if callable(on_image_saved):
+        forge_kwargs["on_image_saved"] = on_image_saved
 
     img_path = None
     init_img_arg = forge_kwargs.get("init_image_path")

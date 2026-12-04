@@ -1308,11 +1308,13 @@ class ChatFlowControllerMixin:
                         existing_text = getattr(widget_to_update, "raw_text", "") or ""
                         # Без текстовых заглушек при пустом бабле
 
-                        # 2. Изображение монтируется в контейнер бабла без перезаписи текста
-                        if hasattr(widget_to_update, "set_image"):
-                            widget_to_update.set_image(str(img_path))
-                        else:
-                            widget_to_update.attach_file(img_path, generation_params=gen_params)
+                        # 2. Изображение монтируется в контейнер бабла (с пропуском дубля при раннем показе)
+                        already_early_mounted = (getattr(widget_to_update, "_early_mounted_path", None) == str(img_path))
+                        if not already_early_mounted:
+                            if hasattr(widget_to_update, "set_image"):
+                                widget_to_update.set_image(str(img_path))
+                            else:
+                                widget_to_update.attach_file(img_path, generation_params=gen_params)
 
                         if widget_to_update and hasattr(widget_to_update, "set_scene_art_busy"):
                             widget_to_update.set_scene_art_busy(False)
@@ -1321,10 +1323,13 @@ class ChatFlowControllerMixin:
                             widget_to_update.set_negative_prompt(plan.negative_prompt)
                         if gen_params and hasattr(widget_to_update, "set_generation_params"):
                             widget_to_update.set_generation_params(gen_params)
-                        if hasattr(self, "_update_message_attachment"):
+                        if not already_early_mounted and hasattr(self, "_update_message_attachment"):
                             self._update_message_attachment(widget_to_update, img_path, generation_params=gen_params)
                     except RuntimeError:
                         widget_to_update = None
+                if task and getattr(task, "metadata", None) and isinstance(task.metadata, dict):
+                    task.metadata.pop("pending_early_art_path", None)
+                self._pending_early_art_path = None
 
                 if widget_to_update and hasattr(widget_to_update, "set_scene_art_busy"):
                     widget_to_update.set_scene_art_busy(False)
@@ -1344,6 +1349,8 @@ class ChatFlowControllerMixin:
                     for m in reversed(self.current_session["messages"]):
                         if not m.get("is_user") and m.get("role") in ("assistant", None):
                             m["image_path"] = str(img_path)
+                            if gen_params:
+                                m["generation_params"] = gen_params
                             # Заглушка выставляется ТОЛЬКО если в сообщении изначально не было текста
                             if not (m.get("text") or "").strip():
                                 m["text"] = "🎨 Иллюстрация сцены готова:"

@@ -630,11 +630,13 @@ class AssistantFlowControllerMixin:
                     if hasattr(widget_to_update, "set_text"):
                         widget_to_update.set_text("")
 
-                # 2. Монтаж картинки в контейнер бабла
-                if hasattr(widget_to_update, "set_image"):
-                    widget_to_update.set_image(str(img_path))
-                elif hasattr(widget_to_update, "attach_file"):
-                    widget_to_update.attach_file(img_path, generation_params=gen_params)
+                # 2. Монтаж картинки в контейнер бабла (с пропуском дубля при раннем показе)
+                already_early_mounted = (getattr(widget_to_update, "_early_mounted_path", None) == str(img_path))
+                if not already_early_mounted:
+                    if hasattr(widget_to_update, "set_image"):
+                        widget_to_update.set_image(str(img_path))
+                    elif hasattr(widget_to_update, "attach_file"):
+                        widget_to_update.attach_file(img_path, generation_params=gen_params)
 
                 # 3. Передача negative_prompt и generation_params
                 neg_prompt = (
@@ -648,10 +650,13 @@ class AssistantFlowControllerMixin:
                     widget_to_update.set_generation_params(gen_params)
 
                 # 4. Обновление вложений в БД/истории
-                if hasattr(self, "_update_message_attachment"):
+                if not already_early_mounted and hasattr(self, "_update_message_attachment"):
                     self._update_message_attachment(widget_to_update, img_path, generation_params=gen_params)
             except RuntimeError:
                 widget_to_update = None
+        if task and getattr(task, "metadata", None) and isinstance(task.metadata, dict):
+            task.metadata.pop("pending_early_art_path", None)
+        self._pending_early_art_path = None
 
         # 5. Аварийный вывод, если бабл не найден
         if widget_to_update is None:

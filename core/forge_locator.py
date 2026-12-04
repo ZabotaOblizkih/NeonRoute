@@ -409,6 +409,105 @@ def update_server_config_forge_root(
         return False
 
 
+def resolve_forge_webui_candidates(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> List[Path]:
+    """
+    Возвращает упорядоченный список уникальных директорий webui/корня Forge
+    с раскрытием NTFS Junctions/симлинков и без хардкода имён дистрибутивов.
+    """
+    bases: List[Path] = []
+    if forge_root:
+        bases.append(Path(forge_root))
+    if launcher_path:
+        bases.append(Path(launcher_path).parent)
+
+    candidates: List[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = Path(os.path.abspath(str(p)))
+        key = str(rp).lower() if sys.platform == "win32" else str(rp)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(rp)
+
+    for base in bases:
+        _add(base)
+        _add(base / "webui")
+        try:
+            if base.is_dir():
+                for child in base.iterdir():
+                    if child.is_dir():
+                        if (child / "launch.py").is_file() or (child / "webui" / "launch.py").is_file():
+                            _add(child)
+                            if (child / "webui").is_dir():
+                                _add(child / "webui")
+        except OSError:
+            pass
+
+    return candidates
+
+
+def has_forge_adetailer_extension(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> Tuple[bool, bool, str]:
+    """
+    Проверяет наличие расширения ADetailer (или поддержки --ad-no-huggingface) в директории Forge.
+    Возвращает (is_real_forge_tree, supported, reason):
+    - is_real_forge_tree: True, если на диске найдена реальная структура Forge (launch.py / extensions).
+    - supported: True, если обнаружено расширение adetailer в extensions / extensions-builtin
+      либо явное упоминание --ad-no-huggingface в cmd_args.py / скриптах расширения.
+    """
+    candidates = resolve_forge_webui_candidates(forge_root=forge_root, launcher_path=launcher_path)
+    is_real_forge_tree = False
+
+    for cand in candidates:
+        try:
+            if (
+                (cand / "launch.py").is_file()
+                or (cand / "modules" / "cmd_args.py").is_file()
+                or (cand / "extensions").is_dir()
+                or (cand / "extensions-builtin").is_dir()
+            ):
+                is_real_forge_tree = True
+                break
+        except OSError:
+            continue
+
+    if not is_real_forge_tree:
+        return False, False, "Forge tree not found on disk"
+
+    for cand in candidates:
+        for ext_root_name in ("extensions", "extensions-builtin"):
+            ext_root = cand / ext_root_name
+            try:
+                if not ext_root.is_dir():
+                    continue
+                for entry in ext_root.iterdir():
+                    if not entry.is_dir():
+                        continue
+                    name_low = entry.name.lower()
+                    if "adetailer" in name_low or (entry / "scripts" / "!adetailer.py").is_file() or (entry / "scripts" / "adetailer.py").is_file():
+                        return True, True, f"ADetailer found in {entry}"
+            except OSError:
+                continue
+
+        cmd_args_file = cand / "modules" / "cmd_args.py"
+        try:
+            if cmd_args_file.is_file() and "--ad-no-huggingface" in cmd_args_file.read_text(encoding="utf-8", errors="ignore"):
+                return True, True, f"--ad-no-huggingface declared in {cmd_args_file}"
+        except OSError:
+            pass
+
+    return True, False, "ADetailer extension not installed in Forge"
+
+
 def get_clean_forge_env(base_env: Optional[dict] = None) -> dict:
     """
     Формирует изолированную копию переменных окружения для запуска Forge.

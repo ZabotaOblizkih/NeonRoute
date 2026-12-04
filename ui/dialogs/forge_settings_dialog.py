@@ -283,8 +283,10 @@ class ForgeSettingsDialog(IsolatedFramelessDialog):
             self.current_forge_root = str(valid_root)
         else:
             self.current_forge_root = str(get_default_forge_install_dir())
+        from utils.config_manager import DEFAULT_CONFIG
+        default_ad_no_hf = bool(DEFAULT_CONFIG.get("forge_ad_no_huggingface", True))
         self.current_sdxl_fp8 = bool(self.app_cfg.get("forge_sdxl_fp8_enabled", True))
-        self.current_ad_no_hf = bool(self.app_cfg.get("forge_ad_no_huggingface", True))
+        self.current_ad_no_hf = bool(self.app_cfg.get("forge_ad_no_huggingface", default_ad_no_hf))
         self.current_auto_art = bool(self.app_cfg.get("auto_generate_art", False))
 
     def _init_ui(self):
@@ -496,8 +498,9 @@ class ForgeSettingsDialog(IsolatedFramelessDialog):
 
         ad_tooltip = (
             "Управление флагом запуска --ad-no-huggingface для SD WebUI Forge:\n"
-            "• ВКЛ (по умолчанию): добавляется флаг --ad-no-huggingface — обращения к Hugging Face запрещены, используются только локально скачанные веса в папке adetailer (удобно при офлайн-работе или проблемах с сетью/доступом).\n"
-            "• ВЫКЛ: флаг не передаётся — ADetailer может автоматически скачать недостающие модели (например, детекторы лиц или рук) с Hugging Face."
+            "• ВКЛ (по умолчанию): при наличии расширения ADetailer добавляется флаг --ad-no-huggingface — обращения к Hugging Face запрещены, используются только локально скачанные веса в папке adetailer (удобно при офлайн-работе или проблемах с сетью/доступом).\n"
+            "• ВЫКЛ: флаг не передаётся — ADetailer может автоматически скачать недостающие модели (например, детекторы лиц или рук) с Hugging Face.\n"
+            "• Если расширение ADetailer не установлено в Forge, флаг автоматически пропускается при запуске. Изменение применяется после перезапуска Forge."
         )
         self.switch_ad_no_hf.setToolTip(ad_tooltip)
         ad_title.setToolTip(ad_tooltip)

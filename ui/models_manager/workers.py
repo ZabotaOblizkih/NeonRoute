@@ -108,7 +108,7 @@ class ForgeScanWorker(QThread):
         if self._is_aborted or self.isInterruptionRequested():
             return
         try:
-            raw_models = self.forge_client.get_models() or []
+            raw_models = self.forge_client.get_models(force_refresh=True) or []
         except Exception as e:
             logger.warning(f"[ForgeModelsWorker] Сбой получения моделей Forge: {e}")
             raw_models = []
@@ -637,7 +637,7 @@ def resolve_checkpoint_path(ckpt_name: str, forge_client: Optional[ForgeClient] 
                     return p.resolve()
 
         try:
-            raw_models = forge_client.get_models() or []
+            raw_models = forge_client.get_models(force_refresh=True) or []
         except Exception:
             raw_models = []
 

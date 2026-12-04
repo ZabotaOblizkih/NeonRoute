@@ -523,23 +523,105 @@ class ProcessManager(QObject):
             logger.debug(f"[ProcessManager] Не удалось сбросить KV-слот {slot_id} через action=erase: {e}")
             return False
 
+    @staticmethod
+    def _extract_slot_entry(payload: Any, slot_id: int) -> Optional[Dict[str, Any]]:
+        """Extracts slot dict for slot_id from heterogeneous /slots JSON schemas."""
+        if isinstance(payload, list):
+            for entry in payload:
+                if isinstance(entry, dict) and entry.get("id") == slot_id:
+                    return entry
+            return None
+        if isinstance(payload, dict):
+            slots_list = payload.get("slots")
+            if isinstance(slots_list, list):
+                for entry in slots_list:
+                    if isinstance(entry, dict) and entry.get("id") == slot_id:
+                        return entry
+                return None
+            if slot_id in payload and isinstance(payload[slot_id], dict):
+                return payload[slot_id]
+            str_key = str(slot_id)
+            if str_key in payload and isinstance(payload[str_key], dict):
+                return payload[str_key]
+            if payload.get("id") in (None, slot_id):
+                return payload
+        return None
+
+    def _wait_slot_idle(self, port: int, slot_id: int = 0, timeout_s: float = 1.5) -> bool:
+        """
+        Polls GET /slots outside _process_lock until the target slot is idle.
+        Returns False only if the llama-server process has already exited.
+        Returns True on idle, 404, or network/JSON errors so eviction is never blocked.
+        """
+        url = f"http://127.0.0.1:{port}/slots"
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+        while True:
+            proc = getattr(self, "_llama_process", None)
+            if proc is not None and isinstance(proc.poll(), int):
+                return False
+
+            try:
+                resp = requests.get(url, timeout=0.3)
+            except requests.exceptions.RequestException:
+                return True
+
+            if resp.status_code == 404:
+                return True
+
+            if resp.status_code == 200:
+                try:
+                    payload = resp.json()
+                except ValueError:
+                    return True
+
+                slot_obj = self._extract_slot_entry(payload, slot_id)
+                is_busy = bool(
+                    slot_obj is not None
+                    and (slot_obj.get("is_processing") is True or slot_obj.get("state") == 1)
+                )
+                if not is_busy:
+                    return True
+
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    f"[ProcessManager] Таймаут ожидания idle для KV-слота {slot_id} ({timeout_s:.1f}с) — продолжаем сохранение."
+                )
+                return True
+
+            time.sleep(0.05)
+
     def _save_kv_slot_for_eviction(self) -> bool:
         """
         Сохраняет снимок KV-кэша слота 0 и метаданные перед выгрузкой llama-server в пользу SD Forge.
         Вызывается внутри evict_llm_for_forge_sync() непосредственно перед остановкой процесса.
         """
         import uuid
-        with self._process_lock:
-            # Если процесс не запущен и порт закрыт, сохранять нечего
-            if self._llama_process is None and not self.is_port_open(port=1234, timeout=0.1):
-                return False
 
-            port = getattr(self, "_current_running_port", None)
-            if not port:
-                try:
-                    port = ServerConfigResolver.load_ini().get("port", 1234)
-                except Exception:
-                    port = 1234
+        proc = getattr(self, "_llama_process", None)
+        if proc is not None and isinstance(proc.poll(), int):
+            return False
+
+        port = getattr(self, "_current_running_port", None)
+        if not port:
+            try:
+                port = ServerConfigResolver.load_ini().get("port", 1234)
+            except Exception:
+                port = 1234
+
+        if proc is None and not self.is_port_open(port=port, timeout=0.1):
+            return False
+
+        # Wait for slot 0 to finish post-stream processing without holding _process_lock
+        if not self._wait_slot_idle(port=int(port), slot_id=0, timeout_s=1.5):
+            return False
+
+        with self._process_lock:
+            proc = getattr(self, "_llama_process", None)
+            if proc is not None and isinstance(proc.poll(), int):
+                return False
+            if proc is None and not self.is_port_open(port=port, timeout=0.1):
+                return False
 
             # Определяем параметры активной модели
             model_path = getattr(self, "_current_running_model_path", None)
@@ -612,30 +694,43 @@ class ProcessManager(QObject):
 
             t0 = time.time()
             url = f"http://127.0.0.1:{port}/slots/0?action=save"
+            max_attempts = 3
             try:
                 logger.info(f"[ProcessManager] Сохранение KV-слота 0 в {KV_SLOTS_DIR / unique_filename} (timeout={save_timeout:.1f}с)...")
-                resp = requests.post(url, json={"filename": unique_filename}, timeout=save_timeout)
-                elapsed_ms = (time.time() - t0) * 1000.0
-                if resp.status_code == 200:
-                    meta_path = KV_SLOTS_DIR / "slot_metadata.json"
-                    with open(meta_path, "w", encoding="utf-8") as f:
-                        json.dump(meta, f, indent=2, ensure_ascii=False)
-                    slot_file = KV_SLOTS_DIR / unique_filename
-                    size_mb = 0.0
-                    try:
-                        if slot_file.exists():
-                            size_mb = round(slot_file.stat().st_size / 1048576, 1)
-                    except OSError:
-                        pass
-                    logger.info(
-                        f"[ProcessManager] KV-слот 0 и метаданные сохранены перед выгрузкой под Forge ({size_mb} MB за {elapsed_ms:.1f} мс)."
-                    )
-                    return True
-                else:
+                for attempt in range(1, max_attempts + 1):
+                    resp = requests.post(url, json={"filename": unique_filename}, timeout=save_timeout)
+                    elapsed_ms = (time.time() - t0) * 1000.0
+                    if resp.status_code == 200:
+                        meta_path = KV_SLOTS_DIR / "slot_metadata.json"
+                        with open(meta_path, "w", encoding="utf-8") as f:
+                            json.dump(meta, f, indent=2, ensure_ascii=False)
+                        slot_file = KV_SLOTS_DIR / unique_filename
+                        size_mb = 0.0
+                        try:
+                            if slot_file.exists():
+                                size_mb = round(slot_file.stat().st_size / 1048576, 1)
+                        except OSError:
+                            pass
+                        logger.info(
+                            f"[ProcessManager] KV-слот 0 и метаданные сохранены перед выгрузкой под Forge ({size_mb} MB за {elapsed_ms:.1f} мс)."
+                        )
+                        return True
+
+                    err_preview = (getattr(resp, "text", "") or "")[:160]
+                    if resp.status_code in (500, 503) and attempt < max_attempts:
+                        logger.debug(
+                            f"[ProcessManager] Попытка {attempt}/{max_attempts} сохранения KV-слота 0 "
+                            f"вернула HTTP {resp.status_code}: {err_preview}. Повтор через 0.1с..."
+                        )
+                        time.sleep(0.1)
+                        continue
+
                     logger.warning(
-                        f"[ProcessManager] Ошибка сервера при сохранении KV-слота 0 (HTTP {resp.status_code}): {resp.text[:100]}"
+                        f"[ProcessManager] Ошибка сервера при сохранении KV-слота 0 "
+                        f"(HTTP {resp.status_code}, попытка {attempt}/{max_attempts}): {err_preview}"
                     )
                     return False
+                return False
             except Exception as e:
                 logger.warning(f"[ProcessManager] Исключение при сохранении KV-слота 0: {e}")
                 return False
@@ -1171,6 +1266,24 @@ class ProcessManager(QObject):
                 if current_running_ngl is not None and tot_layers is not None and tot_layers > 0:
                     current_running_ngl = min(int(current_running_ngl), int(tot_layers))
 
+            # Pre-check: if no model is selected anywhere, stay in STOPPED instead of entering STARTING/ERROR
+            pre_target_id = (model_identifier or getattr(self.lm_client, "_last_loaded_model_id", None) or "").strip()
+            if not pre_target_id:
+                try:
+                    from utils.config_manager import ConfigManager
+                    cfg_pre = ConfigManager.load_config()
+                    pre_target_id = (cfg_pre.get("assistant_model_name") or cfg_pre.get("active_model") or "").strip()
+                except Exception:
+                    pre_target_id = ""
+            if not pre_target_id:
+                pre_target_id = ServerConfigResolver.load_ini().get("default_model", "").strip()
+            if not pre_target_id:
+                msg = "Модель LLM не выбрана."
+                logger.info(f"[ProcessManager] {msg} Пропуск запуска llama-server.")
+                self._set_server_state(ServerState.STOPPED, msg)
+                self._safe_emit("lms_status_changed", False, msg)
+                return False
+
             # Kill existing instance if running
             self._kill_llama_server_instance()
 
@@ -1468,6 +1581,25 @@ class ProcessManager(QObject):
                 if mtp_active and mtp_args:
                     cmd.extend(mtp_args)
 
+                is_swa_model = bool(
+                    gguf_meta.get("is_swa")
+                    or int(gguf_meta.get("sliding_window") or 0) > 0
+                )
+                has_cms_flag = any(
+                    arg in ("--checkpoint-min-step", "-cms")
+                    or arg.startswith(("--checkpoint-min-step=", "-cms="))
+                    for arg in cmd
+                )
+                if is_swa_model and not has_cms_flag:
+                    cms_args = ServerConfigResolver.resolve_swa_checkpoint_args(
+                        server_exe=server_exe,
+                        cuda_dir=cuda_dir,
+                        active_ctx=effective_ctx,
+                        is_swa=True,
+                    )
+                    if cms_args:
+                        cmd.extend(cms_args)
+
                 mmproj = ServerConfigResolver.resolve_mmproj_for_model(model_path)
                 if mmproj:
                     cmd.extend(["--mmproj", str(mmproj)])
@@ -1692,12 +1824,12 @@ class ProcessManager(QObject):
 
             target_model = getattr(self.lm_client, "_last_loaded_model_id", None)
             target_ctx = getattr(self.lm_client, "_current_loaded_ctx", None) if self.lm_client else None
-            if not target_model:
+            if not (target_model and str(target_model).strip()):
                 try:
                     from utils.config_manager import ConfigManager
                     from config import MODE_PROFILES
                     cfg_init = ConfigManager.load_config()
-                    target_model = cfg_init.get("assistant_model_name") or cfg_init.get("active_model")
+                    target_model = (cfg_init.get("assistant_model_name") or cfg_init.get("active_model") or "").strip()
                     if target_model:
                         from services.layer_budgeter import LayerBudgeter
                         target_ctx = LayerBudgeter.get_effective_model_context(target_model)
@@ -1706,6 +1838,17 @@ class ProcessManager(QObject):
                         target_ctx = int(cfg_init.get("context_length_assistant", def_ctx))
                 except Exception:
                     pass
+
+            if not (target_model and str(target_model).strip()):
+                ini_default = ServerConfigResolver.load_ini().get("default_model", "").strip()
+                if not ini_default or not ServerConfigResolver.resolve_model_path(ini_default, allow_empty_fallback=False):
+                    msg = "Модель LLM не выбрана."
+                    logger.info(f"[ProcessManager] {msg} Пропуск запуска llama-server.")
+                    self._set_server_state(ServerState.STOPPED, msg)
+                    self._safe_emit("lms_status_changed", False, msg)
+                    self._safe_emit("action_completed", "lms_start", True, msg)
+                    return
+                target_model = ini_default
 
             ok = self.start_llama_server_sync(model_identifier=target_model, context_length=target_ctx)
             if ok:
@@ -2151,7 +2294,11 @@ class ProcessManager(QObject):
                     self.lm_client._is_model_unloaded = True
                 return True
             logger.info("ProcessManager: evicting LLM server for Forge diffusion generation...")
-            self._save_kv_slot_for_eviction()
+
+        # Save KV slot outside _process_lock so slot idle polling does not block stop_llama_server_sync()
+        self._save_kv_slot_for_eviction()
+
+        with self._process_lock:
             self._kill_llama_server_instance(for_forge_eviction=True)
             if hasattr(self, "lm_client") and self.lm_client:
                 self.lm_client._is_model_unloaded = True
@@ -2177,7 +2324,99 @@ class ProcessManager(QObject):
         """Alias for start_forge_async: launches Forge in a background thread."""
         self.start_forge_async()
 
-    def _run_forge_start(self):
+    @staticmethod
+    def _is_forge_progress_200_log(line: str) -> bool:
+        """Detects noisy Forge HTTP access logs for 200 OK /sdapi/v1/progress polling."""
+        if "GET /sdapi/v1/progress" not in line:
+            return False
+        return "200 OK" in line or '" 200 ' in line or line.rstrip().endswith(" 200")
+
+    @staticmethod
+    def _has_adetailer_on_disk(forge_root: Optional[Path]) -> bool:
+        if not forge_root:
+            return False
+        for base in (
+            forge_root,
+            forge_root / "webui",
+            forge_root / "webui_forge_cu121_torch231" / "webui",
+        ):
+            ext_dir = base / "extensions"
+            try:
+                if (ext_dir / "adetailer").is_dir() or (ext_dir / "adetailer" / "scripts" / "!adetailer.py").is_file():
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def _verify_nowebui_scripts(
+        self,
+        port: int = 7860,
+        forge_root: Optional[Path] = None,
+        launcher_path: Optional[Path] = None,
+    ) -> Tuple[bool, str]:
+        """Verifies /sdapi/v1/scripts after --nowebui startup (including adetailer if present on disk)."""
+        url = f"http://127.0.0.1:{port}/sdapi/v1/scripts"
+        try:
+            resp = requests.get(url, timeout=3.0)
+        except Exception as e:
+            return False, f"ошибка запроса /sdapi/v1/scripts ({e})"
+
+        if getattr(resp, "status_code", None) != 200:
+            return False, f"/sdapi/v1/scripts вернул HTTP {getattr(resp, 'status_code', None)}"
+
+        try:
+            data = resp.json()
+        except Exception as e:
+            return False, f"невалидный JSON /sdapi/v1/scripts ({e})"
+
+        if not isinstance(data, dict):
+            return False, "ответ /sdapi/v1/scripts не является объектом JSON"
+
+        txt2img_scripts = data.get("txt2img")
+        if not isinstance(txt2img_scripts, list) or len(txt2img_scripts) == 0:
+            return False, "список txt2img в /sdapi/v1/scripts пуст"
+
+        from services.art_director.vram_policy import _resolve_effective_forge_root
+        eff_root = _resolve_effective_forge_root(forge_root=forge_root, launcher_path=launcher_path)
+        if self._has_adetailer_on_disk(eff_root):
+            normalized = [str(s).strip().lower() for s in txt2img_scripts]
+            if "adetailer" not in normalized:
+                return False, "ADetailer отсутствует в /sdapi/v1/scripts (txt2img)"
+
+        return True, "OK"
+
+    def _trigger_nowebui_circuit_breaker(
+        self,
+        reason: str,
+        forge_root: Optional[Path] = None,
+        launcher_path: Optional[Path] = None,
+    ) -> None:
+        from services.art_director.vram_policy import set_forge_nowebui_status
+
+        set_forge_nowebui_status(
+            "unsupported",
+            reason=reason,
+            forge_root=forge_root,
+            launcher_path=launcher_path,
+        )
+        logging.getLogger("NeonRoute.ForgeStart").warning(
+            f"Запуск с --nowebui не прошёл проверку API/расширений (причина: {reason}); "
+            "выполняется безопасный перезапуск без --nowebui."
+        )
+        try:
+            self._run_forge_stop()
+        except Exception:
+            pass
+        self._forge_process = None
+        if self._forge_log_file and not self._forge_log_file.closed:
+            try:
+                self._forge_log_file.close()
+            except Exception:
+                pass
+            self._forge_log_file = None
+        self._run_forge_start(_disable_nowebui_retry=True)
+
+    def _run_forge_start(self, _disable_nowebui_retry: bool = False):
         if self.is_forge_running():
             logger.info("Forge is already running.")
             self.forge_status_changed.emit(True, "Forge уже запущен.")
@@ -2237,9 +2476,16 @@ class ProcessManager(QObject):
             working_dir = launcher_path.parent
 
             cmd = ["cmd.exe", "/c", str(launcher_path)]
+            startup_flags: List[str] = []
+            eff_forge_root = getattr(config, "FORGE_ROOT_DIR", None)
+            used_nowebui = False
+            nowebui_cached_status: Optional[str] = None
             try:
                 from config import FORGE_EXTRA_ARGS
-                from services.art_director.vram_policy import resolve_forge_startup_flags
+                from services.art_director.vram_policy import (
+                    resolve_forge_startup_flags,
+                    get_forge_nowebui_status,
+                )
 
                 llm_active = bool(
                     (self._llama_process is not None and self._llama_process.poll() is None)
@@ -2249,9 +2495,16 @@ class ProcessManager(QObject):
                     llm_active=llm_active,
                     extra_args=list(FORGE_EXTRA_ARGS) if FORGE_EXTRA_ARGS else None,
                     launcher_path=launcher_path,
-                    forge_root=getattr(config, "FORGE_ROOT_DIR", None),
+                    forge_root=eff_forge_root,
+                    allow_nowebui=False if _disable_nowebui_retry else None,
                 )
                 cmd.extend(startup_flags)
+                used_nowebui = "--nowebui" in startup_flags
+                if used_nowebui:
+                    nowebui_cached_status = get_forge_nowebui_status(
+                        forge_root=eff_forge_root,
+                        launcher_path=launcher_path,
+                    )
                 ad_no_hf_val = startup_meta.get("ad_no_huggingface", True)
                 skip_inst_val = startup_meta.get("skip_install", False)
                 skip_inst_reason = startup_meta.get("skip_install_reason", "")
@@ -2345,6 +2598,9 @@ class ProcessManager(QObject):
                             continue
                         if line.startswith("tiled upscale:"):
                             continue
+                        if self._is_forge_progress_200_log(line):
+                            forge_logger.debug(line)
+                            continue
 
                         forge_logger.info(line)
                 except Exception as stream_err:
@@ -2372,6 +2628,13 @@ class ProcessManager(QObject):
             while time.time() - start_time < startup_timeout:
                 if self._forge_process and self._forge_process.poll() is not None:
                     exit_code = self._forge_process.poll()
+                    if used_nowebui and not _disable_nowebui_retry:
+                        self._trigger_nowebui_circuit_breaker(
+                            f"процесс завершился до открытия порта (код {exit_code})",
+                            forge_root=eff_forge_root,
+                            launcher_path=launcher_path,
+                        )
+                        return
                     missing_info = ""
                     if "startup_meta" in locals() and startup_meta.get("missing_packages"):
                         missing_info = f" Возможно, не установлены обязательные пакеты: {', '.join(startup_meta['missing_packages'])}."
@@ -2396,14 +2659,49 @@ class ProcessManager(QObject):
                         server_ready = True
                         break
 
-                time.sleep(1.0)
+                time.sleep(0.25)
 
             if server_ready:
+                if used_nowebui and not _disable_nowebui_retry and nowebui_cached_status != "verified":
+                    ok_scripts, verify_reason = self._verify_nowebui_scripts(
+                        port=7860,
+                        forge_root=eff_forge_root,
+                        launcher_path=launcher_path,
+                    )
+                    if not ok_scripts:
+                        self._trigger_nowebui_circuit_breaker(
+                            verify_reason,
+                            forge_root=eff_forge_root,
+                            launcher_path=launcher_path,
+                        )
+                        return
+                    from services.art_director.vram_policy import set_forge_nowebui_status
+                    set_forge_nowebui_status(
+                        "verified",
+                        reason="API and scripts verified",
+                        forge_root=eff_forge_root,
+                        launcher_path=launcher_path,
+                    )
+                    logging.getLogger("NeonRoute.ForgeStart").info(
+                        "Режим --nowebui верифицирован (API и скрипты активны); включён по умолчанию для текущей сборки Forge."
+                    )
+                elif _disable_nowebui_retry:
+                    logging.getLogger("NeonRoute.ForgeStart").info(
+                        "Резервный запуск Forge без --nowebui выполнен успешно."
+                    )
+
                 elapsed = int(time.time() - start_time)
                 logger.info(f"Forge server is online and responding on port 7860 (startup took {elapsed}s).")
                 self.forge_status_changed.emit(True, "Forge активен и готов к генерации.")
                 self.action_completed.emit("forge_start", True, f"SD WebUI Forge готов к работе ({elapsed} с).")
             else:
+                if used_nowebui and not _disable_nowebui_retry:
+                    self._trigger_nowebui_circuit_breaker(
+                        f"таймаут ожидания порта ({startup_timeout} с)",
+                        forge_root=eff_forge_root,
+                        launcher_path=launcher_path,
+                    )
+                    return
                 # Детальная диагностика причины недоступности Forge
                 diag_reason = "порт 7860 не открыт или процесс не отвечает"
                 try:
@@ -2488,7 +2786,7 @@ class ProcessManager(QObject):
                         pass
                     self._forge_log_file = None
 
-        # 2. Check for any remaining python process running launch.py from C:\neyroGPD
+        # 2. Check for any remaining python process running launch.py from configured Forge root/launcher
         try:
             for proc in psutil.process_iter(['pid', 'name']):
                 try:
@@ -2496,18 +2794,39 @@ class ProcessManager(QObject):
                     if pname not in ('python.exe', 'pythonw.exe', 'cmd.exe'):
                         continue
                     cmdline = proc.cmdline()
-                    cmd_str = " ".join(cmdline).lower()
-                    import config
-                    forge_dir_str = str(config.FORGE_ROOT_DIR).lower()
-                    # Фильтруем строго по полному пути установки или легаси-маркеру neyrogpd
-                    is_forge_proc = ("neyrogpd" in cmd_str or (len(forge_dir_str) > 3 and forge_dir_str in cmd_str))
-                    if is_forge_proc and ("launch.py" in cmd_str or "webui" in cmd_str):
+                    if self._is_managed_forge_process(cmdline):
                         logger.info(f"Terminating residual Forge PID {proc.pid}")
                         proc.kill()
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
         except Exception:
             pass
+
+    @staticmethod
+    def _is_managed_forge_process(cmdline: List[str]) -> bool:
+        """Проверяет принадлежность cmdline процесса к настроенному forge_root / launcher_path."""
+        if not cmdline:
+            return False
+        cmd_str = " ".join(cmdline).lower()
+        if "launch.py" not in cmd_str and "webui" not in cmd_str:
+            return False
+        import config
+        roots: List[Path] = []
+        for cand in (getattr(config, "FORGE_ROOT_DIR", None), getattr(config, "FORGE_LAUNCHER_PATH", None)):
+            if not cand:
+                continue
+            p = Path(cand)
+            if p.suffix.lower() == ".bat":
+                p = p.parent
+            try:
+                roots.append(p.resolve())
+            except OSError:
+                roots.append(p)
+        for r in roots:
+            r_str = str(r).lower()
+            if len(r_str) > 3 and (r_str in cmd_str or r_str.replace("\\", "/") in cmd_str):
+                return True
+        return False
 
     def unload_all_lms_models(self):
         """Выгрузка всех моделей LM Studio / llama-server для освобождения VRAM при закрытии приложения."""
@@ -2579,12 +2898,7 @@ class ProcessManager(QObject):
             for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
                 try:
                     cmd = proc.info.get('cmdline') or []
-                    cmd_str = " ".join(cmd).lower()
-                    import config
-                    forge_dir_str = str(config.FORGE_ROOT_DIR).lower()
-                    # Фильтруем строго по полному пути установки или легаси-маркеру neyrogpd
-                    is_forge_proc = ("neyrogpd" in cmd_str or (len(forge_dir_str) > 3 and forge_dir_str in cmd_str))
-                    if is_forge_proc and ("launch.py" in cmd_str or "webui" in cmd_str):
+                    if self._is_managed_forge_process(cmd):
                         logger.info(f"Terminating residual Forge process tree PID {proc.pid}")
                         subprocess.run(
                             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],

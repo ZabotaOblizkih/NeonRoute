@@ -598,6 +598,7 @@ def run_scene_art_pipeline(
     prompt_label: Optional[str] = None,
     on_visual_intent_resolved: Optional[Any] = None,
     ephemeral_prompt_fn: Optional[Any] = None,
+    on_image_saved: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Единый SSOT-оркестратор генерации арта сцены (для Desktop и Mobile Server):
@@ -663,6 +664,7 @@ def run_scene_art_pipeline(
         output_dir=output_dir,
         unload_after=unload_after,
         prompt_label=prompt_label or getattr(v_payload, "prompt", None) or raw_prompt,
+        on_image_saved=on_image_saved,
     )
 
 

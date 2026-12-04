@@ -214,6 +214,11 @@ class MainWindow(
         self._active_generation_status: Optional[str] = None
         if hasattr(self, "forge_client") and self.forge_client:
             self.forge_client.generation_progress.connect(self._on_forge_generation_progress)
+            if hasattr(self.forge_client, "image_saved") and hasattr(self, "_on_forge_image_saved"):
+                self.forge_client.image_saved.connect(
+                    self._on_forge_image_saved,
+                    Qt.ConnectionType.QueuedConnection,
+                )
         self.header_controller = HeaderStateController(parent=self)
         self.header_controller.state_updated.connect(self._apply_header_state)
         self._active_avatar_menu: Optional[QMenu] = None

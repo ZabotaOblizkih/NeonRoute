@@ -6,15 +6,20 @@
 Изолирован от Qt, ForgeClient, SystemMonitor и Director (Pure Logic).
 """
 
+import json
 import logging
 import math
+import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Tuple, Optional, Dict, Any, List
 from unittest.mock import NonCallableMock
 
 logger = logging.getLogger(__name__)
+_forge_setup_logger = logging.getLogger("NeonRoute.ForgeSetup")
+_vram_policy_logger = logging.getLogger("NeonRoute.VRAMPolicy")
 
 _HARDWARE_BUDGET_CACHE_TTL_SEC = 5.0
 _hardware_budget_cache: Optional[Tuple[float, float, int]] = None  # (monotonic_ts, total_vram_gb, os_reserve_mb)
@@ -608,6 +613,221 @@ def should_enable_pin_shared_memory(
     return True, f"RAM {total_gb:.1f}GB <= 16GB, достаточно свободной ОЗУ ({int(avail_mb)}MB)"
 
 
+def _get_forge_capabilities_path(capabilities_path: Optional[Path | str] = None) -> Path:
+    if capabilities_path:
+        return Path(capabilities_path)
+    try:
+        import config
+        data_dir = getattr(config, "DATA_DIR", None)
+        if data_dir:
+            return Path(data_dir) / "forge_capabilities.json"
+    except Exception:
+        pass
+    return Path("data") / "forge_capabilities.json"
+
+
+def _resolve_effective_forge_root(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> Optional[Path]:
+    cand: Optional[Path] = None
+    if forge_root:
+        cand = Path(forge_root)
+    elif launcher_path:
+        cand = Path(launcher_path).parent
+    else:
+        try:
+            import config
+            cfg_root = getattr(config, "FORGE_ROOT_DIR", None)
+            if cfg_root:
+                cand = Path(cfg_root)
+        except Exception:
+            pass
+    if not cand:
+        return None
+    try:
+        return cand.resolve()
+    except Exception:
+        return Path(os.path.abspath(str(cand)))
+
+
+def _find_forge_cmd_args_path(forge_root: Path) -> Optional[Path]:
+    for cand in (
+        forge_root / "modules" / "cmd_args.py",
+        forge_root / "webui" / "modules" / "cmd_args.py",
+        forge_root / "webui_forge_cu121_torch231" / "webui" / "modules" / "cmd_args.py",
+    ):
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            pass
+    return None
+
+
+def compute_forge_build_fingerprint(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> Tuple[str, Optional[Path]]:
+    """Computes a build fingerprint from normalized forge_root and cmd_args.py (mtime_ns, size)."""
+    root = _resolve_effective_forge_root(forge_root=forge_root, launcher_path=launcher_path)
+    if root is None:
+        return ("unknown|cmd_args:missing", None)
+    norm_root = str(root).lower() if sys.platform == "win32" else str(root)
+    cmd_args_path = _find_forge_cmd_args_path(root)
+    if cmd_args_path is None:
+        return (f"{norm_root}|cmd_args:missing", None)
+    try:
+        st = cmd_args_path.stat()
+        return (f"{norm_root}|cmd_args:{st.st_mtime_ns}:{st.st_size}", cmd_args_path)
+    except OSError:
+        return (f"{norm_root}|cmd_args:missing", None)
+
+
+def _load_forge_capabilities(cap_path: Path) -> Dict[str, Any]:
+    if not cap_path.is_file():
+        return {}
+    try:
+        data = json.loads(cap_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_forge_capabilities(cap_path: Path, data: Dict[str, Any]) -> None:
+    try:
+        from utils.file_utils import atomic_write_json
+        atomic_write_json(cap_path, data)
+    except Exception:
+        cap_path.parent.mkdir(parents=True, exist_ok=True)
+        cap_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def get_forge_nowebui_status(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+    capabilities_path: Optional[Path | str] = None,
+) -> Optional[str]:
+    fp, _ = compute_forge_build_fingerprint(forge_root=forge_root, launcher_path=launcher_path)
+    cache = _load_forge_capabilities(_get_forge_capabilities_path(capabilities_path))
+    entry = cache.get(fp)
+    if isinstance(entry, dict):
+        return entry.get("status")
+    return None
+
+
+def set_forge_nowebui_status(
+    status: str,
+    reason: str = "",
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+    capabilities_path: Optional[Path | str] = None,
+) -> None:
+    fp, _ = compute_forge_build_fingerprint(forge_root=forge_root, launcher_path=launcher_path)
+    cap_path = _get_forge_capabilities_path(capabilities_path)
+    cache = _load_forge_capabilities(cap_path)
+    cache[fp] = {
+        "status": status,
+        "reason": reason,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _save_forge_capabilities(cap_path, cache)
+
+
+def check_forge_nowebui_support(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+    capabilities_path: Optional[Path | str] = None,
+) -> bool:
+    """
+    Level 1 static pre-flight for --nowebui support bound to Forge build fingerprint.
+    """
+    root = _resolve_effective_forge_root(forge_root=forge_root, launcher_path=launcher_path)
+    if root is None:
+        return False
+
+    fp, cmd_args_path = compute_forge_build_fingerprint(forge_root=root, launcher_path=launcher_path)
+    cap_path = _get_forge_capabilities_path(capabilities_path)
+    cache = _load_forge_capabilities(cap_path)
+    entry = cache.get(fp)
+
+    if isinstance(entry, dict):
+        status = entry.get("status")
+        if status == "unsupported":
+            return False
+        if status in ("verified", "unverified"):
+            return True
+
+    if cmd_args_path is None or not cmd_args_path.is_file():
+        set_forge_nowebui_status(
+            "unsupported",
+            reason="modules/cmd_args.py not found",
+            forge_root=root,
+            launcher_path=launcher_path,
+            capabilities_path=cap_path,
+        )
+        _forge_setup_logger.warning(
+            "Флаг --nowebui не обнаружен в скриптах Forge; запуск продолжится в стандартном режиме с WebUI."
+        )
+        return False
+
+    try:
+        content = cmd_args_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        content = ""
+
+    if "--nowebui" not in content:
+        set_forge_nowebui_status(
+            "unsupported",
+            reason="--nowebui not found in modules/cmd_args.py",
+            forge_root=root,
+            launcher_path=launcher_path,
+            capabilities_path=cap_path,
+        )
+        _forge_setup_logger.warning(
+            "Флаг --nowebui не обнаружен в скриптах Forge; запуск продолжится в стандартном режиме с WebUI."
+        )
+        return False
+
+    set_forge_nowebui_status(
+        "unverified",
+        reason="found in modules/cmd_args.py",
+        forge_root=root,
+        launcher_path=launcher_path,
+        capabilities_path=cap_path,
+    )
+    _forge_setup_logger.info(
+        "Проверка поддержки --nowebui для окружения Forge: найдено в modules/cmd_args.py (кэшировано)."
+    )
+    return True
+
+
+def check_forge_adetailer_support(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> Tuple[bool, str]:
+    """
+    Проверяет, поддерживает ли целевая сборка Forge флаг --ad-no-huggingface
+    (наличие расширения adetailer в extensions / extensions-builtin или объявления в cmd_args.py).
+    Если на диске нет реального дерева Forge (например, изолированный unit-тест без пути),
+    возвращает (True, "unverified: no forge tree on disk") для обратной совместимости.
+    """
+    root = _resolve_effective_forge_root(forge_root=forge_root, launcher_path=launcher_path)
+    if root is None:
+        return True, "unverified: forge_root not set"
+    try:
+        from core.forge_locator import has_forge_adetailer_extension
+        is_real_tree, supported, reason = has_forge_adetailer_extension(
+            forge_root=root,
+            launcher_path=launcher_path,
+        )
+        if not is_real_tree:
+            return True, reason
+        return supported, reason
+    except Exception as e:
+        return True, f"unverified: {e}"
+
+
 def resolve_forge_startup_flags(
     llm_active: bool = False,
     extra_args: Optional[List[str]] = None,
@@ -619,6 +839,8 @@ def resolve_forge_startup_flags(
     forge_python: Optional[Path | str] = None,
     forge_root: Optional[Path | str] = None,
     launcher_path: Optional[Path | str] = None,
+    allow_nowebui: Optional[bool] = None,
+    capabilities_path: Optional[Path | str] = None,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """Формирует стартовые CLI-флаги Forge без принудительного --always-offload-from-vram на 8 ГБ.
 
@@ -674,13 +896,26 @@ def resolve_forge_startup_flags(
 
     if ad_no_huggingface is None:
         try:
-            from utils.config_manager import ConfigManager
-            ad_no_huggingface = bool(ConfigManager.load_config().get("forge_ad_no_huggingface", True))
+            from utils.config_manager import ConfigManager, DEFAULT_CONFIG
+            default_ad = bool(DEFAULT_CONFIG.get("forge_ad_no_huggingface", True))
+            ad_no_huggingface = bool(ConfigManager.load_config().get("forge_ad_no_huggingface", default_ad))
         except Exception:
             ad_no_huggingface = True
 
+    ad_no_hf_supported = True
+    ad_no_hf_reason = "disabled by setting"
     if ad_no_huggingface:
-        flags.append("--ad-no-huggingface")
+        ad_no_hf_supported, ad_no_hf_reason = check_forge_adetailer_support(
+            forge_root=forge_root,
+            launcher_path=launcher_path,
+        )
+        if ad_no_hf_supported:
+            flags.append("--ad-no-huggingface")
+        else:
+            _vram_policy_logger.info(
+                f"Флаг --ad-no-huggingface пропущен ({ad_no_hf_reason}), чтобы launch.py не завершился с кодом 2."
+            )
+    ad_no_hf_effective = bool(ad_no_huggingface and ad_no_hf_supported)
 
     vae_precision = "fp32"
     try:
@@ -717,16 +952,58 @@ def resolve_forge_startup_flags(
                 seen.add(arg)
                 flags.append(arg)
 
+    nowebui_added = False
+    if allow_nowebui is not False and "--nowebui" not in flags:
+        prev_status = (
+            None
+            if allow_nowebui is True
+            else get_forge_nowebui_status(
+                forge_root=forge_root,
+                launcher_path=launcher_path,
+                capabilities_path=capabilities_path,
+            )
+        )
+        nowebui_ok = (
+            True
+            if allow_nowebui is True
+            else check_forge_nowebui_support(
+                forge_root=forge_root,
+                launcher_path=launcher_path,
+                capabilities_path=capabilities_path,
+            )
+        )
+        if nowebui_ok:
+            flags.append("--nowebui")
+            nowebui_added = True
+            if prev_status == "verified":
+                _vram_policy_logger.debug("Флаг --nowebui добавлен для headless API-режима (кэш: verified).")
+            else:
+                _vram_policy_logger.info(
+                    "Флаг --nowebui добавлен для headless API-режима (без инициализации Gradio UI)."
+                )
+
+    # Финальная упорядоченная дедупликация всего списка аргументов запуска
+    deduped_flags: List[str] = []
+    seen_flags: set[str] = set()
+    for arg in flags:
+        if arg and arg not in seen_flags:
+            seen_flags.add(arg)
+            deduped_flags.append(arg)
+    flags = deduped_flags
+
     meta = {
         "total_vram_gb": total_vram_gb,
         "pin_shared_memory": pin_ok,
         "pin_reason": pin_reason,
         "startup_always_offload": force_startup_offload,
         "vae_precision": vae_precision,
-        "ad_no_huggingface": bool(ad_no_huggingface),
+        "ad_no_huggingface": ad_no_hf_effective,
+        "ad_no_huggingface_setting": bool(ad_no_huggingface),
+        "ad_no_huggingface_reason": ad_no_hf_reason,
         "skip_install": skip_install_val,
         "skip_install_reason": skip_install_reason,
         "missing_packages": missing_pkgs,
+        "nowebui": nowebui_added or ("--nowebui" in flags),
     }
     return flags, meta
 

@@ -105,6 +105,7 @@ class ForgeOfflineError(ConnectionError):
 
 class ForgeClient(QObject):
     generation_progress = pyqtSignal(str, int)  # stage_name, percent
+    image_saved = pyqtSignal(str)  # file_path
     _instance: Optional['ForgeClient'] = None
 
     @classmethod
@@ -131,6 +132,8 @@ class ForgeClient(QObject):
         self._last_requested_dtype: Optional[str] = None
         self._never_oom_vae_active: bool = False
         self._cached_scripts: Optional[Dict[str, List[str]]] = None
+        self._cached_models: Optional[List[Dict[str, str]]] = None
+        self._cached_models_ts: float = 0.0
         self._checkpoint_cache_size: int = 0
         self._cached_upscalers: Optional[List[str]] = None
         self._cached_samplers: Optional[List[str]] = None
@@ -322,7 +325,7 @@ class ForgeClient(QObject):
     def is_server_ready(self, timeout: float = 1.0) -> bool:
         """
         Fast lightweight pre-flight check to verify if Forge port is open
-        and responding to API requests before sending heavy payloads.
+        and responding to API requests via /sdapi/v1/options (with 404 fallback to cached get_models).
         """
         try:
             with socket.create_connection(("127.0.0.1", 7860), timeout=timeout):
@@ -331,17 +334,25 @@ class ForgeClient(QObject):
             return False
 
         try:
-            resp = requests.get(f"{self.base_url}/sdapi/v1/sd-models", timeout=timeout)
-            return resp.status_code == 200
+            resp = requests.get(f"{self.base_url}/sdapi/v1/options", timeout=timeout)
+            if resp.status_code == 200:
+                return True
+            if resp.status_code == 404:
+                return bool(self._get_models_cached())
+            return False
         except Exception:
             return False
 
     def check_health(self) -> Tuple[bool, str]:
-        """Checks if SD Forge server is reachable."""
+        """Checks if SD Forge server is reachable via /sdapi/v1/options (with 404 fallback)."""
         try:
-            resp = requests.get(f"{self.base_url}/sdapi/v1/sd-models", timeout=1.5)
+            resp = requests.get(f"{self.base_url}/sdapi/v1/options", timeout=1.5)
             if resp.status_code == 200:
                 return True, "SD Forge Online"
+            if resp.status_code == 404:
+                if self._get_models_cached():
+                    return True, "SD Forge Online"
+                return False, "HTTP 404"
             return False, f"HTTP {resp.status_code}"
         except requests.exceptions.ConnectionError:
             return False, "SD Forge Offline"
@@ -419,15 +430,28 @@ class ForgeClient(QObject):
             "percent": 0,
         }
 
-    def get_models(self) -> List[Dict[str, str]]:
+    def _get_models_cached(self) -> List[Dict[str, str]]:
+        """Returns cached sd-models within 10s TTL, otherwise calls zero-arg get_models()."""
+        if (
+            self._cached_models is not None
+            and (time.monotonic() - self._cached_models_ts) < 10.0
+        ):
+            return list(self._cached_models)
+        return self.get_models()
+
+    def get_models(self, force_refresh: bool = False) -> List[Dict[str, str]]:
         """
-        Retrieves list of checkpoints available in Forge.
-        Returns list of dicts with 'title' and 'model_name'.
+        Retrieves list of checkpoints available in Forge and updates the 10s TTL cache.
         """
         try:
             resp = requests.get(f"{self.base_url}/sdapi/v1/sd-models", timeout=2.5)
             if resp.status_code == 200:
-                return resp.json()
+                data = resp.json()
+                if isinstance(data, list) and data:
+                    self._cached_models = list(data)
+                    self._cached_models_ts = time.monotonic()
+                    return list(data)
+                return data if isinstance(data, list) else []
             return []
         except Exception as e:
             logger.debug(f"Failed to fetch models from Forge: {e}")
@@ -631,7 +655,7 @@ class ForgeClient(QObject):
 
         self._last_vram_wait_ts = time.time()
 
-    def set_model(self, checkpoint_title: str) -> bool:
+    def set_model(self, checkpoint_title: str, models: Optional[List[Dict[str, str]]] = None) -> bool:
         """Switches active checkpoint model in Forge, avoiding redundant reloads."""
         if not checkpoint_title:
             return False
@@ -640,7 +664,7 @@ class ForgeClient(QObject):
 
             # Ищем точный title модели из списка /sdapi/v1/sd-models
             target_title = checkpoint_title
-            models = self.get_models()
+            models = models if models is not None else self._get_models_cached()
             search_str = checkpoint_title.lower().replace(".safetensors", "").replace(".ckpt", "")
             matched = False
             for m in models:
@@ -1766,6 +1790,19 @@ class ForgeClient(QObject):
                 f.write(image_bytes)
 
             logger.info(f"Successfully saved original full-resolution PNG to {file_path} ({len(image_bytes)} bytes, {actual_w}x{actual_h})")
+
+            # Notify UI strictly after file is flushed & closed on disk, before finally unload_checkpoint()
+            try:
+                self.image_saved.emit(str(file_path))
+            except Exception:
+                pass
+            on_image_saved = kwargs.get("on_image_saved")
+            if callable(on_image_saved):
+                try:
+                    on_image_saved(file_path)
+                except Exception as _cb_err:
+                    logger.debug(f"[ForgeClient] on_image_saved callback error: {_cb_err}")
+
             return file_path
 
         except requests.exceptions.ConnectionError as conn_err:

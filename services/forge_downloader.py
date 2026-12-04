@@ -319,7 +319,7 @@ def create_forge_launcher_bat(forge_root: Path) -> Path:
     lines.append('if "%~1"=="" (')
     lines.append("    set COMMANDLINE_ARGS=%FALLBACK_ARGS%")
     lines.append(") else (")
-    lines.append("    set COMMANDLINE_ARGS=%*")
+    lines.append("    set COMMANDLINE_ARGS=")
     lines.append(")")
 
     if has_sub_webui:
@@ -507,6 +507,13 @@ def install_forge_pipeline(
         logger.info(f"[ForgeDownloader] Best-effort ForgePatcher: ok={ok_patch}, {patch_msg}")
     except Exception as e:
         logger.warning(f"[ForgeDownloader] Предупреждение ForgePatcher: {e}")
+
+    # Первичная проверка поддержки --nowebui и кэширование в data/forge_capabilities.json
+    try:
+        from services.art_director.vram_policy import check_forge_nowebui_support
+        check_forge_nowebui_support(forge_root=resolved_root)
+    except Exception as e:
+        logger.debug(f"[ForgeDownloader] Проверка --nowebui пропущена: {e}")
 
     if cancel_event and cancel_event.is_set():
         return False, str(resolved_root), "Установка отменена пользователем."

@@ -39,7 +39,7 @@ class ModelDiscoveryWorker(QThread):
             items = ["✨ Арт-директор (Авто)"]
             models = []
             if hasattr(self.forge_client, "is_running") and self.forge_client.is_running():
-                models = self.forge_client.get_models()
+                models = self.forge_client.get_models(force_refresh=True)
             if models:
                 for m in models:
                     t = m.get("title", m.get("model_name", "checkpoint"))

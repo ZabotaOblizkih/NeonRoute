@@ -59,9 +59,12 @@ def test_successful_kv_slot_save_and_restore_cycle(mock_kv_dir):
     old_dump.write_bytes(b"old1")
 
     fake_mtime = 1700000000.0
+    mock_get_resp = MagicMock(status_code=200)
+    mock_get_resp.json.return_value = [{"id": 0, "is_processing": False}]
     mock_save_resp = MagicMock(status_code=200)
 
-    with patch("requests.post", return_value=mock_save_resp) as mock_post, \
+    with patch("requests.get", return_value=mock_get_resp), \
+         patch("requests.post", return_value=mock_save_resp) as mock_post, \
          patch("services.server_config.ServerConfigResolver.resolve_model_path", return_value=Path("C:/models/gemma-4-12b.gguf")), \
          patch("pathlib.Path.exists", return_value=True), \
          patch("os.path.getmtime", return_value=fake_mtime):
@@ -168,7 +171,10 @@ def test_kv_slot_save_and_restore_fault_tolerance(mock_kv_dir):
     pm._current_running_port = 1234
     pm._current_running_model_path = "C:/models/test.gguf"
 
-    with patch("requests.post", side_effect=requests.Timeout("Connection timeout")):
+    mock_idle_resp = MagicMock(status_code=200)
+    mock_idle_resp.json.return_value = [{"id": 0, "is_processing": False}]
+    with patch("requests.get", return_value=mock_idle_resp), \
+         patch("requests.post", side_effect=requests.Timeout("Connection timeout")):
         assert pm._save_kv_slot_for_eviction() is False
         assert not (mock_kv_dir / "slot_metadata.json").exists()
 
@@ -345,3 +351,232 @@ def test_process_manager_ubatch_and_asymmetric_kv_cli_flags(caplog):
         assert captured_cmd[captured_cmd.index("-ctv") + 1] == exp_ctv
         assert mock_budget.call_args.kwargs.get("cache_type") == exp_cache_arg
         assert mock_budget.call_args.kwargs.get("ubatch_size") == 256
+
+
+def test_save_kv_slot_waits_for_slot_idle(mock_kv_dir):
+    pm = ProcessManager()
+    pm._llama_process = MagicMock()
+    pm._llama_process.poll.return_value = None
+    pm._current_running_port = 1234
+    pm._current_running_model_path = "C:/models/gemma-3-12b.gguf"
+
+    call_sequence = []
+    lock_acquired_during_get = []
+
+    def fake_get(url, timeout=0.3):
+        call_sequence.append(("GET", url))
+        # Verify _process_lock is not held while polling /slots
+        can_acquire = pm._process_lock.acquire(blocking=False)
+        lock_acquired_during_get.append(can_acquire)
+        if can_acquire:
+            pm._process_lock.release()
+        resp = MagicMock(status_code=200)
+        if len(call_sequence) < 2:
+            resp.json.return_value = [{"id": 0, "is_processing": True}]
+        else:
+            resp.json.return_value = [{"id": 0, "is_processing": False}]
+        return resp
+
+    def fake_post(url, json=None, timeout=15.0):
+        call_sequence.append(("POST", url))
+        return MagicMock(status_code=200)
+
+    with patch("requests.get", side_effect=fake_get), \
+         patch("requests.post", side_effect=fake_post), \
+         patch("services.server_config.ServerConfigResolver.resolve_model_path", return_value=Path("C:/models/gemma-3-12b.gguf")), \
+         patch("pathlib.Path.exists", return_value=True), \
+         patch("os.path.getmtime", return_value=1700000000.0):
+        assert pm._save_kv_slot_for_eviction() is True
+
+    assert call_sequence == [
+        ("GET", "http://127.0.0.1:1234/slots"),
+        ("GET", "http://127.0.0.1:1234/slots"),
+        ("POST", "http://127.0.0.1:1234/slots/0?action=save"),
+    ]
+    assert all(lock_acquired_during_get)
+    assert (mock_kv_dir / "slot_metadata.json").exists()
+
+
+@pytest.mark.parametrize("get_behavior", [
+    "http_404",
+    "conn_error",
+    "timeout",
+    "bad_json",
+])
+def test_save_kv_slot_idle_wait_handles_404_and_network_errors(mock_kv_dir, get_behavior):
+    pm = ProcessManager()
+    pm._llama_process = MagicMock()
+    pm._llama_process.poll.return_value = None
+    pm._current_running_port = 1234
+    pm._current_running_model_path = "C:/models/gemma-3-12b.gguf"
+
+    def fake_get(url, timeout=0.3):
+        if get_behavior == "http_404":
+            return MagicMock(status_code=404)
+        if get_behavior == "conn_error":
+            raise requests.exceptions.ConnectionError("refused")
+        if get_behavior == "timeout":
+            raise requests.exceptions.Timeout("timed out")
+        resp = MagicMock(status_code=200)
+        resp.json.side_effect = ValueError("invalid json")
+        return resp
+
+    with patch("requests.get", side_effect=fake_get), \
+         patch("requests.post", return_value=MagicMock(status_code=200)) as mock_post, \
+         patch("services.server_config.ServerConfigResolver.resolve_model_path", return_value=Path("C:/models/gemma-3-12b.gguf")), \
+         patch("pathlib.Path.exists", return_value=True), \
+         patch("os.path.getmtime", return_value=1700000000.0):
+        assert pm._save_kv_slot_for_eviction() is True
+        mock_post.assert_called_once()
+
+
+@pytest.mark.parametrize("busy_payload,idle_payload", [
+    ([{"id": 0, "is_processing": True}], [{"id": 0, "is_processing": False}]),
+    ([{"id": 0, "state": 1}], [{"id": 0, "state": 0}]),
+    ({"slots": [{"id": 0, "state": 1}]}, {"slots": [{"id": 0, "state": 0}]}),
+    ({"0": {"is_processing": True}}, {"0": {}}),
+])
+def test_save_kv_slot_slot_state_variants(busy_payload, idle_payload):
+    pm = ProcessManager()
+    pm._llama_process = MagicMock()
+    pm._llama_process.poll.return_value = None
+
+    responses = [
+        MagicMock(status_code=200, json=lambda p=busy_payload: p),
+        MagicMock(status_code=200, json=lambda p=idle_payload: p),
+    ]
+    with patch("requests.get", side_effect=responses) as mock_get:
+        assert pm._wait_slot_idle(port=1234, slot_id=0, timeout_s=1.5) is True
+        assert mock_get.call_count == 2
+
+
+def test_save_kv_slot_retries_on_transient_500_then_succeeds(mock_kv_dir):
+    pm = ProcessManager()
+    pm._llama_process = MagicMock()
+    pm._llama_process.poll.return_value = None
+    pm._current_running_port = 1234
+    pm._current_running_model_path = "C:/models/gemma-4-12b.gguf"
+
+    mock_idle_resp = MagicMock(status_code=200)
+    mock_idle_resp.json.return_value = [{"id": 0, "is_processing": False}]
+    resp_500 = MagicMock(status_code=500, text="Unable to save slot: incomplete context checkpoints")
+    resp_200 = MagicMock(status_code=200)
+
+    with patch("requests.get", return_value=mock_idle_resp), \
+         patch("requests.post", side_effect=[resp_500, resp_200]) as mock_post, \
+         patch("services.server_config.ServerConfigResolver.resolve_model_path", return_value=Path("C:/models/gemma-4-12b.gguf")), \
+         patch("pathlib.Path.exists", return_value=True), \
+         patch("os.path.getmtime", return_value=1700000000.0):
+        assert pm._save_kv_slot_for_eviction() is True
+        assert mock_post.call_count == 2
+        assert (mock_kv_dir / "slot_metadata.json").exists()
+
+
+def test_save_kv_slot_fails_cleanly_after_retry_exhaustion(mock_kv_dir):
+    pm = ProcessManager()
+    pm._llama_process = MagicMock()
+    pm._llama_process.poll.return_value = None
+    pm._server_state = ServerState.READY
+    pm._current_running_port = 1234
+    pm._current_running_model_path = "C:/models/gemma-4-12b.gguf"
+
+    mock_idle_resp = MagicMock(status_code=200)
+    mock_idle_resp.json.return_value = [{"id": 0, "is_processing": False}]
+    resp_500 = MagicMock(status_code=500, text="Unable to save slot: incomplete context checkpoints")
+    resp_503 = MagicMock(status_code=503, text="Slot busy")
+
+    with patch("requests.get", return_value=mock_idle_resp), \
+         patch("requests.post", side_effect=[resp_500, resp_503, resp_500]) as mock_post, \
+         patch("services.server_config.ServerConfigResolver.resolve_model_path", return_value=Path("C:/models/gemma-4-12b.gguf")), \
+         patch("pathlib.Path.exists", return_value=True), \
+         patch("os.path.getmtime", return_value=1700000000.0), \
+         patch.object(pm, "_kill_llama_server_instance") as mock_kill:
+        assert pm.evict_llm_for_forge_sync() is True
+        assert mock_post.call_count == 3
+        mock_kill.assert_called_once_with(for_forge_eviction=True)
+
+    assert not (mock_kv_dir / "slot_metadata.json").exists()
+
+
+@pytest.mark.parametrize("active_ctx,expected_step", [
+    (4096, "512"),
+    (8192, "512"),
+    (14336, "896"),
+    (24576, "1536"),
+    (65536, "2048"),
+])
+def test_swa_checkpoint_min_step_adaptive_calculation(tmp_path, active_ctx, expected_step):
+    from services.server_config import ServerConfigResolver, _CHECKPOINT_MIN_STEP_SUPPORT_CACHE
+
+    fake_exe = tmp_path / "llama-server.exe"
+    fake_exe.write_text("exe")
+    _CHECKPOINT_MIN_STEP_SUPPORT_CACHE.clear()
+
+    with patch.object(
+        ServerConfigResolver,
+        "_probe_server_help",
+        return_value=(str(fake_exe).lower(), "  --checkpoint-min-step N  min step"),
+    ):
+        args = ServerConfigResolver.resolve_swa_checkpoint_args(
+            server_exe=fake_exe,
+            active_ctx=active_ctx,
+            is_swa=True,
+        )
+        assert args == ["--checkpoint-min-step", expected_step]
+        assert ServerConfigResolver.resolve_swa_checkpoint_args(
+            server_exe=fake_exe,
+            active_ctx=active_ctx,
+            is_swa=False,
+        ) == []
+
+
+def test_swa_checkpoint_min_step_skipped_for_legacy_binary_and_injected_in_cli(tmp_path):
+    from services.server_config import ServerConfigResolver, _CHECKPOINT_MIN_STEP_SUPPORT_CACHE
+
+    legacy_exe = tmp_path / "llama-server-old.exe"
+    legacy_exe.write_text("old")
+    modern_exe = tmp_path / "llama-server-new.exe"
+    modern_exe.write_text("new")
+    _CHECKPOINT_MIN_STEP_SUPPORT_CACHE.clear()
+
+    with patch.object(
+        ServerConfigResolver,
+        "_probe_server_help",
+        return_value=(str(legacy_exe).lower(), "  --ctx-size N"),
+    ):
+        assert ServerConfigResolver.resolve_swa_checkpoint_args(
+            server_exe=legacy_exe,
+            active_ctx=14336,
+            is_swa=True,
+        ) == []
+
+    pm = ProcessManager()
+    mock_resp = MagicMock(status_code=200)
+    mock_resp.json.return_value = {"status": "ok"}
+    captured_cmd = []
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
+        mp = MagicMock()
+        mp.poll.return_value = None
+        mp.pid = 9999
+        mp.stdout.readline.side_effect = ["HTTP server listening\n", ""]
+        return mp
+
+    with patch("services.process_manager.ServerConfigResolver.resolve_server_exe", return_value=modern_exe), \
+         patch("services.process_manager.ServerConfigResolver.resolve_model_path", return_value=Path("C:/models/gemma-4.gguf")), \
+         patch("services.process_manager.ServerConfigResolver.resolve_mmproj_for_model", return_value=None), \
+         patch("services.process_manager.ServerConfigResolver.resolve_cuda_dir", return_value=None), \
+         patch("services.process_manager.ServerConfigResolver.load_ini", return_value={}), \
+         patch("services.process_manager.ServerConfigResolver._probe_server_help", return_value=(str(modern_exe).lower(), "--checkpoint-min-step --load-mode")), \
+         patch("utils.config_manager.ConfigManager.load_config", return_value={"flash_attention_enabled": True}), \
+         patch.object(pm, "inspect_port_occupant", return_value=(False, None, None)), \
+         patch.object(LayerBudgeter, "parse_gguf_metadata", return_value={"sliding_window": 1024}), \
+         patch.object(LayerBudgeter, "calculate_layer_offload", return_value=(40, True, "OK", {})), \
+         patch("subprocess.Popen", side_effect=fake_popen), \
+         patch("pathlib.Path.exists", return_value=True), \
+         patch("requests.get", return_value=mock_resp):
+        pm.start_llama_server_sync(model_identifier="gemma-4", context_length=14336)
+
+    assert "--checkpoint-min-step" in captured_cmd
+    assert captured_cmd[captured_cmd.index("--checkpoint-min-step") + 1] == "896"
