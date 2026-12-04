@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-29T21:29:33Z",
+  "generated_at": "2026-12-04T07:26:54Z",
   "models": [
     {
       "match": {
@@ -565,7 +565,7 @@
         "steps": 5
       },
       "style_and_prompts": {
-        "llm_guidance": "",
+        "llm_guidance": "<lora:add-detail-xl:0.8>",
         "negative_prompt": "(low quality, worst quality:1.4), cgi,  text, signature, watermark, extra limbs, ((nipples)), negativeXL_D",
         "routing_description": "###WARNING Don't use negative prompts.",
         "style_triggers": [
@@ -610,7 +610,7 @@
         "architecture": "sdxl",
         "cfg_scale": 2.0,
         "clip_skip": 2,
-        "enable_adetailer": true,
+        "enable_adetailer": false,
         "enable_hr": true,
         "hires_denoise": 0.35,
         "hires_upscaler": "Latent (bicubic antialiased)",
@@ -620,7 +620,7 @@
         "steps": 6
       },
       "style_and_prompts": {
-        "llm_guidance": "",
+        "llm_guidance": "<lora:add-detail-xl:0.8>",
         "negative_prompt": "CGI, Unreal, Airbrushed, Digital",
         "routing_description": "###WARNING Don't use negative prompts.",
         "style_triggers": [],
@@ -655,7 +655,7 @@
         "architecture": "sdxl",
         "cfg_scale": 1.0,
         "clip_skip": 2,
-        "enable_adetailer": true,
+        "enable_adetailer": false,
         "enable_hr": true,
         "hires_denoise": 0.4,
         "hires_upscaler": "Latent (bicubic antialiased)",
