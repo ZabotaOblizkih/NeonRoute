@@ -510,6 +510,9 @@ class HardwareEngineMixin:
         self._discovery_worker.start()
 
     def _on_lms_models_discovered(self, all_models: list):
+        if hasattr(self, "_emit_service_state"):
+            from ui.common.ui_context import ServiceReadiness
+            self._emit_service_state("model_discovery", ServiceReadiness.READY)
         if hasattr(self, "btn_refresh_models") and self.btn_refresh_models:
             self.btn_refresh_models.setEnabled(True)
         self._is_refreshing_models = True

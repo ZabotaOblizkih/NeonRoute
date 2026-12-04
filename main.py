@@ -13,6 +13,7 @@ import traceback
 import faulthandler
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
@@ -134,9 +135,29 @@ sys.excepthook = global_exception_handler
 threading.excepthook = threading_exception_handler
 
 
-def setup_environment_and_logging():
-    """Ensures directories exist, cleans up expired logs, redirects pythonw streams, and enables faulthandler."""
+def _cleanup_expired_logs_async(logs_dir: Optional[Path] = None, max_age_days: int = 7) -> None:
+    """Удаляет архивы логов старше max_age_days в фоне, не блокируя старт и не падая при WinError 32."""
     import time
+
+    target_dir = Path(logs_dir) if logs_dir else LOGS_DIR
+    now = time.time()
+    cutoff_seconds = max_age_days * 86400
+    preserve_logs = {"crash.log", "stdout.log", "stderr.log", "neonroute.log", "llama_server.log"}
+    try:
+        candidates = list(target_dir.glob("*.log*"))
+    except OSError:
+        return
+
+    for p in candidates:
+        try:
+            if p.is_file() and p.name not in preserve_logs and (now - p.stat().st_mtime) > cutoff_seconds:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def setup_environment_and_logging():
+    """Ensures directories exist, redirects pythonw streams, and enables faulthandler."""
     from logging.handlers import TimedRotatingFileHandler
 
     for directory in [BASE_DIR, EXPORTS_DIR, OUTPUTS_DIR, AUDIO_DIR, LOGS_DIR, CHARACTERS_DIR]:
@@ -169,20 +190,6 @@ def setup_environment_and_logging():
             faulthandler.enable(file=_FAULTHANDLER_FILE, all_threads=True)
         except Exception as fh_err:
             logging.debug(f"Failed to enable faulthandler: {fh_err}")
-
-    # 3. Startup cleanup: remove log archives older than 7 days (7 * 86400 sec)
-    now = time.time()
-    cutoff_seconds = 7 * 86400
-    preserve_logs = {"crash.log", "stdout.log", "stderr.log", "neonroute.log", "llama_server.log"}
-    try:
-        for p in LOGS_DIR.glob("*.log*"):
-            if p.is_file() and p.name not in preserve_logs and (now - p.stat().st_mtime) > cutoff_seconds:
-                try:
-                    p.unlink()
-                except Exception:
-                    pass
-    except Exception:
-        pass
 
     # 3. Daily rotating log file with 7-day retention
     log_file = LOGS_DIR / "neonroute.log"
@@ -250,25 +257,36 @@ def main():
             splash.attach_import_pulse()
         app.processEvents()
 
+    threading.Thread(
+        target=_cleanup_expired_logs_async,
+        args=(LOGS_DIR,),
+        daemon=True,
+        name="LogCleanupWorker",
+    ).start()
+
     def _boot_main_window() -> None:
+        import time as _perf_time
         try:
             # Heavy transitive import of ~50+ modules happens here,
             # while the splash is visible and animating via import pulse.
+            t_imp = _perf_time.perf_counter()
             from ui.main_window import MainWindow
+            logging.info(f"[StartupPerf] import MainWindow: {(_perf_time.perf_counter() - t_imp) * 1000.0:.1f} ms")
 
             if splash:
                 splash.pump_animation()
 
+            t_init = _perf_time.perf_counter()
             window = MainWindow()
+            logging.info(f"[StartupPerf] MainWindow(): {(_perf_time.perf_counter() - t_init) * 1000.0:.1f} ms")
             app._main_window = window  # keep strong reference, prevent GC
 
-            def _on_startup_ready() -> None:
-                window.showMaximized()
-                if splash:
-                    splash.fade_out_and_close(duration_ms=450)
-
-            # Wait for all background milestones (knowledge_sync, memory_warmup, llm_server)
-            window.startup_ready.connect(_on_startup_ready)
+            # Показываем главное окно сразу после сборки UI, не блокируя его фоновым прогревом
+            t_show = _perf_time.perf_counter()
+            window.showMaximized()
+            logging.info(f"[StartupPerf] showMaximized(): {(_perf_time.perf_counter() - t_show) * 1000.0:.1f} ms")
+            if splash:
+                splash.fade_out_and_close(duration_ms=450)
         except Exception:
             # If MainWindow construction crashes, ensure splash is dismissed
             if splash:

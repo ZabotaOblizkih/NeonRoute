@@ -20,22 +20,60 @@ from typing import Optional
 
 from PIL import Image
 from PyQt6.QtCore import Qt, QSize
-from PyQt6.QtGui import QColor, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap
 
 logger = logging.getLogger("NeonRoute.ImageUtils")
 
 
-def load_display_master_pixmap(file_path: str, max_dimension: int = 3840) -> Optional[QPixmap]:
+def progressive_scale_image(
+    img: QImage,
+    target_size: QSize,
+    aspect_mode: Qt.AspectRatioMode = Qt.AspectRatioMode.KeepAspectRatioByExpanding
+) -> QImage:
     """
-    Loads an image file as a display master QPixmap.
-    If the image exceeds max_dimension (e.g. 4K 3840px), downscales it using PIL
-    with high-fidelity Lanczos resampling to prevent memory exhaustion and eliminate
-    aliasing at the root source.
+    Thread-safe progressive half-step downsampling directly on QImage
+    to prevent moiré/aliasing without touching QPixmap off the GUI thread.
+    """
+    if img.isNull() or target_size.isEmpty():
+        return img
+
+    target_w = target_size.width()
+    target_h = target_size.height()
+
+    if img.width() > target_w * 2 or img.height() > target_h * 2:
+        curr_w = img.width()
+        curr_h = img.height()
+        while curr_w > target_w * 2 and curr_h > target_h * 2:
+            curr_w = max(target_w * 2, curr_w // 2)
+            curr_h = max(target_h * 2, curr_h // 2)
+            img = img.scaled(
+                curr_w,
+                curr_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+    return img.scaled(
+        target_size,
+        aspect_mode,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+
+
+def load_display_master_image(
+    file_path: str,
+    max_dimension: int = 3840,
+    target_size: Optional[QSize] = None,
+    dpr: float = 1.0,
+) -> Optional[QImage]:
+    """
+    Thread-safe background loader: reads an image file, downscales 4K+/8K
+    masters via PIL Lanczos, and optionally pre-scales QImage to target_size * dpr.
     """
     path = Path(file_path)
     if not path.is_file():
         return None
 
+    qimg: Optional[QImage] = None
     try:
         with Image.open(path) as img:
             w, h = img.size
@@ -49,14 +87,34 @@ def load_display_master_pixmap(file_path: str, max_dimension: int = 3840) -> Opt
 
                 buf = BytesIO()
                 resized_img.save(buf, format="PNG")
-                pixmap = QPixmap()
-                pixmap.loadFromData(buf.getvalue())
-                if not pixmap.isNull():
-                    return pixmap
+                cand = QImage.fromData(buf.getvalue())
+                if not cand.isNull():
+                    qimg = cand
     except Exception as e:
-        logger.warning(f"PIL display master load failed for {file_path}: {e}, falling back to QPixmap")
+        logger.warning(f"PIL display master load failed for {file_path}: {e}, falling back to QImage")
 
-    pixmap = QPixmap(str(path))
+    if qimg is None or qimg.isNull():
+        qimg = QImage(str(path))
+    if qimg.isNull():
+        return None
+
+    if target_size is not None and not target_size.isEmpty():
+        eff_dpr = max(1.0, float(dpr or 1.0))
+        phys_w = max(1, int(round(target_size.width() * eff_dpr)))
+        phys_h = max(1, int(round(target_size.height() * eff_dpr)))
+        qimg = progressive_scale_image(qimg, QSize(phys_w, phys_h))
+
+    return qimg if not qimg.isNull() else None
+
+
+def load_display_master_pixmap(file_path: str, max_dimension: int = 3840) -> Optional[QPixmap]:
+    """
+    Loads an image file as a display master QPixmap (must be called on GUI thread).
+    """
+    qimg = load_display_master_image(file_path, max_dimension=max_dimension)
+    if qimg is None or qimg.isNull():
+        return None
+    pixmap = QPixmap.fromImage(qimg)
     return pixmap if not pixmap.isNull() else None
 
 
@@ -125,7 +183,14 @@ def create_hidpi_background_buffer(
     phys_h = max(1, int(round(logical_size.height() * dpr)))
     phys_size = QSize(phys_w, phys_h)
 
-    scaled = progressive_scale_pixmap(pixmap, phys_size, aspect_mode)
+    # Fast-path: если QImage уже предварительно отмасштабирован в фоне под phys_size
+    if (
+        (pixmap.width() >= phys_w and pixmap.height() >= phys_h)
+        and (abs(pixmap.width() - phys_w) <= 2 or abs(pixmap.height() - phys_h) <= 2)
+    ):
+        scaled = pixmap
+    else:
+        scaled = progressive_scale_pixmap(pixmap, phys_size, aspect_mode)
     if scaled.isNull():
         return None
 

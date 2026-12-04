@@ -3,9 +3,20 @@ ui_context.py — Единый источник правды (SSOT) состоя
 Инкапсулирует сессию, активный бабл стриминга и флаги занятости, устраняя дефект 'хрупкого базового класса'.
 """
 import logging
-from typing import Any, Dict, Optional
+import threading
+from enum import Enum
+from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("NeonRoute.UIContext")
+
+
+class ServiceReadiness(str, Enum):
+    """Явная модель состояний готовности фоновых подсистем на старте и в рантайме."""
+    WARMING = "WARMING"
+    READY = "READY"
+    DEGRADED = "DEGRADED"
+    ERROR = "ERROR"
+
 
 class UIContext:
     """Контейнер состояния интерфейса и диалогового цикла MainWindow."""
@@ -16,6 +27,41 @@ class UIContext:
         self._turn_bubble: Optional[Any] = None
         self._is_busy: bool = False
         self._is_generating: bool = False
+        self._service_lock = threading.RLock()
+        self.service_states: Dict[str, ServiceReadiness] = {
+            "llm_server": ServiceReadiness.WARMING,
+            "memory_warmup": ServiceReadiness.WARMING,
+            "knowledge_sync": ServiceReadiness.WARMING,
+            "model_discovery": ServiceReadiness.WARMING,
+        }
+        self.service_messages: Dict[str, str] = {}
+
+    def set_service_state(self, name: str, state: ServiceReadiness, message: str = "") -> None:
+        with self._service_lock:
+            self.service_states[name] = state
+            if message:
+                self.service_messages[name] = message
+            elif name in self.service_messages:
+                self.service_messages.pop(name, None)
+
+    def get_service_state(self, name: str) -> ServiceReadiness:
+        with self._service_lock:
+            return self.service_states.get(name, ServiceReadiness.WARMING)
+
+    def get_readiness_summary(self) -> Tuple[ServiceReadiness, str]:
+        with self._service_lock:
+            states = dict(self.service_states)
+            msgs = dict(self.service_messages)
+        if any(s == ServiceReadiness.ERROR for s in states.values()):
+            err_msg = next((msgs.get(k, "") for k, v in states.items() if v == ServiceReadiness.ERROR and msgs.get(k)), "Ошибка фонового сервиса")
+            return ServiceReadiness.ERROR, err_msg
+        if any(s == ServiceReadiness.WARMING for s in states.values()):
+            warming_names = [k for k, v in states.items() if v == ServiceReadiness.WARMING]
+            return ServiceReadiness.WARMING, f"Инициализация подсистем: {', '.join(warming_names)}..."
+        if any(s == ServiceReadiness.DEGRADED for s in states.values()):
+            deg_msg = next((msgs.get(k, "") for k, v in states.items() if v == ServiceReadiness.DEGRADED and msgs.get(k)), "Часть функций работает в ограниченном режиме")
+            return ServiceReadiness.DEGRADED, deg_msg
+        return ServiceReadiness.READY, "Все подсистемы готовы"
 
     @property
     def current_session(self) -> Optional[Dict[str, Any]]:

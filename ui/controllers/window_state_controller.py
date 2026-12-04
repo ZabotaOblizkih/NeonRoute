@@ -95,13 +95,38 @@ class WindowStateMixin:
         if isinstance(self, QMainWindow):
             QMainWindow.keyPressEvent(self, event)
 
+    def _schedule_background_cache_update(self, delay_ms: int = 60):
+        """Дебаунсит пересчёт HiDPI-буфера фона при серии resizeEvent()."""
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
+        from PyQt6.QtCore import QTimer
+        timer = getattr(self, "_bg_resize_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._on_bg_resize_debounce_timeout)
+            self._bg_resize_timer = timer
+        timer.start(delay_ms)
+
+    def _on_bg_resize_debounce_timeout(self):
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        self._update_background_cache()
+        self.update()
+
     def resizeEvent(self, event):
         if hasattr(super(), "resizeEvent"):
             try:
                 super().resizeEvent(event)
             except Exception:
                 pass
-        self._update_background_cache()
+        self._schedule_background_cache_update(60)
 
     def changeEvent(self, event):
         if hasattr(super(), "changeEvent"):

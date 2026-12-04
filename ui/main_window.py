@@ -11,9 +11,10 @@ import shutil
 import base64
 import json
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Optional, Any, Union
+from typing import List, Dict, Optional, Any, Union, TYPE_CHECKING
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot, pyqtSignal, QEvent, QThread, QPoint, QPointF
 from PyQt6.QtGui import (
@@ -37,10 +38,6 @@ from config import (
 from services.task_queue import TaskQueueWorker, InferenceTask
 from services.lm_studio import LMStudioClient
 from services.forge_client import ForgeClient
-from services.art_director import ArtDirector
-from services.tts_service import TTSService
-from services.tavern_parser import TavernParser, CharacterCard
-from services.stt_service import AudioInputService
 from services.process_manager import ProcessManager
 from services.session_manager import SessionManager
 from services.tool_engine import ToolEngine
@@ -48,7 +45,13 @@ from services.sandbox_manager import SandboxManager
 from utils.system_monitor import SystemMonitor
 from utils.health_checker import HealthCheckWorker
 from utils.config_manager import ConfigManager
-from services.environment_doctor import EnvironmentDoctor
+
+if TYPE_CHECKING:
+    from services.art_director import ArtDirector
+    from services.tts_service import TTSService
+    from services.tavern_parser import TavernParser, CharacterCard
+    from services.stt_service import AudioInputService
+    from ui.log_console import LogConsoleDialog
 
 from ui.components.chat_bubble import (
     ChatMessageWidget,
@@ -83,8 +86,8 @@ from ui.controllers.engineer_controller import EngineerControllerMixin
 from ui.controllers.header_controller import HeaderStateController
 from ui.workers.shutdown_worker import ShutdownWorker
 from ui.workers.tool_execution_worker import ToolExecutionWorker
-from ui.log_console import LogConsoleDialog, setup_global_log_handler
-from ui.common.ui_context import UIContext
+from ui.log_console import setup_global_log_handler
+from ui.common.ui_context import UIContext, ServiceReadiness
 from ui.styles import NEON_THEME_QSS
 
 logger = logging.getLogger("NeonRoute.MainWindow")
@@ -113,6 +116,10 @@ class MainWindow(
     _sig_engineer_plan_card = pyqtSignal(str)
     _sig_engineer_thought = pyqtSignal(str, str, str)
     _sig_inspector_status = pyqtSignal(str, str, int, str)
+    _sig_sessions_loaded = pyqtSignal(int, list)
+    _sig_deps_checked = pyqtSignal(list)
+    _sig_bg_image_loaded = pyqtSignal(str, object)
+    _sig_service_state_changed = pyqtSignal(str, str, str)
 
     def __init__(self):
         super().__init__()
@@ -120,6 +127,10 @@ class MainWindow(
         setup_global_log_handler()
         self.setWindowTitle(APP_NAME)
         self._is_initializing = True  # Флаг подавления фоновых триггеров при старте
+        self._is_closing = False
+        self._shutdown_started = False
+        self._sessions_load_generation = 0
+        self._sessions_load_lock = threading.RLock()
         self.resize(1200, 820)
         self.setMinimumSize(960, 640)
         try:
@@ -170,16 +181,17 @@ class MainWindow(
         if active_bg_path and Path(active_bg_path).exists():
             QTimer.singleShot(0, self._load_initial_background)
 
-        self._log_console_dialog: Optional[LogConsoleDialog] = None
+        self._log_console_dialog: Optional["LogConsoleDialog"] = None
+        self._lazy_service_lock = threading.RLock()
+        self._art_director: Optional["ArtDirector"] = None
+        self._tts_service: Optional["TTSService"] = None
+        self._stt_service: Optional["AudioInputService"] = None
 
         # Service Backends
         self.lm_client = LMStudioClient(DEFAULT_LM_STUDIO_URL)
         self.forge_client = ForgeClient(DEFAULT_FORGE_URL)
         from services.vram_arbiter import VRAMArbiter
         VRAMArbiter.get_instance().set_clients(self.lm_client, self.forge_client)
-        self.art_director = ArtDirector()
-        self.tts_service = TTSService(DEFAULT_TTS_URL)
-        self.stt_service = AudioInputService()
         self.task_queue = TaskQueueWorker()
         self.system_monitor = SystemMonitor(interval_ms=2800)
         self.forge_client.system_monitor = self.system_monitor
@@ -192,7 +204,7 @@ class MainWindow(
 
         # State Variables
         self.current_mode = "assistant"  # "assistant" or "roleplay"
-        self.active_character: Optional[CharacterCard] = None
+        self.active_character: Optional["CharacterCard"] = None
         self.chat_history: List[Dict[str, str]] = []
         self.attached_files: List[Path] = []
         self.is_busy = False
@@ -260,25 +272,28 @@ class MainWindow(
         self._sig_engineer_plan_card.connect(self._on_engineer_plan_card)
         self._sig_engineer_thought.connect(self._on_engineer_thought)
         self._sig_inspector_status.connect(self._on_inspector_status)
+        self._sig_sessions_loaded.connect(self._on_sessions_loaded, Qt.ConnectionType.QueuedConnection)
+        self._sig_deps_checked.connect(self._on_deps_checked, Qt.ConnectionType.QueuedConnection)
+        self._sig_bg_image_loaded.connect(self._on_bg_image_loaded, Qt.ConnectionType.QueuedConnection)
+        self._sig_service_state_changed.connect(self._on_service_readiness_updated, Qt.ConnectionType.QueuedConnection)
 
-        # Startup Readiness Barrier & Watchdog
-        self._pending_startup_milestones = {"knowledge_sync", "llm_server"}
+        # Startup Readiness: барьер показа окна снят, статусы отслеживаются неблокирующе
+        self._pending_startup_milestones = set()
         self._startup_barrier_released = False
         self._startup_milestone_done.connect(self._on_startup_milestone_done)
-        self._startup_watchdog_timer = QTimer(self)
-        self._startup_watchdog_timer.setSingleShot(True)
-        self._startup_watchdog_timer.setInterval(18000)  # 18-second fallback
-        self._startup_watchdog_timer.timeout.connect(self._force_release_startup_barrier)
-        self._startup_watchdog_timer.start()
+        self._startup_watchdog_timer = None
 
         from services.mode_coordinator import ModeCoordinator, AppMode
         self.mode_coordinator = ModeCoordinator(self)
 
+        t_setup_ui = time.perf_counter()
         self._setup_ui()
+        logger.info(f"[StartupPerf] _setup_ui(): {(time.perf_counter() - t_setup_ui) * 1000.0:.1f} ms")
         self._setup_shortcuts()
         self._setup_signals()
         self._start_background_services()
         self._update_header_for_current_state()
+        self._release_startup_barrier()
 
         self.reminder_controller = ReminderController(parent_window=self)
         self.reminder_controller.reminder_triggered.connect(self._on_reminder_triggered)
@@ -593,11 +608,6 @@ class MainWindow(
         # Hardware Monitor
         self.system_monitor.stats_updated.connect(self._on_hardware_stats)
 
-        # STT Service Signals
-        self.stt_service.recording_started.connect(lambda: self.btn_mic.setText("🔴"))
-        self.stt_service.recording_stopped.connect(lambda: self.btn_mic.setText("🎙️"))
-        self.stt_service.transcription_ready.connect(self._on_transcription_ready)
-
         # LM Studio Direct Signals
         self.lm_client.response_received.connect(self._on_llm_response_received)
         self.lm_client.token_streamed.connect(self._on_token_streamed)
@@ -620,18 +630,89 @@ class MainWindow(
         if hasattr(self, "sidebar") and hasattr(self.sidebar, "character_gallery_requested"):
             self.sidebar.character_gallery_requested.connect(self._import_character)
 
-    def _load_initial_background(self):
-        """Отложенная загрузка системного или кастомного фона для мгновенного отклика UI."""
-        if getattr(self, "_active_bg_path", None) and Path(self._active_bg_path).exists():
-            if self.background_pixmap is None:
-                from ui.common.image_utils import load_display_master_pixmap
-                self.background_pixmap = load_display_master_pixmap(self._active_bg_path)
-                self._update_background_cache()
-                if hasattr(self, "_apply_chat_background"):
-                    self._apply_chat_background()
-                elif hasattr(self, "chat_viewport") and self.chat_viewport:
-                    self.chat_viewport.set_background(None)
-                self.update()
+    def _load_initial_background(self, sync: Optional[bool] = None):
+        """Отложенная фоновая загрузка/декодирование фона (QImage в фоне -> QPixmap в GUI-потоке)."""
+        bg_path = getattr(self, "_active_bg_path", None)
+        if not bg_path or not Path(bg_path).exists() or self.background_pixmap is not None:
+            return
+
+        if sync is None:
+            sync = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+        if sync:
+            from ui.common.image_utils import load_display_master_pixmap
+            self.background_pixmap = load_display_master_pixmap(bg_path)
+            self._update_background_cache()
+            if hasattr(self, "_apply_chat_background"):
+                self._apply_chat_background()
+            elif hasattr(self, "chat_viewport") and self.chat_viewport:
+                self.chat_viewport.set_background(None)
+            self.update()
+            return
+
+        target_size = None
+        try:
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                target_size = screen.availableGeometry().size()
+        except Exception:
+            target_size = None
+        if target_size is None or target_size.isEmpty():
+            target_size = self.size() if not self.size().isEmpty() else None
+        try:
+            dpr = float(self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else self.devicePixelRatio())
+        except Exception:
+            dpr = 1.0
+
+        def _worker():
+            try:
+                from ui.common.image_utils import load_display_master_image
+                qimg = load_display_master_image(bg_path, target_size=target_size, dpr=dpr)
+            except Exception as e:
+                logger.debug(f"[MainWindow] Ошибка фоновой загрузки фона: {e}")
+                qimg = None
+            if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+                return
+            try:
+                from PyQt6 import sip
+                if sip.isdeleted(self):
+                    return
+                self._sig_bg_image_loaded.emit(str(bg_path), qimg)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="BgImageLoader").start()
+
+    def _on_bg_image_loaded(self, bg_path: str, qimg: object):
+        """Конвертирует QImage в QPixmap и применяет фон строго в главном GUI-потоке."""
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        if bg_path != getattr(self, "_active_bg_path", None) or self.background_pixmap is not None:
+            return
+        from PyQt6.QtGui import QImage, QPixmap
+        if not isinstance(qimg, QImage) or qimg.isNull():
+            return
+        t_from_img = time.perf_counter()
+        self.background_pixmap = QPixmap.fromImage(qimg)
+        from_img_ms = (time.perf_counter() - t_from_img) * 1000.0
+        t_cache = time.perf_counter()
+        self._update_background_cache()
+        cache_ms = (time.perf_counter() - t_cache) * 1000.0
+        logger.info(
+            f"[StartupPerf] _on_bg_image_loaded: QPixmap.fromImage={from_img_ms:.1f} ms, "
+            f"_update_background_cache={cache_ms:.1f} ms"
+        )
+        if hasattr(self, "_apply_chat_background"):
+            self._apply_chat_background()
+        elif hasattr(self, "chat_viewport") and self.chat_viewport:
+            self.chat_viewport.set_background(None)
+        self.update()
 
     def _start_background_services(self):
         self.task_queue.start()
@@ -640,26 +721,38 @@ class MainWindow(
 
         import threading
         def _background_services_worker():
+            if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+                return
             try:
                 if self.process_manager.is_lm_studio_running():
+                    self._emit_service_state("llm_server", ServiceReadiness.READY)
                     self._startup_milestone_done.emit("llm_server")
                 else:
+                    self._emit_service_state("llm_server", ServiceReadiness.WARMING, "Запуск LLM...")
                     self.process_manager.start_lm_studio_async()
             except Exception as lms_err:
                 logger.warning(f"[MainWindow] Ошибка фонового запуска LLM: {lms_err}")
+                self._emit_service_state("llm_server", ServiceReadiness.ERROR, str(lms_err))
                 self._startup_milestone_done.emit("llm_server")
 
+            if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+                return
             try:
                 from services.art_director.prompting import warmup_argos
                 from services.memory_db import warmup_memory_engine
+                self._emit_service_state("memory_warmup", ServiceReadiness.WARMING, "Прогрев памяти...")
                 warmup_argos()
                 warmup_memory_engine(
                     delay=0.2,
-                    on_finished=lambda: self._startup_milestone_done.emit("memory_warmup")
+                    on_finished=lambda: (
+                        self._emit_service_state("memory_warmup", ServiceReadiness.READY),
+                        self._startup_milestone_done.emit("memory_warmup"),
+                    ),
                 )
                 logger.info("[MainWindow] Фоновый прогрев Argos и MemoryEngine успешно запущен.")
             except Exception as warmup_err:
                 logger.warning(f"[MainWindow] Ошибка фонового прогрева подсистем: {warmup_err}")
+                self._emit_service_state("memory_warmup", ServiceReadiness.DEGRADED, str(warmup_err))
                 self._startup_milestone_done.emit("memory_warmup")
 
         threading.Thread(target=_background_services_worker, daemon=True, name="BackgroundServicesWorker").start()
@@ -682,11 +775,14 @@ class MainWindow(
         # Фоновая синхронизация базы знаний Эларии (CPU, 0 МБ VRAM)
         try:
             from services.knowledge_manager import KnowledgeSyncWorker
-            self._knowledge_sync_worker = KnowledgeSyncWorker(self)
+            self._emit_service_state("knowledge_sync", ServiceReadiness.WARMING, "Синхронизация базы знаний...")
+            self._knowledge_sync_worker = KnowledgeSyncWorker(parent=None)
             self._knowledge_sync_worker.sync_finished.connect(self._on_knowledge_sync_finished)
+            self._knowledge_sync_worker.sync_error.connect(self._on_knowledge_sync_error)
             self._knowledge_sync_worker.start()
         except Exception as e:
             logger.warning(f"[NeonRoute] Не удалось запустить фоновую синхронизацию знаний: {e}")
+            self._emit_service_state("knowledge_sync", ServiceReadiness.DEGRADED, str(e))
             self._startup_milestone_done.emit("knowledge_sync")
 
         # Инвалидация базы знаний на лету (KnowledgeWatcher)
@@ -699,6 +795,8 @@ class MainWindow(
 
     def _on_startup_milestone_done(self, milestone: str):
         """Thread-safe handler for completed startup milestones."""
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
         if milestone in self._pending_startup_milestones:
             self._pending_startup_milestones.discard(milestone)
             logger.info(f"[StartupBarrier] Milestone '{milestone}' done. Remaining: {self._pending_startup_milestones}")
@@ -707,6 +805,8 @@ class MainWindow(
 
     def _force_release_startup_barrier(self):
         """Watchdog fallback triggering if any milestone times out."""
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
         if not self._startup_barrier_released:
             logger.warning(
                 f"[StartupBarrier] Watchdog timeout reached (18s). "
@@ -717,10 +817,10 @@ class MainWindow(
 
     def _release_startup_barrier(self):
         """Releases the startup barrier, emits startup_ready, and runs deferred modals."""
-        if self._startup_barrier_released:
+        if self._startup_barrier_released or getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
             return
         self._startup_barrier_released = True
-        if hasattr(self, "_startup_watchdog_timer") and self._startup_watchdog_timer.isActive():
+        if getattr(self, "_startup_watchdog_timer", None) is not None and self._startup_watchdog_timer.isActive():
             self._startup_watchdog_timer.stop()
 
         logger.info("[StartupBarrier] All startup milestones verified. Emitting startup_ready signal.")
@@ -736,14 +836,60 @@ class MainWindow(
         from utils.config_manager import ConfigManager
         cfg = ConfigManager.load_config()
         if cfg.get("check_dependencies_on_startup", True):
-            missing = EnvironmentDoctor.check_missing()
-            if missing:
-                from PyQt6.QtCore import QTimer
-                QTimer.singleShot(800, self.open_dependency_dialog)
+            self._check_dependencies_async()
 
         from PyQt6.QtCore import QTimer
         QTimer.singleShot(1500, self._check_forge_onboarding)
         QTimer.singleShot(1200, self._start_local_integrity_check)
+
+    def _check_dependencies_async(self, sync: Optional[bool] = None):
+        """Проверяет недостающие зависимости в фоновом потоке без блокировки GUI."""
+        if sync is None:
+            sync = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+        if sync:
+            from services.environment_doctor import EnvironmentDoctor
+            missing = EnvironmentDoctor.check_missing()
+            self._on_deps_checked(missing)
+            return
+
+        def _worker():
+            try:
+                from services.environment_doctor import EnvironmentDoctor
+                missing = EnvironmentDoctor.check_missing()
+            except Exception as e:
+                logger.debug(f"[EnvironmentDoctor] Ошибка фоновой проверки зависимостей: {e}")
+                missing = []
+            if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+                return
+            try:
+                from PyQt6 import sip
+                if sip.isdeleted(self):
+                    return
+                self._sig_deps_checked.emit(list(missing or []))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="EnvDoctorWorker").start()
+
+    def _on_deps_checked(self, missing: list):
+        """Безопасно открывает диалог зависимостей на GUI-потоке, если окно не закрывается."""
+        if not missing:
+            return
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False) or getattr(self, "_shutdown_completed", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        QTimer.singleShot(800, self._open_dependency_dialog_if_alive)
+
+    def _open_dependency_dialog_if_alive(self):
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False) or getattr(self, "_shutdown_completed", False):
+            return
+        self.open_dependency_dialog()
 
     def _start_local_integrity_check(self):
         """Запускает фоновую warn-only проверку локальной целостности после startup_ready."""
@@ -757,20 +903,77 @@ class MainWindow(
         except Exception as e:
             logger.debug(f"[Integrity] Не удалось запустить фоновую проверку целостности: {e}")
 
+    def _emit_service_state(self, name: str, state: ServiceReadiness, message: str = ""):
+        """Потокобезопасно обновляет состояние готовности сервиса в UIContext и уведомляет GUI-поток."""
+        if hasattr(self, "ui_context") and self.ui_context:
+            self.ui_context.set_service_state(name, state, message)
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+            self._sig_service_state_changed.emit(name, state.value, message)
+        except RuntimeError:
+            pass
+
+    def _on_service_readiness_updated(self, name: str, state_val: str, message: str):
+        """Обновляет статусбар на GUI-потоке при изменении готовности подсистем."""
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False) or getattr(self, "_shutdown_completed", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        if getattr(self, "is_busy", False):
+            return
+        if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+            if state_val == ServiceReadiness.ERROR.value and message:
+                self.statusBar().showMessage(f"⚠️ {name}: {message}", 5000)
+            elif state_val == ServiceReadiness.WARMING.value and message:
+                self.statusBar().showMessage(f"⏳ {message}", 2500)
+
     def _on_process_action_completed(self, action_name: str, success: bool, message: str):
         if action_name == "lms_start":
+            self._emit_service_state(
+                "llm_server",
+                ServiceReadiness.READY if success else ServiceReadiness.DEGRADED,
+                "" if success else message,
+            )
             self._startup_milestone_done.emit("llm_server")
         super()._on_process_action_completed(action_name, success, message)
 
     def _on_server_state_changed(self, old_state: str, new_state: str):
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
         norm = (new_state or "").lower()
-        if norm in ("ready", "error", "stopped"):
+        if norm == "ready":
+            self._emit_service_state("llm_server", ServiceReadiness.READY)
             self._startup_milestone_done.emit("llm_server")
+        elif norm == "stopped":
+            self._emit_service_state("llm_server", ServiceReadiness.DEGRADED, "Модель LLM не выбрана")
+            self._startup_milestone_done.emit("llm_server")
+        elif norm == "error":
+            self._emit_service_state("llm_server", ServiceReadiness.ERROR, "Ошибка запуска LLM")
+            self._startup_milestone_done.emit("llm_server")
+        elif norm in ("starting", "restoring", "switching_model"):
+            self._emit_service_state("llm_server", ServiceReadiness.WARMING, "Запуск сервера LLM...")
         super()._on_server_state_changed(old_state, new_state)
 
     def _on_knowledge_sync_finished(self, registry_data: dict):
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
         total = registry_data.get("total_documents", len(registry_data.get("documents", {})))
         logger.info(f"[NeonRoute] Фоновая синхронизация базы знаний завершена: {total} документов.")
+        self._emit_service_state("knowledge_sync", ServiceReadiness.READY)
+        self._startup_milestone_done.emit("knowledge_sync")
+
+    def _on_knowledge_sync_error(self, err: str):
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
+        self._emit_service_state("knowledge_sync", ServiceReadiness.DEGRADED, err)
         self._startup_milestone_done.emit("knowledge_sync")
 
     def _sync_splitter_layout(self, is_engineer: bool):
@@ -809,6 +1012,57 @@ class MainWindow(
                 self.main_splitter.setSizes([sidebar_w, chat_w, 0])
             else:
                 self.main_splitter.setSizes([sidebar_w, chat_w])
+
+    @property
+    def art_director(self) -> "ArtDirector":
+        """Ленивая потокобезопасная инициализация ArtDirector при первом обращении."""
+        if self._art_director is None:
+            with self._lazy_service_lock:
+                if self._art_director is None:
+                    from services.art_director import ArtDirector
+                    self._art_director = ArtDirector()
+        return self._art_director
+
+    @art_director.setter
+    def art_director(self, val: Optional["ArtDirector"]) -> None:
+        with self._lazy_service_lock:
+            self._art_director = val
+
+    @property
+    def tts_service(self) -> "TTSService":
+        """Ленивая потокобезопасная инициализация TTSService при первом обращении."""
+        if self._tts_service is None:
+            with self._lazy_service_lock:
+                if self._tts_service is None:
+                    from services.tts_service import TTSService
+                    self._tts_service = TTSService(DEFAULT_TTS_URL)
+        return self._tts_service
+
+    @tts_service.setter
+    def tts_service(self, val: Optional["TTSService"]) -> None:
+        with self._lazy_service_lock:
+            self._tts_service = val
+
+    @property
+    def stt_service(self) -> "AudioInputService":
+        """Ленивая потокобезопасная инициализация AudioInputService с подключением сигналов UI."""
+        if self._stt_service is None:
+            with self._lazy_service_lock:
+                if self._stt_service is None:
+                    from services.stt_service import AudioInputService
+                    svc = AudioInputService()
+                    if hasattr(self, "btn_mic") and self.btn_mic is not None:
+                        svc.recording_started.connect(lambda: self.btn_mic.setText("🔴"))
+                        svc.recording_stopped.connect(lambda: self.btn_mic.setText("🎙️"))
+                    if hasattr(self, "_on_transcription_ready"):
+                        svc.transcription_ready.connect(self._on_transcription_ready)
+                    self._stt_service = svc
+        return self._stt_service
+
+    @stt_service.setter
+    def stt_service(self, val: Optional["AudioInputService"]) -> None:
+        with self._lazy_service_lock:
+            self._stt_service = val
 
     @property
     def workspace_inspector(self) -> WorkspaceInspectorWidget:
@@ -1017,9 +1271,22 @@ class MainWindow(
 
 
     def closeEvent(self, event):
-        if hasattr(self, "art_director") and hasattr(self.art_director, "router"):
+        self._is_closing = True
+        self._shutdown_started = True
+        bg_timer = getattr(self, "_bg_resize_timer", None)
+        if bg_timer is not None:
             try:
-                self.art_director.router.cancel_deferred_warmup()
+                bg_timer.stop()
+            except Exception:
+                pass
+        if getattr(self, "_art_director", None) is not None and hasattr(self._art_director, "router"):
+            try:
+                self._art_director.router.cancel_deferred_warmup()
+            except Exception:
+                pass
+        if getattr(self, "knowledge_watcher", None) is not None:
+            try:
+                self.knowledge_watcher.stop()
             except Exception:
                 pass
         if getattr(self, "_shutdown_completed", False):

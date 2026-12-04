@@ -61,6 +61,28 @@ class ShutdownWorker(QThread):
                 self.main_window.health_worker.wait(1000)
                 self.main_window.system_monitor.wait(1000)
                 self.main_window.task_queue.wait(1000)
+
+                for attr_name in (
+                    "_knowledge_sync_worker",
+                    "_discovery_worker",
+                    "_integrity_worker",
+                    "_tool_worker",
+                    "_active_manual_script_worker",
+                ):
+                    worker = getattr(self.main_window, attr_name, None)
+                    if worker is None:
+                        continue
+                    try:
+                        if hasattr(worker, "isRunning") and worker.isRunning():
+                            if hasattr(worker, "stop") and callable(worker.stop):
+                                worker.stop()
+                            elif hasattr(worker, "cancel") and callable(worker.cancel):
+                                worker.cancel()
+                            if hasattr(worker, "requestInterruption"):
+                                worker.requestInterruption()
+                            worker.wait(1000)
+                    except Exception as w_err:
+                        logger.debug(f"Error stopping worker '{attr_name}': {w_err}")
             except Exception as e:
                 logger.debug(f"Error terminating background threads: {e}")
 

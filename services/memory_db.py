@@ -316,16 +316,39 @@ def parse_memory_trigger(text: str) -> Tuple[bool, Optional[str]]:
     return False, None
 
 class MemoryDB:
+    _fallback_init_lock = threading.RLock()
+
     def __init__(self, db_path: Optional[Path | str] = None):
         self.db_path = Path(db_path) if db_path else MEMORY_DB_PATH
-        self._init_db()
+        self._db_initialized = False
+        self._initializing_db = False
+        self._initialized_db_path: Optional[Path] = None
+        self._init_lock = threading.RLock()
         self._sync_checked = False
         self._bm25_index = None
         self._bm25_doc_ids: List[int] = []
         self._bm25_lock = threading.Lock()
 
+    def _ensure_initialized(self) -> None:
+        target_path = Path(self.db_path)
+        if getattr(self, "_db_initialized", False) and getattr(self, "_initialized_db_path", None) == target_path:
+            return
+        lock = getattr(self, "_init_lock", None) or MemoryDB._fallback_init_lock
+        with lock:
+            target_path = Path(self.db_path)
+            if (getattr(self, "_db_initialized", False) and getattr(self, "_initialized_db_path", None) == target_path) or getattr(self, "_initializing_db", False):
+                return
+            self._initializing_db = True
+            try:
+                self._init_db()
+                self._db_initialized = True
+                self._initialized_db_path = target_path
+            finally:
+                self._initializing_db = False
+
     @contextlib.contextmanager
     def _get_connection(self):
+        self._ensure_initialized()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
@@ -338,6 +361,7 @@ class MemoryDB:
             conn.close()
 
     def _init_db(self):
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with self._get_connection() as conn:
                 conn.execute(

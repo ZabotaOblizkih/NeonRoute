@@ -454,6 +454,8 @@ class ChatFlowControllerMixin:
         return self._on_send_clicked()
 
     def _on_send_clicked(self):
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
         if hasattr(self, "_remove_greeting_cycler_chip"):
             self._remove_greeting_cycler_chip()
         if hasattr(self, "_cancel_lms_reload"):
@@ -462,6 +464,20 @@ class ChatFlowControllerMixin:
         text = self.input_box.toPlainText().strip()
         if not text and not self.attached_files:
             return
+
+        # Гарантируем активную сессию при раннем клике до завершения фоновой загрузки списка сессий
+        if getattr(self, "current_session", None) is None and hasattr(self, "_create_new_session"):
+            self._create_new_session(getattr(self, "current_mode", "assistant") or "assistant")
+
+        if hasattr(self, "ui_context") and self.ui_context and hasattr(self.ui_context, "get_service_state"):
+            from ui.common.ui_context import ServiceReadiness
+            llm_state = self.ui_context.get_service_state("llm_server")
+            if llm_state == ServiceReadiness.WARMING:
+                if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+                    self.statusBar().showMessage("⏳ Сервер LLM ещё запускается — запрос поставлен в очередь...", 4000)
+            elif llm_state == ServiceReadiness.ERROR:
+                if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+                    self.statusBar().showMessage("⚠️ Сервер LLM в состоянии ошибки — проверьте модель или настройки движка.", 5000)
 
         logger.info(
             "[SendFlow] _on_send_clicked: mode=%r, is_busy=%r, has_session=%s, text_len=%d, attachments=%d",

@@ -97,10 +97,11 @@ def test_clean_pc_cold_start_without_forge_smoke(tmp_path: Path, qapp, monkeypat
     assert sessions == []
     assert clean_history.exists()  # Auto-created
 
-    # 7. Verify MemoryDB initializes SQLite schema on clean machine
+    # 7. Verify MemoryDB lazily initializes SQLite schema on first access on clean machine
     from services.memory_db import MemoryDB
     clean_db = MemoryDB(db_path=clean_data / "memory.db")
     assert clean_db is not None
+    assert clean_db.get_all_records() == []
     assert (clean_data / "memory.db").exists()
     facts = clean_db.get_all_facts()
     assert facts == []
@@ -184,7 +185,7 @@ def test_clean_pc_process_manager_safe_when_llm_engine_missing(monkeypatch):
     mock_run.assert_not_called()
 
 
-def test_clean_pc_hardware_engine_no_periodic_restart_on_error(monkeypatch):
+def test_clean_pc_hardware_engine_no_periodic_restart_on_error(qapp, monkeypatch):
     """
     Проверяет, что HardwareEngineMixin предотвращает периодический перезапуск
     start_lm_studio_async() каждые 30 секунд, если server_state == ServerState.ERROR
@@ -252,8 +253,8 @@ def test_clean_pc_knowledge_sync_zero_docs_instant(tmp_path, monkeypatch):
 
 def test_clean_pc_startup_barrier_milestones_no_memory_warmup(qapp, monkeypatch):
     """
-    Проверяет, что memory_warmup исключен из блокирующих милстоунов
-    StartupBarrier в MainWindow.
+    Проверяет, что барьер показа MainWindow не блокируется фоновыми милстоунами
+    (knowledge_sync, memory_warmup, llm_server), а _startup_barrier_released снимается сразу.
     """
     monkeypatch.setattr("services.lm_studio.LMStudioClient.check_health", lambda self: True)
     monkeypatch.setattr("services.layer_budgeter.LayerBudgeter.detect_gpu_topology", lambda: "PURE COMPUTE")
@@ -265,8 +266,8 @@ def test_clean_pc_startup_barrier_milestones_no_memory_warmup(qapp, monkeypatch)
     win = MainWindow()
     try:
         assert "memory_warmup" not in win._pending_startup_milestones
-        assert "knowledge_sync" in win._pending_startup_milestones
-        assert "llm_server" in win._pending_startup_milestones
+        assert win._pending_startup_milestones == set()
+        assert win._startup_barrier_released is True
     finally:
         win._shutdown_completed = True
         win.close()

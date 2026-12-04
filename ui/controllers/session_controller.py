@@ -150,8 +150,11 @@ class SessionControllerMixin:
         SessionManager.delete_session(session_id)
 
 
-    def _load_saved_sessions(self):
-        """Loads all sessions from history directory or creates a fresh one."""
+    def _load_saved_sessions(self, sync: Optional[bool] = None):
+        """Loads all sessions from history directory asynchronously (or synchronously in legacy unit tests)."""
+        import os
+        import threading
+
         # Явно отключаем сигналы и удаляем существующие виджеты перед очисткой:
         for item, widget in self._session_items.values():
             try:
@@ -166,8 +169,63 @@ class SessionControllerMixin:
         self.chat_list_widget.clear()
         self._session_items.clear()
 
-        sessions = SessionManager.list_sessions()
+        lock = getattr(self, "_sessions_load_lock", None)
+        if lock is not None:
+            with lock:
+                self._sessions_load_generation = getattr(self, "_sessions_load_generation", 0) + 1
+                gen = self._sessions_load_generation
+        else:
+            self._sessions_load_generation = getattr(self, "_sessions_load_generation", 0) + 1
+            gen = self._sessions_load_generation
 
+        if sync is None:
+            sync = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+        if sync or not hasattr(self, "_sig_sessions_loaded"):
+            sessions = SessionManager.list_sessions()
+            self._on_sessions_loaded(gen, sessions)
+            return
+
+        placeholder = QListWidgetItem("Загрузка диалогов...")
+        placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+        self.chat_list_widget.addItem(placeholder)
+
+        def _worker():
+            try:
+                sessions = SessionManager.list_sessions()
+            except Exception as e:
+                logger.error(f"[SessionController] Ошибка фоновой загрузки сессий: {e}")
+                sessions = []
+            if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+                return
+            try:
+                from PyQt6 import sip
+                if sip.isdeleted(self):
+                    return
+                self._sig_sessions_loaded.emit(gen, sessions)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="SessionLoaderWorker").start()
+
+    def _on_sessions_loaded(self, generation: int, sessions: list):
+        """Builds session list widgets strictly on the GUI thread, ignoring stale generations."""
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+
+        if generation != getattr(self, "_sessions_load_generation", generation):
+            return
+
+        self.chat_list_widget.clear()
+        self._session_items.clear()
+
+        t_widgets = time.perf_counter()
         for s in sessions:
             sess_id = s["id"]
             title = s.get("title", "Диалог")
@@ -192,13 +250,20 @@ class SessionControllerMixin:
             self.chat_list_widget.addItem(item)
             self.chat_list_widget.setItemWidget(item, w)
             self._session_items[sess_id] = (item, w)
+        widgets_ms = (time.perf_counter() - t_widgets) * 1000.0
 
+        t_switch = time.perf_counter()
         if sessions:
             # Switch to most recent session
             self._switch_to_session(sessions[0]["id"])
         else:
             # Fresh initial session
             self._create_new_session("assistant", is_initial=True)
+        switch_ms = (time.perf_counter() - t_switch) * 1000.0
+        logger.info(
+            f"[StartupPerf] _on_sessions_loaded (count={len(sessions)}): "
+            f"widgets={widgets_ms:.1f} ms, first_switch={switch_ms:.1f} ms"
+        )
 
     def create_chat(self, mode: str = "assistant"):
         """Creates a new chat session for roleplay, assistant, or engineer mode."""
@@ -241,6 +306,8 @@ class SessionControllerMixin:
         is_initial: bool = False
     ):
         """Creates and activates a new chat session with locked/unlocked model tracking."""
+        if not is_initial:
+            self._sessions_load_generation = getattr(self, "_sessions_load_generation", 0) + 1
         self._turn_bubble = None
         self._current_streaming_widget = None
         if hasattr(self, "process_manager") and self.process_manager:
