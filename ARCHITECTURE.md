@@ -525,6 +525,7 @@ NeonRoute/
         ├── test_forge_client.py         # Watchdog, deepcopy payload, 1.5s poller, reload fix, 404 free-vram fallback
         ├── test_forge_custom_paths.py   # Парсинг --models-dir, --ckpt-dir, пробелов, кавычек, симлинков
         ├── test_forge_downloader.py     # Автоустановка Forge, DreamShaper 8 и ADetailer
+        ├── test_forge_flags_and_empty_model.py # Гард --ad-no-huggingface, дедупликация флагов, STOPPED при пустой модели
         ├── test_forge_handshake.py      # Двухфакторная проверка: L4 TCP сокет + L7 HTTP handshake
         ├── test_forge_locator.py        # 5 уровней каскада локатора, INI, get_clean_forge_env, find_forge_python
         ├── test_forge_patch_ignored.py  # Игнорирование предложений патча по путям, normcase и DEFAULT_SETTINGS
@@ -619,6 +620,7 @@ NeonRoute поддерживает двойной контур инференс�
    - **Идемпотентность старта, SSOT контекста и MTP fallback (`LMStudioClient`, `ProcessManager`)**:
      - В `LMStudioClient._resolve_target_context()` выбор `target_ctx` при отсутствии явного `context_length` в headless-режиме унифицирован через SSOT `LayerBudgeter.get_effective_model_context()`, что исключает расхождение между фоновым стартом (`_run_lms_start` / `[ModeSwitch]`) и первым запросом пользователя.
      - При состоянии `ServerState.STARTING` / `ServerState.RESTORING` в `ensure_model_loaded()` пропускается преждевременный `check_health()`, а в `ProcessManager.start_llama_server_sync()` под `_process_lock` выполняется идемпотентная проверка `_is_same_llama_server_running()` (сверка модели, `running_ctx >= effective_ctx`, `KV`, `FA`, `MTP`, порта и ручного `NGL`; принудительный `restart_llama_server_async()` передает `force_restart=True`).
+     - **Штатный холодный старт без выбранной модели (`""`)**: при пустом идентификаторе модели (`assistant_model_name`/`active_model` и `default_model` не заданы) `ProcessManager._run_lms_start()` и `start_llama_server_sync()` переводят сервер в штатное состояние `ServerState.STOPPED` («Модель LLM не выбрана.») без перехода в `ServerState.ERROR`, `ServerConfigResolver.resolve_model_path(..., allow_empty_fallback=False)` не подменяет пустую строку первой найденной моделью, а `HardwareEngineMixin._check_and_restart_lms_periodic()` пропускает циклические попытки автозапуска.
      - При ошибке старта MTP (`is_mtp_startup_error`) `ensure_model_loaded()` приоритетно выставляет `_mtp_disabled_fallback_model` и перезапускает сервер без `--spec-type draft-mtp` без урезания `NGL`; в `chat_completion()` парсятся поля `timings.draft_n` / `timings.draft_n_accepted` с выводом коэффициента принятия в `[LMS-TELEMETRY]`.
 2. **LM Studio CLI (`lms`) и REST API (Резервный контур)**:
    - Взаимодействие через CLI-команды `lms server start` / `lms server stop` и постоянное HTTP Keep-Alive соединение на порту 1234.
@@ -784,10 +786,16 @@ flowchart TD
      @echo off
      set BASE_DIR=%~dp0
      set PATH=%BASE_DIR%system\python;%BASE_DIR%system\python\Scripts;%BASE_DIR%system\git\bin;%PATH%
+     set FALLBACK_ARGS=--api --port 7860 --listen --cuda-malloc --opt-sdp-attention --no-download-sd-model --skip-torch-cuda-test --no-hashing --disable-nan-check --skip-install
+     if "%~1"=="" (
+         set COMMANDLINE_ARGS=%FALLBACK_ARGS%
+     ) else (
+         set COMMANDLINE_ARGS=
+     )
      cd /d "%BASE_DIR%webui"
      python.exe launch.py %*
      ```
-   - Решает критический конфликт официального дистрибутива Forge, где `run.bat` теряет аргументы `%*`, а `webui-user.bat` затирает `COMMANDLINE_ARGS=`, гарантируя доставку флагов `--api`, `--port 7860` и VRAM-политик.
+   - Решает критический конфликт официального дистрибутива Forge, где `run.bat` теряет аргументы `%*`, а `webui-user.bat` затирает `COMMANDLINE_ARGS=`. При передаче аргументов через `%*` переменная `COMMANDLINE_ARGS` принудительно очищается, исключая двойной проброс флагов в `launch.py` (`COMMANDLINE_ARGS` + `sys.argv`). При зачистке остаточных процессов Forge `ProcessManager._is_managed_forge_process()` использует нормализованные пути `FORGE_ROOT_DIR` и `FORGE_LAUNCHER_PATH` без жёстких строковых маркеров (`neyrogpd`).
 
 4. **Автоматическая регистрация DreamShaper 8**:
    - При установке стартового чекпоинта `dreamshaper_8.safetensors` конвейер обновляет `data/art_director_models.json`, выставляя профилю `"dreamshaper_8"` признак `"is_default": True` и сбрасывая его у нескачанного `"model_sd15.safetensors"`. Это позволяет пользователю генерировать арты сразу после установки без ручного сканирования через `ModelsManagerDialog`.
@@ -844,7 +852,7 @@ flowchart TD
 
 1. **Тройной контур управления параметрами**:
    - **«Квантомания» (`switch_fp8`)**: управляет ключом `forge_sdxl_fp8_enabled` (по умолчанию `True`). Переводит веса UNet SDXL в формат `fp8e4` через REST API Forge (`forge_unet_storage_dtype='fp8e4'`), высвобождая до 2.5 ГБ VRAM без потери качества рендера. В логах генерации `ArtDirector` и клиента `ForgeClient` статус отображается как `[Квантомания: ВКЛ (fp8e4) / ВЫКЛ]`.
-   - **Запрет автоскачивания ADetailer (`switch_ad_no_hf`)**: управляет ключом `forge_ad_no_huggingface` (по умолчанию `False` — онлайн-загрузка недостающих детекторов лиц/рук с Hugging Face разрешена). При активации (`True`) передает флаг `--ad-no-huggingface` в аргументы запуска процесса Forge, гарантируя автономную работу строго по локальным весам из `models/adetailer`.
+   - **Запрет автоскачивания ADetailer (`switch_ad_no_hf`)**: управляет ключом `forge_ad_no_huggingface` (SSOT по умолчанию `True` в `DEFAULT_CONFIG` — только локальные веса). При активации (`True`) и подтверждённом наличии расширения `ADetailer` в сборке Forge (`has_forge_adetailer_extension` / `check_forge_adetailer_support`) передаёт флаг `--ad-no-huggingface` в аргументы запуска процесса Forge (изменение вступает в силу после перезапуска Forge); при отсутствии расширения флаг автоматически пропускается.
    - **Режим генерации иллюстраций (`segmented_art`)**: выбор между ручным рендером по кнопке в чате (`"manual"`) и сквозной фоновой генерацией сразу при получении промпта (`"auto"`).
    - **Калибровка порога `VAETile` (`services/art_director/vram_policy.py`)**: в режиме `FAST_KEEP_VRAM` для SDXL с активным `ADetailer` без `Hires.fix` принудительное включение `Never OOM Integrated` (`enable_vae_tiling=True`, `inf_mem=512 МБ`) срабатывает с порога `>= 1024×1024` (`1 048 576 px`). Стандартный портретный холст `896×1152` (`1 032 192 px`) декодируется без тайлинга VAE.
 2. **Контракт мгновенного бесколлизионного сохранения (Zero-Click AutoSave)**:
@@ -931,7 +939,7 @@ sequenceDiagram
 1. **Стартовые флаги Forge (`resolve_forge_startup_flags`)**:
    - Принудительный `--always-offload-from-vram` при старте добавляется **только** при `total_vram_gb < 6.0`. На системах с $\ge 6$ ГБ VRAM стартовый оффлоад снят.
    - **Автономный оффлайн-запуск (`--skip-install`)**: автоматический аудит окружения через `check_forge_environment_ready(python_exe, forge_root, launcher_path)`. При наличии обязательных пакетов (`clip`, `tqdm`, `ftfy`, `regex`, `torch`, `torchvision`) флаг `--skip-install` инжектируется в команду запуска и `COMMANDLINE_ARGS` (с дедупликацией относительно `extra_args`), обеспечивая 100% автономный офлайн-старт без зависаний `launch.py` на `pypi.org`. При отсутствии пакетов флаг не добавляется, логируется предупреждение и формируется детальная диагностика недостающих зависимостей.
-   - **Динамическое управление флагом `--ad-no-huggingface`**: управляется через `ConfigManager` (`"forge_ad_no_huggingface"`). По умолчанию флаг **ВЫКЛ (`False`)** — автоскачивание недостающих моделей ADetailer (детекторы лиц/рук) с Hugging Face разрешено. При переключении пользователем в **ВКЛ (`True`)** флаг `--ad-no-huggingface` инжектируется в команду запуска и `COMMANDLINE_ARGS`, запрещая сетевые запросы и фиксируя работу строго с локальными весами из `models/adetailer`.
+   - **Динамическое управление флагом `--ad-no-huggingface` и дедупликация аргументов**: управляется через `ConfigManager` (`"forge_ad_no_huggingface"`, по умолчанию **ВКЛ (`True`)** в `DEFAULT_CONFIG`). Перед добавлением `--ad-no-huggingface` выполняется проверка `check_forge_adetailer_support()` (`has_forge_adetailer_extension()` в `core/forge_locator.py` по `extensions`, `extensions-builtin` и `modules/cmd_args.py` с раскрытием NTFS Junctions). Если расширение ADetailer отсутствует, флаг пропускается во избежание падения `launch.py` с кодом `2`; весь итоговый список флагов `resolve_forge_startup_flags()` проходит финальную упорядоченную дедупликацию.
    - **Диагностическое логирование флагов**: `ProcessManager` и `ForgeClient` логируют полный статус флагов (`ad_no_huggingface={status}`), при этом при выключенном состоянии выводится явное уведомление о доступности онлайн-загрузки с Hugging Face.
    - **Динамическое управление точностью VAE**: через `LayerBudgeter.detect_hardware_kv_profile()` определяется архитектура GPU. Для NVIDIA GPU с `compute_cap >= (8, 0)` (RTX 30xx/40xx/50xx, архитектуры Ampere, Ada, Blackwell) передаётся флаг `"--vae-in-bf16"` (убирая легаси `--no-half-vae` и `--vae-in-fp32`), что обеспечивает нативный инференс VAE в bfloat16 и экономит до 300+ МБ VRAM без риска NaN-артефактов. Для GPU с `compute_cap < (8, 0)` или не-NVIDIA сохраняется безопасная пара `["--no-half-vae", "--vae-in-fp32"]`.
    - `should_enable_pin_shared_memory()` отключает `--pin-shared-memory` при дефиците свободной ОЗУ (порог $7500$ МБ при активной LLM, $6000$ МБ без неё или $< 9000$ МБ при отключённом `forge_sdxl_fp8_enabled` на $\le 16.5$ ГБ RAM; $< 4096$ МБ на $> 16.5$ ГБ RAM), предотвращая Host RAM OOM от page-locked буферов.

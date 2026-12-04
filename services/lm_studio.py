@@ -356,7 +356,10 @@ class LMStudioClient(QObject):
         """Возвращает имя фактически запущенной модели (без I/O) с пометкой fallback при расхождении."""
         label = str(requested_model or "")
         if self.process_manager is not None:
-            cur_path = getattr(self.process_manager, "current_model_path", None)
+            try:
+                cur_path = getattr(self.process_manager, "current_model_path", None)
+            except RuntimeError:
+                cur_path = None
             if cur_path:
                 cur_stem = Path(cur_path).stem
                 if cur_stem and cur_stem.lower() != label.strip().lower():

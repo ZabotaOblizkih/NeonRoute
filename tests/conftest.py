@@ -53,6 +53,7 @@ def _apply_airgap_paths(temp_root: Path) -> None:
         "DATA_DIR": temp_root / "data",
         "HISTORY_DIR": temp_root / "history",
         "WORKSPACE_DIR": temp_root / "workspace",
+        "LOCAL_MODELS_DIR": temp_root / "models",
         "OUTPUTS_DIR": temp_root / "outputs",
         "LOGS_DIR": temp_root / "logs",
         "EXPORTS_DIR": temp_root / "exports",
@@ -72,6 +73,16 @@ def _apply_airgap_paths(temp_root: Path) -> None:
 
     if not mapping["SERVER_CONFIG_INI_PATH"].exists():
         mapping["SERVER_CONFIG_INI_PATH"].write_text("[PATHS]\nforge_root_dir = \n", encoding="utf-8")
+
+    if not mapping["ART_DIRECTOR_MODELS_PATH"].exists():
+        _src_ad_models = Path(__file__).resolve().parent.parent / "data" / "art_director_models.json"
+        if _src_ad_models.is_file():
+            shutil.copy2(_src_ad_models, mapping["ART_DIRECTOR_MODELS_PATH"])
+        else:
+            mapping["ART_DIRECTOR_MODELS_PATH"].write_text(
+                '[{"id": "dreamshaper_8", "name": "DreamShaper 8", "architecture": "sd15", "is_default": true, "active": true}]',
+                encoding="utf-8",
+            )
 
     # Синхронизируем уже импортированные модули, которые могли скопировать константы через from config import ...
     for mod_name, mod_attrs in [
@@ -239,15 +250,12 @@ def check_sandbox_state_leak(request):
 
     _apply_airgap_paths(_AIRGAP_TEMP_ROOT)
 
-    # Flush deferred Qt deleteLater()/timer events at the end of each test
-    # so dangling C++ objects cannot accumulate and crash later nested exec() loops.
+    # Flush normal pending Qt events at the end of each test without forcing
+    # synchronous DeferredDelete on global qfluentwidgets/QConfig singletons.
     try:
-        from PyQt6.QtCore import QEvent
         from PyQt6.QtWidgets import QApplication
         qt_app = QApplication.instance()
         if qt_app is not None:
-            qt_app.processEvents()
-            qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             qt_app.processEvents()
     except Exception:
         pass

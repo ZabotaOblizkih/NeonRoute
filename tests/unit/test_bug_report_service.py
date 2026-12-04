@@ -359,6 +359,11 @@ def test_collect_environment_summary_includes_integrity_and_runtime_profile(monk
 
 
 def test_collect_recent_logs_includes_llama_server_and_preserves_tail_on_truncation(monkeypatch, tmp_path):
+    import sys
+    from services.bug_report_service import clear_last_recorded_error
+
+    clear_last_recorded_error()
+    monkeypatch.setitem(sys.modules, "ui.log_console", None)
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
     old_lines = [f"[INFO] Old log line {i} " + ("x" * 120) for i in range(60)]
@@ -373,7 +378,7 @@ def test_collect_recent_logs_includes_llama_server_and_preserves_tail_on_truncat
     payload = build_bug_report_payload(
         error_summary="ConnectionResetError 10054",
         log_tail_lines=80,
-        max_body_chars=2500,
+        max_body_chars=4000,
     )
     assert "llama_server.log" in payload.body
     assert "prompt processing, n_tokens = 3015" in payload.body

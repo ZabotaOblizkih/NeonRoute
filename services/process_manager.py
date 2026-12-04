@@ -126,15 +126,29 @@ def inspect_port_occupant(port: int) -> Tuple[bool, Optional[int], Optional[str]
 _GLOBAL_PROCESS_MANAGER: Optional["ProcessManager"] = None
 
 
+def _is_qobject_deleted(obj: Any) -> bool:
+    """Returns True if a PyQt6 QObject's underlying C++ instance has been deleted."""
+    if obj is None:
+        return True
+    try:
+        from PyQt6 import sip
+        return bool(sip.isdeleted(obj))
+    except Exception:
+        return False
+
+
 def get_process_manager() -> Optional["ProcessManager"]:
-    """Returns the active ProcessManager singleton if initialized."""
+    """Returns the active ProcessManager singleton if initialized and alive."""
+    global _GLOBAL_PROCESS_MANAGER
+    if _GLOBAL_PROCESS_MANAGER is not None and _is_qobject_deleted(_GLOBAL_PROCESS_MANAGER):
+        _GLOBAL_PROCESS_MANAGER = None
     return _GLOBAL_PROCESS_MANAGER
 
 
 def get_or_create_process_manager() -> "ProcessManager":
     """Returns existing ProcessManager singleton or initializes a headless one."""
     global _GLOBAL_PROCESS_MANAGER
-    if _GLOBAL_PROCESS_MANAGER is None:
+    if _GLOBAL_PROCESS_MANAGER is None or _is_qobject_deleted(_GLOBAL_PROCESS_MANAGER):
         _GLOBAL_PROCESS_MANAGER = ProcessManager()
     return _GLOBAL_PROCESS_MANAGER
 

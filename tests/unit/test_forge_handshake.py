@@ -123,9 +123,13 @@ def test_forge_startup_timeout_terminates_process_tree(monkeypatch, tmp_path):
     monkeypatch.setattr("services.process_manager.Win32JobManager.get_instance", lambda: MagicMock(assign_process=MagicMock(return_value=True)))
     monkeypatch.setattr("services.process_manager.verify_forge_http_handshake", lambda *a, **kw: False)
 
-    # Симулируем истечение таймаута (перескок времени)
-    times = [100.0, 100.0, 300.0, 300.0]
-    monkeypatch.setattr("time.time", lambda: times.pop(0) if times else 500.0)
+    # Симулируем истечение таймаута (монотонный рост времени, независимый от числа вызовов time.time() в логгере)
+    _t = [100.0]
+    def _fake_time():
+        val = _t[0]
+        _t[0] += 60.0
+        return val
+    monkeypatch.setattr("time.time", _fake_time)
     monkeypatch.setattr("time.sleep", lambda s: None)
 
     status_signals = []

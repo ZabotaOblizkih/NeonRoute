@@ -1,80 +1,40 @@
 # История изменений и релизов NeonRoute
 
-## Хотфикс: защита флагов запуска SD Forge, дедупликация аргументов и штатный холодный старт LLM без модели
+## v0.9.9.5-beta (2026-12-04)
 
-> **Ключевое обновление:** устранено аварийное завершение `launch.py` с кодом `2` (`unrecognized arguments`) при отсутствии расширения `ADetailer` в SD WebUI Forge, ликвидировано двойное дублирование CLI-флагов через `COMMANDLINE_ARGS` и `%*` в `forge_launcher.bat`, убран жёсткий строковый маркер `neyroGPD` при зачистке процессов Forge, а холодный старт LLM при пустом имени модели `""` теперь штатно переводит сервер в `STOPPED` («модель не выбрана») вместо состояния `ERROR`.
+> **Ключевое обновление:** защита флагов запуска SD WebUI Forge (`--ad-no-huggingface`, дедупликация CLI-аргументов и безопасный headless-режим `--nowebui` с Circuit Breaker), мгновенный показ сгенерированных картинок в чате до выгрузки чекпоинта из VRAM, надёжное сохранение KV-слотов и поддержка `--checkpoint-min-step` для SWA-моделей (Gemma 3/4), устранение задержки `2.5–2.8 с` на первом запросе в `VRAMArbiter`, чистая очистка устаревших бинарников при обновлении `llama.cpp` и штатный холодный старт LLM без выбранной модели.
 
 ### Что изменилось
 
-- **Безопасная передача `--ad-no-huggingface` и дедупликация флагов Forge:** перед добавлением `--ad-no-huggingface` система проверяет фактическое наличие расширения `ADetailer` в `extensions` / `extensions-builtin` (с раскрытием NTFS Junctions/симлинков и без привязки к именам конкретных сборок). Если расширение не установлено, флаг автоматически пропускается. Все стартовые аргументы запуска (базовые флаги, `--skip-install`, условный `--ad-no-huggingface`, параметры VAE, `--pin-shared-memory`, `--always-offload-from-vram`, `extra_args`, `--nowebui`) проходят упорядоченную дедупликацию без повторов.
-- **Исключение двойного проброса аргументов в `forge_launcher.bat`:** при запуске с переданными аргументами (`%~1` не пуст) лаунчер очищает `COMMANDLINE_ARGS` перед вызовом `python.exe launch.py %*`, чтобы `launch.py` не получал весь набор флагов дважды (из окружения и `sys.argv`).
-- **Единый источник правды и точное описание в настройках Forge:** значение по умолчанию для тумблера `--ad-no-huggingface` синхронизировано с `DEFAULT_CONFIG`, а в подсказке интерфейса явно указано, что флаг применяется только при наличии установленного `ADetailer` и вступает в силу после перезапуска Forge.
-- **Штатный холодный старт LLM без выбранной модели:** при пустом идентификаторе модели (`""` или `None`) и отсутствии явного `default_model` в `server_config.ini` движок `llama-server` не переходит в `ServerState.ERROR`, не подменяет пустую строку первой попавшейся моделью и не запускает циклические попытки рестарта по таймеру — сервер остаётся в штатном состоянии `STOPPED`.
-- **Изоляция зачистки процессов Forge от хардкода `neyroGPD`:** поиск и завершение остаточных процессов Forge при остановке и выходе из приложения теперь выполняются строго по нормализованному пути настроенных `FORGE_ROOT_DIR` и `FORGE_LAUNCHER_PATH`.
+#### SD WebUI Forge: защита аргументов, headless `--nowebui` и мгновенный показ PNG
+
+- **Мгновенный показ готового PNG в чате:** сгенерированная картинка теперь сразу появляется в бабле сообщения после записи на диск — не дожидаясь ~5-секундной выгрузки чекпоинта Forge в RAM (`unload_checkpoint()` / `free_vram()`). При переключении сессии во время рендера ранний показ безопасно пропускается, а метаданные и параметры генерации сохраняются без повторного рендера.
+- **Безопасный headless-режим `--nowebui` и ускоренный старт Forge:** при установке или первом запуске проверяется поддержка `--nowebui` с кэшированием по отпечатку сборки в `data/forge_capabilities.json`. После старта проверяется регистрация скриптов (`/sdapi/v1/scripts`), а при любом сбое срабатывает однократный Circuit Breaker с перезапуском в обычном режиме с WebUI. Шаг опроса готовности порта `7860` ускорен в 4 раза (с `1.0 с` до `0.25 с`).
+- **Защита флагов запуска и исключение дублей в `forge_launcher.bat`:** перед добавлением `--ad-no-huggingface` система проверяет фактическое наличие расширения `ADetailer` в папках расширений Forge (с раскрытием NTFS Junctions/симлинков) и пропускает флаг, если расширение не установлено — это исключает вылет `launch.py` с ошибкой `unrecognized arguments`. Все стартовые аргументы проходят упорядоченную дедупликацию, а `forge_launcher.bat` больше не дублирует флаги через `COMMANDLINE_ARGS` и `%*`.
+- **Чистые логи и минимум лишних сетевых опросов:** проверки готовности и здоровья Forge переведены с тяжёлого `/sdapi/v1/sd-models` на лёгкий `/sdapi/v1/options` (с 10-секундным кэшем моделей), зачистка остаточных процессов Forge привязана строго к настроенному пути установки без хардкода `neyroGPD`, а повторяющиеся access-логи прогресса (`GET /sdapi/v1/progress ... 200 OK`) убраны из основного лога.
+
+#### Движок LLM (`llama-server`), KV-слоты и арбитраж VRAM
+
+- **Быстрый первый отклик LLM без ложного ожидания `VRAMArbiter`:** при холодном старте (`GPUOwner.NONE -> GPUOwner.LLM`) с неактивным SD Forge арбитр больше не тратит `2.5–2.8 с` на холостое ожидание падения занятости VRAM, если `llama-server` уже загружен в память (барьер стабилизации сохраняется только после реальной диффузии или активного Forge).
+- **Надёжное сохранение KV-слотов и поддержка SWA (`Gemma 3/4`):** перед сохранением KV-слота (`POST /slots/0?action=save`) система вне блокировки дожидается перехода слота 0 в `idle` и делает до 3 попыток при транзиентных сбоях. Для моделей со Sliding Window Attention (`sliding_window > 0`) автоматически передаётся адаптивный `--checkpoint-min-step`.
+- **Чистое обновление `llama-server` и штатный старт без выбранной модели:** при скачивании новой сборки `llama.cpp` устаревшие файлы (`ggml-*.dll`, `llama-*.exe`, `mtmd.dll` и др.) автоматически удаляются перед распаковкой без затрагивания профиля `bin/prismml/` и CUDA runtime DLL. Если модель ещё не выбрана (`""`), движок остаётся в штатном состоянии `STOPPED` без перехода в `ERROR` и циклических попыток рестарта.
+
+---
 
 ### Технический список изменений (Changelog)
 
-- **Локация ADetailer и флаги запуска Forge (`core/forge_locator.py`, `services/art_director/vram_policy.py`, `services/forge_downloader.py`, `ui/dialogs/forge_settings_dialog.py`):**
+- **Локация `ADetailer`, дедупликация флагов и `--nowebui` (`core/forge_locator.py`, `services/art_director/vram_policy.py`, `services/forge_downloader.py`, `ui/dialogs/forge_settings_dialog.py`, `services/process_manager.py`):**
   - В `core/forge_locator.py` добавлены `resolve_forge_webui_candidates()` и `has_forge_adetailer_extension()`.
-  - В `services/art_director/vram_policy.py` добавлена `check_forge_adetailer_support()`, интегрированная в `resolve_forge_startup_flags()`, а также финальная упорядоченная дедупликация списка `flags`.
-  - В `services/forge_downloader.py` (`create_forge_launcher_bat()`) ветка `else` заменена с `set COMMANDLINE_ARGS=%*` на `set COMMANDLINE_ARGS=`.
-  - В `ui/dialogs/forge_settings_dialog.py` дефолт `current_ad_no_hf` привязан к `DEFAULT_CONFIG["forge_ad_no_huggingface"]` и обновлена подсказка тумблера.
-- **Холодный старт LLM и зачистка процессов (`services/server_config.py`, `services/process_manager.py`, `ui/controllers/hardware_engine.py`):**
-  - В `ServerConfigResolver.resolve_model_path()` добавлен параметр `allow_empty_fallback: bool = True`.
-  - В `ProcessManager.start_llama_server_sync()` и `_run_lms_start()` добавлен pre-check пустой модели с переходом в `ServerState.STOPPED`; в `HardwareEngineMixin._check_and_restart_lms_periodic()` — пропуск периодического автозапуска при невыбранной модели.
-  - В `ProcessManager` добавлен единый хелпер `_is_managed_forge_process()`, заменивший `"neyrogpd" in cmd_str` в `_run_forge_stop()` и `shutdown_all()`.
-- **Тесты (`tests/unit/test_forge_flags_and_empty_model.py`):**
-  - Добавлены изолированные юнит-тесты на пропуск `--ad-no-huggingface` при отсутствии `ADetailer`, одиночное добавление при наличии расширения, дедупликацию аргументов, отсутствие дублей в `forge_launcher.bat`, переход в `STOPPED` при пустой модели `""` и фильтрацию процессов по настроенному пути.
-
-## Хотфикс: сохранение KV-слотов SWA, headless `--nowebui` для Forge и ранний показ PNG
-
-> **Ключевое обновление:** устранена гонка при сохранении KV-слота перед выгрузкой `llama-server` под SD WebUI Forge, добавлена адаптивная настройка `--checkpoint-min-step` для SWA-моделей (Gemma 3/4), реализованы автодетект, кэширование и автоматический откат (Circuit Breaker) для `--nowebui`, ускорен опрос готовности порта `7860`, убраны лишние запросы `GET /sdapi/v1/sd-models` и шум `GET /sdapi/v1/progress ... 200 OK` в логах, а сгенерированный PNG теперь отображается в чате сразу после записи на диск — до выгрузки чекпоинта Forge в RAM.
-
-### Что изменилось
-
-- **Надёжное сохранение KV-слотов и поддержка SWA (`Gemma 3/4`):** перед `POST /slots/0?action=save` система вне блокировки `_process_lock` дожидается перехода слота 0 в `idle` через `GET /slots` и выполняет до 3 попыток сохранения при транзиентных `HTTP 500/503`. Для моделей со Sliding Window Attention (`sliding_window > 0`) при поддержке флага бинарником автоматически передаётся адаптивный `--checkpoint-min-step`.
-- **Безопасный headless-режим `--nowebui` и ускоренный старт Forge:** при установке или первом запуске проверяется поддержка `--nowebui` в `modules/cmd_args.py` с кэшированием по отпечатку сборки (`forge_root` + `mtime_ns`/`size`) в `data/forge_capabilities.json`. После старта проверяется `/sdapi/v1/scripts` (включая `adetailer`); при любом сбое запуска с `--nowebui` срабатывает однократный Circuit Breaker с перезапуском в обычном режиме с WebUI. Шаг поллинга порта `7860` уменьшен с `1.0 с` до `0.25 с`.
-- **Мгновенный показ готового PNG в чате:** картинка монтируется в бабл сообщения сразу после записи и закрытия `.png` на диске (через `Qt.ConnectionType.QueuedConnection`), не дожидаясь ~5-секундной выгрузки чекпоинта Forge в RAM (`unload_checkpoint()` / `free_vram()`). При переключении сессии во время рендера ранний показ безопасно пропускается, а при `task_finished` сохраняются `generation_params`, метаданные и снимается индикатор занятости без повторного рендера.
-- **Чистые логи и минимум сетевых запросов к Forge:** `is_server_ready()` и `check_health()` переведены с тяжёлого `/sdapi/v1/sd-models` на лёгкий `/sdapi/v1/options` (с fallback на 10-сек кэш `_get_models_cached()` при `404`), ручное обновление моделей использует `force_refresh=True`, а access-логи `GET /sdapi/v1/progress ... 200 OK` переведены на уровень `DEBUG`.
-
-### Технический список изменений (Changelog)
-
-- **KV-слоты и SWA-чекпоинты (`services/process_manager.py`, `services/server_config.py`, `tests/unit/test_kv_slots.py`):**
-  - Добавлены `ProcessManager._extract_slot_entry()`, `_wait_slot_idle()` (вне `_process_lock`) и retry (до 3 попыток с паузой `0.1 с` при `HTTP 500/503`) в `_save_kv_slot_for_eviction()`.
-  - Добавлен `ServerConfigResolver.resolve_swa_checkpoint_args()` с кэшем `_CHECKPOINT_MIN_STEP_SUPPORT_CACHE` и расчётом `max(512, min(2048, active_ctx // 16))`, подключённый в `start_llama_server_sync()`.
-  - Добавлены юнит-тесты ожидания `idle`, обработки `404`/сетевых ошибок, схем `/slots`, retry/исчерпания попыток и расчёта `--checkpoint-min-step`.
-- **Автодетект `--nowebui` и фильтрация логов Forge (`services/art_director/vram_policy.py`, `services/forge_downloader.py`, `services/process_manager.py`, `tests/unit/test_forge_nowebui.py`):**
-  - Реализованы `compute_forge_build_fingerprint()`, `check_forge_nowebui_support()`, `get_forge_nowebui_status()`, `set_forge_nowebui_status()` (кэш `data/forge_capabilities.json`), интеграция в `resolve_forge_startup_flags()` и вызов в `install_forge_pipeline()`.
-  - В `ProcessManager._run_forge_start()` шаг поллинга уменьшен до `0.25 с`, добавлены `_verify_nowebui_scripts()`, `_trigger_nowebui_circuit_breaker()` и `_is_forge_progress_200_log()`.
-  - Добавлен набор тестов `tests/unit/test_forge_nowebui.py`.
-- **Ранний показ PNG и оптимизация запросов Forge (`services/forge_client.py`, `services/assistant_flow.py`, `services/roleplay_flow_controller.py`, `ui/main_window.py`, `ui/controllers/hardware_engine.py`, `ui/controllers/assistant_flow_controller.py`, `ui/controllers/chat_flow_controller.py`, `ui/models_manager/workers.py`, `ui/workers/model_discovery_worker.py`, `tests/unit/test_forge_early_png_and_health.py`):**
-  - В `ForgeClient` добавлены сигнал `image_saved = pyqtSignal(str)`, коллбэк `on_image_saved`, 10-сек TTL-кэш `_get_models_cached()`, `get_models(force_refresh=...)` и лёгкий healthcheck `/sdapi/v1/options` с fallback при `404`.
-  - В `MainWindow` подключён `forge_client.image_saved` (`QueuedConnection`) к `HardwareEngineMixin._on_forge_image_saved()` с проверкой живости виджета (`sip.isdeleted`) и совпадения `session_id`; в `_handle_assistant_art_completed()` и `_on_task_finished()` добавлена идемпотентность по `widget._early_mounted_path` с сохранением `generation_params` и полной финализацией.
-  - В `ui/models_manager/workers.py` и `ui/workers/model_discovery_worker.py` подключён `force_refresh=True`.
-  - Добавлен набор тестов `tests/unit/test_forge_early_png_and_health.py`.
-
-## Хотфикс: арбитраж VRAM и обновление `llama-server`
-
-> **Ключевое обновление:** устранена ложная задержка `2.5–2.8 с` на первом запросе к LLM после старта/рестарта `llama-server` из-за холостого ожидания стабилизации VRAM в `VRAMArbiter`, добавлена автоматическая очистка устаревших бинарников и DLL при обновлении `llama.cpp` в `LlamaDownloader`, а также доведена изоляция интеграционных и smoke-тестов.
-
-### Что изменилось
-
-- **Быстрый первый отклик LLM без ложного таймаута `VRAMArbiter`:** при переходе `GPUOwner.NONE -> GPUOwner.LLM` с неактивным SD Forge арбитр больше не ждёт `2.5 с` падения занятости VRAM ниже `1500 МБ`, если `llama-server` уже загружен в видеопамять. При реальном переключении после диффузии (`DIFFUSION -> LLM`) или активном Forge барьер стабилизации полностью сохранён.
-- **Чистое обновление движка `llama-server`:** при скачивании новой сборки `llama.cpp` устаревшие файлы (`ggml-*.dll`, `llama-*.exe`, `mtmd.dll` и др.) в корне целевого каталога автоматически удаляются перед распаковкой, не затрагивая профиль `bin/prismml/`, пользовательские файлы и CUDA runtime DLL (`cudart64_*`, `cublas*`), если runtime-архив не перекачивается.
-- **Полная изоляция тестового набора:** устранены внешние зависимости и утечки состояния синглтона `ForgeClient` в интеграционном и smoke-тестах.
-
-### Технический список изменений (Changelog)
-
-- **Арбитраж VRAM (`services/vram_arbiter.py`, `tests/integration/test_vram_arbitrage_flow.py`):**
-  - В `VRAMArbiter.prepare_for_task()` при смене владельца на `GPUOwner.LLM` в `_release_forge_vram()` передаётся флаг `was_diffusion=(old_owner == GPUOwner.DIFFUSION)`.
-  - В `VRAMArbiter._release_forge_vram()` вызов `_wait_for_vram_stabilization()` выполняется только при `is_ready=True` или `was_diffusion=True`.
-  - Добавлен регрессионный тест `test_vram_arbiter_skips_stabilization_on_none_to_llm_when_forge_inactive`.
-- **Загрузчик движка LLM (`services/llama_downloader.py`, `tests/unit/test_llama_downloader.py`):**
-  - Добавлен хелпер `_cleanup_stale_llama_binaries(target_dir, include_cudart=False)`, вызываемый в `download_and_extract_llama_server()` после успешного скачивания архивов и перед распаковкой.
-  - Добавлен тест `test_download_cleans_stale_binaries_preserves_prismml_and_cudart`.
-- **Изоляция тестов (`tests/integration/test_e2e_fault_tolerance.py`, `tests/smoke/test_readme_user_edge_cases_smoke.py`):**
-  - В `test_e2e_kv_slot_restore_failure_fallback_to_clean_prefill` задан `client._current_loaded_ctx = 65536` и замокан `pm.start_llama_server_sync`.
-  - В `test_readme_art_generation_guard_when_forge_offline` добавлен `monkeypatch` для `ForgeClient.get_instance`.
+  - В `services/art_director/vram_policy.py` добавлены `check_forge_adetailer_support()`, финальная упорядоченная дедупликация стартовых аргументов и система автодетекта/кэширования `--nowebui` (`compute_forge_build_fingerprint()`, `check_forge_nowebui_support()`, `get_forge_nowebui_status()`, `set_forge_nowebui_status()` с кэшем `data/forge_capabilities.json`).
+  - В `services/forge_downloader.py` (`create_forge_launcher_bat()`) очищен `COMMANDLINE_ARGS=` при передаче аргументов через `%*`, а в `install_forge_pipeline()` подключена проверка поддержки `--nowebui`; в `ForgeSettingsDialog` значение `current_ad_no_hf` привязано к `DEFAULT_CONFIG["forge_ad_no_huggingface"]` и обновлена подсказка.
+  - В `ProcessManager._run_forge_start()` шаг поллинга порта уменьшен до `0.25 с`, добавлены `_verify_nowebui_scripts()`, `_trigger_nowebui_circuit_breaker()` и фильтрация шума `_is_forge_progress_200_log()`; в `_run_forge_stop()` и `shutdown_all()` зачистка процессов переведена на `_is_managed_forge_process()`.
+- **Ранний показ PNG и оптимизация опросов Forge (`services/forge_client.py`, `services/assistant_flow.py`, `services/roleplay_flow_controller.py`, `ui/main_window.py`, `ui/controllers/hardware_engine.py`, `ui/controllers/assistant_flow_controller.py`, `ui/controllers/chat_flow_controller.py`, `ui/models_manager/workers.py`, `ui/workers/model_discovery_worker.py`):**
+  - В `ForgeClient` добавлены сигнал `image_saved = pyqtSignal(str)`, коллбэк `on_image_saved`, 10-сек TTL-кэш `_get_models_cached()`, параметр `force_refresh` в `get_models()` и лёгкий healthcheck `/sdapi/v1/options` с fallback при `404`.
+  - В `MainWindow` подключён `forge_client.image_saved` (`QueuedConnection`) к `HardwareEngineMixin._on_forge_image_saved()` с проверкой живости виджета (`sip.isdeleted`) и совпадения `session_id`; в `_handle_assistant_art_completed()` и `_on_task_finished()` обеспечена идемпотентность по `widget._early_mounted_path`.
+- **KV-слоты, SWA-чекпоинты, арбитраж VRAM и обновление `llama.cpp` (`services/process_manager.py`, `services/server_config.py`, `services/vram_arbiter.py`, `services/llama_downloader.py`, `ui/controllers/hardware_engine.py`):**
+  - В `ProcessManager` добавлены `_extract_slot_entry()`, `_wait_slot_idle()` (вне `_process_lock`) и retry-логика в `_save_kv_slot_for_eviction()`, а также pre-check пустой модели с переходом в `ServerState.STOPPED` в `start_llama_server_sync()` и `_run_lms_start()` (с поддержкой `allow_empty_fallback` в `ServerConfigResolver.resolve_model_path()` и пропуском авторестарта в `_check_and_restart_lms_periodic()`).
+  - В `ServerConfigResolver` добавлен `resolve_swa_checkpoint_args()` с кэшем `_CHECKPOINT_MIN_STEP_SUPPORT_CACHE` и расчётом `--checkpoint-min-step` (`max(512, min(2048, active_ctx // 16))`).
+  - В `VRAMArbiter` передача `was_diffusion=(old_owner == GPUOwner.DIFFUSION)` исключила холостое ожидание `_wait_for_vram_stabilization()` при переходе `NONE -> LLM` с неактивным Forge; в `LlamaDownloader` добавлена очистка устаревших файлов `_cleanup_stale_llama_binaries()` перед распаковкой архивов.
 
 ## v0.9.9.4-beta (2026-12-03)
 
