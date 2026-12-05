@@ -117,6 +117,7 @@ class MainWindow(
     _sig_engineer_thought = pyqtSignal(str, str, str)
     _sig_inspector_status = pyqtSignal(str, str, int, str)
     _sig_sessions_loaded = pyqtSignal(int, list)
+    _sig_session_switch_loaded = pyqtSignal(int, str, object)
     _sig_deps_checked = pyqtSignal(list)
     _sig_bg_image_loaded = pyqtSignal(str, object)
     _sig_service_state_changed = pyqtSignal(str, str, str)
@@ -273,6 +274,7 @@ class MainWindow(
         self._sig_engineer_thought.connect(self._on_engineer_thought)
         self._sig_inspector_status.connect(self._on_inspector_status)
         self._sig_sessions_loaded.connect(self._on_sessions_loaded, Qt.ConnectionType.QueuedConnection)
+        self._sig_session_switch_loaded.connect(self._on_session_switch_loaded, Qt.ConnectionType.QueuedConnection)
         self._sig_deps_checked.connect(self._on_deps_checked, Qt.ConnectionType.QueuedConnection)
         self._sig_bg_image_loaded.connect(self._on_bg_image_loaded, Qt.ConnectionType.QueuedConnection)
         self._sig_service_state_changed.connect(self._on_service_readiness_updated, Qt.ConnectionType.QueuedConnection)
@@ -723,8 +725,10 @@ class MainWindow(
         def _background_services_worker():
             if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
                 return
+            llm_was_running = False
             try:
-                if self.process_manager.is_lm_studio_running():
+                llm_was_running = bool(self.process_manager.is_lm_studio_running())
+                if llm_was_running:
                     self._emit_service_state("llm_server", ServiceReadiness.READY)
                     self._startup_milestone_done.emit("llm_server")
                 else:
@@ -742,14 +746,16 @@ class MainWindow(
                 from services.memory_db import warmup_memory_engine
                 self._emit_service_state("memory_warmup", ServiceReadiness.WARMING, "Прогрев памяти...")
                 warmup_argos()
+                is_low_mid_cpu = (os.cpu_count() or 4) <= 8
+                warmup_delay = 3.5 if (not llm_was_running and is_low_mid_cpu and not os.environ.get("PYTEST_CURRENT_TEST")) else 0.2
                 warmup_memory_engine(
-                    delay=0.2,
+                    delay=warmup_delay,
                     on_finished=lambda: (
                         self._emit_service_state("memory_warmup", ServiceReadiness.READY),
                         self._startup_milestone_done.emit("memory_warmup"),
                     ),
                 )
-                logger.info("[MainWindow] Фоновый прогрев Argos и MemoryEngine успешно запущен.")
+                logger.info(f"[MainWindow] Фоновый прогрев Argos и MemoryEngine запущен (delay={warmup_delay}s).")
             except Exception as warmup_err:
                 logger.warning(f"[MainWindow] Ошибка фонового прогрева подсистем: {warmup_err}")
                 self._emit_service_state("memory_warmup", ServiceReadiness.DEGRADED, str(warmup_err))
@@ -779,7 +785,17 @@ class MainWindow(
             self._knowledge_sync_worker = KnowledgeSyncWorker(parent=None)
             self._knowledge_sync_worker.sync_finished.connect(self._on_knowledge_sync_finished)
             self._knowledge_sync_worker.sync_error.connect(self._on_knowledge_sync_error)
-            self._knowledge_sync_worker.start()
+
+            def _start_kb_sync_if_alive():
+                if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+                    return
+                if getattr(self, "_knowledge_sync_worker", None) and not self._knowledge_sync_worker.isRunning():
+                    self._knowledge_sync_worker.start()
+
+            if (os.cpu_count() or 4) <= 8 and not os.environ.get("PYTEST_CURRENT_TEST"):
+                QTimer.singleShot(2500, _start_kb_sync_if_alive)
+            else:
+                _start_kb_sync_if_alive()
         except Exception as e:
             logger.warning(f"[NeonRoute] Не удалось запустить фоновую синхронизацию знаний: {e}")
             self._emit_service_state("knowledge_sync", ServiceReadiness.DEGRADED, str(e))

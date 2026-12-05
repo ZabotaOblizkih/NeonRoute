@@ -6,6 +6,7 @@ and chat message serialization.
 
 import os
 import random
+import threading
 import time
 import logging
 from pathlib import Path
@@ -643,30 +644,82 @@ class SessionControllerMixin:
         self._active_assistant_skill = sess_meta.get("active_assistant_skill", "auto")
         self._active_engineer_skill = sess_meta.get("active_engineer_skill", "auto")
 
-    def _switch_to_session(self, session_id: str):
-        """Loads and activates a saved session by ID with instant rendering and isolated context."""
+    def _switch_to_session(self, session_id: str, sync: Optional[bool] = None):
+        """Loads and activates a saved session by ID with background I/O and generation guard."""
         self._remove_greeting_cycler_chip()
-        if self._is_switching_session:
-            return
-        self._is_switching_session = True
-        try:
-            if self.current_session:
-                self._save_current_session()
 
-            # 1. Total context isolation: wipe in-memory history and existing widgets first
-            self._turn_bubble = None
-            self._current_streaming_widget = None
-            self.chat_history.clear()
-            self._clear_chat_widgets()
+        lock = getattr(self, "_session_switch_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._session_switch_lock = lock
+        with lock:
+            self._session_switch_generation = getattr(self, "_session_switch_generation", 0) + 1
+            gen = self._session_switch_generation
+
+        if self.current_session:
+            self._save_current_session()
+
+        # 1. Total context isolation: wipe in-memory history and existing widgets immediately
+        self._turn_bubble = None
+        self._current_streaming_widget = None
+        self.chat_history.clear()
+        self._clear_chat_widgets()
+
+        if sync is None:
+            sync = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+        if sync or not hasattr(self, "_sig_session_switch_loaded"):
             if hasattr(self, "process_manager") and self.process_manager:
                 try:
                     self.process_manager.clear_kv_slot_cache()
                 except Exception:
                     pass
-
             session_data = SessionManager.load_session(session_id)
-            if not session_data:
+            self._on_session_switch_loaded(gen, session_id, session_data)
+            return
+
+        def _worker():
+            if hasattr(self, "process_manager") and self.process_manager:
+                try:
+                    self.process_manager.clear_kv_slot_cache()
+                except Exception:
+                    pass
+            try:
+                session_data = SessionManager.load_session(session_id)
+            except Exception as exc:
+                logger.error(f"[SessionController] Ошибка фоновой загрузки сессии {session_id}: {exc}")
+                session_data = None
+            if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
                 return
+            if gen != getattr(self, "_session_switch_generation", gen):
+                return
+            try:
+                from PyQt6 import sip
+                if sip.isdeleted(self):
+                    return
+                self._sig_session_switch_loaded.emit(gen, session_id, session_data)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="SessionSwitchWorker").start()
+
+    def _on_session_switch_loaded(self, generation: int, session_id: str, session_data: Optional[dict]):
+        """Applies loaded session data strictly on the GUI thread, ignoring stale generations."""
+        if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        if generation != getattr(self, "_session_switch_generation", generation):
+            return
+        if not session_data:
+            return
+
+        self._is_switching_session = True
+        try:
 
             if getattr(self, "_workspace_inspector", None) is not None:
                 sess_title = session_data.get("title", "Песочница")

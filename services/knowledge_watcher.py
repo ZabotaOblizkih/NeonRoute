@@ -85,6 +85,16 @@ class KnowledgeWatcher(QObject):
         except Exception:
             pass
 
+        if self._sync_worker is not None:
+            try:
+                if self._sync_worker.isRunning():
+                    self._sync_worker.requestInterruption()
+                    self._sync_worker.quit()
+                    self._sync_worker.wait(1000)
+            except Exception:
+                pass
+            self._sync_worker = None
+
         self._is_running = False
         logger.info("[KnowledgeWatcher] Наблюдение остановлено.")
 
@@ -134,30 +144,29 @@ class KnowledgeWatcher(QObject):
             self._watcher.removePaths(list(to_remove))
 
     def _on_fs_event(self, path: str) -> None:
-        """Обработчик событий изменения файла или каталога."""
+        """Обработчик событий изменения файла или каталога (без тяжёлого обхода ФС на GUI-потоке)."""
         if self._is_syncing:
             return
 
-        # Игнорируем служебные файлы индекса и реестра
+        # Игнорируем служебные файлы индекса, реестра и скрытые временные файлы
         p_name = Path(path).name
-        if p_name in IGNORED_FILENAMES or p_name.endswith(".tmp"):
-            return
-
-        # Проверяем, изменился ли снимок реальных документов
-        current_snapshots = self._scan_files()
-        if current_snapshots == self._file_snapshots:
+        if p_name in IGNORED_FILENAMES or p_name.endswith(".tmp") or p_name.startswith("."):
             return
 
         # Перезапускаем дебаунс-таймер на 2 секунды
         self._timer.start(2000)
 
     def _on_debounce_timeout(self) -> None:
-        """Таймаут дебаунса: запуск синхронизации."""
+        """Таймаут дебаунса: проверка изменений и запуск синхронизации."""
+        current_snapshots = self._scan_files()
+        if current_snapshots == self._file_snapshots:
+            return
+
         self._is_syncing = True
         logger.info("[KnowledgeWatcher] Обнаружено изменение базы знаний, запущен scan_and_sync")
         self.sync_started.emit()
 
-        self._file_snapshots = self._scan_files()
+        self._file_snapshots = current_snapshots
         self._refresh_watched_files()
 
         self._dispatch_sync()

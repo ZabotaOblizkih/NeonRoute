@@ -6,9 +6,11 @@ import logging
 import socket
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+import anyio
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -16,13 +18,25 @@ from fastapi.responses import FileResponse
 
 from mobile_server.config import settings
 from mobile_server.routes import system, sessions, chat, characters, art, media
+from utils.concurrency import get_anyio_thread_limit
 
 logger = logging.getLogger("NeonRoute.MobileServer")
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        anyio.to_thread.current_default_thread_limiter().total_tokens = get_anyio_thread_limit()
+    except Exception as exc:
+        logger.debug(f"[MobileServer] Failed to set AnyIO thread limiter: {exc}")
+    yield
+
 
 app = FastAPI(
     title="NeonRoute Mobile Gateway",
     description="Headless Backend-for-Frontend (BFF) REST/SSE API for mobile clients",
     version="1.0.0",
+    lifespan=_lifespan,
 )
 
 # CORS Configuration for local network and VPN (Tailscale)

@@ -4,10 +4,11 @@ Renders circular avatars for both Assistant (NeonRoute avatar) and Roleplay (Cha
 Uses QFluentWidgets InfoBadge for mode chips, TransparentToolButton for delete, and RoundMenu for context menu.
 """
 
+import os
 from pathlib import Path
 from typing import Optional
 from PyQt6.QtCore import Qt, pyqtSignal, QSize
-from PyQt6.QtGui import QCursor, QColor
+from PyQt6.QtGui import QCursor, QColor, QImage, QPixmap
 from PyQt6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QLabel, QSizePolicy
 from qfluentwidgets import (
     InfoBadge,
@@ -20,12 +21,17 @@ from qfluentwidgets import (
 )
 
 from ui.components.chat_bubble import render_circular_avatar
+from ui.components.bubbles.avatar_renderer import (
+    render_circular_avatar_image,
+    get_avatar_prep_executor,
+)
 
 
 class ChatSessionItemWidget(QWidget):
     delete_requested = pyqtSignal(str)
     rename_requested = pyqtSignal(str)
     change_persona_requested = pyqtSignal(str, str)
+    _sig_avatar_ready = pyqtSignal(int, object, int)
 
     def __init__(
         self,
@@ -45,6 +51,8 @@ class ChatSessionItemWidget(QWidget):
         self.avatar_path = avatar_path
 
         self._full_title: str = title
+        self._avatar_gen: int = 0
+        self._sig_avatar_ready.connect(self._on_avatar_ready, Qt.ConnectionType.QueuedConnection)
         self._setup_ui(title)
 
     def sizeHint(self) -> QSize:
@@ -102,7 +110,7 @@ class ChatSessionItemWidget(QWidget):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
 
-    def _apply_theme_and_avatar(self):
+    def _apply_theme_and_avatar(self, sync: Optional[bool] = None):
         raw_mode = str(self.mode or "").lower()
         raw_type = str(self.session_type or "").lower()
         is_engineer = (raw_type == "engineering" or raw_mode in ("engineer", "engineering"))
@@ -113,15 +121,56 @@ class ChatSessionItemWidget(QWidget):
         self.title_lbl.setStyleSheet(title_qss)
 
         if is_engineer:
-            pix = render_circular_avatar(p, "Инженер", size=28, is_user=False)
-            self.avatar_lbl.setPixmap(pix)
+            name_seed = "Инженер"
         elif is_rp:
             name_seed = self.char_name or "Roleplay"
+        else:
+            name_seed = "Элария"
+
+        self._avatar_gen = getattr(self, "_avatar_gen", 0) + 1
+        gen = self._avatar_gen
+
+        if sync is None:
+            sync = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+        if p is None or sync:
             pix = render_circular_avatar(p, name_seed, size=28, is_user=False)
             self.avatar_lbl.setPixmap(pix)
-        else:
-            # Ассистент
-            pix = render_circular_avatar(p, "Элария", size=28, is_user=False)
+            return
+
+        # Показываем мгновенный плейсхолдер, а декодирование/ресайз файла уводим в пул
+        self.avatar_lbl.setPixmap(render_circular_avatar(None, name_seed, size=28, is_user=False))
+
+        def _prep():
+            img, scale_factor = render_circular_avatar_image(p, name_seed, size=28, is_user=False)
+            if img is None or img.isNull():
+                return
+            try:
+                from PyQt6 import sip
+                if sip.isdeleted(self):
+                    return
+                self._sig_avatar_ready.emit(gen, img, scale_factor)
+            except RuntimeError:
+                pass
+
+        try:
+            get_avatar_prep_executor().submit(_prep)
+        except Exception:
+            pix = render_circular_avatar(p, name_seed, size=28, is_user=False)
+            self.avatar_lbl.setPixmap(pix)
+
+    def _on_avatar_ready(self, generation: int, qimg: object, scale_factor: int):
+        if generation != getattr(self, "_avatar_gen", generation):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self) or sip.isdeleted(self.avatar_lbl):
+                return
+        except Exception:
+            pass
+        if isinstance(qimg, QImage) and not qimg.isNull():
+            pix = QPixmap.fromImage(qimg)
+            pix.setDevicePixelRatio(scale_factor)
             self.avatar_lbl.setPixmap(pix)
 
     def update_avatar(self, avatar_path: Optional[str]):

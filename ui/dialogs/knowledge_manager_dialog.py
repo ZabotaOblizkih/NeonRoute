@@ -9,7 +9,7 @@ import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Callable
 
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QUrl, QThread, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QFrame, QLabel,
@@ -226,6 +226,27 @@ class SkillListItemWidget(QWidget):
         layout.addLayout(text_layout, stretch=1)
 
 
+class _KnowledgeImportWorker(QThread):
+    import_finished = pyqtSignal(int)
+    import_error = pyqtSignal(str)
+
+    def __init__(self, file_paths: List[str], parent=None):
+        super().__init__(parent)
+        self.file_paths = list(file_paths)
+
+    def run(self):
+        try:
+            added_count = 0
+            for f_path in self.file_paths:
+                if self.isInterruptionRequested():
+                    break
+                if KnowledgeManager.import_file(f_path):
+                    added_count += 1
+            self.import_finished.emit(added_count)
+        except Exception as e:
+            self.import_error.emit(str(e))
+
+
 class KnowledgeManagerDialog(IsolatedFramelessDialog):
     """
     Модальное окно управления базой знаний и скиллами Эларии.
@@ -239,6 +260,8 @@ class KnowledgeManagerDialog(IsolatedFramelessDialog):
         self.resize(860, 600)
         self.setMinimumSize(700, 480)
         self._current_selected_skill_id: Optional[str] = None
+        self._is_closing: bool = False
+        self._active_kb_worker: Optional[QThread] = None
 
         # Единый Fluent TitleBar (без дублирования стандартного заголовка)
         title_bar = FluentTitleBar(self)
@@ -943,8 +966,50 @@ class KnowledgeManagerDialog(IsolatedFramelessDialog):
             card = DocumentCardWidget(doc, on_delete=self._on_delete_document, parent=self.cards_container)
             self.cards_layout.addWidget(card)
 
+    def _cleanup_kb_worker(self):
+        self._is_closing = True
+        worker = getattr(self, "_active_kb_worker", None)
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    worker.requestInterruption()
+                    worker.quit()
+                    worker.wait(500)
+            except Exception:
+                pass
+            self._active_kb_worker = None
+
+    def closeEvent(self, event):
+        self._cleanup_kb_worker()
+        super().closeEvent(event)
+
+    def reject(self):
+        self._cleanup_kb_worker()
+        super().reject()
+
+    def accept(self):
+        self._cleanup_kb_worker()
+        super().accept()
+
+    def _set_kb_actions_enabled(self, enabled: bool):
+        if hasattr(self, "btn_add") and self.btn_add:
+            self.btn_add.setEnabled(enabled)
+        if hasattr(self, "btn_sync") and self.btn_sync:
+            self.btn_sync.setEnabled(enabled)
+
+    def _is_dialog_alive(self) -> bool:
+        if getattr(self, "_is_closing", False):
+            return False
+        try:
+            from PyQt6 import sip
+            return not sip.isdeleted(self)
+        except Exception:
+            return True
+
     def _on_add_document_clicked(self):
-        """Открытие диалога выбора файлов для добавления в базу знаний."""
+        """Открытие диалога выбора файлов для фонового импорта в базу знаний."""
+        if getattr(self, "_active_kb_worker", None) and self._active_kb_worker.isRunning():
+            return
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Выберите документы для базы знаний Эларии",
@@ -954,25 +1019,39 @@ class KnowledgeManagerDialog(IsolatedFramelessDialog):
         if not file_paths:
             return
 
-        added_count = 0
-        for f_path in file_paths:
-            if KnowledgeManager.import_file(f_path):
-                added_count += 1
+        self._set_kb_actions_enabled(False)
+        worker = _KnowledgeImportWorker(file_paths, parent=self)
+        self._active_kb_worker = worker
 
-        self.reload_documents()
+        def _on_done(added_count: int):
+            self._active_kb_worker = None
+            if not self._is_dialog_alive():
+                return
+            self._set_kb_actions_enabled(True)
+            self.reload_documents()
+            if added_count > 0:
+                toast_success(
+                    self,
+                    title="Документы добавлены",
+                    content=f"Успешно импортировано и проиндексировано файлов: {added_count}",
+                )
+            else:
+                toast_error(
+                    self,
+                    title="Ошибка импорта",
+                    content="Не удалось импортировать выбранные файлы.",
+                )
 
-        if added_count > 0:
-            toast_success(
-                self,
-                title="Документы добавлены",
-                content=f"Успешно импортировано и проиндексировано файлов: {added_count}",
-            )
-        else:
-            toast_error(
-                self,
-                title="Ошибка импорта",
-                content="Не удалось импортировать выбранные файлы.",
-            )
+        def _on_err(err: str):
+            self._active_kb_worker = None
+            if not self._is_dialog_alive():
+                return
+            self._set_kb_actions_enabled(True)
+            toast_error(self, title="Ошибка импорта", content=err)
+
+        worker.import_finished.connect(_on_done)
+        worker.import_error.connect(_on_err)
+        worker.start()
 
     def _on_open_folder_clicked(self):
         """Открывает системную папку knowledge_base/."""
@@ -980,17 +1059,40 @@ class KnowledgeManagerDialog(IsolatedFramelessDialog):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(k_dir)))
 
     def _on_sync_clicked(self):
-        """Ручной запуск сканирования и синхронизации реестра."""
+        """Фоновый запуск сканирования и синхронизации реестра."""
+        if getattr(self, "_active_kb_worker", None) and self._active_kb_worker.isRunning():
+            return
         try:
-            reg = KnowledgeManager.scan_and_sync()
-            self.reload_documents()
-            doc_count = reg.get("total_documents", len(reg.get("documents", {})))
-            toast_success(
-                self,
-                title="Синхронизация завершена",
-                content=f"База знаний актуализирована. Документов в реестре: {doc_count}",
-            )
+            from services.knowledge_manager import KnowledgeSyncWorker
+            self._set_kb_actions_enabled(False)
+            worker = KnowledgeSyncWorker(parent=self)
+            self._active_kb_worker = worker
+
+            def _on_done(reg: dict):
+                self._active_kb_worker = None
+                if not self._is_dialog_alive():
+                    return
+                self._set_kb_actions_enabled(True)
+                self.reload_documents()
+                doc_count = reg.get("total_documents", len(reg.get("documents", {})))
+                toast_success(
+                    self,
+                    title="Синхронизация завершена",
+                    content=f"База знаний актуализирована. Документов в реестре: {doc_count}",
+                )
+
+            def _on_err(err: str):
+                self._active_kb_worker = None
+                if not self._is_dialog_alive():
+                    return
+                self._set_kb_actions_enabled(True)
+                toast_error(self, title="Ошибка синхронизации", content=err)
+
+            worker.sync_finished.connect(_on_done)
+            worker.sync_error.connect(_on_err)
+            worker.start()
         except Exception as e:
+            self._set_kb_actions_enabled(True)
             logger.error(f"[KnowledgeManagerDialog] Ошибка синхронизации: {e}", exc_info=True)
             toast_error(
                 self,

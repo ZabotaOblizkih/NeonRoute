@@ -597,7 +597,8 @@ class CivitaiThumbnailsBatchWorker(QThread):
             return
         self._session = requests.Session()
         try:
-            self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="CivitaiThumb")
+            from utils.concurrency import get_io_workers
+            self._executor = ThreadPoolExecutor(max_workers=get_io_workers(), thread_name_prefix="CivitaiThumb")
             futures = []
             for idx, c in enumerate(self.cards):
                 if self._is_aborted or self.isInterruptionRequested():

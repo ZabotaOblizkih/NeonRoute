@@ -169,7 +169,8 @@ class ChubAvatarsBatchWorker(QThread):
 
     def run(self):
         try:
-            self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ChubAvatarWorker")
+            from utils.concurrency import get_io_workers
+            self._executor = ThreadPoolExecutor(max_workers=get_io_workers(), thread_name_prefix="ChubAvatarWorker")
             futures = []
             for idx, card in enumerate(self.cards):
                 if self._is_aborted:

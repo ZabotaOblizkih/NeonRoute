@@ -85,14 +85,13 @@ class CardItemDelegate(QStyledItemDelegate):
         pass
 
 
-def render_seamless_avatar(
+def render_seamless_avatar_image(
     avatar_path: Optional[Union[Path, str]] = None,
     name: str = "Assistant",
     size: int = 44
-) -> QPixmap:
+) -> QImage:
     """
-    Рендерит круглый аватар без жестких рамок (border: none)
-    с мягким растворением внешнего контура в фон (edge feathering via radial gradient alpha mask).
+    Потокобезопасно рендерит круглый аватар без жестких рамок в QImage (без создания QPixmap).
     """
     scale_factor = 3
     render_size = size * scale_factor
@@ -111,7 +110,7 @@ def render_seamless_avatar(
 
     if p_path and p_path.exists():
         try:
-            orig = QPixmap(str(p_path))
+            orig = QImage(str(p_path))
             if not orig.isNull():
                 orig_w = orig.width()
                 orig_h = orig.height()
@@ -128,7 +127,7 @@ def render_seamless_avatar(
                     path = QPainterPath()
                     path.addEllipse(0.0, 0.0, float(render_size), float(render_size))
                     painter.setClipPath(path)
-                    painter.drawPixmap(0, 0, scaled)
+                    painter.drawImage(0, 0, scaled)
                     painter.setClipping(False)
                     loaded = True
         except Exception as e:
@@ -165,19 +164,22 @@ def render_seamless_avatar(
     painter.drawRect(0, 0, render_size, render_size)
 
     painter.end()
+    return image
 
-    result_pixmap = QPixmap.fromImage(image)
-    result_pixmap.setDevicePixelRatio(scale_factor)
+
+def render_seamless_avatar(avatar_path: Optional[Path | str] = None, name: str = "N", size: int = 44) -> QPixmap:
+    """Рендерит бесшовный круглый аватар в QPixmap (вызывать строго на GUI-потоке)."""
+    result_pixmap = QPixmap.fromImage(render_seamless_avatar_image(avatar_path=avatar_path, name=name, size=size))
+    result_pixmap.setDevicePixelRatio(3.0)
     return result_pixmap
 
 
-def get_cached_circular_avatar(avatar_path: Optional[Path], name: str, size: int = 44) -> QPixmap:
+def get_cached_circular_avatar_image(avatar_path: Optional[Path], name: str, size: int = 44) -> QImage:
     """
-    Возвращает бесшовный круглый аватар из дискового кэша.
-    Если кэш устарел или отсутствует — рендерит через render_seamless_avatar и кэширует.
+    Потокобезопасно возвращает бесшовный круглый аватар в виде QImage из дискового кэша.
     """
     if not avatar_path or not Path(avatar_path).exists():
-        return render_seamless_avatar(None, name=name, size=size)
+        return render_seamless_avatar_image(None, name=name, size=size)
 
     p = Path(avatar_path).resolve()
     try:
@@ -186,24 +188,31 @@ def get_cached_circular_avatar(avatar_path: Optional[Path], name: str, size: int
         cache_file = GALLERY_THUMBS_DIR / f"{p.stem}_{path_hash}_{mtime}_{size}_feathered.png"
 
         if cache_file.exists():
-            pix = QPixmap(str(cache_file))
-            if not pix.isNull():
-                pix.setDevicePixelRatio(3.0)
-                return pix
+            img = QImage(str(cache_file))
+            if not img.isNull():
+                return img
 
         # Удаляем устаревшие файлы превью с прежним mtime перед генерацией нового
         for old_cache in GALLERY_THUMBS_DIR.glob(f"{p.stem}_{path_hash}_*_{size}*.png"):
             if old_cache != cache_file:
                 old_cache.unlink(missing_ok=True)
 
-        # Рендерим и сохраняем компактный кэш
-        pix = render_seamless_avatar(p, name=name, size=size)
-        if not pix.isNull():
-            pix.save(str(cache_file), "PNG")
-        return pix
+        img = render_seamless_avatar_image(p, name=name, size=size)
+        if not img.isNull():
+            img.save(str(cache_file), "PNG")
+        return img
     except Exception as e:
         logger.debug(f"Thumbnail cache fallback for {p.name}: {e}")
-        return render_seamless_avatar(p, name=name, size=size)
+        return render_seamless_avatar_image(p, name=name, size=size)
+
+
+def get_cached_circular_avatar(avatar_path: Optional[Path], name: str, size: int = 44) -> QPixmap:
+    """
+    Возвращает бесшовный круглый аватар из дискового кэша в виде QPixmap (строго GUI-поток).
+    """
+    pix = QPixmap.fromImage(get_cached_circular_avatar_image(avatar_path, name=name, size=size))
+    pix.setDevicePixelRatio(3.0)
+    return pix
 
 
 class CharacterCardWidget(QFrame):

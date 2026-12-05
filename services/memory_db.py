@@ -107,7 +107,19 @@ def _get_embedding_engine():
         if _EMBED_MODEL is None:
             try:
                 from fastembed import TextEmbedding
-                _EMBED_MODEL = TextEmbedding(model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+                import inspect
+                from utils.concurrency import get_embed_threads
+
+                embed_threads = get_embed_threads()
+                model_name = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+                try:
+                    sig = inspect.signature(TextEmbedding.__init__)
+                    if "threads" in sig.parameters:
+                        _EMBED_MODEL = TextEmbedding(model_name=model_name, threads=embed_threads)
+                    else:
+                        _EMBED_MODEL = TextEmbedding(model_name=model_name)
+                except TypeError:
+                    _EMBED_MODEL = TextEmbedding(model_name=model_name)
             except Exception as e:
                 logger.warning(f"FastEmbed initialization error: {e}")
                 _EMBED_MODEL = False

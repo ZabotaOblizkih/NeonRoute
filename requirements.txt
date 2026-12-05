@@ -32,6 +32,7 @@ py7zr>=0.20.0
 # 4. Mobile Companion Server (Autonomous API & SSE Streaming)
 fastapi>=0.100.0
 uvicorn>=0.20.0
+anyio>=3.7.0
 sse-starlette>=2.0.0
 pydantic>=2.0.0
 

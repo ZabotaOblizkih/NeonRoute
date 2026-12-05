@@ -74,10 +74,14 @@ _unmask_tags = CardTranslator.unmask_tags
 
 
 # === ВЫДЕЛЕННЫЙ ВИДЖЕТ КАРТОЧКИ И РЕНДЕРИНГ АВАТАРОВ ===
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from ui.dialogs.gallery.character_card_widget import (
     CardItemDelegate,
     render_seamless_avatar,
     get_cached_circular_avatar,
+    get_cached_circular_avatar_image,
     CharacterCardWidget,
 )
 
@@ -92,6 +96,7 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
     start_session_requested = pyqtSignal(object)  # передает CharacterCard
     character_selected = pyqtSignal(object)       # передает CharacterCard (связка с сессией)
     card_saved = pyqtSignal(object)              # передает CharacterCard
+    _sig_characters_loaded = pyqtSignal(int, list, object)
 
     _mask_tags = CardTranslator.mask_tags
     _unmask_tags = CardTranslator.unmask_tags
@@ -128,6 +133,9 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
         self.current_greeting_idx: int = 0
         self._showing_ru: bool = True
         self.active_companion_idx: int = -1
+        self._load_generation: int = 0
+        self._is_closing: bool = False
+        self._sig_characters_loaded.connect(self._on_characters_loaded)
         self.party_buttons: List[QPushButton] = []
         self._pending_visual_setup_path: Optional[str] = None
         self._awaiting_visual_modal_path: Optional[str] = None
@@ -210,14 +218,17 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
         self._running_analysis_tasks.clear()
 
     def closeEvent(self, event):
+        self._is_closing = True
         self._cleanup_dialog_tasks()
         super().closeEvent(event)
 
     def reject(self):
+        self._is_closing = True
         self._cleanup_dialog_tasks()
         super().reject()
 
     def accept(self):
+        self._is_closing = True
         self._cleanup_dialog_tasks()
         super().accept()
 
@@ -1113,10 +1124,53 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
                 author = m.group(1).strip()
         return author or ""
 
-    def _load_characters(self, select_path: Optional[Path] = None):
-        """Loads all character .json files from CHARACTERS_DIR."""
+    @staticmethod
+    def _prepare_character_entry(json_path: Path) -> Optional[Dict[str, Any]]:
+        """Parses a character card and prepares its QImage avatar safely off the GUI thread."""
+        try:
+            card = TavernParser.parse_file(json_path)
+            card_fields = {
+                "name": card.name,
+                "visual_dna": getattr(card, "visual_dna", "") or "",
+                "description": card.description_ru or card.description or "",
+                "personality": card.personality_ru or card.personality or "",
+                "scenario": card.scenario_ru or card.scenario or "",
+                "system_prompt": getattr(card, "system_prompt", "") or "",
+                "mes_example": card.mes_example_ru or card.mes_example or "",
+                "first_mes": card.first_mes_ru or card.first_mes or "",
+            }
+            active_lore_entries = [e for e in (card.lore_entries or []) if getattr(e, "enabled", True)]
+            lore_texts = [e.content for e in active_lore_entries if getattr(e, "content", "")]
+            base_tokens, lore_tokens = TokenBudgetManager.estimate_card_budget(card_fields, lore_texts)
+            is_lore = bool(getattr(card, "is_lorebook", False))
+            effective_tokens = (base_tokens + lore_tokens) if is_lore else base_tokens
+            traffic = TokenBudgetManager.get_traffic_light(
+                effective_tokens,
+                is_lorebook=is_lore,
+                entry_count=len(active_lore_entries),
+            )
+            badge = traffic["badge"]
+            qimg = get_cached_circular_avatar_image(card.avatar_path, name=card.name, size=44)
+            if is_lore:
+                type_badge = "📚 [Лорбук] "
+            elif getattr(card, "is_group", False):
+                type_badge = "👥 [Групповая] "
+            else:
+                type_badge = ""
+            return {
+                "card": card,
+                "path": json_path,
+                "badge": badge,
+                "type_badge": type_badge,
+                "qimg": qimg,
+            }
+        except Exception as e:
+            logger.warning(f"Error parsing character file {json_path}: {e}")
+            return None
+
+    def _load_characters(self, select_path: Optional[Path] = None, sync: Optional[bool] = None):
+        """Loads all character .json files from CHARACTERS_DIR (offloaded to bounded I/O pool)."""
         self.list_widget.blockSignals(True)
-        # Очищаем все привязанные custom-виджеты перед повторным заполнением
         for i in range(self.list_widget.count()):
             it = self.list_widget.item(i)
             if it:
@@ -1126,71 +1180,107 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
                     w.deleteLater()
         self.list_widget.clear()
         self.characters.clear()
+        self.list_widget.blockSignals(False)
 
         if not CHARACTERS_DIR.exists():
             CHARACTERS_DIR.mkdir(parents=True, exist_ok=True)
 
-        target_row = 0
+        self._load_generation = getattr(self, "_load_generation", 0) + 1
+        gen = self._load_generation
         json_files = sorted(CHARACTERS_DIR.glob("*.json"), key=lambda p: p.name.lower())
 
-        for idx, json_path in enumerate(json_files):
+        if sync is None:
+            sync = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+        if sync or not json_files:
+            prepared = [entry for p in json_files if (entry := self._prepare_character_entry(p)) is not None]
+            self._on_characters_loaded(gen, prepared, select_path)
+            return
+
+        placeholder = QListWidgetItem("Загрузка персонажей...")
+        placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+        self.list_widget.addItem(placeholder)
+
+        def _worker():
+            from utils.concurrency import get_io_workers
+            workers = max(1, min(4, get_io_workers()))
+            prepared: List[Dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="GalleryCardIO") as executor:
+                futures = [executor.submit(self._prepare_character_entry, p) for p in json_files]
+                for fut in futures:
+                    if getattr(self, "_is_closing", False) or gen != getattr(self, "_load_generation", gen):
+                        return
+                    try:
+                        res = fut.result()
+                        if res is not None:
+                            prepared.append(res)
+                    except Exception:
+                        pass
+
+            if getattr(self, "_is_closing", False) or gen != getattr(self, "_load_generation", gen):
+                return
             try:
-                card = TavernParser.parse_file(json_path)
-                entry = {"card": card, "path": json_path}
-                self.characters.append(entry)
+                from PyQt6 import sip
+                if sip.isdeleted(self):
+                    return
+                self._sig_characters_loaded.emit(gen, prepared, select_path)
+            except RuntimeError:
+                pass
 
-                # Estimate card tokens to assign traffic light dot
-                card_fields = {
-                    "name": card.name,
-                    "visual_dna": getattr(card, "visual_dna", "") or "",
-                    "description": card.description_ru or card.description or "",
-                    "personality": card.personality_ru or card.personality or "",
-                    "scenario": card.scenario_ru or card.scenario or "",
-                    "system_prompt": getattr(card, "system_prompt", "") or "",
-                    "mes_example": card.mes_example_ru or card.mes_example or "",
-                    "first_mes": card.first_mes_ru or card.first_mes or ""
-                }
-                active_lore_entries = [e for e in (card.lore_entries or []) if getattr(e, "enabled", True)]
-                lore_texts = [e.content for e in active_lore_entries if getattr(e, "content", "")]
-                base_tokens, lore_tokens = TokenBudgetManager.estimate_card_budget(card_fields, lore_texts)
-                is_lore = bool(getattr(card, "is_lorebook", False))
-                effective_tokens = (base_tokens + lore_tokens) if is_lore else base_tokens
-                traffic = TokenBudgetManager.get_traffic_light(
-                    effective_tokens,
-                    is_lorebook=is_lore,
-                    entry_count=len(active_lore_entries)
-                )
-                badge = traffic["badge"]
+        threading.Thread(target=_worker, daemon=True, name="CharactersGalleryLoader").start()
 
+    def _on_characters_loaded(self, generation: int, prepared: List[Dict[str, Any]], select_path: Optional[Path] = None):
+        """Builds CharacterCardWidget items strictly on the GUI thread, ignoring stale generations."""
+        if getattr(self, "_is_closing", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        if generation != getattr(self, "_load_generation", generation):
+            return
+
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        self.characters.clear()
+
+        target_row = 0
+        for item_data in prepared:
+            card = item_data["card"]
+            json_path = item_data["path"]
+            badge = item_data["badge"]
+            type_badge = item_data["type_badge"]
+            qimg = item_data.get("qimg")
+
+            if isinstance(qimg, QImage) and not qimg.isNull():
+                pix = QPixmap.fromImage(qimg)
+                pix.setDevicePixelRatio(3.0)
+            else:
                 pix = get_cached_circular_avatar(card.avatar_path, name=card.name, size=44)
-                if getattr(card, "is_lorebook", False):
-                    type_badge = "📚 [Лорбук] "
-                elif getattr(card, "is_group", False):
-                    type_badge = "👥 [Групповая] "
-                else:
-                    type_badge = ""
-                # Не передаем QIcon в QListWidgetItem, чтобы нативный рендер Qt не рисовал иконку под карточкой
-                item = QListWidgetItem()
-                item.setText(f"{card.name}  {type_badge}{badge}")
-                item.setData(Qt.ItemDataRole.UserRole, str(json_path))
-                item.setSizeHint(QSize(250, 62))
 
-                card_widget = CharacterCardWidget(
-                    card.name,
-                    pix,
-                    badge_text=badge,
-                    type_badge=type_badge
-                )
-                card_widget.clicked.connect(lambda it=item: self.list_widget.setCurrentItem(it))
-                card_widget.double_clicked.connect(self._start_dialog)
+            self.characters.append({"card": card, "path": json_path})
 
-                self.list_widget.addItem(item)
-                self.list_widget.setItemWidget(item, card_widget)
+            item = QListWidgetItem()
+            item.setText(f"{card.name}  {type_badge}{badge}")
+            item.setData(Qt.ItemDataRole.UserRole, str(json_path))
+            item.setSizeHint(QSize(250, 62))
 
-                if select_path and json_path.resolve() == select_path.resolve():
-                    target_row = self.list_widget.count() - 1
-            except Exception as e:
-                logger.warning(f"Error parsing character file {json_path}: {e}")
+            card_widget = CharacterCardWidget(
+                card.name,
+                pix,
+                badge_text=badge,
+                type_badge=type_badge,
+            )
+            card_widget.clicked.connect(lambda it=item: self.list_widget.setCurrentItem(it))
+            card_widget.double_clicked.connect(self._start_dialog)
+
+            self.list_widget.addItem(item)
+            self.list_widget.setItemWidget(item, card_widget)
+
+            if select_path and json_path.resolve() == select_path.resolve():
+                target_row = self.list_widget.count() - 1
 
         self.list_widget.blockSignals(False)
 

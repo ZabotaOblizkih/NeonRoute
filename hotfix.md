@@ -1,5 +1,24 @@
 # История изменений и релизов NeonRoute
 
+2. Изменённые и добавленные файлы
+
+Адаптивные лимиты CPU и прогрев:
+
+concurrency.py: добавлены единые хелперы get_io_workers() (max(2, min(6, cpu // 2))), get_embed_threads() (max(1, min(4, cpu // 2))) и get_anyio_thread_limit() (max(4, min(8, cpu))).
+memory_db.py: передача threads=get_embed_threads() в TextEmbedding(...) с проверкой сигнатуры и безопасным fallback при TypeError.
+main_window.py: разведение по времени прогрева FastEmbed (delay=3.5 с) и запуска KnowledgeSyncWorker (QTimer.singleShot(2500, ...) при <= 8 ядер и холодном старте LLM), чтобы исключить одновременный пик нагрузки на CPU/диск с llama-server.
+api.py: добавлен lifespan в FastAPI, ограничивающий дефолтный пул AnyIO значением get_anyio_thread_limit().
+chub_catalog_dialog.py и civitai_catalog_dialog.py: фиксированный max_workers=4 заменён на get_io_workers().
+
+Вынос тяжёлого I/O / подготовки данных в фон и защита от гонок:
+
+character_card_widget.py и characters_gallery_dialog.py: выделены потокобезопасные render_seamless_avatar_image и get_cached_circular_avatar_image (QImage-only); _load_characters перенесён в фоновый ThreadPoolExecutor (max_workers=min(4, get_io_workers())) с конвертацией в QPixmap только на GUI-потоке, защитой _load_generation и _is_closing / sip.isdeleted.
+knowledge_manager_dialog.py и knowledge_manager_dialog.py: импорт (_KnowledgeImportWorker) и ручная синхронизация (KnowledgeSyncWorker) переведены в QThread с блокировкой кнопок на время работы и остановкой воркера в closeEvent / reject / accept.
+knowledge_watcher.py: убрано синхронное сканирование _scan_files() из _on_fs_event (проверка перенесена в _on_debounce_timeout), а в stop() добавлено ожидание fallback-воркера _sync_worker (requestInterruption() + quit() + wait(1000)).
+session_controller.py и main_window.py: _switch_to_session выносит clear_kv_slot_cache() и SessionManager.load_session() в фон (SessionSwitchWorker) со счётчиком _session_switch_generation и проверкой _is_closing / sip.isdeleted.
+avatar_renderer.py и chat_list_item.py: декодирование/ресайз кастомных аватаров вынесены в ограниченный пул AvatarPrep (QImage), а QPixmap.fromImage выполняется только на GUI-потоке с защитой _avatar_gen.
+model_discovery_worker.py: добавлены stop() / cancel() и проверки _is_cancelled() для быстрого прерывания при выходе из приложения.
+
 ## v0.9.9.5-beta (2026-12-04)
 
 > **Ключевое обновление:** защита флагов запуска SD WebUI Forge (`--ad-no-huggingface`, дедупликация CLI-аргументов и безопасный headless-режим `--nowebui` с Circuit Breaker), мгновенный показ сгенерированных картинок в чате до выгрузки чекпоинта из VRAM, надёжное сохранение KV-слотов и поддержка `--checkpoint-min-step` для SWA-моделей (Gemma 3/4), устранение задержки `2.5–2.8 с` на первом запросе в `VRAMArbiter`, чистая очистка устаревших бинарников при обновлении `llama.cpp` и штатный холодный старт LLM без выбранной модели.
