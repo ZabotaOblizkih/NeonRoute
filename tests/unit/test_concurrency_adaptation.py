@@ -282,3 +282,168 @@ def test_model_discovery_worker_stop_cancels_mid_flight(qapp):
 
     assert emitted_lms == []
     assert emitted_forge == []
+
+
+def test_warmup_delay_active_and_scheduled_backend_startup(monkeypatch):
+    """Активный старт LLM/Forge и запланированный холодный старт LLM увеличивают задержку до 6.0-8.0с."""
+    from types import SimpleNamespace
+    from services.process_manager import ServerState
+    from services.vram_arbiter import GPUOwner
+    from utils.concurrency import get_background_warmup_delay
+
+    monkeypatch.setattr("os.cpu_count", lambda: 16)
+    healthy_mon = SimpleNamespace(_last_emitted_stats={"vram_total_mb": 8192, "vram_used_mb": 1000}, nvml_initialized=False)
+    idle_arbiter = SimpleNamespace(current_owner=GPUOwner.NONE)
+
+    # 1. Активные переходные состояния LLM
+    for state in (ServerState.STARTING, ServerState.SWITCHING_MODEL, ServerState.RESTORING):
+        pm = SimpleNamespace(_server_state=state, lm_client=None)
+        delay = get_background_warmup_delay(
+            process_manager=pm,
+            system_monitor=healthy_mon,
+            arbiter=idle_arbiter,
+            llm_was_running=True,
+        )
+        assert 6.0 <= delay <= 8.0
+
+    # 2. Активный запуск Forge (_forge_launching или GPUOwner.DIFFUSION)
+    mw_forge = SimpleNamespace(
+        _forge_launching=True,
+        process_manager=SimpleNamespace(_server_state=ServerState.READY, lm_client=None),
+        system_monitor=healthy_mon,
+    )
+    assert 6.0 <= get_background_warmup_delay(mw_forge, arbiter=idle_arbiter, llm_was_running=True) <= 8.0
+
+    diff_arbiter = SimpleNamespace(current_owner=GPUOwner.DIFFUSION)
+    assert 6.0 <= get_background_warmup_delay(
+        process_manager=SimpleNamespace(_server_state=ServerState.READY, lm_client=None),
+        system_monitor=healthy_mon,
+        arbiter=diff_arbiter,
+        llm_was_running=True,
+    ) <= 8.0
+
+    # 3. Запланированный холодный старт локальной LLM (ещё STOPPED, но модель выбрана)
+    pm_cold = SimpleNamespace(_server_state=ServerState.STOPPED, lm_client=SimpleNamespace(_last_loaded_model_id="qwen2.5-7b.gguf"))
+    assert 6.0 <= get_background_warmup_delay(
+        process_manager=pm_cold,
+        system_monitor=healthy_mon,
+        arbiter=idle_arbiter,
+        llm_was_running=False,
+    ) <= 8.0
+
+
+def test_warmup_delay_ready_vram_telemetry_nonblocking(monkeypatch):
+    """Учитывает готовую телеметрию VRAM (< 1200 МБ vs >= 1200 МБ) без вызова nvidia-smi/_poll_hardware."""
+    from types import SimpleNamespace
+    from services.process_manager import ServerState
+    from services.vram_arbiter import GPUOwner
+    from utils.concurrency import get_background_warmup_delay, get_ready_free_vram_mb
+
+    monkeypatch.setattr("os.cpu_count", lambda: 16)
+    monkeypatch.setattr("subprocess.check_output", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("nvidia-smi forbidden")))
+
+    pm_ready = SimpleNamespace(_server_state=ServerState.READY, lm_client=None)
+    idle_arbiter = SimpleNamespace(current_owner=GPUOwner.NONE)
+
+    # Низкая свободная VRAM из кэша _last_emitted_stats (8192 - 7300 = 892 MB < 1200 MB)
+    low_vram_mon = SimpleNamespace(
+        _last_emitted_stats={"vram_total_mb": 8192, "vram_used_mb": 7300},
+        nvml_initialized=False,
+        _poll_hardware=lambda: (_ for _ in ()).throw(AssertionError("_poll_hardware forbidden")),
+    )
+    assert get_ready_free_vram_mb(low_vram_mon) == 892.0
+    delay_low = get_background_warmup_delay(
+        process_manager=pm_ready,
+        system_monitor=low_vram_mon,
+        arbiter=idle_arbiter,
+        llm_was_running=True,
+    )
+    assert 4.0 <= delay_low <= 6.0
+
+    # Нормальная свободная VRAM (8192 - 2000 = 6192 MB >= 1200 MB)
+    ok_vram_mon = SimpleNamespace(
+        _last_emitted_stats={"vram_total_mb": 8192, "vram_used_mb": 2000},
+        nvml_initialized=False,
+    )
+    assert get_ready_free_vram_mb(ok_vram_mon) == 6192.0
+    delay_ok = get_background_warmup_delay(
+        process_manager=pm_ready,
+        system_monitor=ok_vram_mon,
+        arbiter=idle_arbiter,
+        llm_was_running=True,
+    )
+    assert delay_ok == 0.2
+
+    # Готовый NVML при отсутствии _last_emitted_stats
+    fake_pynvml = types.ModuleType("pynvml")
+    fake_pynvml.nvmlDeviceGetMemoryInfo = lambda h: SimpleNamespace(free=512 * 1024 * 1024)
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    nvml_mon = SimpleNamespace(_last_emitted_stats=None, nvml_initialized=True, gpu_handle=object())
+    assert get_ready_free_vram_mb(nvml_mon) == 512.0
+
+
+def test_warmup_delay_missing_telemetry_and_broken_objects(monkeypatch):
+    """При отсутствии телеметрии или битых/неполных объектах не падает и даёт предсказуемый фоллбэк."""
+    from types import SimpleNamespace
+    from utils.concurrency import get_background_warmup_delay, get_ready_free_vram_mb
+
+    class _BrokenAttr:
+        def __getattr__(self, name):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr("os.cpu_count", lambda: 4)
+    assert get_ready_free_vram_mb(None) is None
+    assert get_ready_free_vram_mb(_BrokenAttr()) is None
+    assert get_ready_free_vram_mb(SimpleNamespace(_last_emitted_stats={"vram_total_mb": "bad", "vram_used_mb": None}, nvml_initialized=False)) is None
+
+    # Неполные / битые объекты не бросают исключений; на <= 8 ядрах при llm_was_running=False срабатывает CPU-фоллбэк (3.5с)
+    delay = get_background_warmup_delay(
+        _BrokenAttr(),
+        process_manager=_BrokenAttr(),
+        system_monitor=_BrokenAttr(),
+        arbiter=_BrokenAttr(),
+        config={},
+        llm_was_running=False,
+    )
+    assert delay == 3.5
+
+
+def test_warmup_memory_engine_idempotent_after_lazy_init(tmp_path, monkeypatch):
+    """Повторный/отложенный warmup_memory_engine после ленивой инициализации не дублирует работу и вызывает on_finished."""
+    import services.memory_db as mdb
+
+    init_calls = []
+    sync_calls = []
+    finished_calls = []
+
+    class _SyncThread:
+        def __init__(self, target=None, daemon=None, name=None):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    fake_db = MagicMock()
+    fake_db._sync_checked = True
+    fake_db.sync_and_reindex_facts.side_effect = lambda: (sync_calls.append(1), 0)[1]
+
+    monkeypatch.setattr(mdb.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(mdb, "_EMBED_MODEL", object())
+    monkeypatch.setattr(mdb, "_LANCE_TABLE", object())
+    monkeypatch.setattr(mdb, "_RP_LANCE_TABLE", object())
+    monkeypatch.setattr(mdb, "memory_db", fake_db)
+    monkeypatch.setattr(mdb, "_get_embedding_engine", lambda: (init_calls.append(1), (None, None, None))[1])
+
+    mdb.warmup_memory_engine(delay=0.0, on_finished=lambda: finished_calls.append("ready"))
+    assert finished_calls == ["ready"]
+    assert init_calls == []
+    assert sync_calls == []
+
+    # Если _sync_checked=False (прогрев ещё не выполнялся), warmup_memory_engine выполняет его один раз и ставит _sync_checked=True
+    fake_db._sync_checked = False
+    mdb.warmup_memory_engine(delay=0.0, on_finished=lambda: finished_calls.append("ready2"))
+    assert finished_calls == ["ready", "ready2"]
+    assert init_calls == [1]
+    assert sync_calls == [1]
+    assert fake_db._sync_checked is True

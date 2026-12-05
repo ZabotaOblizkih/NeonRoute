@@ -746,8 +746,14 @@ class MainWindow(
                 from services.memory_db import warmup_memory_engine
                 self._emit_service_state("memory_warmup", ServiceReadiness.WARMING, "Прогрев памяти...")
                 warmup_argos()
-                is_low_mid_cpu = (os.cpu_count() or 4) <= 8
-                warmup_delay = 3.5 if (not llm_was_running and is_low_mid_cpu and not os.environ.get("PYTEST_CURRENT_TEST")) else 0.2
+                if os.environ.get("PYTEST_CURRENT_TEST"):
+                    warmup_delay = 0.2
+                else:
+                    from utils.concurrency import get_background_warmup_delay
+                    warmup_delay = get_background_warmup_delay(
+                        self,
+                        llm_was_running=llm_was_running,
+                    )
                 warmup_memory_engine(
                     delay=warmup_delay,
                     on_finished=lambda: (

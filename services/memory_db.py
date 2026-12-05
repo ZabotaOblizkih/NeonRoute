@@ -1810,19 +1810,41 @@ def handle_memory_command(text: str, db: Optional[MemoryDB] = None) -> Tuple[boo
 # Фоновый прогрев FastEmbed и LanceDB при запуске (устраняет микрофриз первого сообщения)
 import threading
 
+def _is_memory_engine_warmed() -> bool:
+    """Проверяет, инициализированы ли уже эмбеддинги и таблицы LanceDB."""
+    with _EMBED_INIT_LOCK:
+        engine_ready = (
+            _EMBED_MODEL is not None
+            and _LANCE_TABLE is not None
+            and _RP_LANCE_TABLE is not None
+        )
+    if not engine_ready:
+        return False
+    db = globals().get("memory_db")
+    if db is not None and not getattr(db, "_sync_checked", False):
+        return False
+    return True
+
+
 def warmup_memory_engine(delay: float = 6.0, on_finished=None):
     """
     Централизованный фоновый прогрев FastEmbed и LanceDB с отсрочкой (Deferred Warmup),
     чтобы исключить конкуренцию за CPU и шину памяти во время загрузки весов LLM.
+    Идемпотентен: если подсистема уже лениво инициализирована до срабатывания таймера,
+    пропускает повторную работу и переводит статус в READY через on_finished.
     """
     def _run():
         try:
             if delay > 0:
                 time.sleep(delay)
+            if _is_memory_engine_warmed():
+                return
             try:
                 _get_embedding_engine()
-                if "memory_db" in globals() and globals()["memory_db"] is not None:
-                    globals()["memory_db"].sync_and_reindex_facts()
+                db = globals().get("memory_db")
+                if db is not None and not getattr(db, "_sync_checked", False):
+                    db._sync_checked = True
+                    db.sync_and_reindex_facts()
             except Exception as e:
                 logger.debug(f"Async warmup exception: {e}")
         finally:

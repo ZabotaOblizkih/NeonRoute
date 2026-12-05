@@ -1,23 +1,24 @@
 # История изменений и релизов NeonRoute
 
-2. Изменённые и добавленные файлы
+## v0.9.9.6-beta (2026-12-06)
 
-Адаптивные лимиты CPU и прогрев:
+> **Ключевое обновление:** оптимизация запуска приложения — неблокирующий учёт состояния старта локальной LLM / SD WebUI Forge и готовой телеметрии VRAM при планировании фонового прогрева (`MemoryEngine` и `ModelRouter`), идемпотентность отложенного прогрева памяти и адаптивное ограничение потоков I/O и FastEmbed/AnyIO.
 
-concurrency.py: добавлены единые хелперы get_io_workers() (max(2, min(6, cpu // 2))), get_embed_threads() (max(1, min(4, cpu // 2))) и get_anyio_thread_limit() (max(4, min(8, cpu))).
-memory_db.py: передача threads=get_embed_threads() в TextEmbedding(...) с проверкой сигнатуры и безопасным fallback при TypeError.
-main_window.py: разведение по времени прогрева FastEmbed (delay=3.5 с) и запуска KnowledgeSyncWorker (QTimer.singleShot(2500, ...) при <= 8 ядер и холодном старте LLM), чтобы исключить одновременный пик нагрузки на CPU/диск с llama-server.
-api.py: добавлен lifespan в FastAPI, ограничивающий дефолтный пул AnyIO значением get_anyio_thread_limit().
-chub_catalog_dialog.py и civitai_catalog_dialog.py: фиксированный max_workers=4 заменён на get_io_workers().
+### Что изменилось
 
-Вынос тяжёлого I/O / подготовки данных в фон и защита от гонок:
+- **Адаптивный фоновый прогрев без конкуренции с запуском LLM/Forge:** фоновая инициализация векторной памяти (`warmup_memory_engine`) и отложенный расчёт эмбеддингов маршрутизатора (`ModelRouter.update_embeddings_async`) теперь автоматически откладываются на `6.0–7.0 с`, если `llama-server` или SD WebUI Forge находятся в фазе старта/переключения либо запланирован холодный старт локальной модели, а также мягко замедляются (`5.0–6.0 с`) при низкой свободной VRAM (`< 1200 МБ`).
+- **Нулевые блокировки UI-потока:** оценка свободной видеопамяти выполняется строго по уже готовому кэшу `SystemMonitor._last_emitted_stats` или прямому вызову NVML (только при `nvml_initialized=True`), без запуска `nvidia-smi`, `_poll_hardware()` или `time.sleep()` на главном потоке. При отсутствии телеметрии или неполных данных срабатывает безопасный фоллбэк.
+- **Идемпотентный прогрев памяти при раннем запросе:** если пользователь отправил сообщение до срабатывания таймера фонового прогрева и `MemoryDB` / `FastEmbed` уже инициализировались лениво, отложенный прогрев не выполняет повторную индексацию и корректно переводит статус `memory_warmup` в `READY`.
 
-character_card_widget.py и characters_gallery_dialog.py: выделены потокобезопасные render_seamless_avatar_image и get_cached_circular_avatar_image (QImage-only); _load_characters перенесён в фоновый ThreadPoolExecutor (max_workers=min(4, get_io_workers())) с конвертацией в QPixmap только на GUI-потоке, защитой _load_generation и _is_closing / sip.isdeleted.
-knowledge_manager_dialog.py и knowledge_manager_dialog.py: импорт (_KnowledgeImportWorker) и ручная синхронизация (KnowledgeSyncWorker) переведены в QThread с блокировкой кнопок на время работы и остановкой воркера в closeEvent / reject / accept.
-knowledge_watcher.py: убрано синхронное сканирование _scan_files() из _on_fs_event (проверка перенесена в _on_debounce_timeout), а в stop() добавлено ожидание fallback-воркера _sync_worker (requestInterruption() + quit() + wait(1000)).
-session_controller.py и main_window.py: _switch_to_session выносит clear_kv_slot_cache() и SessionManager.load_session() в фон (SessionSwitchWorker) со счётчиком _session_switch_generation и проверкой _is_closing / sip.isdeleted.
-avatar_renderer.py и chat_list_item.py: декодирование/ресайз кастомных аватаров вынесены в ограниченный пул AvatarPrep (QImage), а QPixmap.fromImage выполняется только на GUI-потоке с защитой _avatar_gen.
-model_discovery_worker.py: добавлены stop() / cancel() и проверки _is_cancelled() для быстрого прерывания при выходе из приложения.
+### Технический список изменений (Changelog)
+
+- **Адаптивная конкурентность и VRAM-aware задержка прогрева (`utils/concurrency.py`, `ui/main_window.py`, `services/model_router.py`):**
+  - В `utils/concurrency.py` добавлены `get_io_workers()`, `get_embed_threads()`, `get_anyio_thread_limit()`, `get_ready_free_vram_mb()`, `is_backend_starting_or_scheduled()` и `get_background_warmup_delay()`.
+  - В `MainWindow._start_background_services()` расчёт задержки `warmup_memory_engine()` переведён на `get_background_warmup_delay(self, llm_was_running=llm_was_running)` (с сохранением быстрой задержки `0.2 с` под `PYTEST_CURRENT_TEST`).
+  - В `ModelRouter.update_embeddings_async(delay=None)` добавлен адаптивный расчёт задержки при `delay is None` с сохранением подавления таймера в тестах.
+- **Идемпотентность прогрева памяти (`services/memory_db.py`) и тесты (`tests/unit/test_concurrency_adaptation.py`):**
+  - В `services/memory_db.py` добавлен `_is_memory_engine_warmed()` и защита от дублирующей работы в `warmup_memory_engine()` с сохранением вызова `on_finished()`.
+  - В `tests/unit/test_concurrency_adaptation.py` добавлены unit-тесты на активный/запланированный старт LLM/Forge, готовую телеметрию VRAM, устойчивость к отсутствующим/битым объектам и идемпотентность `warmup_memory_engine()`.
 
 ## v0.9.9.5-beta (2026-12-04)
 

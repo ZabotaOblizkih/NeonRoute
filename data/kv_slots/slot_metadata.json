@@ -1,0 +1,12 @@
+{
+  "filename": "evicted_slot_0_c94f1f27.bin",
+  "model_path": "C:\\Users\\user\\.lmstudio\\models\\zaakirio\\gemma-4-12b-it-uncensored\\gemma-4-12b-it-uncensored-Q4_K_S.gguf",
+  "model_mtime": 1794701673.0,
+  "context_length": 14336,
+  "gpu_layers": 44,
+  "kv_cache_type_k": "q8_0",
+  "kv_cache_type_v": "q8_0",
+  "flash_attn": "on",
+  "mtp_enabled": false,
+  "mtp_draft_max": 0
+}

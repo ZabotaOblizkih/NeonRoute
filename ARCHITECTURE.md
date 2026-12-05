@@ -159,7 +159,7 @@ flowchart TD
    - `ui/dialogs/`: 29 модальных диалогов с ленивой загрузкой через PEP 562 (включая `MobileServerDialog`, `DependencyDialog`, `ModelSamplingDialog`, `ForgeSettingsDialog`).
 5. **Configuration & Utilities (`config.py`, `utils/`)**:
    - `config.py`: единый источник правды (SSOT) путей, лимитов памяти, профилей режимов, динамический метод `get_forge_models_dir()`, независимость от рабочего каталога (CWD-independence).
-   - `utils/`: `system_monitor.py` (NVML/psutil), `health_checker.py` (сокетный опрос без блокировок), `file_utils.py` (атомарная запись `atomic_write_json`), `config_manager.py`.
+   - `utils/`: `concurrency.py` (адаптивные лимиты потоков и неблокирующий расчёт задержки стартового прогрева), `system_monitor.py` (NVML/psutil), `health_checker.py` (сокетный опрос без блокировок), `file_utils.py` (атомарная запись `atomic_write_json`), `config_manager.py`.
 6. **System Entry Point & Logging Hygiene (`main.py`)**:
    - `pythonw.exe` Guard: автоматическое перенаправление `sys.stdout` в `logs/stdout.log` и `sys.stderr` в `logs/stderr.log` при запуске приложения без консоли (`pythonw.exe`), предотвращающее аварийные падения библиотек инференса (`'NoneType' object has no attribute 'write'`).
    - Изоляция сбоев и аварийный дамп: регистрация обработчиков `sys.excepthook`, `threading.excepthook` и активация `faulthandler.enable(file=crash_file)` для гарантированной фиксации трассировок всех потоков в `logs/crash.log` при непредвиденных исключениях и сбоях уровня C-рантайма.
@@ -426,6 +426,7 @@ NeonRoute/
 │
 ├── utils/                               # Системные вспомогательные утилиты
 │   ├── __init__.py                      # Инициализация пакета utils
+│   ├── concurrency.py                   # Адаптивные лимиты потоков и VRAM-aware расчёт задержки прогрева
 │   ├── config_manager.py                # Управление конфигурацией config.json со слиянием дефолтов
 │   ├── file_utils.py                    # Атомарная запись JSON (atomic_write_json) с fsync и защитой от WinError 32
 │   ├── health_checker.py                # Асинхронный сокет-монитор портов (1234, 7860, 5010) без блокировок
@@ -2103,6 +2104,23 @@ $$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text
 4. **Точки интеграции и модальная безопасность**:
    - `DialogControllerMixin.open_bug_report_dialog()` (`ui/controllers/dialog_controller.py`): предотвращает дублирование открытого окна и исключает вложенную модальность (если открыта другая модалка, закрывает её и планирует открытие через `QTimer.singleShot(0, ...)`).
    - Точки входа: меню «Справка» -> «Сообщить об ошибке...» (`ui/builders/menu_builder.py`), вкладка «Справка» в настройках (`SettingsDialog._build_help_page` в `ui/dialogs/settings_dialog.py`), консоль логов (`LogConsoleDialog._open_bug_report` в `ui/log_console.py`) и кнопка «Сообщить об ошибке...» в `global_exception_handler()` (`main.py`) с дедупликацией повторных падений по сигнатуре и cooldown.
+
+---
+
+## 11. Оптимизация запуска и адаптивный фоновый прогрев
+
+Для исключения конкуренции за CPU, шину памяти и VRAM во время холодного старта `llama-server` или SD WebUI Forge без задержки показа `MainWindow` используется неблокирующая схема планирования прогрева:
+
+1. **Адаптивные лимиты и расчёт задержки (`utils/concurrency.py`)**:
+   - `get_io_workers()`, `get_embed_threads()`, `get_anyio_thread_limit()` ограничивают фоновые пулы I/O, FastEmbed/ONNX и `mobile_server` в зависимости от `os.cpu_count()`.
+   - `is_backend_starting_or_scheduled()` безопасно проверяет переходные состояния `ServerState` (`STARTING`, `SWITCHING_MODEL`, `RESTORING`), запуск Forge (`_forge_launching`, `GPUOwner.DIFFUSION`) и запланированный холодный старт локальной LLM (`llm_was_running is False` при наличии настроенной модели).
+   - `get_ready_free_vram_mb()` читает свободную VRAM **исключительно из уже готовой телеметрии** (`SystemMonitor._last_emitted_stats` либо прямой вызов NVML при `nvml_initialized is True`) без запуска `nvidia-smi`, `_poll_hardware()` или `time.sleep()`.
+   - `get_background_warmup_delay()` объединяет эти сигналы с надёжным фоллбэком при неинициализированных объектах или отсутствии телеметрии (`6.0–8.0 с` при активном/запланированном старте бэкенда, `4.0–6.0 с` при свободной VRAM `< 1200 МБ`).
+
+2. **Интеграция и идемпотентность (`ui/main_window.py`, `services/memory_db.py`, `services/model_router.py`)**:
+   - `MainWindow._start_background_services()` передаёт вычисленную задержку в `warmup_memory_engine(delay=...)` (под `PYTEST_CURRENT_TEST` сохраняется быстрый таймер `0.2 с`). Барьер показа окна (`_release_startup_barrier()` / `startup_ready`) не блокируется ожиданием `memory_warmup`.
+   - `warmup_memory_engine()` в `services/memory_db.py` перед инициализацией проверяет `_is_memory_engine_warmed()`: если пользователь отправил запрос раньше окончания таймера и `FastEmbed`/`LanceDB` уже инициализировались лениво под `_EMBED_INIT_LOCK`, повторная работа пропускается, а колбэк `on_finished()` в `finally` штатно переводит `memory_warmup` в `ServiceReadiness.READY`.
+   - `ModelRouter.update_embeddings_async(delay=None)` при `delay is None` использует `get_background_warmup_delay()` (с подавлением отложенного таймера под `PYTEST_CURRENT_TEST`).
 
 
 

@@ -200,7 +200,7 @@ class ModelRouter(metaclass=ModelRouterMeta):
         self._rerun_requested = False
         self._initialized = False
 
-    def update_embeddings_async(self, delay: float = 5.0):
+    def update_embeddings_async(self, delay: Optional[float] = None):
         """
         Запускает обновление векторных эмбеддингов в фоновом потоке без блокировки GUI.
         Поддерживает дедупликацию, коалесинг повторных вызовов и отмену устаревших таймеров.
@@ -211,6 +211,18 @@ class ModelRouter(metaclass=ModelRouterMeta):
         if os.environ.get("PYTEST_CURRENT_TEST"):
             logger.debug("[ModelRouter] Deferred warmup timer suppressed under pytest.")
             return None
+
+        if delay is None:
+            try:
+                from utils.concurrency import get_background_warmup_delay
+                delay = get_background_warmup_delay(
+                    base_delay=5.0,
+                    low_cpu_delay=5.0,
+                    low_vram_delay=6.0,
+                    backend_busy_delay=7.0,
+                )
+            except Exception:
+                delay = 5.0
 
         if delay > 0:
             timer = threading.Timer(delay, self._on_deferred_timer_fired)
