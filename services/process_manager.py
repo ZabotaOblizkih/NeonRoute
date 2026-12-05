@@ -173,6 +173,7 @@ class ProcessManager(QObject):
         self._llama_log_file: Optional[Any] = None
         self._server_state: ServerState = ServerState.STOPPED
         self._process_lock = threading.RLock()
+        self._shutdown_event = threading.Event()
         self._lms_exe: Optional[str] = self._locate_lms()
         self._lms_safe_profile_applied: bool = False
         self._is_loading_lms: bool = False
@@ -1222,6 +1223,93 @@ class ProcessManager(QObject):
             logger.debug(f"[ProcessManager] Пропуск идемпотентной проверки: {err}")
             return False
 
+    def _is_shutdown_requested(self) -> bool:
+        """Проверяет, инициирована ли остановка ProcessManager или закрытие главного окна."""
+        ev = getattr(self, "_shutdown_event", None)
+        if ev is not None and ev.is_set():
+            return True
+        if getattr(self, "_is_shutting_down", False) is True:
+            return True
+        try:
+            parent = self.parent() if callable(getattr(self, "parent", None)) else None
+        except Exception:
+            parent = None
+        if parent is not None:
+            if getattr(parent, "_is_closing", False) is True or getattr(parent, "_shutdown_started", False) is True:
+                return True
+        return False
+
+    def _wait_post_forge_vram_settle(
+        self,
+        max_wait_s: float = 1.1,
+        step_s: float = 0.12,
+        target_vram_mb: float = 400.0,
+        stable_delta_mb: float = 10.0,
+    ) -> Optional[float]:
+        """
+        Короткий адаптивный опрос освобождения VRAM (строго до захвата _process_lock)
+        при возврате llama-server вскоре после освобождения Forge (< 8.0 с).
+        """
+        if self._is_shutdown_requested():
+            return None
+
+        try:
+            from services.vram_arbiter import VRAMArbiter
+
+            arb = VRAMArbiter.get_instance()
+            last_rel = float(getattr(arb, "_last_diffusion_release_ts", 0.0) or 0.0)
+        except Exception:
+            return None
+
+        if last_rel <= 0.0 or (time.monotonic() - last_rel) >= 8.0:
+            return None
+
+        from services.layer_budgeter import LayerBudgeter
+
+        t0 = time.monotonic()
+        prev_vram: Optional[float] = None
+        stable_steps = 0
+        curr_vram = 0.0
+
+        while True:
+            if self._is_shutdown_requested():
+                break
+
+            curr_vram = float(LayerBudgeter.get_current_used_vram_mb() or 0.0)
+            if curr_vram <= 0.0 or curr_vram <= target_vram_mb:
+                break
+
+            if prev_vram is not None and abs(curr_vram - prev_vram) < stable_delta_mb:
+                stable_steps += 1
+                if stable_steps >= 2:
+                    logger.debug(
+                        f"[ProcessManager] Стабилизация VRAM после Forge: {curr_vram:.1f} MB "
+                        f"за {(time.monotonic() - t0):.2f}с (delta < {stable_delta_mb:.0f} MB)."
+                    )
+                    break
+            else:
+                stable_steps = 0
+
+            elapsed = time.monotonic() - t0
+            remaining = max_wait_s - elapsed
+            if remaining <= 1e-4:
+                logger.debug(
+                    f"[ProcessManager] Потолок ожидания VRAM после Forge ({max_wait_s:.2f}с): "
+                    f"used={curr_vram:.1f} MB."
+                )
+                break
+
+            prev_vram = curr_vram
+            wait_s = min(step_s, remaining)
+            ev = getattr(self, "_shutdown_event", None)
+            if ev is not None:
+                if ev.wait(wait_s):
+                    break
+            else:
+                time.sleep(wait_s)
+
+        return curr_vram
+
     def start_llama_server_sync(
         self,
         model_identifier: Optional[str] = None,
@@ -1241,6 +1329,16 @@ class ProcessManager(QObject):
         - Polls GET /v1/models (up to 60s) until HTTP 200 OK
         - Sets state to READY and synchronizes lm_client
         """
+        is_auto_ngl = (
+            gpu_layers is None
+            or str(gpu_layers).strip().lower() == "auto"
+            or gpu_layers == 99
+        )
+        if is_auto_ngl:
+            self._wait_post_forge_vram_settle()
+        if self._is_shutdown_requested():
+            return False
+
         with self._process_lock:
             self.last_error = ""
             self.is_oom_failure = False
@@ -2886,6 +2984,8 @@ class ProcessManager(QObject):
     def shutdown_all(self):
         """Called upon MainWindow close to terminate background subprocesses and free VRAM."""
         logger.info("ProcessManager: shutting down managed processes and releasing VRAM...")
+        if hasattr(self, "_shutdown_event") and self._shutdown_event is not None:
+            self._shutdown_event.set()
 
         # 1. Сначала мгновенно глушим дерево процессов Forge (занимает <0.1 сек)
         if self._forge_process is not None and self._forge_process.pid:
