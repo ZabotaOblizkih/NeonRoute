@@ -233,7 +233,7 @@ ROLEPLAY_DEFAULT_PROMPT = "[Язык: выразительный художес�
 
 # Аппаратный мастер-предохранитель (RTX 5050 Laptop 8GB VRAM)
 HARDWARE_MAX_CONTEXT_LENGTH = 28672     # Абсолютный потолок контекста (28K)
-MASTER_MAX_RESPONSE_TOKENS = 4096       # Абсолютный потолок длины ответа (4K)
+MASTER_MAX_RESPONSE_TOKENS = 12288      # Абсолютный потолок длины ответа (12K)
 
 # Централизованные профили режимов (Single Source of Truth)
 MODE_PROFILES = {

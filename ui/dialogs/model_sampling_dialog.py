@@ -637,7 +637,7 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.lbl_tok = QLabel("Макс. токенов (Max Tokens):", card_tokens)
         self.lbl_tok.setProperty("class", "param_label")
         self.spin_max_tokens = SamplingSpinBox(card_tokens)
-        self.spin_max_tokens.setRange(256, 4096)
+        self.spin_max_tokens.setRange(256, 12288)
         self.spin_max_tokens.setSingleStep(64)
         hdr_tok.addWidget(self.lbl_tok)
         hdr_tok.addStretch()
@@ -645,7 +645,7 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         lay_tokens.addLayout(hdr_tok)
 
         self.slider_max_tokens = SamplingSlider(Qt.Orientation.Horizontal, card_tokens)
-        self.slider_max_tokens.setRange(256, 4096)
+        self.slider_max_tokens.setRange(256, 12288)
         self.slider_max_tokens.setSingleStep(64)
         self.slider_max_tokens.setPageStep(256)
         lay_tokens.addWidget(self.slider_max_tokens)

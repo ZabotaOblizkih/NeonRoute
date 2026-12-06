@@ -383,4 +383,4 @@ def test_core_subsystems_atomic_search_and_budget(smoke_isolation_guard, qapp):
     tier_normal = TokenBudgetManager.calculate_context_budget(2000, mode="assistant", free_vram_mb=2000)
     tier_emergency = TokenBudgetManager.calculate_context_budget(2000, mode="assistant", free_vram_mb=100)
     assert_diag(tier_emergency.max_tokens <= tier_normal.max_tokens, scen, "Аварийный бюджет VRAM <= обычного", True, tier_emergency.max_tokens <= tier_normal.max_tokens)
-    assert_diag(tier_emergency.max_tokens == 512, scen, "Аварийный лимит токенов", 512, tier_emergency.max_tokens)
+    assert_diag(tier_emergency.max_tokens == 9216, scen, "Аварийный лимит токенов", 9216, tier_emergency.max_tokens)

@@ -386,10 +386,12 @@ class AssistantFlowControllerMixin:
 
         if _should_art:
             target_max_tokens = 512
-        elif not is_custom or "max_tokens" not in sampling:
-            target_max_tokens = effective_max_tokens
-        else:
+        elif is_custom and "max_tokens" in sampling:
             target_max_tokens = min(int(user_max_tokens), MASTER_MAX_RESPONSE_TOKENS)
+        elif user_max_tokens is not None and int(user_max_tokens) != 1024:
+            target_max_tokens = max(256, min(int(user_max_tokens), MASTER_MAX_RESPONSE_TOKENS))
+        else:
+            target_max_tokens = effective_max_tokens
         target_ctx_len = mode_profile.get("context_length", 14336)
         if is_custom and sampling.get("context_length"):
             try:

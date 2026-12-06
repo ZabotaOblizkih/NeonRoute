@@ -262,13 +262,13 @@ class TokenBudgetManager:
         Контур 1: Относительный бюджет токенов (Основной регулятор)
         - Целевой контекст активного режима из config.MODE_PROFILES (14336 / 24576 / 28672).
         - ratio = current_prompt_tokens / target_context_window.
-        - Ступень 1 (ratio < 0.60): История = 60 сообщений, max_tokens = 1024.
-        - Ступень 2 (0.60 <= ratio < 0.80): История = 42 сообщения, max_tokens = 768.
-        - Ступень 3 (ratio >= 0.80): История = 24 сообщения, max_tokens = 512.
+        - Ступень 1 (ratio < 0.60): История = 60 сообщений, max_tokens = 12288.
+        - Ступень 2 (0.60 <= ratio < 0.80): История = 42 сообщения, max_tokens = 10240.
+        - Ступень 3 (ratio >= 0.80): История = 24 сообщения, max_tokens = 9216.
 
         Контур 2: Аварийный аппаратный предохранитель (Пожарный рубильник)
         - Если system_monitor.get_free_vram_mb() < 150 (критическая просадка из-за внешних программ):
-          принудительно переключать параметры на Ступень 3 (24 сообщения, max_tokens = 512) независимо от значения ratio.
+          принудительно переключать параметры на Ступень 3 (24 сообщения, max_tokens = 9216) независимо от значения ratio.
         """
         if isinstance(current_prompt_tokens, (list, tuple)):
             prompt_tokens = cls.estimate_messages_tokens(current_prompt_tokens)
@@ -294,15 +294,15 @@ class TokenBudgetManager:
         if ratio < 0.60:
             tier = 1
             history_limit = 60
-            max_tokens = 1024
+            max_tokens = 12288
         elif ratio < 0.80:
             tier = 2
             history_limit = 42
-            max_tokens = 768
+            max_tokens = 10240
         else:
             tier = 3
             history_limit = 24
-            max_tokens = 512
+            max_tokens = 9216
 
         # Контур 2: Аварийный аппаратный предохранитель (< 150 МБ свободной VRAM)
         emergency_threshold = 150
@@ -320,7 +320,7 @@ class TokenBudgetManager:
                     is_emergency = True
                     tier = 3
                     history_limit = 24
-                    max_tokens = 512
+                    max_tokens = 9216
             except (ValueError, TypeError):
                 pass
 

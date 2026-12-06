@@ -201,7 +201,7 @@ def test_assistant_flow_thinking_model_tokens_resolution():
     else:
         target_max_tokens = min(int(sampling["max_tokens"]), MASTER_MAX_RESPONSE_TOKENS)
 
-    assert target_max_tokens == 4096
+    assert target_max_tokens == MASTER_MAX_RESPONSE_TOKENS
 
     # 2. Custom limit user_max_tokens=3500 is preserved, not clamped to 2048
     is_custom = True

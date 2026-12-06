@@ -732,23 +732,23 @@ class TestChatCompletion:
         lms_client._last_loaded_model_id = "test-model"
         self._patch_session_post(monkeypatch, lms_client, mock_post)
 
-        # 1. По умолчанию respect_master_cap=True: запрос 8192 усекается до 4096
+        # 1. По умолчанию respect_master_cap=True: запрос 16384 усекается до MASTER_MAX_RESPONSE_TOKENS (12288)
         lms_client.chat_completion(
             messages=[{"role": "user", "content": "hi"}],
             model="test-model",
-            max_tokens=8192,
+            max_tokens=16384,
             respect_master_cap=True
         )
-        assert captured_payloads[-1]["max_tokens"] == 4096
+        assert captured_payloads[-1]["max_tokens"] == 12288
 
-        # 2. При respect_master_cap=False: запрос 8192 передается напрямую (не усекается до 4096)
+        # 2. При respect_master_cap=False: запрос 16384 передается напрямую (не усекается до 12288)
         lms_client.chat_completion(
             messages=[{"role": "user", "content": "hi"}],
             model="test-model",
-            max_tokens=8192,
+            max_tokens=16384,
             respect_master_cap=False
         )
-        assert captured_payloads[-1]["max_tokens"] == 8192
+        assert captured_payloads[-1]["max_tokens"] == 16384
 
 
 class TestAuditRegressionCases:

@@ -157,7 +157,7 @@ class TestTwoCircuitContextBudget:
         )
         assert decision.tier == 1
         assert decision.history_limit == 60
-        assert decision.max_tokens == 1024
+        assert decision.max_tokens == 12288
         assert pytest.approx(decision.ratio, 0.01) == 0.35
         assert decision.is_emergency is False
         assert decision.target_context_window == 14336
@@ -165,13 +165,13 @@ class TestTwoCircuitContextBudget:
         # Проверка безопасной распаковки в кортеж
         hist_limit, max_tok = decision
         assert hist_limit == 60
-        assert max_tok == 1024
+        assert max_tok == 12288
 
     def test_stage_1_normal_operation_vram_250(self):
         """
         Проверка штатного режима при VRAM = 250 МБ:
         Ранее 250 МБ считались аварией (< 600 МБ), теперь при пороге 150 МБ это штатный режим.
-        При ratio < 0.60 должны отдаваться Ступень 1: 60 сообщений и 1024 токена.
+        При ratio < 0.60 должны отдаваться Ступень 1: 60 сообщений и 12288 токенов.
         """
         target_ctx = 14336
         tokens = int(target_ctx * 0.35)
@@ -183,14 +183,14 @@ class TestTwoCircuitContextBudget:
         )
         assert decision.tier == 1
         assert decision.history_limit == 60
-        assert decision.max_tokens == 1024
+        assert decision.max_tokens == 12288
         assert decision.is_emergency is False
 
     def test_emergency_guard_triggers_at_vram_120(self):
         """
         Проверка аварийного режима при реальном дефиците VRAM = 120 МБ (< 150 МБ):
         Аварийный предохранитель принудительно включает Ступень 3
-        (24 сообщения, max_tokens = 512) даже при низком ratio (0.35).
+        (24 сообщения, max_tokens = 9216) даже при низком ratio (0.35).
         """
         target_ctx = 14336
         tokens = int(target_ctx * 0.35)
@@ -202,7 +202,7 @@ class TestTwoCircuitContextBudget:
         )
         assert decision.tier == 3
         assert decision.history_limit == 24
-        assert decision.max_tokens == 512
+        assert decision.max_tokens == 9216
         assert decision.is_emergency is True
 
     def test_emergency_guard_triggers_regardless_of_ratio(self):
@@ -214,15 +214,15 @@ class TestTwoCircuitContextBudget:
         )
         assert decision.tier == 3
         assert decision.history_limit == 24
-        assert decision.max_tokens == 512
+        assert decision.max_tokens == 9216
         assert decision.is_emergency is True
 
     def test_stage_boundaries_by_ratio(self):
         """
         Проверка переключения ступеней по коэффициенту заполнения:
-        - ratio < 0.60: Ступень 1 (60 сообщ / 1024 токена)
-        - 0.60 <= ratio < 0.80: Ступень 2 (42 сообщ / 768 токенов)
-        - ratio >= 0.80: Ступень 3 (24 сообщ / 512 токенов)
+        - ratio < 0.60: Ступень 1 (60 сообщ / 12288 токенов)
+        - 0.60 <= ratio < 0.80: Ступень 2 (42 сообщ / 10240 токенов)
+        - ratio >= 0.80: Ступень 3 (24 сообщ / 9216 токенов)
         """
         target_ctx = 10000
 
@@ -234,7 +234,7 @@ class TestTwoCircuitContextBudget:
         )
         assert d1.tier == 1
         assert d1.history_limit == 60
-        assert d1.max_tokens == 1024
+        assert d1.max_tokens == 12288
 
         # Граница 2: ratio = 0.60 -> Ступень 2
         d2 = TokenBudgetManager.calculate_context_budget(
@@ -244,7 +244,7 @@ class TestTwoCircuitContextBudget:
         )
         assert d2.tier == 2
         assert d2.history_limit == 42
-        assert d2.max_tokens == 768
+        assert d2.max_tokens == 10240
 
         # Внутри Ступени 2: ratio = 0.79 -> Ступень 2
         d2_upper = TokenBudgetManager.calculate_context_budget(
@@ -254,7 +254,7 @@ class TestTwoCircuitContextBudget:
         )
         assert d2_upper.tier == 2
         assert d2_upper.history_limit == 42
-        assert d2_upper.max_tokens == 768
+        assert d2_upper.max_tokens == 10240
 
         # Граница 3: ratio = 0.80 -> Ступень 3
         d3 = TokenBudgetManager.calculate_context_budget(
@@ -264,7 +264,7 @@ class TestTwoCircuitContextBudget:
         )
         assert d3.tier == 3
         assert d3.history_limit == 24
-        assert d3.max_tokens == 512
+        assert d3.max_tokens == 9216
 
         # Превышение: ratio = 1.20 -> Ступень 3
         d3_over = TokenBudgetManager.calculate_context_budget(
@@ -274,7 +274,7 @@ class TestTwoCircuitContextBudget:
         )
         assert d3_over.tier == 3
         assert d3_over.history_limit == 24
-        assert d3_over.max_tokens == 512
+        assert d3_over.max_tokens == 9216
 
     def test_input_as_messages_list(self):
         """Проверка автоматической оценки токенов списка сообщений."""
@@ -295,7 +295,7 @@ class TestTwoCircuitContextBudget:
         d = TokenBudgetManager.calculate_context_budget(1000, mode="assistant", free_vram_mb=1400)
         assert d["tier"] == 1
         assert d["history_limit"] == 60
-        assert d["max_tokens"] == 1024
+        assert d["max_tokens"] == 12288
         assert d.get("tier") == 1
         assert d.to_dict()["history_limit"] == 60
 
