@@ -138,9 +138,10 @@ def test_engineer_controller_ephemeral_doc_and_mode_check(qapp):
     try:
         assert host.is_engineer_mode_active() is True
         assert host._is_engineering_session() is True
-        host.current_session = {"mode": "assistant"}
-        assert host._is_engineering_session() is False
         assert host._is_ephemeral_doc_request("сделай excel таблицу") is True
         assert host._is_ephemeral_doc_request("напиши веб-сервер на fastapi") is False
+        host.current_session = {"mode": "assistant"}
+        assert host._is_engineering_session() is False
+        assert host._is_ephemeral_doc_request("сделай excel таблицу") is False
     finally:
         host.deleteLater()

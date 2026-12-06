@@ -519,8 +519,9 @@ class ChatFlowControllerMixin:
             if not resolved_image_path and image_attachments:
                 resolved_image_path = str(image_attachments[0].resolve())
 
+            is_eng_for_img = self.is_engineer_mode_active() if hasattr(self, "is_engineer_mode_active") else False
             doc_creation_verbs = ("создай", "сделай", "сверстай", "построй", "перенеси", "таблиц", "документ", "excel", "word", "docx", "xlsx")
-            is_doc_task = bool(resolved_image_path and any(v in user_text.lower() for v in doc_creation_verbs))
+            is_doc_task = bool(is_eng_for_img and resolved_image_path and any(v in user_text.lower() for v in doc_creation_verbs))
 
             if is_doc_task and resolved_image_path:
                 # Отображение сообщения в UI и отправка в инженерный воркер
@@ -688,9 +689,9 @@ class ChatFlowControllerMixin:
             if not is_art_cmd and getattr(self, 'current_mode_is_art', False):
                 self.current_mode_is_art = False
 
-            # Приоритетная маршрутизация: Режим «Инженер» или запрос на работу с документами/скриптами
+            # Приоритетная маршрутизация: исключительно при активном режиме «Инженер»
             is_eng_active = self.is_engineer_mode_active()
-            if is_eng_active or self._is_ephemeral_doc_request(user_query, has_vision=bool(vision_content)):
+            if is_eng_active:
                 if self.chat_history and self.chat_history[-1]["role"] == "user":
                     self.chat_history[-1]["content"] = user_text or user_query
                 if self._dispatch_ephemeral_doc_worker(task_prompt=user_text or user_query, attached_files=attached_copy):

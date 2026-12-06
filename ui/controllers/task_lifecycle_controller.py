@@ -260,8 +260,10 @@ class TaskLifecycleMixin:
                     return
 
         # 3. Assistant Mode: Изолированный контроллер Ассистента (Элария)
-        is_excel = any(k in lower for k in ["excel", "эксель", "таблиц", "смет", "xlsx", "расчет"])
-        is_word = any(k in lower for k in ["word", "ворд", "docx", "документ", "отчет", "реферат", "стать"])
+        from services.engineer_context import EngineerContext
+        doc_intent = EngineerContext.detect_document_intent(query_text)
+        is_excel = doc_intent["is_excel"]
+        is_word = doc_intent["is_word"]
 
         logger.debug(
             "[SendFlow] _route_and_enqueue: mode=%r, is_eng=%s, has_vision=%s, is_excel=%s, is_word=%s",

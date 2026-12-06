@@ -125,15 +125,25 @@ def test_no_cowboy_shot_in_any_directive():
     assert "cowboy shot" not in HUMAN_KEYWORDS
 
 
-def test_model_router_dynamic_default():
+def test_model_router_dynamic_default(tmp_path):
     """Проверяет, что дефолтная модель берется динамически из активных профилей."""
-    router = ModelRouter.get_instance()
-    def_prof = router.get_default_profile()
-    assert def_prof is not None
-    assert "name" in def_prof
-    assert def_prof.get("architecture") in ("sd15", "sdxl")
-    # Убеждаемся, что ID дефолта не жестко зашит
-    assert def_prof.get("active", True) is not False
+    import json
+    from services.model_router import DEFAULT_ROUTER_MODELS
+
+    models_file = tmp_path / "art_director_models.json"
+    models_file.write_text(json.dumps({"models": DEFAULT_ROUTER_MODELS}, ensure_ascii=False), encoding="utf-8")
+
+    ModelRouter.reset_instance()
+    try:
+        router = ModelRouter(data_path=models_file, auto_load=True)
+        def_prof = router.get_default_profile()
+        assert def_prof is not None
+        assert "name" in def_prof
+        assert def_prof.get("architecture") in ("sd15", "sdxl")
+        # Убеждаемся, что ID дефолта не жестко зашит
+        assert def_prof.get("active", True) is not False
+    finally:
+        ModelRouter.reset_instance()
 
 
 def test_normalize_model_choice():

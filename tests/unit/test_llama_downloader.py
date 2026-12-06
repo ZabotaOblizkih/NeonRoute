@@ -21,6 +21,13 @@ from services.llama_downloader import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_download_tempdir(tmp_path_factory, monkeypatch):
+    """Изолирует кэш скачивания от общей папки TEMP и от tmp_path теста при pytest-xdist."""
+    dl_tmp = tmp_path_factory.mktemp("llama_dl_temp")
+    monkeypatch.setattr("services.llama_downloader.tempfile.gettempdir", lambda: str(dl_tmp))
+
+
 MOCK_ASSETS = [
     {
         "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",

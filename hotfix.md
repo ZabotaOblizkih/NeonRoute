@@ -2,27 +2,38 @@
 
 ## v0.9.9.6-beta (2026-12-06)
 
-> **Ключевое обновление:** оптимизация запуска приложения — неблокирующий учёт состояния старта локальной LLM / SD WebUI Forge и готовой телеметрии VRAM при планировании фонового прогрева (`MemoryEngine` и `ModelRouter`), идемпотентность отложенного прогрева памяти и адаптивное ограничение потоков I/O и FastEmbed/AnyIO.
+> **Ключевое обновление:** ускорение запуска приложения и отзывчивости интерфейса — адаптивное управление потоками CPU/I/O и фоновым прогревом (`MemoryEngine` / `ModelRouter`) с учётом старта LLM/Forge и свободной VRAM, вынос тяжёлых операций (загрузка галереи персонажей, аватары, переключение сессий, импорт и синхронизация базы знаний) в фоновые потоки без фризов UI, быстрый опрос освобождения VRAM после выгрузки SD Forge, а также единый Fluent-стиль каталога Chub.ai и исправление нижней панели кнопок галереи персонажей.
 
 ### Что изменилось
 
-- **Адаптивный фоновый прогрев без конкуренции с запуском LLM/Forge:** фоновая инициализация векторной памяти (`warmup_memory_engine`) и отложенный расчёт эмбеддингов маршрутизатора (`ModelRouter.update_embeddings_async`) теперь автоматически откладываются на `6.0–7.0 с`, если `llama-server` или SD WebUI Forge находятся в фазе старта/переключения либо запланирован холодный старт локальной модели, а также мягко замедляются (`5.0–6.0 с`) при низкой свободной VRAM (`< 1200 МБ`).
-- **Нулевые блокировки UI-потока:** оценка свободной видеопамяти выполняется строго по уже готовому кэшу `SystemMonitor._last_emitted_stats` или прямому вызову NVML (только при `nvml_initialized=True`), без запуска `nvidia-smi`, `_poll_hardware()` или `time.sleep()` на главном потоке. При отсутствии телеметрии или неполных данных срабатывает безопасный фоллбэк.
-- **Идемпотентный прогрев памяти при раннем запросе:** если пользователь отправил сообщение до срабатывания таймера фонового прогрева и `MemoryDB` / `FastEmbed` уже инициализировались лениво, отложенный прогрев не выполняет повторную индексацию и корректно переводит статус `memory_warmup` в `READY`.
-- **Короткий адаптивный опрос освобождения VRAM при возврате `llama-server` после Forge:** перед расчётом слоёв (`LayerBudgeter`) после недавней выгрузки SD WebUI Forge (`< 8.0 с`) `ProcessManager` выполняет быстрый неблокирующий опрос `used_vram` (шаг `0.12 с`, потолок `1.1 с`, до захвата `_process_lock`) с мгновенным выходом при падении занятости `<= 400 МБ`, стабилизации или закрытии приложения.
+#### Оптимизация запуска, отзывчивость UI и работа с памятью / VRAM
+
+- **Адаптивный фоновый прогрев без конкуренции с запуском LLM/Forge:** фоновая инициализация векторной памяти (`warmup_memory_engine`) и отложенный расчёт эмбеддингов маршрутизатора (`ModelRouter.update_embeddings_async`) автоматически откладываются на `6.0–7.0 с`, если `llama-server` или SD WebUI Forge находятся в фазе старта/переключения либо запланирован холодный старт модели, и мягко замедляются (`5.0–6.0 с`) при низкой свободной VRAM (`< 1200 МБ`). Оценка свободной видеопамяти выполняется строго по готовой телеметрии без блокировки UI-потока.
+- **Идемпотентный прогрев памяти при раннем запросе и адаптивные лимиты CPU:** если пользователь отправил сообщение до срабатывания таймера фонового прогрева, повторная индексация не запускается; число потоков `FastEmbed`, пулов I/O и `AnyIO` в мобильном сервере теперь автоматически адаптируется под количество ядер процессора ПК.
+- **Вынос тяжёлой загрузки данных и аватаров в фон (нулевые фризы интерфейса):** переключение между диалогами в списке сессий, загрузка карточек в галерее персонажей, подготовка круговых аватаров в чате, а также импорт и ручная синхронизация базы знаний вынесены в фоновые потоки с защитой от гонок при быстром переключении или закрытии окон.
+- **Быстрый опрос освобождения VRAM после выгрузки SD Forge:** при возврате `llama-server` после недавней выгрузки SD WebUI Forge (`< 8.0 с`) система выполняет короткий неблокирующий опрос занятой видеопамяти (шаг `0.12 с`, потолок `1.1 с`) с мгновенным выходом при падении занятости `<= 400 МБ` или стабилизации.
+
+#### Интерфейс каталога Chub.ai и галереи персонажей
+
+- **Каталог Chub.ai в едином стиле NeonRoute:** окно каталога персонажей переведено на безрамочный `IsolatedFramelessDialog` с `FluentTitleBar` и адаптивной палитрой; исправлена читаемость выпадающих списков и чекбоксов (`🇷🇺 На русском`, `18+ (NSFW)`), оформлены правая панель предпросмотра, прогресс-бар и сплиттер.
+- **Аккуратная нижняя панель кнопок в галерее персонажей:** убраны дублирующие эмодзи из текста кнопок с векторными иконками (`Создать`, `Каталог Chub.ai`, `Импорт карты`, `Удалить`, `Сохранить`, `Выбрать компаньона`, `Отмена`), добавлены подробные всплывающие подсказки, а ширина кнопок зафиксирована так, чтобы текст не обрезался даже при минимальной ширине окна (`980 px`).
+
+---
 
 ### Технический список изменений (Changelog)
 
-- **Адаптивная конкурентность и VRAM-aware задержка прогрева (`utils/concurrency.py`, `ui/main_window.py`, `services/model_router.py`):**
-  - В `utils/concurrency.py` добавлены `get_io_workers()`, `get_embed_threads()`, `get_anyio_thread_limit()`, `get_ready_free_vram_mb()`, `is_backend_starting_or_scheduled()` и `get_background_warmup_delay()`.
-  - В `MainWindow._start_background_services()` расчёт задержки `warmup_memory_engine()` переведён на `get_background_warmup_delay(self, llm_was_running=llm_was_running)` (с сохранением быстрой задержки `0.2 с` под `PYTEST_CURRENT_TEST`).
-  - В `ModelRouter.update_embeddings_async(delay=None)` добавлен адаптивный расчёт задержки при `delay is None` с сохранением подавления таймера в тестах.
-- **Идемпотентность прогрева памяти (`services/memory_db.py`) и тесты (`tests/unit/test_concurrency_adaptation.py`):**
-  - В `services/memory_db.py` добавлен `_is_memory_engine_warmed()` и защита от дублирующей работы в `warmup_memory_engine()` с сохранением вызова `on_finished()`.
-  - В `tests/unit/test_concurrency_adaptation.py` добавлены unit-тесты на активный/запланированный старт LLM/Forge, готовую телеметрию VRAM, устойчивость к отсутствующим/битым объектам и идемпотентность `warmup_memory_engine()`.
-- **Короткий опрос VRAM после Forge (`services/process_manager.py`, `tests/unit/test_post_forge_vram_poll.py`):**
-  - В `ProcessManager` добавлены `_shutdown_event`, `_is_shutdown_requested()` и `_wait_post_forge_vram_settle(max_wait_s=1.1, step_s=0.12)`, вызываемый в `start_llama_server_sync()` строго до захвата `self._process_lock` (с установкой `_shutdown_event` в `shutdown_all()`).
-  - В `tests/unit/test_post_forge_vram_poll.py` добавлены unit-тесты на ранний выход (`<= 400 МБ` / стабилизация), жёсткий потолок `<= 1.2 с`, мгновенный выход при `0.0` / остановке и порядок вызова до `_process_lock`.
+- **Адаптивная конкурентность, VRAM-aware задержка прогрева и опрос после Forge (`utils/concurrency.py`, `ui/main_window.py`, `services/model_router.py`, `services/memory_db.py`, `services/process_manager.py`, `mobile_server/api.py`):**
+  - В `utils/concurrency.py` реализованы `get_io_workers()`, `get_embed_threads()`, `get_anyio_thread_limit()`, `get_ready_free_vram_mb()`, `is_backend_starting_or_scheduled()` и `get_background_warmup_delay()`.
+  - В `MainWindow._start_background_services()` и `ModelRouter.update_embeddings_async()` подключён адаптивный расчёт задержки прогрева, а также разведены по времени прогрев `FastEmbed` (`3.5 с`) и запуск `KnowledgeSyncWorker` (`2.5 с`) при `<= 8` ядрах и холодном старте LLM.
+  - В `services/memory_db.py` добавлены `_is_memory_engine_warmed()` (идемпотентность `warmup_memory_engine()`) и передача `threads=get_embed_threads()` в `TextEmbedding(...)`; в `mobile_server/api.py` добавлен `lifespan`, ограничивающий пул `AnyIO` значением `get_anyio_thread_limit()`.
+  - В `ProcessManager` добавлены `_shutdown_event`, `_is_shutdown_requested()` и `_wait_post_forge_vram_settle(max_wait_s=1.1, step_s=0.12)` в `start_llama_server_sync()` до захвата `_process_lock`.
+- **Вынос I/O и подготовки данных в фоновые потоки (`ui/components/character_card_widget.py`, `ui/dialogs/characters_gallery_dialog.py`, `ui/dialogs/knowledge_manager_dialog.py`, `services/knowledge_watcher.py`, `ui/controllers/session_controller.py`, `ui/components/bubbles/avatar_renderer.py`, `ui/components/chat_list_item.py`, `ui/workers/model_discovery_worker.py`):**
+  - Выделены потокобезопасные `render_seamless_avatar_image` и `get_cached_circular_avatar_image` (`QImage`-only), переведена загрузка карточек персонажей (`_load_characters`) в `ThreadPoolExecutor` с защитой `_load_generation`, а декодирование кастомных аватаров в списке чатов вынесено в пул `AvatarPrep` с защитой `_avatar_gen`.
+  - Импорт (`_KnowledgeImportWorker`) и ручная синхронизация (`KnowledgeSyncWorker`) в `KnowledgeManagerDialog` переведены в `QThread` с блокировкой кнопок и остановкой при закрытии; из `KnowledgeWatcher._on_fs_event` убрано синхронное сканирование `_scan_files()`, а в `stop()` добавлено ожидание `_sync_worker`.
+  - В `SessionController._switch_to_session` очистка KV-слота и загрузка сессии переведены в фоновый `SessionSwitchWorker` со счётчиком `_session_switch_generation`; в `ModelDiscoveryWorker` добавлены `stop()` / `cancel()` и проверки `_is_cancelled()`.
+- **Единый Fluent-стиль каталога Chub.ai и галерея персонажей (`ui/dialogs/chub_catalog_dialog.py`, `ui/dialogs/characters_gallery_dialog.py`):**
+  - `ChubCatalogDialog` переведён на `IsolatedFramelessDialog` с `FluentTitleBar` (`46 px`, скругление `14 px`) и адаптивной палитрой, исправлены стили `QComboBox QAbstractItemView`, `QCheckBox`, `RightPreviewPanel`, `QProgressBar` и `QSplitter::handle`, добавлен `_cleanup_workers()` при закрытии.
+  - В `CharactersGalleryDialog` очищены дублирующие эмодзи на кнопках нижней панели (`btn_bar.setSpacing(8)`), выставлена минимальная ширина `sizeHint().width() + 14` и добавлены `toolTip`.
 
 ## v0.9.9.5-beta (2026-12-04)
 

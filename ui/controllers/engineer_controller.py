@@ -20,19 +20,6 @@ from utils.config_manager import ConfigManager
 
 logger = logging.getLogger("NeonRoute.EngineerController")
 
-DOC_TASK_MARKERS = (
-    ".xlsx", ".docx", ".xls", ".doc", ".py", ".pyw",
-    "эксель", "excel", "таблиц", "ворд", "word", "отчет", "отчёт",
-    "приказ", "договор", "контракт", "соглашени", "смета",
-    "сформируй файл", "создай файл", "сделай файл", "создай документ",
-    "сделай документ", "сформируй документ", "создай таблицу", "сделай таблицу",
-    "выгрузи в файл", "сохрани в файл", "напиши скрипт", "создай скрипт",
-    "сделай скрипт", "запусти скрипт", "напиши программу", "создай программу",
-    "график", "диаграмм", "найди файл", "в каком файле", "поищи файл",
-    "тетрис", "змейка", "сделай игру", "напиши игру", "создай игру", "код на питоне",
-    "скрипт на питоне", "напиши код", "создай код", "поменяй в коде", "замени в файле", "исправь код", "исправь скрипт"
-)
-
 
 class EngineerControllerMixin:
     """Миксин для MainWindow, изолирующий все инженерные функции."""
@@ -217,15 +204,15 @@ class EngineerControllerMixin:
                 inspector.show_error(Path(script_path).name, line_num, msg)
 
     def _is_ephemeral_doc_request(self, user_query: str, has_vision: bool = False) -> bool:
+        if not self.is_engineer_mode_active():
+            return False
         if has_vision or getattr(self, "current_mode", "assistant") == "roleplay":
             return False
         lower_t = (user_query or "").lower().strip()
         if lower_t.startswith(('!art', '!арт', '!img', '!картинка')):
             return False
-        from services.subagent_engineer import SubagentEngineer
-        if SubagentEngineer._is_document_task(lower_t):
-            return True
-        return any(m in lower_t for m in DOC_TASK_MARKERS)
+        from services.engineer_context import EngineerContext
+        return EngineerContext.detect_document_intent(user_query)["is_doc"]
 
     def _dispatch_ephemeral_doc_worker(
         self,
@@ -261,8 +248,9 @@ class EngineerControllerMixin:
         action_name = ""
         is_analysis = False
 
-        from services.subagent_engineer import SubagentEngineer
-        is_doc_task = SubagentEngineer._is_document_task(task_prompt)
+        from services.engineer_context import EngineerContext
+        doc_intent = EngineerContext.detect_document_intent(task_prompt)
+        is_doc_task = doc_intent["is_doc"]
         lower_prompt = task_prompt.lower()
 
         # 1. Поиск вложенного изображения (макета)
@@ -296,12 +284,13 @@ class EngineerControllerMixin:
                     action_name = f"📝 Создание документа «{doc_name}»"
                 context_hint = doc_name
             else:
-                if any(k in lower_prompt for k in (".xlsx", ".xls", "эксель", "excel", "таблиц", "смет", "ведомост")):
+                if doc_intent["is_excel"]:
                     action_name = "📊 Создание таблицы (Excel)"
-                elif any(k in lower_prompt for k in (".docx", ".doc", "ворд", "word", "приказ", "договор")):
-                    action_name = "📝 Создание документа (Word)"
-                elif any(k in lower_prompt for k in ("отчет", "отчёт")):
-                    action_name = "📊 Формирование отчета"
+                elif doc_intent["is_word"]:
+                    if any(k in lower_prompt for k in ("отчет", "отчёт")):
+                        action_name = "📊 Формирование отчета"
+                    else:
+                        action_name = "📝 Создание документа (Word)"
                 else:
                     action_name = "📄 Генерация документа"
                 context_hint = ""

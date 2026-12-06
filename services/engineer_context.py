@@ -21,6 +21,25 @@ BINARY_EXTENSIONS: Set[str] = {
 }
 MAX_FULL_CODE_LINES: int = 600
 
+_EXCEL_DOC_RE = re.compile(
+    r"(?<!\.)\.(?:xlsx|xls|csv)(?![a-zA-Z0-9_])"
+    r"|\b(?:excel|xlsx)\b"
+    r"|(?<![а-яёa-zA-Z0-9_])(?:эксель|таблиц(?:[ауые]|ой|ей|ам|ами|ах)?|смет(?:[ауые]|ой|ам|ами|ах)?|расч[её]т(?:[ауеы]|ом|ов|ам|ами|ах)?|ведомост(?:[ьи]|ью|ей|ям|ями|ях)?)(?![а-яёa-zA-Z0-9_])",
+    re.IGNORECASE,
+)
+
+_WORD_DOC_RE = re.compile(
+    r"(?<!\.)\.(?:docx|doc)(?![a-zA-Z0-9_])"
+    r"|\b(?:word|docx)\b"
+    r"|(?<![а-яёa-zA-Z0-9_])(?:ворд|документ(?:[ауые]|ом|ов|ам|ами|ах)?|отч[её]т(?:[ауеы]|ом|ов|ам|ами|ах)?|реферат(?:[ауеы]|ом|ов|ам|ами|ах)?|стать(?:[яиею]|ей|ёй|ям|ями|ях)|приказ(?:[ауеы]|ом|ов)?|договор(?:[ауеы]|ом|ов)?|контракт(?:[ауеы]|ом|ов)?|соглашени(?:[еяюи]|ем|й|ям|ями|ях)?)(?![а-яёa-zA-Z0-9_])",
+    re.IGNORECASE,
+)
+
+_GENERIC_DOC_RE = re.compile(
+    r"(?<!\.)\.pdf(?![a-zA-Z0-9_])",
+    re.IGNORECASE,
+)
+
 
 class _RunResultWrapper:
     def __init__(self, res):
@@ -164,10 +183,24 @@ class EngineerContext:
         return any(re.search(pat, line) for line in code.splitlines() for pat in strong_py)
 
     @staticmethod
+    def detect_document_intent(task_text: str) -> Dict[str, bool]:
+        """Единый SSOT-детектор намерения работы с документами (.docx/.xlsx/.pdf) со строгими границами слов."""
+        t = (task_text or "").strip()
+        if not t:
+            return {"is_doc": False, "is_word": False, "is_excel": False}
+        is_excel = bool(_EXCEL_DOC_RE.search(t))
+        is_word = bool(_WORD_DOC_RE.search(t))
+        is_generic = bool(_GENERIC_DOC_RE.search(t))
+        return {
+            "is_doc": is_excel or is_word or is_generic,
+            "is_word": is_word,
+            "is_excel": is_excel,
+        }
+
+    @staticmethod
     def is_document_task(task_text: str) -> bool:
         """Фасад обратной совместимости для внешних вызовов (например, из engineer_controller)."""
-        t = (task_text or "").lower()
-        return any(ext in t for ext in ('.xlsx', '.docx', '.xls', '.doc', 'excel', 'эксель', 'word', 'ворд', 'таблиц', 'смет'))
+        return EngineerContext.detect_document_intent(task_text)["is_doc"]
 
     @staticmethod
     def extract_pure_py(raw_text: str, orig_content: Optional[str] = None) -> str:
