@@ -129,3 +129,33 @@ def test_memory_db_add_reminder_idempotency_and_due_lifecycle(temp_memory_db):
 
     assert temp_memory_db.mark_reminder_done(due_id) is True
     assert not any(item["id"] == due_id for item in temp_memory_db.get_due_reminders())
+
+
+def test_tool_engine_set_reminder_dmy_ambiguous_date(temp_memory_db):
+    """Parses ambiguous DD.MM.YYYY HH:MM:SS (e.g. 07.12.2026 01:00:00) as DMY, not MDY."""
+    fixed_now = datetime(2026, 12, 7, 0, 19, 43)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
+
+    with patch("datetime.datetime", _FixedDatetime):
+        res = ToolEngine.execute_tool_call(
+            ToolCall(
+                name="set_reminder",
+                params={"text": "Проверить релиз", "time": "07.12.2026 01:00:00"},
+            )
+        )
+        assert res.success is True
+        assert "2026-12-07 01:00:00" in res.output
+
+        res_dmy_hm = ToolEngine.execute_tool_call(
+            ToolCall(
+                name="set_reminder",
+                params={"text": "Вечерний созвон", "time": "07.12.2026 20:30"},
+            )
+        )
+        assert res_dmy_hm.success is True
+        assert "2026-12-07 20:30:00" in res_dmy_hm.output
+

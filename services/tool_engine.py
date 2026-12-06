@@ -866,20 +866,15 @@ class ToolEngine:
             unit_map = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
             target_dt = now + timedelta(**{unit_map[unit]: val})
         if not target_dt:
-            try:
-                import dateparser
-                settings = {
-                    'PREFER_DATES_FROM': 'future',
-                    'RELATIVE_BASE': now,
-                    'RETURN_AS_TIMEZONE_AWARE': False
-                }
-                norm_time = re.sub(r'\b(?:в|at|к)\s+', '', clean_time, flags=re.IGNORECASE).strip()
-                norm_time = re.sub(r'\s+года?\b', '', norm_time, flags=re.IGNORECASE).strip()
-                target_dt = dateparser.parse(norm_time, languages=['ru', 'en'], settings=settings)
-            except Exception:
-                pass
-        if not target_dt:
-            for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M", "%d.%m.%Y", "%H:%M:%S", "%H:%M"]:
+            for fmt in [
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M",
+                "%d.%m.%Y %H:%M:%S",
+                "%d.%m.%Y %H:%M",
+                "%d.%m.%Y",
+                "%H:%M:%S",
+                "%H:%M",
+            ]:
                 try:
                     parsed = datetime.strptime(clean_time, fmt)
                     if fmt in ["%H:%M:%S", "%H:%M"]:
@@ -893,6 +888,20 @@ class ToolEngine:
                     break
                 except ValueError:
                     continue
+        if not target_dt:
+            try:
+                import dateparser
+                settings = {
+                    'PREFER_DATES_FROM': 'future',
+                    'RELATIVE_BASE': now,
+                    'RETURN_AS_TIMEZONE_AWARE': False,
+                    'DATE_ORDER': 'DMY',
+                }
+                norm_time = re.sub(r'\b(?:в|at|к)\s+', '', clean_time, flags=re.IGNORECASE).strip()
+                norm_time = re.sub(r'\s+года?\b', '', norm_time, flags=re.IGNORECASE).strip()
+                target_dt = dateparser.parse(norm_time, languages=['ru', 'en'], settings=settings)
+            except Exception:
+                pass
         if not target_dt:
             logger.warning(f"[Reminder] Невалидное время от модели: raw={time!r}, parsed={target_dt}")
             return f"[Ошибка]: Не удалось распознать время '{time}'."
