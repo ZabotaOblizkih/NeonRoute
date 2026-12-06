@@ -1051,39 +1051,55 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
 
         # --- BOTTOM ACTION BAR ---
         btn_bar = QHBoxLayout()
-        btn_bar.setSpacing(10)
+        btn_bar.setSpacing(8)
 
-        self.btn_create = PushButton(FIF.ADD, "+ Создать", self)
+        self.btn_create = PushButton(FIF.ADD, "Создать", self)
+        self.btn_create.setToolTip("Создать нового персонажа")
         self.btn_create.clicked.connect(self._create_new_character)
         btn_bar.addWidget(self.btn_create)
 
-        self.btn_chub = PushButton(FIF.GLOBE, "🌐 Добавить с Chub.ai", self)
+        self.btn_chub = PushButton(FIF.GLOBE, "Каталог Chub.ai", self)
+        self.btn_chub.setToolTip("Открыть каталог персонажей Chub.ai")
         self.btn_chub.clicked.connect(self._open_chub_catalog)
         btn_bar.addWidget(self.btn_chub)
 
-        self.btn_import = PushButton(FIF.DOWNLOAD, "📥 Импортировать карту", self)
+        self.btn_import = PushButton(FIF.DOWNLOAD, "Импорт карты", self)
+        self.btn_import.setToolTip("Импортировать карту персонажа (PNG / JSON)")
         self.btn_import.clicked.connect(self._import_character)
         btn_bar.addWidget(self.btn_import)
 
-        self.btn_delete = PushButton(FIF.DELETE, "🗑️ Удалить", self)
+        self.btn_delete = PushButton(FIF.DELETE, "Удалить", self)
+        self.btn_delete.setToolTip("Удалить выбранного персонажа")
         self.btn_delete.clicked.connect(self._delete_character)
         btn_bar.addWidget(self.btn_delete)
 
         btn_bar.addStretch()
 
-        self.btn_save = PushButton(FIF.SAVE, "💾 Сохранить изменения", self)
+        self.btn_save = PushButton(FIF.SAVE, "Сохранить", self)
         self.btn_save.setObjectName("btn_save")
+        self.btn_save.setToolTip("Сохранить изменения карточки")
         self.btn_save.clicked.connect(self._save_changes)
         btn_bar.addWidget(self.btn_save)
 
-        self.btn_start_dialog = PrimaryPushButton("🎴 Выбрать компаньона", self)
+        self.btn_start_dialog = PrimaryPushButton("Выбрать компаньона", self)
         self.btn_start_dialog.setObjectName("btn_start_dialog")
         self.btn_start_dialog.clicked.connect(self._start_dialog)
         btn_bar.addWidget(self.btn_start_dialog)
 
-        self.btn_close = TransparentPushButton("✕ Отмена", self)
+        self.btn_close = TransparentPushButton("Отмена", self)
         self.btn_close.clicked.connect(self.reject)
         btn_bar.addWidget(self.btn_close)
+
+        for _b in (
+            self.btn_create,
+            self.btn_chub,
+            self.btn_import,
+            self.btn_delete,
+            self.btn_save,
+            self.btn_start_dialog,
+            self.btn_close,
+        ):
+            _b.setMinimumWidth(_b.sizeHint().width() + 14)
 
         body_layout.addLayout(btn_bar)
         root_layout.addWidget(self.body_widget, stretch=1)
@@ -1537,7 +1553,7 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
             if hasattr(self, "processing_banner"):
                 self.processing_banner.setVisible(False)
             self.btn_start_dialog.setEnabled(False)
-            self.btn_start_dialog.setText("🎴 Выбрать компаньона")
+            self.btn_start_dialog.setText("Выбрать компаньона")
             self.btn_start_dialog.setToolTip("")
             return
 
@@ -1546,7 +1562,7 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
             if hasattr(self, "processing_banner"):
                 self.processing_banner.setVisible(False)
             self.btn_start_dialog.setEnabled(False)
-            self.btn_start_dialog.setText("🎴 Выбрать компаньона")
+            self.btn_start_dialog.setText("Выбрать компаньона")
             self.btn_start_dialog.setToolTip(
                 "Это модуль правил мира (Лорбук).\n"
                 "Подключите его к активной игре через окно «📜 Правила мира и Лор»."
@@ -1559,12 +1575,12 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
         if active_tasks:
             self.processing_banner.setVisible(True)
             self.btn_start_dialog.setEnabled(False)
-            self.btn_start_dialog.setText("⏳ Распознавание карточки...")
+            self.btn_start_dialog.setText("⏳ Распознавание...")
             self.btn_start_dialog.setToolTip("Идет фоновый анализ окружения и параметров карточки через локальную LLM.")
         else:
             self.processing_banner.setVisible(False)
             self.btn_start_dialog.setEnabled(True)
-            self.btn_start_dialog.setText("🎴 Выбрать компаньона")
+            self.btn_start_dialog.setText("Выбрать компаньона")
             self.btn_start_dialog.setToolTip("")
 
     def _open_chub_catalog(self):

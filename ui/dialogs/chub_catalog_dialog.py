@@ -15,13 +15,16 @@ import requests
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QPainterPath, QColor
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QCheckBox, QListWidget, QListWidgetItem,
     QTextEdit, QFrame, QSplitter, QMessageBox, QProgressBar, QWidget
 )
+from qfluentwidgets import FluentTitleBar
 
 from config import DATA_DIR
 from services.chub_client import ChubClient
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
+from ui.common.palette_utils import extract_adaptive_palette
 
 AVATAR_CACHE_DIR = DATA_DIR / "cache" / "chub_avatars"
 AVATAR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -195,14 +198,34 @@ class ChubAvatarsBatchWorker(QThread):
 
 
 
-class ChubCatalogDialog(QDialog):
+class ChubCatalogDialog(IsolatedFramelessDialog):
     card_downloaded = pyqtSignal(Path)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(parent=parent)
+        self.setObjectName("ChubCatalogDialog")
         self.setWindowTitle("🌐 Каталог Chub.ai — Сетка персонажей")
-        self.resize(1180, 720)
-        self.setMinimumSize(960, 580)
+        self.setModal(True)
+
+        title_bar = FluentTitleBar(self)
+        self.setTitleBar(title_bar)
+        self.titleBar.setFixedHeight(46)
+        if hasattr(self.titleBar, "minBtn") and self.titleBar.minBtn:
+            self.titleBar.minBtn.hide()
+        if hasattr(self.titleBar, "maxBtn") and self.titleBar.maxBtn:
+            self.titleBar.maxBtn.hide()
+        if hasattr(self.titleBar, "closeBtn") and self.titleBar.closeBtn:
+            self.titleBar.closeBtn.setVisible(True)
+            self.titleBar.closeBtn.setNormalColor(QColor("#E2E8F0"))
+            self.titleBar.closeBtn.setHoverColor(QColor("#FFFFFF"))
+            try:
+                self.titleBar.closeBtn.clicked.disconnect()
+            except Exception:
+                pass
+            self.titleBar.closeBtn.clicked.connect(self.reject)
+
+        self.resize(1180, 766)
+        self.setMinimumSize(960, 626)
 
         self.cards_data: List[Dict[str, Any]] = []
         self.current_page: int = 1
@@ -213,44 +236,209 @@ class ChubCatalogDialog(QDialog):
         self._download_worker: Optional[ChubDownloadWorker] = None
         self._avatar_worker: Optional[ChubAvatarsBatchWorker] = None
         self._cached_avatar_paths: Dict[int, str] = {}
+        self._is_closing: bool = False
 
         self._setup_ui()
         self._on_search_clicked(reset_page=True)
 
+    def _resolve_pixmap(self) -> Optional[QPixmap]:
+        """Ищет активные обои в иерархии родительских окон для адаптивной палитры."""
+        try:
+            p = self.logical_parent()
+            while p:
+                if hasattr(p, "background_pixmap") and p.background_pixmap and not p.background_pixmap.isNull():
+                    return p.background_pixmap
+                if hasattr(p, "window") and hasattr(p.window, "background_pixmap") and p.window.background_pixmap and not p.window.background_pixmap.isNull():
+                    return p.window.background_pixmap
+                if hasattr(p, "_bg_render_cache") and p._bg_render_cache and not p._bg_render_cache.isNull():
+                    return p._bg_render_cache
+                p = p.parent()
+            from config import DEFAULT_BACKGROUND_PATH
+            if DEFAULT_BACKGROUND_PATH.exists():
+                pix = QPixmap(str(DEFAULT_BACKGROUND_PATH))
+                if not pix.isNull():
+                    return pix
+        except Exception:
+            pass
+        return None
+
     def _setup_ui(self):
-        self.setStyleSheet("""
-            QDialog { background-color: #0E131F; color: #CBD5E1; border: 1px solid #1E273A; }
-            QLabel { color: #94A3B8; font-size: 11px; font-weight: bold; }
-            QLineEdit, QComboBox, QTextEdit {
-                background-color: #0A0D14; color: #F8FAFC; border: 1px solid #1E2B42;
-                border-radius: 6px; padding: 6px; font-size: 12px;
-            }
-            QLineEdit:focus, QComboBox:focus, QTextEdit:focus { border: 1px solid #00F0FF; }
-            QListWidget {
-                background-color: #0A0D15; border: 1px solid #1E283D; border-radius: 8px;
-                padding: 6px; outline: none;
-            }
-            QListWidget::item {
-                background-color: #121826; color: #E2E8F0; border: 1px solid #1E293B;
-                border-radius: 8px; padding: 4px; font-size: 11px; text-align: center;
-            }
-            QListWidget::item:hover { background-color: #182236; border-color: #00F0FF; }
-            QListWidget::item:selected {
-                background-color: #16253D; border: 1.5px solid #00F0FF; color: #00F0FF; font-weight: bold;
-            }
-            QPushButton {
-                background-color: #172133; color: #E2E8F0; border: 1px solid #283954;
-                border-radius: 6px; padding: 7px 14px; font-size: 12px; font-weight: 600;
-            }
-            QPushButton:hover { background-color: #202D45; border-color: #00F0FF; color: #00F0FF; }
-            QPushButton#btn_download {
-                background-color: #004D54; border: 1px solid #00F0FF; color: #00F0FF; font-weight: bold; font-size: 13px;
-            }
-            QPushButton#btn_download:hover { background-color: #00737D; color: #FFFFFF; }
+        palette = extract_adaptive_palette(self._resolve_pixmap())
+        bg = palette.get("bg", "#161B26")
+        border = palette.get("border", "#2D3748")
+        card = palette.get("card", "#21293B")
+        card_hover = palette.get("card_hover", "#273144")
+        terminal_bg = palette.get("terminal_bg", "#0B0E14")
+        text_primary = palette.get("text_primary", "#F8FAFC")
+        text_secondary = palette.get("text_secondary", "#94A3B8")
+        btn_bg = palette.get("btn", "#172133")
+        btn_border = palette.get("btn_border", "#283954")
+
+        self.setStyleSheet(f"""
+            ChubCatalogDialog#ChubCatalogDialog {{
+                background-color: {bg};
+                color: {text_primary};
+                border: 1px solid {border};
+                border-radius: 14px;
+            }}
+            FluentTitleBar {{
+                background-color: {bg};
+                border-top-left-radius: 14px;
+                border-top-right-radius: 14px;
+            }}
+            FluentTitleBar QLabel {{
+                color: #F8FAFC;
+                font-family: 'Segoe UI', -apple-system, sans-serif;
+                font-weight: 600;
+                font-size: 13px;
+                background: transparent;
+            }}
+            QWidget#ChubCatalogBody {{
+                background-color: {bg};
+                border-bottom-left-radius: 14px;
+                border-bottom-right-radius: 14px;
+            }}
+            QLabel {{
+                color: {text_secondary};
+                font-size: 11px;
+                font-weight: bold;
+                background: transparent;
+            }}
+            QCheckBox {{
+                color: {text_primary};
+                spacing: 6px;
+                font-size: 12px;
+                font-weight: 600;
+                background: transparent;
+            }}
+            QCheckBox:disabled {{
+                color: {text_secondary};
+            }}
+            QLineEdit, QComboBox, QTextEdit {{
+                background-color: {terminal_bg};
+                color: {text_primary};
+                border: 1px solid {border};
+                border-radius: 6px;
+                padding: 6px;
+                font-size: 12px;
+            }}
+            QLineEdit:focus, QComboBox:focus, QTextEdit:focus {{
+                border: 1px solid #00F0FF;
+            }}
+            QComboBox::drop-down {{
+                border: none;
+                width: 24px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {card};
+                color: {text_primary};
+                border: 1px solid {border};
+                border-radius: 6px;
+                selection-background-color: {card_hover};
+                selection-color: #00F0FF;
+                outline: none;
+            }}
+            QComboBox QAbstractItemView::item {{
+                padding: 6px 10px;
+                color: {text_primary};
+                background-color: transparent;
+            }}
+            QComboBox QAbstractItemView::item:hover,
+            QComboBox QAbstractItemView::item:selected {{
+                background-color: {card_hover};
+                color: #00F0FF;
+            }}
+            QListWidget {{
+                background-color: {terminal_bg};
+                border: 1px solid {border};
+                border-radius: 8px;
+                padding: 6px;
+                outline: none;
+            }}
+            QListWidget::item {{
+                background-color: #121826;
+                color: #E2E8F0;
+                border: 1px solid #1E293B;
+                border-radius: 8px;
+                padding: 4px;
+                font-size: 11px;
+                text-align: center;
+            }}
+            QListWidget::item:hover {{
+                background-color: #182236;
+                border-color: #00F0FF;
+            }}
+            QListWidget::item:selected {{
+                background-color: #16253D;
+                border: 1.5px solid #00F0FF;
+                color: #00F0FF;
+                font-weight: bold;
+            }}
+            QFrame#RightPreviewPanel {{
+                background-color: {terminal_bg};
+                border: 1px solid {border};
+                border-radius: 10px;
+            }}
+            QSplitter::handle {{
+                background-color: transparent;
+                width: 6px;
+            }}
+            QProgressBar {{
+                background-color: {terminal_bg};
+                border: none;
+                border-radius: 1px;
+            }}
+            QProgressBar::chunk {{
+                background-color: #00F0FF;
+                border-radius: 1px;
+            }}
+            QPushButton {{
+                background-color: {btn_bg};
+                color: {text_primary};
+                border: 1px solid {btn_border};
+                border-radius: 6px;
+                padding: 7px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: {card_hover};
+                border-color: #00F0FF;
+                color: #00F0FF;
+            }}
+            QPushButton:disabled {{
+                color: {text_secondary};
+                border-color: {border};
+                opacity: 0.6;
+            }}
+            QPushButton#btn_download {{
+                background-color: #004D54;
+                border: 1px solid #00F0FF;
+                color: #00F0FF;
+                font-weight: bold;
+                font-size: 13px;
+            }}
+            QPushButton#btn_download:hover {{
+                background-color: #00737D;
+                color: #FFFFFF;
+            }}
+            QPushButton#btn_download:disabled {{
+                background-color: {btn_bg};
+                border-color: {border};
+                color: {text_secondary};
+            }}
         """)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 46, 0, 0)
+        root_layout.setSpacing(0)
+
+        body = QWidget(self)
+        body.setObjectName("ChubCatalogBody")
+        root_layout.addWidget(body)
+
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(16, 12, 16, 16)
         layout.setSpacing(10)
 
         # 1. Верхняя панель фильтров
@@ -345,6 +533,7 @@ class ChubCatalogDialog(QDialog):
 
         # Правая часть: Карточка детального просмотра (Компактная ширина)
         right_panel = QFrame()
+        right_panel.setObjectName("RightPreviewPanel")
         rp_layout = QVBoxLayout(right_panel)
         rp_layout.setContentsMargins(12, 12, 12, 12)
         rp_layout.setSpacing(8)
@@ -429,6 +618,8 @@ class ChubCatalogDialog(QDialog):
             self._on_search_clicked(reset_page=False)
 
     def _on_results_ready(self, cards: list, total: int):
+        if self._is_closing:
+            return
         self.progress_bar.setVisible(False)
         self.btn_search.setEnabled(True)
         self.cards_data = cards
@@ -477,6 +668,8 @@ class ChubCatalogDialog(QDialog):
             self.btn_download.setEnabled(False)
 
     def _on_avatar_loaded(self, row_idx: int, img_path: str):
+        if self._is_closing:
+            return
         self._cached_avatar_paths[row_idx] = img_path
         item = self.list_results.item(row_idx)
         if item and row_idx < len(self.cards_data):
@@ -490,6 +683,8 @@ class ChubCatalogDialog(QDialog):
             self.avatar_preview_lbl.setPixmap(preview_pix)
 
     def _on_search_error(self, err: str):
+        if self._is_closing:
+            return
         self.progress_bar.setVisible(False)
         self.btn_search.setEnabled(True)
         self.list_results.clear()
@@ -569,8 +764,23 @@ class ChubCatalogDialog(QDialog):
         self.btn_download.setText("📥 Скачать в коллекцию")
         QMessageBox.critical(self, "Ошибка загрузки", f"{err}")
 
-    def closeEvent(self, event):
+    def _cleanup_workers(self):
+        self._is_closing = True
         if self._avatar_worker and self._avatar_worker.isRunning():
             self._avatar_worker.abort()
             self._avatar_worker.wait(200)
+        for worker in (self._search_worker, self._download_worker):
+            if worker and worker.isRunning():
+                worker.wait(200)
+
+    def closeEvent(self, event):
+        self._cleanup_workers()
         super().closeEvent(event)
+
+    def reject(self):
+        self._cleanup_workers()
+        super().reject()
+
+    def accept(self):
+        self._cleanup_workers()
+        super().accept()
