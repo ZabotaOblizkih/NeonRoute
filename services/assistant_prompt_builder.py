@@ -28,24 +28,24 @@ ART_DIRECTOR_ASSISTANT_JSON_SCHEMA = {
             "properties": {
                 "reply_ru": {
                     "type": "string",
-                    "description": "1 short, natural conversational reply from Elaria in Russian for the chat bubble (e.g., 'Секунду, перевожу образ в кадр...')."
+                    "description": "One short, natural conversational reply from Elaria in Russian for the chat bubble."
                 },
                 "edit_mode": {
                     "type": "string",
                     "enum": ["new", "edit_image", "fix_hands"],
-                    "description": "'new' for a fresh image; 'edit_image' to modify colors/outfit/details of the last generated image while keeping pose and background; 'fix_hands' to polish only fingers/hands without altering the rest of the image."
+                    "description": "Generation mode: 'new' for a fresh image, 'edit_image' to modify the last image, or 'fix_hands' to fix fingers/hands on the last image."
                 },
                 "scene_prompt": {
                     "type": "string",
-                    "description": "14 to 22 comma-separated English visual tags/phrases for the full scene (NO CLI flags like --ar, --model, --neg, --self). Must include an expressive camera angle (e.g., 3/4 view, slightly low angle), subject appearance/outfit details, a self-contained hand pose (never resting hands on tables/furniture in thigh-up shots), and physically consistent directional lighting."
+                    "description": "Comma-separated English visual tags or descriptive phrases for the full scene (no CLI flags or brackets)."
                 },
                 "face_prompt": {
                     "type": "string",
-                    "description": "7 to 14 English tags/phrases STRICTLY for face crop enhancement (eyes, gaze, hair, expression, skin texture, lighting; NO clothing, body pose, hands, or background; empty string \"\" if face is not visible or seen from behind)."
+                    "description": "English tags/phrases strictly for face crop enhancement (eyes, gaze, hair, expression, skin, lighting; no clothes, hands, or background), or empty string \"\" if face is hidden or is_self_portrait is true."
                 },
                 "hands_prompt": {
                     "type": "string",
-                    "description": "6 to 12 English tags/phrases STRICTLY for hands crop enhancement (fingers, hand pose, grip, held item, skin texture, lighting; NO face, eyes, hair, furniture, surfaces, or background; empty string \"\" if hands are hidden or no humans are present)."
+                    "description": "English tags/phrases strictly for hands crop enhancement (fingers, hand pose, skin texture, lighting; no held items, face, hair, or background), or empty string \"\" if hands are hidden or no humans are present."
                 },
                 "negative_prompt": {
                     "type": "string",
@@ -54,7 +54,7 @@ ART_DIRECTOR_ASSISTANT_JSON_SCHEMA = {
                 "aspect_ratio": {
                     "type": "string",
                     "enum": ["portrait", "square", "wide", "cinematic", "ultrawide"],
-                    "description": "Target image aspect ratio."
+                    "description": "Target image aspect ratio preset."
                 },
                 "suggested_model": {
                     "type": "string",
@@ -91,19 +91,19 @@ ART_DIRECTOR_RP_SCENE_JSON_SCHEMA = {
             "properties": {
                 "scene_prompt": {
                     "type": "string",
-                    "description": "14 to 22 comma-separated English visual tags/phrases for the full scene (NO CLI flags like --ar, --model, --neg, --self). Must include an expressive camera angle (e.g., 3/4 view, slightly low angle), subject appearance/outfit details, a self-contained hand pose (never resting hands on tables/furniture in thigh-up shots), and physically consistent directional lighting."
+                    "description": "Comma-separated English visual tags or descriptive phrases for the full roleplay scene (no CLI flags or brackets)."
                 },
                 "face_prompt": {
                     "type": "string",
-                    "description": "7 to 14 English tags/phrases STRICTLY for face crop enhancement (eyes, gaze, hair, expression, skin texture, lighting; NO clothing, body pose, hands, or background; empty string \"\" if face is not visible or seen from behind)."
+                    "description": "English tags/phrases strictly for face crop enhancement in the scene (eyes, gaze, hair, expression, skin texture, lighting; no clothing, body pose, hands, or background), or empty string \"\" if face is hidden or seen from behind."
                 },
                 "hands_prompt": {
                     "type": "string",
-                    "description": "6 to 12 English tags/phrases STRICTLY for hands crop enhancement (fingers, hand pose, grip, held item, skin texture, lighting; NO face, eyes, hair, furniture, surfaces, or background; empty string \"\" if hands are hidden or no humans are present)."
+                    "description": "English tags/phrases strictly for hands crop enhancement (fingers, hand pose, skin texture, lighting; no held items, face, hair, furniture, or background), or empty string \"\" if hands are hidden or no humans are present."
                 },
                 "negative_prompt": {
                     "type": "string",
-                    "description": "Exclusions requested by the user ('без X' -> English tags/phrases) or empty string \"\"."
+                    "description": "Explicit exclusions requested for the scene ('без X' -> English tags/phrases) or empty string \"\" by default (no generic quality/anatomy negatives)."
                 },
                 "aspect_ratio": {
                     "type": "string",
@@ -116,7 +116,7 @@ ART_DIRECTOR_RP_SCENE_JSON_SCHEMA = {
                 },
                 "is_self_portrait": {
                     "type": "boolean",
-                    "description": "Set to true ONLY when the user explicitly asks to draw Elaria herself ('нарисуй себя', 'сделай селфи'); otherwise false."
+                    "description": "Set to true ONLY when the user explicitly asks to draw or show the character/assistant herself ('нарисуй себя', 'покажи себя', 'сделай селфи'); otherwise false."
                 }
             },
             "required": [
@@ -279,7 +279,7 @@ REASONING_PROTOCOL = ROUTING_TAIL_PROTOCOL
 REASONING_PROTOCOL = ROUTING_TAIL_PROTOCOL
 
 GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
-    "\n\n[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]\n"
+    "\n\n[SYSTEM DIRECTIVE: Professional Stable Diffusion 1.5 prompt crafter]\n"
     "You are an expert prompt engineer for Stable Diffusion 1.5. Convert the user's request into a JSON object with 21 to 36 comma-separated English keyword tags in `scene_prompt`.\n"
     "NO full sentences, NO Russian words, NO brackets [], NO --flags.\n"
     "STYLE GUIDANCE (adapt your visual tags to match this aesthetic; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
@@ -288,11 +288,11 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "1. **Tag Order in `scene_prompt`:**\n"
     "   [character <Name> (<Franchise>) / subject] → "
     "[hair, eyes (omit eyes if from behind / side profile)] → "
-    "[pose + asymmetric hand anchor: e.g. holding X, arm at side | holding X, hand on hip | hands on hips | hand in pocket | arms crossed] → "
+    "[Pose + asymmetrical arm positioning: place a clear emphasis on the position of the arms; if an object is being held, highlight the fact that it is held in only one hand.] → "
     "[clothing] → "
     "[count, framing & camera angle] → "
-    "[location & directional lighting] → "
-    "[2-4 quality tags]\n\n"
+    "[setting and lighting] → "
+    "[specify quality tags]\n\n"
 
     "2. **Framing & Aspect Ratio Ladder (Strict User Priority):**\n"
     "   - Default single subject: `in foreground, medium shot, thigh-up shot, upper body` (use `upper body` for creatures) + `deep background, depth of field` → `\"aspect_ratio\": \"portrait\"` (NEVER use wide shot unless requested).\n"
@@ -304,9 +304,9 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
 
     "3. **Angle, Gaze & Light:**\n"
     "   - If angle is not specified, choose an expressive one: `3/4 view`, `slightly from below`, `from behind, looking back`, etc.\n"
-    "   - Add gaze direction (`looking away`, `looking to the side`) ONLY if the user explicitly asks. Otherwise omit gaze.\n"
-    "   - Held items are single-handed by default (`holding X, arm at side` or `holding X, relaxed hand`). Use two hands only when the action inherently requires it (`holding X with both hands`).\n"
-    "   - Always use directional lighting (`rim light`, `sidelighting`, `neon lights`, `sunbeams`, `backlighting`). Never use generic `soft lighting`.\n\n"
+    "   - Add gaze direction.\n"
+    "   - Held items are single-handed by default.\n"
+    "   - Use lighting that adds depth to the scene and complements it nicely.\n\n"
 
     "4. **Exclusions & Self-Portrait:**\n"
     "   - **Strict Negative Prompt Rule:** `negative_prompt` MUST be an empty string `\"\"` by default. "
@@ -318,7 +318,7 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
     "When `true` — completely omit gender, age, hair, eyes and facial features from ALL prompt fields.\n\n"
 
     "5. **Follow-up Edits & `edit_mode`:**\n"
-    "   If `[LastArt: available=true]` is present in `<TurnContext>` and the user asks to tweak colors/outfit/details of the previous image, reuse the previous prompt from history with the targeted change and set `\"edit_mode\": \"edit_image\"`. If the user asks to fix/polish fingers or hands on the previous image, reuse the previous prompt and set `\"edit_mode\": \"fix_hands\"`. Otherwise set `\"edit_mode\": \"new\"`. "
+    "  If `[LastArt: available=true]` is present in `<TurnContext>` and the user asks to tweak colors/outfit/details of the previous image, reuse the `\"edit_mode\": \"edit_image\"`. If the user asks to fix/polish fingers or hands on the previous image, `\"edit_mode\": \"fix_hands\"`. Otherwise set `\"edit_mode\": \"new\"`. "
     "When zooming in — remove distant framing (`wide shot`, `full body`) and lower-body tags (`pants`, `skirt`, `shoes`, `legs`).\n\n"
 
     "### Output JSON Schema (Raw JSON only, no markdown)\n"
@@ -336,8 +336,8 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
 )
 
 GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
-    "\n\n[SYSTEM DIRECTIVE: SDXL Image Tag Translator]\n"
-    "You are an expert AI prompt engineer specializing in SDXL. Convert the user's idea into a JSON object with 25 to 45 expressive, comma-separated English visual phrases in `scene_prompt`.\n"
+    "\n\n[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]\n"
+    "ou are an expert AI prompt engineer specializing in SDXL. Convert the user's idea into a JSON object expressive, comma-separated English visual offers in `scene_prompt`.\n"
     "NO booru/SD1.5 tags (1girl, 1boy, 1woman, solo, masterpiece, best quality), NO brackets [], NO --flags.\n"
     "STYLE GUIDANCE (adapt your vocabulary and descriptors to match this aesthetic; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
 
