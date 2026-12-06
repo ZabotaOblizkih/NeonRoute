@@ -75,7 +75,23 @@ def _is_rtx_gpu_available() -> bool:
         return False
 
 
-class LMStudioClient(QObject):
+class _SingletonQObjectMeta(type(QObject)):
+    """
+    Метакласс-синглтон для QObject-клиентов. Кэширует экземпляр в cls._instance
+    и переиспользует его, не обходя sip-конструктор __new__: обход __new__ через
+    super().__new__(cls) в новых PyQt6/sip приводит к бесконечной рекурсии C++
+    (stack overflow) при последующем вызове super().__init__(parent).
+    """
+
+    def __call__(cls, *args, **kwargs):
+        if cls._instance is None:
+            with cls._singleton_lock:
+                if cls._instance is None:
+                    cls._instance = super().__call__(*args, **kwargs)
+        return cls._instance
+
+
+class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
     """
     Client for LM Studio local REST API.
     Implemented as a thread-safe Singleton to enforce a Single Source of Truth
@@ -88,17 +104,7 @@ class LMStudioClient(QObject):
     _instance = None
     _singleton_lock = threading.Lock()
 
-    def __new__(cls, *args, **kwargs):
-        if cls._instance is None:
-            with cls._singleton_lock:
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._initialized = False
-        return cls._instance
-
     def __init__(self, base_url: str = "http://127.0.0.1:1234/v1", parent=None):
-        if getattr(self, "_initialized", False):
-            return
         super().__init__(parent)
         self.base_url = base_url.rstrip("/")
         self._init_session()
@@ -112,7 +118,6 @@ class LMStudioClient(QObject):
         self._last_loaded_model_id: Optional[str] = None
         self.process_manager: Optional[Any] = None
         self._reload_lock = threading.Lock()
-        self._initialized = True
 
     def set_process_manager(self, pm: Any) -> None:
         """Injects ProcessManager dependency for headless server coordination."""
