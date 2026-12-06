@@ -64,3 +64,5 @@ data/art_director_models.json
 models/Ternary-Bonsai-2.5-27B-Uncensored-PTQ1_0.gguf
 
 data/kv_slots/
+
+characters/
