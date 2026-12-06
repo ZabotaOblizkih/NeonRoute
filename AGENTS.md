@@ -1,5 +1,8 @@
 # NeonRoute Project Rules
 
+## Architecture Context (`ARCHITECTURE.md`)
+- **Mandatory Session Start Review**: At the start of every new chat (before substantive work or architectural decisions), read `ARCHITECTURE.md` lines 1–60 (Section 0: System Invariants & Guardrails, and System Overview). Load additional sections of `ARCHITECTURE.md` on demand when working on the corresponding subsystem.
+
 ## Testing Rules (`pytest`)
 - **Airgap & Path Isolation**: Always isolate filesystem access via `tmp_path` and `monkeypatch`. Never rely on real repo directories (`models/`, `data/`, `history/`, `logs/`, `workspace/`) or hardcoded `C:\` paths.
 - **Parallel `pytest-xdist` Compatibility**: `pytest.ini` uses `addopts = -n auto`. Tests must be order-independent, avoid fixed ports or shared file paths, and reset/mock any singletons (`ModelRouter`, `ForgeClient`, `ProcessManager`, `VRAMArbiter`) they mutate.

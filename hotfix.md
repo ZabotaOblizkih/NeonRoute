@@ -1,5 +1,21 @@
 # История изменений и релизов NeonRoute
 
+- **Потокобезопасность консоли логов (`ui/log_console.py`):** доступ к кольцевому буферу `_CURRENT_SESSION_LOGS` защищён мьютексом `_LOGS_LOCK` (`threading.Lock`) при записи (`QtLogHandler.emit`), подсчёте и очистке, а в `LogConsoleDialog._refresh_log_view()` рендер выполняется по срезу-снимку (`list(_CURRENT_SESSION_LOGS)`), что исключает `RuntimeError: deque mutated during iteration` при открытии окна логов на фоне активного фонового логирования.
+
+- **Корректировка формата времени напоминания (`services/tool_engine.py`):** в `ToolEngine.set_reminder()` строгий разбор числовых форматов (`datetime.strptime`, с добавленным `%d.%m.%Y %H:%M:%S`) теперь выполняется до эвристического парсера `dateparser`, а для `dateparser` принудительно задан порядок `DATE_ORDER: 'DMY'` — это устраняет ошибочную трактовку дат вида `07.12.2026 01:00:00` как `MM.DD.YYYY` (`2026-07-12`) с ложным отказом «Указанное время уже прошло».
+
+Проверка контрольной суммы SHA256 для скачивания GGUF-моделей реализована и проверена.
+
+Что изменено
+services/llama_downloader.py:
+Добавлены ChecksumMismatchError, _normalize_sha256, _extract_hf_sha256_from_headers (поддерживает X-Linked-ETag и ETag, игнорируя не-64-hex значения) и потоковый _compute_file_sha256 с проверкой cancel_event.
+В download_file добавлены опциональные параметры expected_sha256: Optional[str] = None и verify_etag_sha256: bool = False. Проверка выполняется по всему .part-файлу с нулевого байта (включая докачку 206) перед переименованием в итоговый файл. При несовпадении повреждённый .part удаляется, и выбрасывается ChecksumMismatchError без повторных попыток.
+ui/dialogs/gguf_catalog_dialog.py:
+В _HFSearchWorker.run() из метаданных HuggingFace (s.lfs.sha256) сохраняется sha256 для каждого варианта квантования, а _ModelCatalogCard._on_quant_changed() обновляет его при переключении квантовки.
+_GGUFDownloadWorker передаёт expected_sha256 (если известен) и включает verify_etag_sha256=True (работает также для встроенного каталога CURATED_GGUF_MODELS).
+
+- **Исправление запуска на новых версиях PyQt6:** исправлена рекурсия (`stack overflow`) при инициализации синглтона `LMStudioClient` на `PyQt6 6.12+` / `PyQt6_sip 13.13+` за счёт перехода с переопределения `__new__` на метакласс `_SingletonQObjectMeta` (PR #9, благодарность @Elektron2016).
+
 ## v0.9.9.6-beta (2026-12-06)
 
 > **Ключевое обновление:** ускорение запуска приложения и отзывчивости интерфейса — адаптивное управление потоками CPU/I/O и фоновым прогревом (`MemoryEngine` / `ModelRouter`) с учётом старта LLM/Forge и свободной VRAM, вынос тяжёлых операций (загрузка галереи персонажей, аватары, переключение сессий, импорт и синхронизация базы знаний) в фоновые потоки без фризов UI, быстрый опрос освобождения VRAM после выгрузки SD Forge, а также единый Fluent-стиль каталога Chub.ai и исправление нижней панели кнопок галереи персонажей.

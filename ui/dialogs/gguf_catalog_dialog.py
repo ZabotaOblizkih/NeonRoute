@@ -338,12 +338,13 @@ class _GGUFDownloadWorker(QThread):
     progress_signal = pyqtSignal(str, int, int, float)  # filename, downloaded_bytes, total_bytes, speed_mb_s
     finished_signal = pyqtSignal(bool, str, str, str)   # success, filename, dest_path_str, message
 
-    def __init__(self, url: str, dest_path: Path, model_title: str):
+    def __init__(self, url: str, dest_path: Path, model_title: str, expected_sha256: str = ""):
         super().__init__(parent=None)
         self.url = url
         self.dest_path = dest_path
         self.filename = dest_path.name
         self.model_title = model_title
+        self.expected_sha256 = expected_sha256
         self._cancel_event = threading.Event()
         self.last_downloaded: int = 0
         self.last_total: int = 0
@@ -388,6 +389,8 @@ class _GGUFDownloadWorker(QThread):
                 max_retries=3,
                 retry_delay=2.0,
                 cancel_event=self._cancel_event,
+                expected_sha256=self.expected_sha256 or None,
+                verify_etag_sha256=True,
             )
             self.finished_signal.emit(
                 True,
@@ -509,6 +512,13 @@ class _HFSearchWorker(QThread):
                     tier, sort_score, badge, detail = evaluate_model_for_hardware(
                         sz_mb, vram, ram, vendor, is_prim, kv_type
                     )
+                    lfs_info = getattr(s, "lfs", None)
+                    sha256_val = ""
+                    if isinstance(lfs_info, dict):
+                        sha256_val = str(lfs_info.get("sha256") or "").strip()
+                    elif lfs_info is not None:
+                        sha256_val = str(getattr(lfs_info, "sha256", "") or "").strip()
+
                     variants.append(
                         {
                             "filename": fn,
@@ -518,6 +528,7 @@ class _HFSearchWorker(QThread):
                             "q_pref": quant_preference_score(fn),
                             "badge": badge,
                             "detail": detail,
+                            "sha256": sha256_val,
                         }
                     )
 
@@ -545,6 +556,7 @@ class _HFSearchWorker(QThread):
                         "repo_id": m.id,
                         "filename": best["filename"],
                         "size_mb": best["size_mb"],
+                        "sha256": best.get("sha256", ""),
                         "modes": modes,
                         "badge": "🔎 HuggingFace GGUF",
                         "desc": f"Репозиторий: {m.id} ({len(variants)} вар. квантования)",
@@ -760,6 +772,7 @@ class _ModelCatalogCard(QFrame):
             self.model_data["tier"] = v["tier"]
             self.model_data["hw_badge"] = v["badge"]
             self.model_data["hw_detail"] = v["detail"]
+            self.model_data["sha256"] = v.get("sha256", "")
             self.lbl_hw_badge.setText(v["badge"])
             self._apply_hw_badge_style(int(v["tier"]))
             self._update_meta_text()
@@ -1374,7 +1387,13 @@ class GGUFCatalogDialog(FramelessDialog):
             logger.debug(f"[GGUFCatalog] disk_usage check skipped: {e}")
 
         url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
-        worker = _GGUFDownloadWorker(url=url, dest_path=dest_path, model_title=title)
+        expected_sha256 = str(model_data.get("sha256") or "")
+        worker = _GGUFDownloadWorker(
+            url=url,
+            dest_path=dest_path,
+            model_title=title,
+            expected_sha256=expected_sha256,
+        )
         worker.finished_signal.connect(_on_global_download_finished)
         worker.finished.connect(lambda w=worker: _on_global_download_worker_finished(w))
         _ACTIVE_DOWNLOAD_WORKER = worker

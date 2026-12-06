@@ -15,6 +15,7 @@ ui/log_console.py
 import os
 import html
 import logging
+import threading
 from collections import deque
 from typing import Optional, Dict
 
@@ -46,6 +47,7 @@ from ui.common.palette_utils import extract_adaptive_palette
 
 # Кольцевой буфер событий текущей сессии приложения (до 4000 записей)
 _CURRENT_SESSION_LOGS = deque(maxlen=4000)
+_LOGS_LOCK = threading.Lock()
 
 
 class QtLogHandler(QObject, logging.Handler):
@@ -62,7 +64,8 @@ class QtLogHandler(QObject, logging.Handler):
     def emit(self, record):
         try:
             msg = self.format(record)
-            _CURRENT_SESSION_LOGS.append((msg, record.levelname))
+            with _LOGS_LOCK:
+                _CURRENT_SESSION_LOGS.append((msg, record.levelname))
             self.log_record_signal.emit(msg, record.levelname)
         except Exception:
             pass
@@ -336,7 +339,10 @@ class LogConsoleDialog(IsolatedFramelessDialog):
             "DEBUG": "#94A3B8"      # Slate Light
         }
 
-        for msg, level in _CURRENT_SESSION_LOGS:
+        with _LOGS_LOCK:
+            logs_snapshot = list(_CURRENT_SESSION_LOGS)
+
+        for msg, level in logs_snapshot:
             lvl_upper = level.upper()
             if filter_level != "ALL" and lvl_upper != filter_level:
                 continue
@@ -395,7 +401,8 @@ class LogConsoleDialog(IsolatedFramelessDialog):
         self._update_counter()
 
     def _update_counter(self):
-        total = len(_CURRENT_SESSION_LOGS)
+        with _LOGS_LOCK:
+            total = len(_CURRENT_SESSION_LOGS)
         self.lbl_count.setText(f"Событий: {total}")
 
     def _copy_logs(self):
@@ -406,7 +413,8 @@ class LogConsoleDialog(IsolatedFramelessDialog):
 
     def _clear_logs(self):
         """Очищает консоль и текущий буфер логов."""
-        _CURRENT_SESSION_LOGS.clear()
+        with _LOGS_LOCK:
+            _CURRENT_SESSION_LOGS.clear()
         self.text_edit.clear()
         self._update_counter()
         self.status_lbl.setText("Консоль логов очищена.")

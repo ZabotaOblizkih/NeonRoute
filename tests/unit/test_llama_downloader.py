@@ -544,3 +544,76 @@ def test_download_cleans_stale_binaries_preserves_prismml_and_cudart(tmp_path):
         assert (tmp_path / "llama-server.exe").is_file()
         assert (prism_dir / "llama-server.exe").is_file()
 
+
+def test_download_file_sha256_verification_and_resume(tmp_path):
+    """Проверка SHA256: успех, докачка 206, удаление битого .part при несовпадении, игнор не-SHA256 ETag."""
+    import hashlib
+    from services.llama_downloader import ChecksumMismatchError, download_file
+
+    class FakeResp:
+        def __init__(self, data: bytes, status: int = 200, headers: dict | None = None):
+            self._io = io.BytesIO(data)
+            self.status = status
+            self.headers = headers or {"Content-Length": str(len(data))}
+
+        def read(self, size):
+            return self._io.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    full_data = b"GGUF_HEAD_" + (b"Z" * 1024)
+    full_sha = hashlib.sha256(full_data).hexdigest()
+
+    # 1. Точный expected_sha256 -> успех
+    dest1 = tmp_path / "m1.gguf"
+    with patch("urllib.request.urlopen", return_value=FakeResp(full_data)):
+        download_file("https://example.com/m1.gguf", dest1, expected_sha256=full_sha)
+    assert dest1.read_bytes() == full_data
+
+    # 2. Докачка 206 с X-Linked-ETag (проверка хэша всего файла от байта 0)
+    dest2 = tmp_path / "m2.gguf"
+    part2 = dest2.with_suffix(".gguf.part")
+    part2.write_bytes(full_data[:200])
+    resp2 = FakeResp(
+        full_data[200:],
+        status=206,
+        headers={"Content-Length": str(len(full_data) - 200), "X-Linked-ETag": f'"{full_sha}"'},
+    )
+    with patch("urllib.request.urlopen", return_value=resp2):
+        download_file("https://example.com/m2.gguf", dest2, verify_etag_sha256=True)
+    assert dest2.read_bytes() == full_data
+    assert not part2.exists()
+
+    # 3. Несовпадение SHA256 -> ChecksumMismatchError без ретраев, .part удаляется
+    dest3 = tmp_path / "m3.gguf"
+    part3 = dest3.with_suffix(".gguf.part")
+    attempts = [0]
+
+    def mock_open_bad(req, timeout):
+        attempts[0] += 1
+        return FakeResp(full_data)
+
+    with patch("urllib.request.urlopen", side_effect=mock_open_bad):
+        with pytest.raises(ChecksumMismatchError):
+            download_file(
+                "https://example.com/m3.gguf",
+                dest3,
+                max_retries=3,
+                expected_sha256="0" * 64,
+            )
+    assert attempts[0] == 1
+    assert not dest3.exists()
+    assert not part3.exists()
+
+    # 4. Не-SHA256 ETag (например, S3 multipart) не вызывает ложную ошибку
+    dest4 = tmp_path / "m4.gguf"
+    resp4 = FakeResp(full_data, headers={"Content-Length": str(len(full_data)), "ETag": '"deadbeef-4"'})
+    with patch("urllib.request.urlopen", return_value=resp4):
+        download_file("https://example.com/m4.gguf", dest4, verify_etag_sha256=True)
+    assert dest4.read_bytes() == full_data
+
+

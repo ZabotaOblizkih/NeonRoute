@@ -185,3 +185,41 @@ def test_log_console_escape_key_closes(qapp, dummy_window):
 
     assert dialog.isVisible() is False
     dialog.deleteLater()
+
+
+def test_log_console_refresh_thread_safe_under_concurrent_emit(qapp, dummy_window):
+    """Проверяет отсутствие RuntimeError: deque mutated during iteration при фоновом логировании."""
+    import logging
+    import threading
+    from ui.log_console import LogConsoleDialog, QtLogHandler, _CURRENT_SESSION_LOGS, _LOGS_LOCK
+
+    with _LOGS_LOCK:
+        _CURRENT_SESSION_LOGS.clear()
+        for i in range(200):
+            _CURRENT_SESSION_LOGS.append((f"[01:00:00] [INFO] [Init]: Entry {i}", "INFO"))
+
+    handler = QtLogHandler()
+    stop_event = threading.Event()
+    errors = []
+
+    def _writer():
+        rec = logging.LogRecord("TestThread", logging.INFO, "", 0, "bg log", (), None)
+        try:
+            while not stop_event.is_set():
+                handler.emit(rec)
+        except Exception as exc:
+            errors.append(exc)
+
+    dialog = LogConsoleDialog(dummy_window)
+    t = threading.Thread(target=_writer, daemon=True)
+    t.start()
+    try:
+        for _ in range(15):
+            dialog._refresh_log_view()
+    finally:
+        stop_event.set()
+        t.join(timeout=2.0)
+        dialog.deleteLater()
+
+    assert not errors
+

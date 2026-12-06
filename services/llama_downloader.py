@@ -8,9 +8,11 @@ services/llama_downloader.py
 """
 
 import errno
+import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -240,6 +242,52 @@ def select_download_urls(
     return selected
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+class ChecksumMismatchError(ValueError):
+    """Исключение при несовпадении контрольной суммы SHA256 скачанного файла."""
+
+
+def _normalize_sha256(value: Optional[str]) -> Optional[str]:
+    """Нормализует 64-символьный hex SHA256 или возвращает None."""
+    if not value:
+        return None
+    cleaned = str(value).strip().strip('"').strip("'")
+    if _SHA256_HEX_RE.match(cleaned):
+        return cleaned.lower()
+    return None
+
+
+def _extract_hf_sha256_from_headers(headers: Any) -> Optional[str]:
+    """Извлекает SHA256 LFS-файла из заголовков ответа HuggingFace (X-Linked-ETag / ETag)."""
+    if not headers:
+        return None
+    for header_name in ("X-Linked-ETag", "ETag"):
+        candidate = _normalize_sha256(headers.get(header_name))
+        if candidate:
+            return candidate
+    return None
+
+
+def _compute_file_sha256(
+    path: Path,
+    cancel_event: Optional[Any] = None,
+    chunk_size: int = 1024 * 1024,
+) -> str:
+    """Потоково вычисляет SHA256 файла с поддержкой отмены через cancel_event."""
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                raise InterruptedError("Загрузка отменена пользователем.")
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
 def download_file(
     url: str,
     dest_path: Path,
@@ -248,15 +296,18 @@ def download_file(
     max_retries: int = 3,
     retry_delay: float = 2.0,
     cancel_event: Optional[Any] = None,
+    expected_sha256: Optional[str] = None,
+    verify_etag_sha256: bool = False,
 ) -> None:
     """
-    Скачивает файл по прямой ссылке с таймаутом 60 сек, поддержкой докачки (Range/206)
-    и до 3 повторных попыток при сетевых сбоях.
+    Скачивает файл по прямой ссылке с таймаутом 60 сек, поддержкой докачки (Range/206),
+    до 3 повторных попыток при сетевых сбоях и опциональной проверкой SHA256.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = dest_path.with_suffix(dest_path.suffix + ".part")
 
     last_error: Optional[Exception] = None
+    explicit_sha256 = _normalize_sha256(expected_sha256)
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -268,10 +319,13 @@ def download_file(
                 headers["Range"] = f"bytes={existing_bytes}-"
 
             req = urllib.request.Request(url, headers=headers)
+            target_sha256 = explicit_sha256
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 status_code = getattr(resp, "status", getattr(resp, "code", 200))
                 content_len = resp.headers.get("Content-Length")
                 total_len = int(content_len) if content_len else 0
+                if target_sha256 is None and verify_etag_sha256:
+                    target_sha256 = _extract_hf_sha256_from_headers(resp.headers)
 
                 if status_code == 206:
                     mode = "ab"
@@ -294,6 +348,19 @@ def download_file(
                         if progress_callback:
                             progress_callback(downloaded, total)
 
+            if target_sha256:
+                actual_sha256 = _compute_file_sha256(temp_path, cancel_event=cancel_event)
+                if actual_sha256 != target_sha256:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    raise ChecksumMismatchError(
+                        f"Контрольная сумма SHA256 не совпадает для {dest_path.name} "
+                        f"(ожидалось {target_sha256[:12]}…, получено {actual_sha256[:12]}…). "
+                        f"Повреждённый .part-файл удалён."
+                    )
+
             if dest_path.exists():
                 dest_path.unlink()
             temp_path.replace(dest_path)
@@ -302,6 +369,8 @@ def download_file(
         except Exception as e:
             if isinstance(e, InterruptedError) or (cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)()):
                 raise InterruptedError("Загрузка отменена пользователем.")
+            if isinstance(e, ChecksumMismatchError):
+                raise
             last_error = e
             logger.warning(
                 f"[LlamaDownloader] Ошибка скачивания {dest_path.name} (попытка {attempt}/{max_retries}): {e}"

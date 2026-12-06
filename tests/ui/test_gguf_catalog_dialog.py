@@ -293,3 +293,63 @@ def test_active_download_worker_cleared_on_thread_finished(tmp_path):
 
     assert cat_mod._ACTIVE_DOWNLOAD_WORKER is None
     assert cat_mod.get_active_download_worker() is None
+
+
+def test_gguf_download_worker_verifies_etag_sha256_and_cleans_corrupt_part(tmp_path):
+    import hashlib
+
+    payload = b"GGUF" + (b"M" * 4096)
+    valid_sha = hashlib.sha256(payload).hexdigest()
+    header_sha = {"value": valid_sha}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("X-Linked-ETag", f'"{header_sha["value"]}"')
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        # 1. Валидный X-Linked-ETag -> успех
+        dest_ok = tmp_path / "good.gguf"
+        results_ok = []
+        w_ok = _GGUFDownloadWorker(
+            url=f"http://127.0.0.1:{srv.server_port}/good.gguf",
+            dest_path=dest_ok,
+            model_title="Good Model",
+        )
+        w_ok.finished_signal.connect(lambda *args: results_ok.append(args))
+        w_ok.start()
+        w_ok.wait(3000)
+        _app.processEvents()
+        assert results_ok and results_ok[0][0] is True
+        assert dest_ok.read_bytes() == payload
+
+        # 2. Несовпадающий X-Linked-ETag -> ошибка и удаление битого .part
+        header_sha["value"] = "f" * 64
+        dest_bad = tmp_path / "bad.gguf"
+        results_bad = []
+        w_bad = _GGUFDownloadWorker(
+            url=f"http://127.0.0.1:{srv.server_port}/bad.gguf",
+            dest_path=dest_bad,
+            model_title="Bad Model",
+        )
+        w_bad.finished_signal.connect(lambda *args: results_bad.append(args))
+        w_bad.start()
+        w_bad.wait(3000)
+        _app.processEvents()
+        assert results_bad and results_bad[0][0] is False
+        assert "SHA256" in results_bad[0][3]
+        assert not dest_bad.exists()
+        assert not dest_bad.with_suffix(".gguf.part").exists()
+    finally:
+        srv.shutdown()
