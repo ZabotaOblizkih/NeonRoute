@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T07:26:54Z",
+  "generated_at": "2026-12-07T23:32:08Z",
   "models": [
     {
       "match": {
@@ -47,7 +47,7 @@
       "style_and_prompts": {
         "llm_guidance": "",
         "negative_prompt": "CyberRealistic_Negative-neg, bad-hands-5, worst quality, low quality, blurry, bad anatomy, bad proportions, deformed, extra limbs, plastic skin, doll, cgi, 2d, illustration",
-        "routing_description": "Технологичный фотореализм, киберпанк, глянец, латекс, броня, хай-тек будуар и контрастное неоновое освещение, cyberpunk, sci-fi.",
+        "routing_description": "Raw photorealistic portrait and candid photography tags, natural skin texture, authentic analog lens grain, 85mm f/1.8 shallow depth of field, natural directional shadows; use grounded camera descriptors with `photorealistic, raw photo, sharp focus` and strictly avoid anime, 3D render, CGI, and painting terms.",
         "style_triggers": [
           "cyberpunk",
           "neon",
@@ -92,7 +92,7 @@
         "adetailer_inpaint_size": 512,
         "architecture": "sd15",
         "cfg_scale": 6.0,
-        "clip_skip": 1,
+        "clip_skip": 2,
         "enable_adetailer": true,
         "enable_hr": true,
         "hires_denoise": 0.34,
@@ -165,7 +165,7 @@
       "style_and_prompts": {
         "llm_guidance": "",
         "negative_prompt": "BadDream, FastNegativeV2, unrealisticDream",
-        "routing_description": "Художественные арты, цифровая живопись, магия, сказочные расы, фэнтези и концепт-арт, magic, fantasy.",
+        "routing_description": "Painterly semi-realistic fantasy and digital art tags, dramatic chiaroscuro lighting, rich atmospheric depth, intricate clothing textures, dynamic composition; use compact punchy keywords with `masterpiece, best quality, intricate details` and avoid flat 2D anime lineart or plain raw snapshots.",
         "style_triggers": [
           "fantasy",
           "digital painting",
@@ -236,7 +236,7 @@
       "style_and_prompts": {
         "llm_guidance": "anime-background-style-v2",
         "negative_prompt": "easynegative, (worst quality, low quality:1.2), (zombie, interlocked fingers), full body, thighs",
-        "routing_description": "Чистая 2D аниме-рисовка, манга, вайфу, стилизованный аниме-ролеплей и хентай, anime, 2d, waifu.",
+        "routing_description": "Classic vibrant 2D anime illustration tags, glossy hair highlights, expressive large anime eyes, clean sharp lineart, rich saturated colors, dramatic rim lighting; end with `masterpiece, best quality, highres` and strictly avoid 3D render, realistic skin, and western cartoon terms.",
         "style_triggers": [
           "anime",
           "manga",
@@ -610,7 +610,7 @@
         "architecture": "sdxl",
         "cfg_scale": 2.0,
         "clip_skip": 2,
-        "enable_adetailer": false,
+        "enable_adetailer": true,
         "enable_hr": true,
         "hires_denoise": 0.35,
         "hires_upscaler": "Latent (bicubic antialiased)",
@@ -655,7 +655,7 @@
         "architecture": "sdxl",
         "cfg_scale": 1.0,
         "clip_skip": 2,
-        "enable_adetailer": false,
+        "enable_adetailer": true,
         "enable_hr": true,
         "hires_denoise": 0.4,
         "hires_upscaler": "Latent (bicubic antialiased)",
@@ -710,7 +710,7 @@
         "architecture": "sdxl",
         "cfg_scale": 1.6,
         "clip_skip": 2,
-        "enable_adetailer": false,
+        "enable_adetailer": true,
         "enable_hr": true,
         "hires_denoise": 0.3,
         "hires_upscaler": "Latent (bicubic antialiased)",
