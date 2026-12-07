@@ -7,7 +7,7 @@
 PyQt6>=6.7.0
 PyQt6-Fluent-Widgets>=1.7.0
 PyQt6-Frameless-Window>=0.8.0
-pywin32>=306
+pywin32>=306; sys_platform == "win32"
 Pillow>=10.0.0
 send2trash>=1.8.0
 

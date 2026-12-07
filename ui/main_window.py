@@ -27,7 +27,8 @@ from PyQt6.QtWidgets import (
     QSizePolicy, QApplication, QDialog, QMenu
 )
 from qframelesswindow import FramelessMainWindow
-from qframelesswindow.windows import WindowsFramelessWindow
+if sys.platform == "win32":
+    from qframelesswindow.windows import WindowsFramelessWindow
 from qfluentwidgets import FluentTitleBar
 
 from config import (

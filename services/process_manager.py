@@ -86,7 +86,7 @@ class ServerState(str, Enum):
     ERROR = "ERROR"
 
 
-def _get_win32_hidden_process_flags(create_new_group: bool = False) -> Tuple[Optional[subprocess.STARTUPINFO], int]:
+def _get_win32_hidden_process_flags(create_new_group: bool = False) -> Tuple[Optional[Any], int]:
     """Returns startupinfo and creationflags for hidden Windows background processes."""
     import sys
     startupinfo = None
