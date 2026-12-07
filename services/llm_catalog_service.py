@@ -24,6 +24,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from config import MASTER_MAX_RESPONSE_TOKENS
+
 logger = logging.getLogger("NeonRoute.LLMCatalogService")
 
 _HF_USER_AGENT = "NeonRoute-HF-Resolver/1.0"
@@ -121,7 +123,7 @@ SAMPLING_PARAM_BOUNDS: Dict[str, Tuple[float, float]] = {
     "dry_multiplier": (0.00, 1.50),
     "xtc_probability": (0.00, 1.00),
     "xtc_threshold": (0.00, 0.50),
-    "max_tokens": (256, 4096),
+    "max_tokens": (256, MASTER_MAX_RESPONSE_TOKENS),
     "context_length": (4096, 131072),
 }
 

@@ -337,7 +337,7 @@ GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE = (
 
 GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE = (
     "\n\n[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]\n"
-    "ou are an expert AI prompt engineer specializing in SDXL. Convert the user's idea into a JSON object expressive, comma-separated English visual offers in `scene_prompt`.\n"
+    "You are an expert AI prompt engineer specializing in SDXL. Convert the user's idea into a JSON object expressive, comma-separated English visual offers in `scene_prompt`.\n"
     "NO booru/SD1.5 tags (1girl, 1boy, 1woman, solo, masterpiece, best quality), NO brackets [], NO --flags.\n"
     "STYLE GUIDANCE (adapt your vocabulary and descriptors to match this aesthetic; DO NOT copy this instruction verbatim into tags): {model_hint}\n\n"
 

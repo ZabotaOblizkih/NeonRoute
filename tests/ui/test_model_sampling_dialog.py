@@ -142,9 +142,12 @@ def test_model_sampling_dialog_signals_synchronization(qapp, sample_params):
     dlg.spin_xtc_thresh.setValue(0.08)
     assert dlg.slider_xtc_thresh.value() == 8
 
-    # 8. Max Tokens (снаппинг к 64)
+    # 8. Max Tokens (снаппинг к 64 и потолок 12288)
     dlg.slider_max_tokens.setValue(2048)
     assert dlg.spin_max_tokens.value() == 2048
+
+    dlg.slider_max_tokens.setValue(12288)
+    assert dlg.spin_max_tokens.value() == 12288
 
     dlg.spin_max_tokens.setValue(1536)
     assert dlg.slider_max_tokens.value() == 1536

@@ -56,7 +56,7 @@ def test_auto_mode_preserves_routing_description_when_llm_guidance_present(monke
         static_core_only=False,
     )
 
-    assert "[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]" in built
+    assert "[SYSTEM DIRECTIVE: Professional Stable Diffusion 1.5 prompt crafter]" in built
     assert "Prompt using dense Danbooru anime tags, cel shaded." in built
     assert '"suggested_model": "sd15_anime"' in built
     assert "anime-background-style-v2" not in built
@@ -98,7 +98,7 @@ def test_manual_header_selection_propagates_through_deferred_rag_to_llm(monkeypa
     assert "selected_forge_checkpoint" not in call_kwargs
     turn_msg = call_kwargs["messages"][-1]["content"]
 
-    assert "[SYSTEM DIRECTIVE: SDXL Image Tag Translator]" in turn_msg
+    assert "[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]" in turn_msg
     assert "Prompt as cinematic dark fantasy art, tactile fabric textures." in turn_msg
     assert '"suggested_model": "sdxl_fantasy"' in turn_msg
 
@@ -130,6 +130,6 @@ def test_enqueue_gallery_art_pass_respects_manual_and_auto_style_description(mon
     ctrl._enqueue_gallery_art_pass("Нарисуй аниме город")
     manual_task = ctrl.task_queue.enqueue.call_args[0][0]
     manual_prompt = manual_task.kwargs["messages"][0]["content"]
-    assert "[SYSTEM DIRECTIVE: SDXL Image Tag Translator]" in manual_prompt
+    assert "[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]" in manual_prompt
     assert "Prompt as cinematic dark fantasy art, tactile fabric textures." in manual_prompt
     assert '"suggested_model": "sdxl_fantasy"' in manual_prompt

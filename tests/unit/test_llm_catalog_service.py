@@ -268,6 +268,7 @@ def test_corrupted_hf_generation_config_sanitized():
 def test_session_manager_sanitizes_corrupted_overrides():
     """get_effective_sampling_params sanitizes corrupted config/session overrides."""
     import math
+    from config import MASTER_MAX_RESPONSE_TOKENS
     from services.session_manager import get_effective_sampling_params
 
     corrupted_cfg = {
@@ -287,5 +288,13 @@ def test_session_manager_sanitizes_corrupted_overrides():
     assert p["top_p"] == 1.00
     assert p["min_p"] == 0.00
     assert 1.00 <= p["repeat_penalty"] <= 1.30
-    assert p["max_tokens"] == 4096
+    assert p["max_tokens"] == MASTER_MAX_RESPONSE_TOKENS
+
+    valid_cfg = {
+        "model_sampling_overrides": {
+            "assistant::Valid-12B.gguf": {"max_tokens": 6144}
+        }
+    }
+    p_valid = get_effective_sampling_params("assistant", model_name="Valid-12B.gguf", app_config=valid_cfg)
+    assert p_valid["max_tokens"] == 6144
     assert "context_length" not in p

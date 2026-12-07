@@ -44,10 +44,10 @@ for /f "tokens=*" %%v in ('%PYTHON_EXE% --version 2^>^&1') do (
 :: 3. Create virtual environment for system Python fallback
 if exist "venv\Scripts\python.exe" (
     echo.
-    echo [1/5] Virtual environment .\venv already exists. Updating packages...
+    echo [1/6] Virtual environment .\venv already exists. Updating packages...
 ) else (
     echo.
-    echo [1/5] Creating virtual environment in .\venv ...
+    echo [1/6] Creating virtual environment in .\venv ...
     %PYTHON_EXE% -m venv venv
     if !ERRORLEVEL! NEQ 0 (
         echo [ERROR] Failed to create virtual environment.
@@ -65,7 +65,7 @@ for /f "tokens=*" %%v in ('"%PYTHON_BIN%" --version 2^>^&1') do (
 
 :: 4. Check / Upgrade pip
 echo.
-echo [2/5] Checking and upgrading pip...
+echo [2/6] Checking and upgrading pip...
 if exist "wheels\" (
     "%PYTHON_BIN%" -m pip install --no-index --find-links=wheels --upgrade pip 2>nul
 ) else (
@@ -129,7 +129,7 @@ if not defined SKIP_PIP (
             echo [WARNING] Voice packages installation failed or offline. NeonRoute will start without voice until installed.
         )
     ) else (
-        echo [INFO] Voice packages installation skipped (--skip-voice / NEONROUTE_SKIP_VOICE^).
+        echo [INFO] Voice packages installation skipped: --skip-voice / NEONROUTE_SKIP_VOICE.
     )
 )
 
@@ -165,9 +165,9 @@ if defined SKIP_LLAMA (
 
 :: 8. Check and download voice models (Silero TTS v5 / ASR / portable ffmpeg)
 echo.
-echo [6/6] Checking CPU voice models (Silero TTS v5 / ASR / ffmpeg)...
+echo [6/6] Checking CPU voice models: Silero TTS v5 / ASR / ffmpeg...
 if defined SKIP_VOICE (
-    echo [INFO] Voice model download skipped (--skip-voice / NEONROUTE_SKIP_VOICE^).
+    echo [INFO] Voice model download skipped: --skip-voice / NEONROUTE_SKIP_VOICE.
 ) else (
     set "VOICE_DL_FLAGS=--if-missing --with-ffmpeg"
     if exist "wheels\" set "VOICE_DL_FLAGS=--if-missing --offline"

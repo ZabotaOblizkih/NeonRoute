@@ -3,6 +3,7 @@ Embedded Audio Player Component for NeonRoute
 Uses PyQt6 QMediaPlayer and QAudioOutput for sleek, in-chat WAV playback.
 """
 
+import weakref
 from pathlib import Path
 from typing import Callable, Optional
 from PyQt6.QtCore import Qt, QUrl
@@ -24,6 +25,7 @@ class AudioPlaybackCoordinator:
 
     def __init__(self):
         self._active_player: Optional["AudioPlayerWidget"] = None
+        self._players: "weakref.WeakSet[AudioPlayerWidget]" = weakref.WeakSet()
         self._echo_guard_cb: Optional[Callable[[bool], None]] = None
         self._is_playing: bool = False
         try:
@@ -76,6 +78,25 @@ class AudioPlaybackCoordinator:
             self._is_playing = False
             self._notify_echo_guard(False)
 
+    def register_player(self, player: "AudioPlayerWidget") -> None:
+        self._players.add(player)
+
+    def shutdown_all(self) -> int:
+        """Stops and releases all live AudioPlayerWidget instances before Qt exit."""
+        self._active_player = None
+        self._is_playing = False
+        self._notify_echo_guard(False)
+        players = list(self._players)
+        self._players.clear()
+        cleaned = 0
+        for p in players:
+            try:
+                p.cleanup()
+                cleaned += 1
+            except Exception:
+                pass
+        return cleaned
+
     def interrupt_all(self) -> bool:
         """Immediately stops any active PC audio playback (barge-in)."""
         had_active = self._is_playing or (self._active_player is not None)
@@ -107,6 +128,7 @@ class AudioPlayerWidget(QWidget):
 
         self._setup_ui()
         self._connect_signals()
+        AudioPlaybackCoordinator.get_instance().register_player(self)
 
         if self.audio_path.exists():
             self.player.setSource(QUrl.fromLocalFile(str(self.audio_path.resolve())))
@@ -206,5 +228,6 @@ class AudioPlayerWidget(QWidget):
             AudioPlaybackCoordinator.get_instance().notify_stopped(self)
             self.player.stop()
             self.player.setSource(QUrl())
+            self.player.setAudioOutput(None)
         except Exception:
             pass

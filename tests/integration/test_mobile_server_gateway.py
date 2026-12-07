@@ -731,6 +731,7 @@ def test_mobile_and_desktop_thought_cross_compatibility(qapp, tmp_path, monkeypa
 
 
 def test_mobile_mode_override_does_not_clobber_assistant_skills_and_thinking_xtc():
+    from config import MASTER_MAX_RESPONSE_TOKENS
     from mobile_server.services.chat_service import build_chat_context_and_params
 
     sess_asst = {"id": "mode_guard_1", "mode": "assistant", "chat_history": []}
@@ -744,7 +745,7 @@ def test_mobile_mode_override_does_not_clobber_assistant_skills_and_thinking_xtc
     assert target_mode == AppMode.ASSISTANT
     assert "[SYSTEM DIRECTIVE:" in msgs[-1]["content"]
     assert params["xtc_probability"] == 0.0
-    assert params["max_tokens"] == 4096
+    assert params["max_tokens"] == MASTER_MAX_RESPONSE_TOKENS
     assert params["enable_thinking"] is False
     assert params["temperature"] == pytest.approx(0.4)
 

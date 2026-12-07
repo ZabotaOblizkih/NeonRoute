@@ -1345,6 +1345,18 @@ class MainWindow(
         # Clean up typing loader if active
         self._remove_typing_loader()
 
+        # Release all QtMultimedia players and microphone stream in the GUI thread before exit
+        try:
+            from ui.components.audio_player import AudioPlaybackCoordinator
+            AudioPlaybackCoordinator.get_instance().shutdown_all()
+        except Exception:
+            pass
+        if getattr(self, "_stt_service", None) is not None and hasattr(self._stt_service, "cleanup"):
+            try:
+                self._stt_service.cleanup()
+            except Exception:
+                pass
+
         if hasattr(self, "reminder_controller") and self.reminder_controller:
             try:
                 self.reminder_controller.cleanup()

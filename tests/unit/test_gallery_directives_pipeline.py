@@ -41,8 +41,8 @@ def test_gallery_directives_registry():
     assert "sdxl" in GALLERY_DIRECTIVES_BY_ARCH
     # Обратная совместимость для внешних модулей
     assert GALLERY_SKILL_DIRECTIVE_TEMPLATE == GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE
-    assert "[SYSTEM DIRECTIVE: SDXL Image Tag Translator]" in GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE
-    assert "[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]" in GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE
+    assert "[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]" in GALLERY_SKILL_DIRECTIVE_SDXL_TEMPLATE
+    assert "[SYSTEM DIRECTIVE: Professional Stable Diffusion 1.5 prompt crafter]" in GALLERY_SKILL_DIRECTIVE_SD15_TEMPLATE
 
 
 def test_resolve_model_architecture_from_profile():
@@ -77,7 +77,7 @@ def test_build_gallery_art_prompt_sdxl():
         target_model_desc="photorealism",
         architecture="sdxl"
     )
-    assert "[SYSTEM DIRECTIVE: SDXL Image Tag Translator]" in prompt
+    assert "[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]" in prompt
     assert "thigh-up portrait" in prompt
     assert "medium shot" in prompt
     assert "NO booru/SD1.5 tags" in prompt
@@ -95,10 +95,10 @@ def test_build_gallery_art_prompt_sd15():
         target_model_desc="artistic",
         architecture="sd15"
     )
-    assert "[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]" in prompt
+    assert "[SYSTEM DIRECTIVE: Professional Stable Diffusion 1.5 prompt crafter]" in prompt
     assert "21 to 36 comma-separated English keyword tags" in prompt
-    assert "hand anchor" in prompt.lower()
-    assert "hands on hips" in prompt
+    assert "asymmetrical arm positioning" in prompt.lower()
+    assert "held in only one hand" in prompt
     assert '"suggested_model": "dreamshaper_8"' in prompt
     assert "пейзаж заката" in prompt
     assert "thigh-up shot" in prompt
@@ -391,9 +391,9 @@ def test_cinematic_directives_compilation_and_sections():
 
     # get_art_directive полиморфная диспетчеризация
     assert "[SYSTEM DIRECTIVE: SDXL Cinematic Frame Director]" in get_art_directive("cinematic", "sdxl")
-    assert "[SYSTEM DIRECTIVE: SDXL Image Tag Translator]" in get_art_directive("gallery", "sdxl")
+    assert "[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]" in get_art_directive("gallery", "sdxl")
     assert "[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Cinematic Frame Director]" in get_art_directive("cinematic", "sd15")
-    assert "[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]" in get_art_directive("gallery", "sd15")
+    assert "[SYSTEM DIRECTIVE: Professional Stable Diffusion 1.5 prompt crafter]" in get_art_directive("gallery", "sd15")
 
     # AssistantPromptBuilder.build_gallery_art_prompt для skill_name="cinematic"
     p_xl = AssistantPromptBuilder.build_gallery_art_prompt(
@@ -692,12 +692,12 @@ def test_get_art_directive_dialect_dispatch():
 
     # Illustrious (SDXL arch, но dialect == 'tags') -> получает SD15 теговый шаблон
     art_dir_tags = get_art_directive("gallery", "sdxl", model_hint=illustrious_desc)
-    assert "[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]" in art_dir_tags
+    assert "[SYSTEM DIRECTIVE: Professional Stable Diffusion 1.5 prompt crafter]" in art_dir_tags
     assert "STYLE GUIDANCE" in art_dir_tags
 
     # Juggernaut (SDXL arch, dialect == 'phrases') -> получает SDXL фразовый шаблон
     art_dir_phrases = get_art_directive("gallery", "sdxl", model_hint=juggernaut_desc)
-    assert "[SYSTEM DIRECTIVE: SDXL Image Tag Translator]" in art_dir_phrases
+    assert "[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]" in art_dir_phrases
     assert "STYLE GUIDANCE" in art_dir_phrases
 
 

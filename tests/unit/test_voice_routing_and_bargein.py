@@ -256,3 +256,35 @@ def test_echo_protection_and_barge_in_without_llm_abort():
     win._on_stop_clicked()
     win.abort_generation.assert_not_called()
     win.lm_client.abort.assert_not_called()
+
+
+def test_audio_playback_coordinator_shutdown_all_cleans_all_registered_players():
+    from ui.components.audio_player import AudioPlaybackCoordinator
+
+    coord = AudioPlaybackCoordinator()
+    p1 = MagicMock()
+    p2 = MagicMock()
+    coord.register_player(p1)
+    coord.register_player(p2)
+    coord.notify_playing(p1)
+
+    cleaned = coord.shutdown_all()
+    assert cleaned == 2
+    assert coord.is_playing is False
+    p1.cleanup.assert_called_once()
+    p2.cleanup.assert_called_once()
+
+
+def test_audio_input_service_cleanup_closes_stream_without_asr():
+    svc = AudioInputService()
+    mock_stream = MagicMock()
+    svc._stream = mock_stream
+    svc._is_recording = True
+    svc._frames = [np.zeros(160, dtype=np.float32)]
+
+    svc.cleanup()
+    assert svc.is_recording is False
+    assert svc._stream is None
+    assert svc._frames == []
+    mock_stream.stop.assert_called_once()
+    mock_stream.close.assert_called_once()

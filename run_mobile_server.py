@@ -6,7 +6,7 @@ import sys
 import logging
 import uvicorn
 
-from mobile_server.config import settings
+from mobile_server.config import resolve_ssl_files, settings
 
 
 def setup_logging():
@@ -38,18 +38,27 @@ def setup_logging():
 def main():
     setup_logging()
     logger = logging.getLogger("NeonRoute.MobileServer")
+    cert_path, key_path, ssl_warning = resolve_ssl_files()
+    if ssl_warning:
+        logger.warning(f"[MobileServer] {ssl_warning}")
+
+    scheme = "https" if (cert_path and key_path) else "http"
     logger.info("Starting NeonRoute Headless Mobile Server...")
-    logger.info(f"Target address: http://{settings.HOST}:{settings.PORT}")
+    logger.info(f"Target address: {scheme}://{settings.HOST}:{settings.PORT}")
+
+    run_kwargs = dict(
+        host=settings.HOST,
+        port=settings.PORT,
+        reload=False,
+        workers=1,
+        log_level="info",
+    )
+    if cert_path and key_path:
+        run_kwargs["ssl_certfile"] = cert_path
+        run_kwargs["ssl_keyfile"] = key_path
 
     try:
-        uvicorn.run(
-            "mobile_server.api:app",
-            host=settings.HOST,
-            port=settings.PORT,
-            reload=False,
-            workers=1,
-            log_level="info",
-        )
+        uvicorn.run("mobile_server.api:app", **run_kwargs)
     except KeyboardInterrupt:
         logger.info("Mobile server stopped by user (KeyboardInterrupt).")
     except Exception as exc:

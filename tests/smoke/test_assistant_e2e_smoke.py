@@ -212,7 +212,7 @@ def test_assistant_gallery_single_pass_pipeline(smoke_isolation_guard):
         architecture="sd15",
         static_core_only=False
     )
-    assert_diag("[SYSTEM DIRECTIVE: Stable Diffusion 1.5 Prompt Generator]" in sys_prompt_sd15, scen, "Директива SD 1.5", "Содержит SD 1.5 Prompt Generator", sys_prompt_sd15[:200])
+    assert_diag("[SYSTEM DIRECTIVE: Professional Stable Diffusion 1.5 prompt crafter]" in sys_prompt_sd15, scen, "Директива SD 1.5", "Содержит Professional Stable Diffusion 1.5 prompt crafter", sys_prompt_sd15[:200])
     assert_diag("dreamshaper_8" in sys_prompt_sd15, scen, "Имя модели в директиве", "dreamshaper_8", "dreamshaper_8" in sys_prompt_sd15)
 
     # 3. Сборка системного окна с директивой SDXL
@@ -224,7 +224,7 @@ def test_assistant_gallery_single_pass_pipeline(smoke_isolation_guard):
         target_model_desc="Pony Diffusion V6",
         static_core_only=False
     )
-    assert_diag("[SYSTEM DIRECTIVE: SDXL Image Tag Translator]" in sys_prompt_sdxl, scen, "Директива SDXL", "Содержит SDXL Image Tag Translator", sys_prompt_sdxl[:200])
+    assert_diag("[SYSTEM DIRECTIVE: Professional SDXL prompt crafter]" in sys_prompt_sdxl, scen, "Директива SDXL", "Содержит Professional SDXL prompt crafter", sys_prompt_sdxl[:200])
     assert_diag("pony_diffusion" in sys_prompt_sdxl, scen, "Имя модели в SDXL", "pony_diffusion", "pony_diffusion" in sys_prompt_sdxl)
 
     # 4. Эмуляция чистового вывода модели за один ход (с позитивным и негативным промптом)

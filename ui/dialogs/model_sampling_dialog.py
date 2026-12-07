@@ -121,7 +121,7 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
     - Штраф шаблонов DRY (0.00 - 1.50, шаг 0.05)
     - Срез клише XTC (Вероятность: 0.00 - 1.00, шаг 0.05)
     - Порог уверенности XTC (0.00 - 0.50, шаг 0.01)
-    - Макс. токенов (Max Tokens: 256 - 4096, шаг 64)
+    - Макс. токенов (Max Tokens: 256 - 12288, шаг 64)
     """
 
     def __init__(
@@ -984,7 +984,7 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
     def _on_max_tokens_slider_changed(self, val: int):
         self._on_user_input_changed()
         snapped = round(val / 64) * 64
-        snapped = max(256, min(4096, snapped))
+        snapped = max(256, min(12288, snapped))
         if self.spin_max_tokens.value() != snapped:
             self.spin_max_tokens.blockSignals(True)
             self.spin_max_tokens.setValue(snapped)

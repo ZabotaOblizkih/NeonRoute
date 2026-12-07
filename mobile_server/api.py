@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
-from mobile_server.config import settings
+from mobile_server.config import is_https_enabled, resolve_ssl_files, settings
 from mobile_server.routes import system, sessions, chat, characters, art, media, voice
 from utils.concurrency import get_anyio_thread_limit
 
@@ -176,7 +176,8 @@ def get_mobile_server_urls(port: Optional[int] = None) -> List[str]:
     if not ips:
         ips.append("127.0.0.1")
 
-    return [f"http://{ip}:{target_port}" for ip in ips]
+    scheme = "https" if is_https_enabled() else "http"
+    return [f"{scheme}://{ip}:{target_port}" for ip in ips]
 
 
 def is_mobile_server_running() -> bool:
@@ -190,6 +191,10 @@ def start_mobile_server_thread(timeout: float = 3.0) -> Tuple[bool, str]:
     """Starts the FastAPI Mobile Gateway inside a background thread sharing TaskQueueWorker & VRAMArbiter."""
     global _uvicorn_server, _server_thread, _server_error
 
+    cert_path, key_path, ssl_warning = resolve_ssl_files()
+    if ssl_warning:
+        logger.warning(f"[MobileServer] {ssl_warning}")
+
     with _server_lock:
         if _server_thread is not None and _server_thread.is_alive():
             return True, f"Мобильный сервер уже запущен (порт {settings.PORT})."
@@ -197,14 +202,19 @@ def start_mobile_server_thread(timeout: float = 3.0) -> Tuple[bool, str]:
         if _is_port_listening(settings.PORT):
             # Быстрый L7-хэндшейк (timeout=0.3s) для проверки, что это именно наш сервер
             is_our_server = False
-            try:
-                import urllib.request
-                req = urllib.request.Request(f"http://127.0.0.1:{settings.PORT}/api/system/health")
-                with urllib.request.urlopen(req, timeout=0.3) as resp:
-                    if resp.status == 200:
-                        is_our_server = True
-            except Exception:
-                is_our_server = False
+            schemes = ("https", "http") if (cert_path and key_path) else ("http",)
+            for probe_scheme in schemes:
+                try:
+                    import ssl
+                    import urllib.request
+                    req = urllib.request.Request(f"{probe_scheme}://127.0.0.1:{settings.PORT}/api/system/health")
+                    ctx = ssl._create_unverified_context() if probe_scheme == "https" else None
+                    with urllib.request.urlopen(req, timeout=0.3, context=ctx) as resp:
+                        if resp.status == 200:
+                            is_our_server = True
+                            break
+                except Exception:
+                    continue
 
             if is_our_server:
                 return True, f"Мобильный сервер уже доступен на порту {settings.PORT}."
@@ -218,13 +228,16 @@ def start_mobile_server_thread(timeout: float = 3.0) -> Tuple[bool, str]:
 
         import uvicorn
         _server_error = None
-        config = uvicorn.Config(
-            app,
+        uvicorn_kwargs = dict(
             host=settings.HOST,
             port=settings.PORT,
             log_config=None,
             access_log=False,
         )
+        if cert_path and key_path:
+            uvicorn_kwargs["ssl_certfile"] = cert_path
+            uvicorn_kwargs["ssl_keyfile"] = key_path
+        config = uvicorn.Config(app, **uvicorn_kwargs)
         server = uvicorn.Server(config)
         server.install_signal_handlers = lambda: None  # safe in non-main thread
 

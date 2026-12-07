@@ -430,6 +430,18 @@ class AudioInputService(QObject):
         )
         return self._active_handle
 
+    def cleanup(self) -> None:
+        """Stops and closes active microphone stream without triggering ASR on shutdown."""
+        self._is_recording = False
+        self._frames = []
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception as exc:
+                logger.debug(f"[AudioInputService] Cleanup stream warning: {exc}")
+            self._stream = None
+
     def load_whisper_engine(self) -> None:
         """Pre-loads local ASR backend on CPU when requested."""
         try:

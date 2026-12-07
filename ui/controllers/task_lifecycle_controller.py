@@ -613,7 +613,8 @@ class TaskLifecycleMixin:
 
     def _on_stop_clicked(self):
         has_gpu_task = bool(
-            hasattr(self, "task_queue") and self.task_queue and getattr(self.task_queue, "current_task", None) is not None
+            (hasattr(self, "task_queue") and self.task_queue and getattr(self.task_queue, "current_task", None) is not None)
+            or getattr(self, "is_busy", False) is True
         )
         # Barge-in / voice-only stop: interrupt playback & CPU TTS without calling lm_client.abort()
         try:

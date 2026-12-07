@@ -1,20 +1,79 @@
 # История изменений и релизов NeonRoute
 
-- **Потокобезопасность консоли логов (`ui/log_console.py`):** доступ к кольцевому буферу `_CURRENT_SESSION_LOGS` защищён мьютексом `_LOGS_LOCK` (`threading.Lock`) при записи (`QtLogHandler.emit`), подсчёте и очистке, а в `LogConsoleDialog._refresh_log_view()` рендер выполняется по срезу-снимку (`list(_CURRENT_SESSION_LOGS)`), что исключает `RuntimeError: deque mutated during iteration` при открытии окна логов на фоне активного фонового логирования.
+## v0.9.9.8-beta (2026-12-08)
 
-- **Корректировка формата времени напоминания (`services/tool_engine.py`):** в `ToolEngine.set_reminder()` строгий разбор числовых форматов (`datetime.strptime`, с добавленным `%d.%m.%Y %H:%M:%S`) теперь выполняется до эвристического парсера `dateparser`, а для `dateparser` принудительно задан порядок `DATE_ORDER: 'DMY'` — это устраняет ошибочную трактовку дат вида `07.12.2026 01:00:00` как `MM.DD.YYYY` (`2026-07-12`) с ложным отказом «Указанное время уже прошло».
+> **Ключевое обновление:** полноценный голосовой контур на CPU (`Silero TTS v5` + `GigaAM` / резервный `faster-whisper`) без расхода 8 ГБ VRAM, выделенный потокобезопасный воркер с мгновенным прерыванием (`barge-in`) и защитой от эха, единая маршрутизация голоса `pc` / `mobile` с идемпотентностью и `ToolEngine` в мобильном шлюзе, опциональный HTTPS для работы микрофона в любых мобильных браузерах, автономная установка/докачка голосовых моделей, очистка кэша озвучки и кроссплатформенный запуск GUI на Linux.
 
-Проверка контрольной суммы SHA256 для скачивания GGUF-моделей реализована и проверена.
+### Что изменилось
 
-Что изменено
-services/llama_downloader.py:
-Добавлены ChecksumMismatchError, _normalize_sha256, _extract_hf_sha256_from_headers (поддерживает X-Linked-ETag и ETag, игнорируя не-64-hex значения) и потоковый _compute_file_sha256 с проверкой cancel_event.
-В download_file добавлены опциональные параметры expected_sha256: Optional[str] = None и verify_etag_sha256: bool = False. Проверка выполняется по всему .part-файлу с нулевого байта (включая докачку 206) перед переименованием в итоговый файл. При несовпадении повреждённый .part удаляется, и выбрасывается ChecksumMismatchError без повторных попыток.
-ui/dialogs/gguf_catalog_dialog.py:
-В _HFSearchWorker.run() из метаданных HuggingFace (s.lfs.sha256) сохраняется sha256 для каждого варианта квантования, а _ModelCatalogCard._on_quant_changed() обновляет его при переключении квантовки.
-_GGUFDownloadWorker передаёт expected_sha256 (если известен) и включает verify_etag_sha256=True (работает также для встроенного каталога CURATED_GGUF_MODELS).
+#### Голосовой контур на CPU (`Silero TTS v5` + `GigaAM` / `Faster-Whisper`)
 
-- **Исправление запуска на новых версиях PyQt6:** исправлена рекурсия (`stack overflow`) при инициализации синглтона `LMStudioClient` на `PyQt6 6.12+` / `PyQt6_sip 13.13+` за счёт перехода с переопределения `__new__` на метакласс `_SingletonQObjectMeta` (PR #9, благодарность @Elektron2016).
+- **Изоляция от 8 ГБ VRAM и GPU-очереди:** синтез речи (`Silero TTS v5`) и распознавание (`GigaAM` на CPU/ONNX + `faster-whisper` `int8` fallback) вынесены из `TaskQueueWorker` / `VRAMArbiter` в выделенный pure-Python `VoiceWorker` (`max_workers=1`) с автоподбором потоков CPU (`get_voice_cpu_threads()`), локальным `abort_event` на задачу, `generation_epoch` и фиксацией сбоев в баг-репорты (`record_last_error()`).
+- **Кэширование, сегментация и адаптация «под уши»:** длинные ответы разбиваются по предложениям с проверкой отмены между сегментами, готовые WAV-файлы кэшируются по `SHA-256` в `data/cache/tts/` (вне периметра целостности), а на ПК аудиоплеер прикрепляется непосредственно к целевому сообщению (`attach_audio()`). При автоозвучке текст автоматически очищается от кода, markdown, URL и служебных тегов (`prepare_speech_text()`).
+- **Мгновенное прерывание (`barge-in`), защита от эха и адаптивный захват микрофона:** `AudioPlaybackCoordinator` на ПК останавливает предыдущий плеер и блокирует микрофон на время воспроизведения (`AudioInputService`), а при нажатии микрофона или «Стоп» без активной GPU-задачи прерывает только озвучку без вызова `lm_client.abort()`. Захват микрофона автоматически пробует `default_samplerate` / `48000` / `44100` Hz при отклонении `16000` Hz драйвером Windows MME.
+
+#### Мобильный шлюз (`mobile_server`), маршрутизация `pc` / `mobile` и опциональный HTTPS
+
+- **Единый координатор и восстановление после обрывов:** `VoiceSessionCoordinator` ведёт `per-session` источник (`pc` / `mobile`), `RLock`-блокировку от гонок `last-writer-wins`, переключение устройства на лету и TTL-реестр `request_id` (идемпотентность без повторного запуска LLM/TTS). В `/api/sessions/{session_id}/events` добавлен кольцевой буфер с `Last-Event-ID` / `last_event_id`, а в `/media/audio/{cache_key}` — раздача кэша с `ETag` и `HTTP Range` (`206`).
+- **Удалённые инструменты, голос и опциональный HTTPS:** в `mobile_server` подключены `ToolEngine`, `/api/voice/transcribe`, `/api/voice/abort`, `/api/voice/status`, Push-to-Talk (`#btnMic`) и автоозвучка (`tts_ready`), а также опциональный HTTPS (`ssl_certfile` / `ssl_keyfile` через `NEONROUTE_MOBILE_SSL_CERT` / `NEONROUTE_MOBILE_SSL_KEY` или `config.json`) с `https://` QR-ссылками для работы `getUserMedia` в Firefox и других мобильных браузерах.
+
+#### Установка (`install.bat`), докачка ассетов, обновления и очистка кэша
+
+- **Установка и загрузка по требованию:** в `install.bat` устранена ловушка `SKIP_PIP=1` для `IS_EMBEDDED`, добавлена установка CPU-only PyTorch и `requirements-voice.txt` (`--skip-voice` / `NEONROUTE_SKIP_VOICE`), создан `scripts/download_voice_models.py` (загрузка `Silero TTS v5` и `faster-whisper-base` в `models/voice/` с прогресс-баром, `--if-missing`, `--offline`), а также локальный поиск `ffmpeg.exe` и докачка через `Range` (`*.part`).
+- **Безопасность обновлений и очистка кэша:** все тяжёлые голосовые импорты сделаны ленивыми, `EnvironmentDoctor` умеет проверять и доустанавливать голосовые пакеты после обновления, `UpdatesDialog` предупреждает об отдельно запущенном `run_mobile_server.py` (защита от `WinError 32`), а в `CleanCacheDialog` добавлена категория очистки `Кэш озвучки (data\cache\tts)`.
+
+#### Кроссплатформенный запуск GUI на Linux
+
+- **Совместимость зависимостей и импортов с Linux / X11:** установка зависимостей из `requirements.txt` и запуск основного GUI-окна больше не падают на не-Windows системах из-за `pywin32`, `WindowsFramelessWindow` и `subprocess.STARTUPINFO` (благодарность `@amerika09`).
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Ядро CPU-голоса (`config.py`, `utils/concurrency.py`, `services/voice_worker.py`, `services/voice_text_adapter.py`, `services/tts_service.py`, `services/stt_service.py`, `ui/workers/shutdown_worker.py`):**
+  - Добавлены `VOICE_MODELS_DIR`, `TTS_CACHE_DIR`, `get_voice_cpu_threads()`, `VoiceWorker` / `shutdown_voice_worker()`, `prepare_speech_text()` / `split_speech_segments()`, локальный `Silero TTS v5` на CPU, чистое ядро `ASREngine` (`GigaAM` + `faster-whisper`) и Qt-адаптер `AudioInputService` с фолбэком частоты дискретизации.
+- **UI ПК, координация, `barge-in` и кэш (`ui/components/audio_player.py`, `ui/components/chat_bubble.py`, `ui/controllers/task_lifecycle_controller.py`, `ui/controllers/chat_flow_controller.py`, `ui/main_window.py`, `ui/dialogs/clean_cache_dialog.py`):**
+  - Реализованы `AudioPlaybackCoordinator`, `_VoiceResultBridge` для прикрепления плеера к баблу (`attach_audio()`), `barge-in` без `lm_client.abort()`, и категория очистки `tts_cache` в `CleanCacheDialog`.
+- **Мобильный шлюз и опциональный HTTPS (`services/voice_session_coordinator.py`, `mobile_server/config.py`, `mobile_server/api.py`, `run_mobile_server.py`, `mobile_server/schemas.py`, `mobile_server/routes/voice.py`, `mobile_server/routes/media.py`, `mobile_server/routes/chat.py`, `mobile_server/routes/sessions.py`, `mobile_server/routes/system.py`, `mobile_server/services/chat_service.py`, `mobile_server/static/`):**
+  - Добавлены `VoiceSessionCoordinator`, роуты `/api/voice/*` и `/media/audio/{cache_key}` (`ETag` + `Range`), прямой пропуск `WAV`/`PCM` без `ffmpeg`, `ToolEngine` в мобильном чате, SSE ring-buffer, опциональный TLS в Uvicorn и кнопка `#btnMic` в PWA.
+- **Установщик, загрузчики и обновления (`install.bat`, `requirements-voice.txt`, `scripts/download_voice_models.py`, `services/ffmpeg_downloader.py`, `services/environment_doctor.py`, `ui/dialogs/updates_dialog.py`, `scripts/build_release.py`):**
+  - Добавлены `download_file_with_resume()`, `resolve_ffmpeg_executable()`, `VOICE_DEPENDENCY_CATALOG` и проверка внешнего `mobile_server` при обновлении.
+- **Кроссплатформенный запуск GUI на Linux (`requirements.txt`, `ui/main_window.py`, `services/process_manager.py`):**
+  - В `requirements.txt` добавлен маркер `sys_platform == "win32"` для `pywin32>=306`, в `ui/main_window.py` импорт `WindowsFramelessWindow` перенесён под `if sys.platform == "win32":`, а в `services/process_manager.py` аннотация возвращаемого типа `_get_win32_hidden_process_flags()` заменена с `Optional[subprocess.STARTUPINFO]` на `Optional[Any]` (благодарность `@amerika09`).
+
+## v0.9.9.7-beta (2026-12-07)
+
+> **Ключевое обновление:** расширение максимальной длины ответа нейросети до `12288` токенов с полной синхронизацией меню настроек сэмплирования, проверка контрольной суммы `SHA-256` при скачивании и докачке GGUF-моделей с HuggingFace, исправление запуска на новых версиях `PyQt6 6.12+`, потокобезопасность консоли логов, точный разбор европейского формата дат `DD.MM.YYYY` в напоминаниях и полировка промптинга для SDXL.
+
+### Что изменилось
+
+#### Длина ответа LLM, загрузка GGUF-моделей и совместимость с PyQt6 6.12+
+
+- **Увеличение потолка длины ответа до `12288` токенов и синхронизация с меню настроек:** максимальный лимит генерации расширен с `4096` до `12288` токенов. Ползунок в окне параметров сэмплирования и валидатор настроек больше не сбрасывают значения выше `4096`, а режим Ассистента теперь честно учитывает выбранный пользователем предел `max_tokens` (в рамках доступного свободного места в контексте).
+- **Проверка контрольной суммы `SHA-256` при скачивании GGUF-моделей:** при загрузке весов из каталога HuggingFace (включая докачку прерванных файлов по HTTP `206` и встроенный список рекомендуемых моделей) выполняется потоковая проверка `SHA-256` всего `.part`-файла перед его сохранением. Повреждённый файл автоматически удаляется с выводом понятной ошибки.
+- **Исправление запуска на новых версиях `PyQt6 6.12+` / `PyQt6_sip 13.13+`:** устранена рекурсия (`stack overflow`) при инициализации синглтона `LMStudioClient` за счёт перехода на безопасный метакласс `_SingletonQObjectMeta` (PR #9, благодарность `@Elektron2016`).
+
+#### Напоминания, консоль логов и генерация SDXL
+
+- **Точный разбор формата времени напоминаний (`DD.MM.YYYY`):** строгий разбор числовых дат (включая `ДД.ММ.ГГГГ ЧЧ:ММ:СС`) теперь выполняется до эвристического парсера с принудительным порядком `DMY`, что исключило ошибочную трактовку дат вроде `07.12.2026 01:00:00` как американского формата `MM.DD.YYYY` (`2026-07-12`) с ложным отказом «Указанное время уже прошло».
+- **Потокобезопасность консоли логов:** доступ к кольцевому буферу логов текущей сессии защищён мьютексом при записи, подсчёте, очистке и отрисовке списка — исключено падение `RuntimeError: deque mutated during iteration` при открытии окна логов во время активной фоновой работы.
+- **Полировка промптинга под SDXL:** уточнены правила формирования тегов и описаний сцен для моделей семейства SDXL.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Потолок длины ответа `12288` и синхронизация с UI (`config.py`, `services/llm_catalog_service.py`, `services/token_budget_manager.py`, `ui/dialogs/model_sampling_dialog.py`, `ui/controllers/assistant_flow_controller.py`):**
+  - Значение `MASTER_MAX_RESPONSE_TOKENS` и верхняя граница `SAMPLING_PARAM_BOUNDS["max_tokens"]` увеличены с `4096` до `12288`, снято ограничение `4096` в `_on_max_tokens_slider_changed()`, ступени `TokenBudgetManager.calculate_context_budget()` обновлены до `12288 / 10240 / 9216`, а режим Ассистента привязан к пользовательскому `max_tokens` из настроек сэмплирования.
+- **Верификация `SHA-256` при скачивании GGUF (`services/llama_downloader.py`, `ui/dialogs/gguf_catalog_dialog.py`):**
+  - В `services/llama_downloader.py` добавлены `ChecksumMismatchError`, `_normalize_sha256`, `_extract_hf_sha256_from_headers` (поддержка `X-Linked-ETag` и `ETag`), потоковый `_compute_file_sha256` с поддержкой `cancel_event`, а также параметры `expected_sha256` и `verify_etag_sha256` в `download_file` с проверкой `.part`-файла с нулевого байта перед переименованием и удалением битого `.part` при несовпадении.
+  - В `ui/dialogs/gguf_catalog_dialog.py` добавлено извлечение `s.lfs.sha256` в `_HFSearchWorker.run()`, обновление хэша при смене квантования в `_ModelCatalogCard._on_quant_changed()` и передача `expected_sha256` / `verify_etag_sha256=True` в `_GGUFDownloadWorker`.
+- **Совместимость с `PyQt6 6.12+` (`services/lm_studio.py`):**
+  - Инициализация синглтона `LMStudioClient` переведена с переопределения `__new__` на метакласс `_SingletonQObjectMeta`, что устраняет `stack overflow` на `PyQt6 6.12+` / `PyQt6_sip 13.13+` (PR #9, благодарность `@Elektron2016`).
+- **Потокобезопасность консоли логов, парсер дат напоминаний и SDXL (`ui/log_console.py`, `services/tool_engine.py`):**
+  - В `ui/log_console.py` доступ к `_CURRENT_SESSION_LOGS` защищён `_LOGS_LOCK = threading.Lock()`, а `LogConsoleDialog._refresh_log_view()` работает по снимку `list(_CURRENT_SESSION_LOGS)`.
+  - В `ToolEngine.set_reminder()` добавлен приоритетный строгий разбор `datetime.strptime` (включая `%d.%m.%Y %H:%M:%S`) до вызова `dateparser` с настройкой `DATE_ORDER: 'DMY'`.
+  - Внесена точечная корректировка промптинга для SDXL.
 
 ## v0.9.9.6-beta (2026-12-06)
 
