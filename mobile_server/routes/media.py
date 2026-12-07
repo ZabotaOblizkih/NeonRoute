@@ -3,10 +3,12 @@ Media serving routes: avatars and generated images with ETag support.
 """
 
 import hashlib
+import re
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
+import config
 from config import (
     CHARACTERS_DIR, OUTPUTS_DIR, ASSETS_DIR,
     DEFAULT_ASSISTANT_AVATAR, DEFAULT_ENGINEER_AVATAR, DEFAULT_ROLEPLAY_AVATAR
@@ -131,3 +133,79 @@ async def get_image_file(path: str = Query(..., description="Absolute path to ge
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+_RE_AUDIO_KEY = re.compile(r"^[a-fA-F0-9]{16,64}$")
+
+
+@router.get("/audio/{cache_key}")
+async def get_cached_tts_audio(cache_key: str, request: Request):
+    """
+    Safely serves cached Silero TTS WAV files from data/cache/tts/ with ETag and HTTP Range support.
+    """
+    clean_key = cache_key[:-4] if cache_key.lower().endswith(".wav") else cache_key
+    if not _RE_AUDIO_KEY.match(clean_key):
+        raise HTTPException(status_code=400, detail="Invalid audio cache key")
+
+    tts_cache_dir = Path(getattr(config, "TTS_CACHE_DIR", config.DATA_DIR / "cache" / "tts")).resolve()
+    target = (tts_cache_dir / f"{clean_key}.wav").resolve()
+    if tts_cache_dir not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Audio file not found")
+
+    stat = target.stat()
+    file_size = stat.st_size
+    etag = f'"{clean_key}_{file_size}"'
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "ETag": etag,
+        "Cache-Control": "public, max-age=86400",
+    }
+
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=base_headers)
+
+    range_header = request.headers.get("range")
+    if range_header and range_header.startswith("bytes="):
+        spec = range_header[6:].strip()
+        if "," in spec:
+            raise HTTPException(status_code=416, detail="Multiple ranges not supported")
+        start_str, _, end_str = spec.partition("-")
+        try:
+            if start_str == "":
+                suffix_len = int(end_str)
+                start = max(0, file_size - suffix_len)
+                end = file_size - 1
+            else:
+                start = int(start_str)
+                end = int(end_str) if end_str else file_size - 1
+        except ValueError as exc:
+            raise HTTPException(status_code=416, detail="Invalid Range header") from exc
+
+        if start < 0 or end >= file_size or start > end:
+            raise HTTPException(
+                status_code=416,
+                detail="Requested Range Not Satisfiable",
+                headers={"Content-Range": f"bytes */{file_size}"},
+            )
+
+        chunk_len = end - start + 1
+
+        def _iter_range():
+            with open(target, "rb") as f:
+                f.seek(start)
+                remaining = chunk_len
+                while remaining > 0:
+                    data = f.read(min(65536, remaining))
+                    if not data:
+                        break
+                    remaining -= len(data)
+                    yield data
+
+        headers = {
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(chunk_len),
+        }
+        return StreamingResponse(_iter_range(), status_code=206, media_type="audio/wav", headers=headers)
+
+    return FileResponse(str(target), media_type="audio/wav", headers=base_headers)

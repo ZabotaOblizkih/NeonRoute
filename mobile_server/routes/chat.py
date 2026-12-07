@@ -2,6 +2,7 @@
 Chat inference routes: streaming LLM generation via Server-Sent Events (SSE).
 """
 
+import json
 import logging
 import uuid
 import asyncio
@@ -17,6 +18,7 @@ from services.mode_coordinator import AppMode
 from services.session_manager import SessionManager
 from services.lm_studio import LMStudioClient
 from services.task_queue import TaskQueueWorker
+from services.voice_session_coordinator import VoiceSessionCoordinator
 
 from mobile_server.schemas import SendMessageRequest
 from mobile_server.dependencies import (
@@ -51,8 +53,68 @@ async def chat_stream(
     Streams LLM completion via SSE for mobile clients.
     Executes inside TaskQueueWorker under VRAMArbiter 8 GB VRAM mutual exclusion.
     """
-    session = await asyncio.to_thread(SessionManager.load_session, req.session_id)
+    coordinator = VoiceSessionCoordinator.get_instance()
+    await asyncio.to_thread(
+        coordinator.switch_source,
+        req.session_id,
+        req.client_source,
+        voice_mode=req.voice_mode,
+    )
+
+    is_dup, existing_rec = coordinator.register_request(req.request_id, req.session_id, req.client_source)
+    if is_dup and existing_rec is not None:
+        if existing_rec.status == "completed":
+            async def _replay_completed_sse():
+                if existing_rec.text:
+                    yield {"event": "token", "data": existing_rec.text}
+                yield {"event": "done", "data": existing_rec.text or ""}
+                if existing_rec.audio_url and req.client_source == "mobile":
+                    yield {
+                        "event": "tts_ready",
+                        "data": json.dumps({
+                            "session_id": req.session_id,
+                            "message_id": existing_rec.message_id,
+                            "request_id": existing_rec.request_id,
+                            "audio_url": existing_rec.audio_url,
+                        }),
+                    }
+            return EventSourceResponse(_replay_completed_sse())
+        if existing_rec.status == "in_flight":
+            async def _inflight_sse():
+                yield {"event": "status", "data": json.dumps({"status": "in_flight", "request_id": existing_rec.request_id})}
+            return EventSourceResponse(_inflight_sse())
+
+    def _load_and_append_user():
+        with coordinator.session_guard(req.session_id):
+            sess = SessionManager.load_session(req.session_id)
+            if not sess:
+                return None, None
+            has_explicit = bool(isinstance(sess, dict) and (sess.get("mode") or sess.get("type") == "engineering"))
+            t_mode = AppMode.from_session(sess) if has_explicit else AppMode.from_session(sess, req.mode)
+            u_msg = {
+                "id": str(uuid.uuid4()),
+                "role": "user",
+                "content": req.text,
+                "timestamp": datetime.now().isoformat(),
+            }
+            if req.request_id:
+                u_msg["request_id"] = req.request_id
+            sess.setdefault("messages", []).append(u_msg)
+            sess.setdefault("chat_history", []).append({"role": "user", "content": req.text})
+
+            if not sess.get("is_custom_titled") and sess.get("title") in ("Новый диалог", "Диалог", "", None):
+                char_name = (sess.get("character_data") or {}).get("name", "")
+                sess["title"] = SessionManager.generate_smart_title(
+                    req.text,
+                    mode=t_mode.value,
+                    character_name=char_name,
+                )
+            SessionManager.save_session(sess)
+            return sess, t_mode
+
+    session, target_mode = await asyncio.to_thread(_load_and_append_user)
     if not session:
+        coordinator.mark_request_failed(req.request_id, "Session not found")
         raise HTTPException(status_code=404, detail="Session not found")
 
     try:
@@ -61,45 +123,27 @@ async def chat_stream(
     except Exception:
         pass
 
-    has_explicit_session_mode = bool(
-        isinstance(session, dict) and (session.get("mode") or session.get("type") == "engineering")
-    )
-    target_mode = (
-        AppMode.from_session(session)
-        if has_explicit_session_mode
-        else AppMode.from_session(session, req.mode)
-    )
-
-    user_msg = {
-        "id": str(uuid.uuid4()),
-        "role": "user",
-        "content": req.text,
-        "timestamp": datetime.now().isoformat(),
-    }
-    session.setdefault("messages", []).append(user_msg)
-    session.setdefault("chat_history", []).append({"role": "user", "content": req.text})
-
-    if not session.get("is_custom_titled") and session.get("title") in ("Новый диалог", "Диалог", "", None):
-        char_name = (session.get("character_data") or {}).get("name", "")
-        session["title"] = SessionManager.generate_smart_title(
-            req.text,
-            mode=target_mode.value,
-            character_name=char_name,
-        )
-
     if target_mode == AppMode.ASSISTANT:
         from services.memory_db import handle_memory_command
         is_memory_cmd, reply_text = await asyncio.to_thread(handle_memory_command, req.text)
         if is_memory_cmd:
-            asst_msg = {
-                "id": str(uuid.uuid4()),
-                "role": "assistant",
-                "content": reply_text or "",
-                "timestamp": datetime.now().isoformat(),
-            }
-            session["messages"].append(asst_msg)
-            session["chat_history"].append({"role": "assistant", "content": reply_text or ""})
-            await asyncio.to_thread(SessionManager.save_session, session, False)
+            def _save_mem_reply():
+                with coordinator.session_guard(req.session_id):
+                    fresh = SessionManager.load_session(req.session_id) or session
+                    asst_msg = {
+                        "id": str(uuid.uuid4()),
+                        "role": "assistant",
+                        "content": reply_text or "",
+                        "timestamp": datetime.now().isoformat(),
+                    }
+                    if req.request_id:
+                        asst_msg["request_id"] = req.request_id
+                    fresh.setdefault("messages", []).append(asst_msg)
+                    fresh.setdefault("chat_history", []).append({"role": "assistant", "content": reply_text or ""})
+                    SessionManager.save_session(fresh, False)
+                    coordinator.mark_request_completed(req.request_id, message_id=asst_msg["id"], text=reply_text or "")
+
+            await asyncio.to_thread(_save_mem_reply)
             logger.info(f"[MobileChat] /stream memory command intercepted session={req.session_id}")
 
             async def _memory_cmd_sse():
@@ -114,10 +158,9 @@ async def chat_stream(
         except Exception:
             pass
 
-    await asyncio.to_thread(SessionManager.save_session, session)
     logger.info(
         f"[MobileChat] /stream session={req.session_id} mode={req.mode or 'auto'} "
-        f"len={len(req.text or '')} overrides={bool(req.sampling_overrides)}"
+        f"source={req.client_source} voice={req.voice_mode} len={len(req.text or '')}"
     )
 
     return EventSourceResponse(
@@ -132,6 +175,9 @@ async def chat_stream(
             log_prefix="ChatStream",
             forge_client=forge_client,
             art_director=art_director,
+            client_source=req.client_source,
+            request_id=req.request_id,
+            voice_mode=req.voice_mode,
         )
     )
 

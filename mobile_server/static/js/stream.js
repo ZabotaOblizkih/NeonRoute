@@ -116,6 +116,9 @@ export async function sendChatMessageStream({
   sessionId,
   text,
   mode,
+  clientSource = 'mobile',
+  requestId = null,
+  voiceMode = false,
   onThought,
   onThoughtEnd,
   onToken,
@@ -125,9 +128,11 @@ export async function sendChatMessageStream({
   onArtError,
   signal
 }) {
+  const payload = { session_id: sessionId, text, mode, client_source: clientSource, voice_mode: Boolean(voiceMode) };
+  if (requestId) payload.request_id = requestId;
   return _postSseStream(
     '/api/chat/stream',
-    { session_id: sessionId, text, mode },
+    payload,
     'Chat stream failed',
     { onThought, onThoughtEnd, onToken, onDone, onError, onArtStarted, onArtError, signal }
   );

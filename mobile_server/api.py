@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 from mobile_server.config import settings
-from mobile_server.routes import system, sessions, chat, characters, art, media
+from mobile_server.routes import system, sessions, chat, characters, art, media, voice
 from utils.concurrency import get_anyio_thread_limit
 
 logger = logging.getLogger("NeonRoute.MobileServer")
@@ -98,6 +98,7 @@ app.include_router(chat.router, prefix="/api/chat", tags=["Chat"])
 app.include_router(characters.router, prefix="/api/characters", tags=["Characters"])
 app.include_router(art.router, prefix="/api/art", tags=["Art"])
 app.include_router(media.router, prefix="/media", tags=["Media"])
+app.include_router(voice.router, prefix="/api/voice", tags=["Voice"])
 
 
 @app.get("/health", tags=["Health"])

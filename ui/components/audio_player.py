@@ -4,11 +4,91 @@ Uses PyQt6 QMediaPlayer and QAudioOutput for sleek, in-chat WAV playback.
 """
 
 from pathlib import Path
+from typing import Callable, Optional
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtWidgets import (
     QWidget, QHBoxLayout, QPushButton, QSlider, QLabel, QStyle
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+
+
+class AudioPlaybackCoordinator:
+    """
+    Coordinates active AudioPlayerWidget playback on Desktop PC:
+    - Ensures only one message plays at a time
+    - Synchronizes is_playing state with AudioInputService for echo protection
+    - Supports instant barge-in / Stop without touching LMStudioClient
+    """
+
+    _instance: Optional["AudioPlaybackCoordinator"] = None
+
+    def __init__(self):
+        self._active_player: Optional["AudioPlayerWidget"] = None
+        self._echo_guard_cb: Optional[Callable[[bool], None]] = None
+        self._is_playing: bool = False
+        try:
+            from services.voice_session_coordinator import VoiceSessionCoordinator
+            VoiceSessionCoordinator.get_instance().register_interrupt_hook(
+                "pc", lambda _sid, _reason: self.interrupt_all()
+            )
+        except Exception:
+            pass
+
+    @classmethod
+    def get_instance(cls) -> "AudioPlaybackCoordinator":
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    @property
+    def is_playing(self) -> bool:
+        return self._is_playing
+
+    def set_echo_guard_callback(self, cb: Optional[Callable[[bool], None]]) -> None:
+        self._echo_guard_cb = cb
+        if cb is not None:
+            try:
+                cb(self._is_playing)
+            except Exception:
+                pass
+
+    def _notify_echo_guard(self, playing: bool) -> None:
+        if self._echo_guard_cb is not None:
+            try:
+                self._echo_guard_cb(playing)
+            except Exception:
+                pass
+
+    def notify_playing(self, player: "AudioPlayerWidget") -> None:
+        prev = self._active_player
+        if prev is not None and prev is not player:
+            try:
+                prev.player.stop()
+            except Exception:
+                pass
+        self._active_player = player
+        self._is_playing = True
+        self._notify_echo_guard(True)
+
+    def notify_stopped(self, player: "AudioPlayerWidget") -> None:
+        if self._active_player is player:
+            self._active_player = None
+            self._is_playing = False
+            self._notify_echo_guard(False)
+
+    def interrupt_all(self) -> bool:
+        """Immediately stops any active PC audio playback (barge-in)."""
+        had_active = self._is_playing or (self._active_player is not None)
+        player = self._active_player
+        self._active_player = None
+        self._is_playing = False
+        self._notify_echo_guard(False)
+        if player is not None:
+            try:
+                player.player.stop()
+            except Exception:
+                pass
+        return had_active
 
 
 class AudioPlayerWidget(QWidget):
@@ -104,10 +184,13 @@ class AudioPlayerWidget(QWidget):
         self._update_time_label(self.player.position(), duration_ms)
 
     def _on_state_changed(self, state: QMediaPlayer.PlaybackState):
+        coord = AudioPlaybackCoordinator.get_instance()
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self.play_btn.setText("⏸")
+            coord.notify_playing(self)
         else:
             self.play_btn.setText("▶")
+            coord.notify_stopped(self)
             if self.player.position() >= self.player.duration() and self.player.duration() > 0:
                 self.player.setPosition(0)
                 self.slider.setValue(0)
@@ -120,6 +203,7 @@ class AudioPlayerWidget(QWidget):
     def cleanup(self):
         """Stops player and releases audio output when parent message is removed."""
         try:
+            AudioPlaybackCoordinator.get_instance().notify_stopped(self)
             self.player.stop()
             self.player.setSource(QUrl())
         except Exception:

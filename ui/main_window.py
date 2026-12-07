@@ -1078,6 +1078,11 @@ class MainWindow(
                         svc.recording_stopped.connect(lambda: self.btn_mic.setText("🎙️"))
                     if hasattr(self, "_on_transcription_ready"):
                         svc.transcription_ready.connect(self._on_transcription_ready)
+                    try:
+                        from ui.components.audio_player import AudioPlaybackCoordinator
+                        AudioPlaybackCoordinator.get_instance().set_echo_guard_callback(svc.set_tts_playing)
+                    except Exception:
+                        pass
                     self._stt_service = svc
         return self._stt_service
 
@@ -1253,7 +1258,19 @@ class MainWindow(
         if self.stt_service.is_recording:
             self.stt_service.stop_recording_and_transcribe()
         else:
-            self.stt_service.start_recording()
+            # Barge-in: interrupt active TTS playback & CPU synthesis without aborting LLM
+            try:
+                from ui.components.audio_player import AudioPlaybackCoordinator
+                AudioPlaybackCoordinator.get_instance().interrupt_all()
+            except Exception:
+                pass
+            try:
+                from services.voice_session_coordinator import VoiceSessionCoordinator
+                sid = (self.current_session or {}).get("id", "default") if isinstance(getattr(self, "current_session", None), dict) else "default"
+                VoiceSessionCoordinator.get_instance().interrupt_session(str(sid), reason="pc_barge_in")
+            except Exception:
+                pass
+            self.stt_service.start_recording(force=True)
 
     def _on_transcription_ready(self, text: str):
         cur = self.input_box.toPlainText()

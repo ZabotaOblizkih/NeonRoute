@@ -11,9 +11,11 @@ import asyncio
 import re
 import threading
 import uuid
+import wave
+from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Deque, Dict, List, Optional, Tuple
 
 from config import MODE_PROFILES, THINKING_MODEL_KEYWORDS, MASTER_MAX_RESPONSE_TOKENS
 from services.assistant_flow import (
@@ -209,34 +211,55 @@ def build_chat_context_and_params(
 
 _session_events_lock = threading.Lock()
 _session_event_subscribers: Dict[str, List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
+_session_event_history: Dict[str, Deque[Tuple[int, str, str]]] = {}
+_session_event_seq: int = 0
 
 
 def publish_session_event(session_id: str, event_name: str, payload: Dict[str, Any]) -> None:
-    """Thread-safe signal publisher from worker threads/routes to per-session SSE subscribers."""
+    """Thread-safe signal publisher from worker threads/routes to per-session SSE subscribers with ring-buffer."""
+    global _session_event_seq
     if not session_id:
         return
     data_str = json.dumps(payload, ensure_ascii=False)
     with _session_events_lock:
+        _session_event_seq += 1
+        evt_id = _session_event_seq
+        buf = _session_event_history.get(session_id)
+        if buf is None:
+            buf = deque(maxlen=25)
+            _session_event_history[session_id] = buf
+        buf.append((evt_id, event_name, data_str))
         subs = list(_session_event_subscribers.get(session_id, []))
+    sse_msg = {"id": str(evt_id), "event": event_name, "data": data_str}
     for loop, queue in subs:
         if loop.is_closed():
             continue
         try:
-            loop.call_soon_threadsafe(queue.put_nowait, {"event": event_name, "data": data_str})
+            loop.call_soon_threadsafe(queue.put_nowait, sse_msg)
         except Exception:
             pass
 
 
-async def subscribe_session_events(session_id: str) -> AsyncIterator[Dict[str, str]]:
-    """Async SSE generator delivering real-time background task push events for session_id."""
+async def subscribe_session_events(
+    session_id: str,
+    last_event_id: Optional[int] = None,
+) -> AsyncIterator[Dict[str, str]]:
+    """Async SSE generator delivering real-time and replayed background task push events for session_id."""
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     entry = (loop, queue)
+    replay: List[Dict[str, str]] = []
     with _session_events_lock:
         _session_event_subscribers.setdefault(session_id, []).append(entry)
+        if last_event_id is not None:
+            for evt_id, evt_name, data_str in _session_event_history.get(session_id, ()):
+                if evt_id > last_event_id:
+                    replay.append({"id": str(evt_id), "event": evt_name, "data": data_str})
     logger.info(f"[MobileServer] Клиент подключился к SSE потоку сессии: {session_id}")
     try:
         yield {"event": "connected", "data": json.dumps({"session_id": session_id})}
+        for missed in replay:
+            yield missed
         while True:
             try:
                 msg = await asyncio.wait_for(queue.get(), timeout=20.0)
@@ -548,6 +571,118 @@ def _trigger_rp_cast_extractor(
     threading.Thread(target=_rp_extractor_worker, daemon=True).start()
 
 
+def _execute_mobile_tool_calls(session_id: str, raw_text: str) -> Tuple[str, List[str]]:
+    """Executes ToolEngine calls if present in LLM output and returns (clean_text, tool_summaries)."""
+    from services.tool_engine import ToolEngine
+
+    if not ToolEngine.has_tool_call(raw_text):
+        return raw_text, []
+
+    ToolEngine.set_active_session_id(session_id)
+    calls = ToolEngine.parse_tool_calls(raw_text)
+    summaries: List[str] = []
+    for call in calls:
+        try:
+            res = ToolEngine.execute_tool_call(call, session_id=session_id)
+            out = (getattr(res, "output", "") or "").strip()
+            status = "✅" if getattr(res, "success", False) else "⚠️"
+            summaries.append(f"{status} {call.name}: {out[:300]}" if out else f"{status} {call.name}")
+        except Exception as exc:
+            summaries.append(f"⚠️ {call.name}: {exc}")
+
+    clean_text = ToolEngine.strip_tool_tags(raw_text).strip()
+    if summaries:
+        block = "\n".join(summaries)
+        clean_text = f"{clean_text}\n\n{block}".strip() if clean_text else block
+    return clean_text, summaries
+
+
+def _read_wav_duration_ms(wav_path: Path) -> int:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate() or 48000
+            return int((frames / float(rate)) * 1000.0)
+    except Exception:
+        return 0
+
+
+def _dispatch_mobile_auto_tts(
+    *,
+    session_id: str,
+    message_id: str,
+    request_id: Optional[str],
+    text: str,
+    mode_value: str,
+    client_source: str,
+) -> None:
+    from services.voice_session_coordinator import VoiceSessionCoordinator
+    from services.voice_text_adapter import prepare_speech_text
+    from services.voice_worker import get_voice_worker
+    from mobile_server.routes.voice import get_mobile_tts_service
+
+    spoken_text = prepare_speech_text(text, compact=True, mode=mode_value)
+    if not spoken_text:
+        return
+
+    coordinator = VoiceSessionCoordinator.get_instance()
+    turn_epoch = coordinator.get_session_state(session_id).generation_epoch
+    tts_svc = get_mobile_tts_service()
+
+    def _on_tts_done(wav_path: Path) -> None:
+        cur_state = coordinator.get_session_state(session_id)
+        if cur_state.generation_epoch > turn_epoch:
+            return
+        cache_key = wav_path.stem
+        audio_url = f"/media/audio/{cache_key}"
+        duration_ms = _read_wav_duration_ms(wav_path)
+
+        with coordinator.session_guard(session_id):
+            latest = SessionManager.load_session(session_id)
+            if isinstance(latest, dict):
+                for m in reversed(latest.get("messages") or []):
+                    if isinstance(m, dict) and m.get("id") == message_id:
+                        m["audio_url"] = audio_url
+                        m["tts_cache_key"] = cache_key
+                        break
+                SessionManager.save_session(latest, False)
+
+        coordinator.mark_request_completed(
+            request_id,
+            message_id=message_id,
+            audio_url=audio_url,
+            cache_key=cache_key,
+        )
+
+        target = coordinator.resolve_delivery_target(
+            session_id,
+            turn_source="mobile" if client_source == "mobile" else "pc",
+        )
+        if target == "mobile":
+            publish_session_event(
+                session_id,
+                "tts_ready",
+                {
+                    "session_id": session_id,
+                    "message_id": message_id,
+                    "request_id": request_id,
+                    "audio_url": audio_url,
+                    "duration_ms": duration_ms,
+                },
+            )
+
+    def _on_tts_error(exc: Exception) -> None:
+        logger.warning(f"[MobileTTS] Auto-TTS failed for session={session_id}: {exc}")
+
+    get_voice_worker().submit_tts(
+        tts_svc.synthesize,
+        kwargs={"text": spoken_text, "voice_mode": True, "mode": mode_value},
+        on_done=_on_tts_done,
+        on_error=_on_tts_error,
+        preempt_previous=True,
+    )
+
+
 async def stream_chat_sse(
     session_id: str,
     session: Dict[str, Any],
@@ -559,6 +694,9 @@ async def stream_chat_sse(
     log_prefix: str = "ChatStream",
     forge_client: Optional[Any] = None,
     art_director: Optional[Any] = None,
+    client_source: str = "mobile",
+    request_id: Optional[str] = None,
+    voice_mode: bool = False,
 ) -> AsyncIterator[Dict[str, str]]:
     """
     Executes LLM streaming inside TaskQueueWorker (enforcing VRAMArbiter mutual exclusion)
@@ -689,37 +827,57 @@ async def stream_chat_sse(
                     memory_content = full_normal
 
                 else:
-                    full_normal = full_normal_raw.strip()
+                    full_normal, _tool_summaries = await asyncio.to_thread(
+                        _execute_mobile_tool_calls, session_id, full_normal_raw
+                    )
+                    full_normal = full_normal.strip()
+                    memory_content = full_normal
+
+                if target_mode == AppMode.ASSISTANT:
+                    full_normal, _tool_summaries = await asyncio.to_thread(
+                        _execute_mobile_tool_calls, session_id, full_normal
+                    )
                     memory_content = full_normal
 
                 asst_msg_id = str(uuid.uuid4())
 
                 def _save_assistant():
-                    asst_msg: Dict[str, Any] = {
-                        "id": asst_msg_id,
-                        "role": "assistant",
-                        "content": full_normal,
-                        "timestamp": datetime.now().isoformat(),
-                    }
-                    if thought_data:
-                        asst_msg["thought"] = thought_data
-                    if extracted_image_prompt:
-                        asst_msg["image_prompt"] = extracted_image_prompt
-                    if rp_visual_intent is not None and hasattr(rp_visual_intent, "to_dict"):
-                        asst_msg["visual_intent"] = rp_visual_intent.to_dict()
+                    from services.voice_session_coordinator import VoiceSessionCoordinator
+                    coordinator = VoiceSessionCoordinator.get_instance()
+                    with coordinator.session_guard(session_id):
+                        fresh = SessionManager.load_session(session_id) or session
+                        asst_msg: Dict[str, Any] = {
+                            "id": asst_msg_id,
+                            "role": "assistant",
+                            "content": full_normal,
+                            "timestamp": datetime.now().isoformat(),
+                        }
+                        if request_id:
+                            asst_msg["request_id"] = request_id
+                        if thought_data:
+                            asst_msg["thought"] = thought_data
+                        if extracted_image_prompt:
+                            asst_msg["image_prompt"] = extracted_image_prompt
+                        if rp_visual_intent is not None and hasattr(rp_visual_intent, "to_dict"):
+                            asst_msg["visual_intent"] = rp_visual_intent.to_dict()
 
-                    session.setdefault("messages", []).append(asst_msg)
-                    session.setdefault("chat_history", []).append({
-                        "role": "assistant",
-                        "content": memory_content,
-                    })
-                    SessionManager.save_session(session)
+                        fresh.setdefault("messages", []).append(asst_msg)
+                        fresh.setdefault("chat_history", []).append({
+                            "role": "assistant",
+                            "content": memory_content,
+                        })
+                        SessionManager.save_session(fresh)
+                        coordinator.mark_request_completed(
+                            request_id,
+                            message_id=asst_msg_id,
+                            text=full_normal,
+                        )
 
                     if target_mode == AppMode.ASSISTANT and not extracted_image_prompt:
                         try:
                             from services.memory_extractor import MemoryExtractor
                             from services.assistant_flow import sanitize_messages_for_memory
-                            raw_msgs = session.get("messages", [])
+                            raw_msgs = fresh.get("messages", [])
                             clean_msgs = sanitize_messages_for_memory(raw_msgs)
                             if clean_msgs and len(clean_msgs) >= 2:
                                 MemoryExtractor.extract_facts_async(clean_msgs, lm_client=lm_client)
@@ -728,6 +886,18 @@ async def stream_chat_sse(
 
                 await asyncio.to_thread(_save_assistant)
                 yield {"event": "done", "data": full_normal}
+
+                from services.voice_session_coordinator import VoiceSessionCoordinator
+                coord_state = VoiceSessionCoordinator.get_instance().get_session_state(session_id)
+                if voice_mode or coord_state.auto_tts:
+                    _dispatch_mobile_auto_tts(
+                        session_id=session_id,
+                        message_id=asst_msg_id,
+                        request_id=request_id,
+                        text=full_normal,
+                        mode_value=target_mode.value,
+                        client_source=client_source,
+                    )
 
                 forge = forge_client or get_forge_client()
                 ad = art_director or get_art_director()
@@ -846,6 +1016,8 @@ async def stream_chat_sse(
                 break
 
             elif kind == "error":
+                from services.voice_session_coordinator import VoiceSessionCoordinator
+                VoiceSessionCoordinator.get_instance().mark_request_failed(request_id, str(payload))
                 yield {"event": "error", "data": str(payload)}
                 break
 

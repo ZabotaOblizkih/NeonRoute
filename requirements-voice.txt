@@ -1,0 +1,7 @@
+# =====================================================================
+# NeonRoute CPU Voice Stack Requirements (Silero TTS v5 + GigaAM/Whisper)
+# Installed alongside CPU-only PyTorch (--index-url .../whl/cpu)
+# =====================================================================
+onnxruntime>=1.17.0
+faster-whisper>=1.0.0
+sounddevice>=0.4.6

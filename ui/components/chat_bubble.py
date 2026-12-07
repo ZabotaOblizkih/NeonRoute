@@ -445,7 +445,7 @@ class ChatMessageWidget(QWidget):
             self.tts_btn.setFixedSize(24, 24)
             self.tts_btn.setIconSize(QSize(13, 13))
             self.tts_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            self.tts_btn.setToolTip("Озвучить сообщение (F5-TTS)")
+            self.tts_btn.setToolTip("Озвучить сообщение (Silero TTS v5)")
             self.tts_btn.installEventFilter(ToolTipFilter(self.tts_btn, 300, ToolTipPosition.BOTTOM))
             self.tts_btn.clicked.connect(lambda: self.tts_requested.emit(self.raw_text))
             footer_layout.addWidget(self.tts_btn)
@@ -1152,10 +1152,20 @@ class ChatMessageWidget(QWidget):
             self._adjust_text_height()
 
     def attach_audio(self, audio_path: Path):
-        self.audio_path = audio_path
-        if not self.audio_widget and audio_path.exists() and self.bubble_container:
-            self.audio_widget = AudioPlayerWidget(audio_path, self.bubble_container)
-            layout = self.bubble_container.layout()
+        self.audio_path = Path(audio_path)
+        if not self.audio_path.exists() or not self.bubble_container:
+            return
+        if self.audio_widget is not None:
+            try:
+                self.audio_widget.cleanup()
+                self.audio_widget.setParent(None)
+                self.audio_widget.deleteLater()
+            except Exception:
+                pass
+            self.audio_widget = None
+        self.audio_widget = AudioPlayerWidget(self.audio_path, self.bubble_container)
+        layout = self.bubble_container.layout()
+        if layout is not None:
             layout.addWidget(self.audio_widget)
 
     def add_art_proposal_chip(self, prompt_text: str, on_confirm_callback):
@@ -1340,7 +1350,7 @@ class ChatMessageWidget(QWidget):
                 act_art = menu.addAction("🎨 Иллюстрация сцены")
                 act_art.triggered.connect(lambda: self._on_scene_art_click())
 
-            act_tts = menu.addAction("🔊 Озвучить через F5-TTS")
+            act_tts = menu.addAction("🔊 Озвучить (Silero TTS v5)")
             act_tts.triggered.connect(lambda: self.tts_requested.emit(self.raw_text))
 
             act_regen = menu.addAction("🔄 Регенерировать ответ")

@@ -52,10 +52,20 @@ async def get_system_status(
     ram_total_mb = float(stats.get("ram_total_mb") or float(stats.get("ram_total_gb", 16.0)) * 1024)
     ram_percent = float(stats.get("ram_percent", 0.0))
 
+    tts_online = False
+    tts_label = "Silero TTS v5 + GigaAM (CPU)"
+    try:
+        from mobile_server.routes.voice import get_mobile_tts_service, get_mobile_asr_engine
+        tts_ok, _ = await asyncio.to_thread(get_mobile_tts_service().check_health)
+        asr_ok, _ = await asyncio.to_thread(get_mobile_asr_engine().check_health)
+        tts_online = bool(tts_ok or asr_ok)
+    except Exception:
+        tts_online = False
+
     services = [
         ServiceStatus(port=1234, is_online=bool(health.get("lm_ok")), name="LM Studio (LLM)"),
         ServiceStatus(port=7860, is_online=bool(health.get("forge_ok")), name="SD Forge"),
-        ServiceStatus(port=5010, is_online=bool(health.get("tts_ok")), name="F5-TTS"),
+        ServiceStatus(port=0, is_online=tts_online, name=tts_label),
     ]
 
     telemetry = HardwareTelemetry(

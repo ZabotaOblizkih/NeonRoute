@@ -8,7 +8,7 @@ import uuid
 import asyncio
 from pathlib import Path
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
 from config import HISTORY_DIR
@@ -105,6 +105,12 @@ def _normalize_messages(raw_messages: List[Dict[str, Any]]) -> List[Dict[str, An
             normalized_msg["thought"] = str(thought_text)
         if m.get("timestamp"):
             normalized_msg["timestamp"] = m["timestamp"]
+        if m.get("request_id"):
+            normalized_msg["request_id"] = m["request_id"]
+        if m.get("audio_url"):
+            normalized_msg["audio_url"] = m["audio_url"]
+        if m.get("tts_cache_key"):
+            normalized_msg["tts_cache_key"] = m["tts_cache_key"]
         if image_url:
             normalized_msg["image_url"] = image_url
         if image_path:
@@ -312,10 +318,22 @@ async def delete_last_message(session_id: str):
 
 
 @router.get("/{session_id}/events")
-async def session_events_stream(session_id: str):
-    """Real-time SSE push stream for background task notifications (art_completed, art_failed, art_interrupted)."""
+async def session_events_stream(
+    session_id: str,
+    request: Request,
+    last_event_id: Optional[int] = Query(default=None),
+):
+    """Real-time SSE push stream for background task notifications with Last-Event-ID replay."""
+    resolved_last_id = last_event_id
+    if resolved_last_id is None:
+        raw_hdr = request.headers.get("last-event-id")
+        if raw_hdr:
+            try:
+                resolved_last_id = int(raw_hdr.strip())
+            except ValueError:
+                resolved_last_id = None
     return EventSourceResponse(
-        subscribe_session_events(session_id),
+        subscribe_session_events(session_id, last_event_id=resolved_last_id),
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",

@@ -1399,8 +1399,16 @@ class ChatFlowControllerMixin:
             self._on_llm_response_received(result)
             self._last_llm_msg_text = result
 
-        # 7. Аудио TTS
+        # 7. Аудио TTS (fallback если задача пришла через общую очередь)
         elif isinstance(result, Path) and result.suffix.lower() == ".wav":
+            target_widget = task.metadata.get("target_widget") if (task and task.metadata) else None
+            if target_widget and hasattr(target_widget, "attach_audio"):
+                try:
+                    _ = target_widget.objectName()
+                    target_widget.attach_audio(result)
+                    return
+                except RuntimeError:
+                    pass
             sender_name = self.active_character.name if (hasattr(self, "active_character") and self.active_character) else "Элария"
             self._append_message(sender_name, "Аудиозапись готова:", is_user=False, audio_path=result)
 

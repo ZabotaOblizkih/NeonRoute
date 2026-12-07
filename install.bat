@@ -75,12 +75,22 @@ if %ERRORLEVEL% NEQ 0 (
     echo [WARNING] Pip upgrade skipped or warning encountered, continuing...
 )
 
-:: 5. Install dependencies from requirements.txt
+:: 5. Install dependencies from requirements.txt (+ CPU voice stack)
 echo.
-echo [3/5] Installing dependencies from requirements.txt...
+echo [3/6] Installing dependencies from requirements.txt...
+set "SKIP_VOICE="
+if "%1"=="--skip-voice" set "SKIP_VOICE=1"
+if "%2"=="--skip-voice" set "SKIP_VOICE=1"
+if "%3"=="--skip-voice" set "SKIP_VOICE=1"
+if defined NEONROUTE_SKIP_VOICE set "SKIP_VOICE=1"
+
 set "SKIP_PIP="
 if defined IS_EMBEDDED (
-    "%PYTHON_BIN%" -c "import PyQt6, qfluentwidgets, fastapi, lancedb" >nul 2>&1
+    if defined SKIP_VOICE (
+        "%PYTHON_BIN%" -c "import PyQt6, qfluentwidgets, fastapi, lancedb" >nul 2>&1
+    ) else (
+        "%PYTHON_BIN%" -c "import PyQt6, qfluentwidgets, fastapi, lancedb, torch, onnxruntime, faster_whisper, sounddevice" >nul 2>&1
+    )
     if !ERRORLEVEL! EQU 0 (
         echo [OK] Pre-installed dependencies found in autonomous runtime. Skipping pip install.
         set "SKIP_PIP=1"
@@ -104,11 +114,28 @@ if not defined SKIP_PIP (
         if not "%1"=="--unattended" if not defined CI pause
         exit /b !ERRORLEVEL!
     )
+
+    if not defined SKIP_VOICE (
+        echo [VOICE] Installing CPU-only PyTorch and voice packages...
+        if exist "wheels\" (
+            "%PYTHON_BIN%" -m pip install --no-index --find-links=wheels torch -r requirements-voice.txt
+        ) else (
+            "%PYTHON_BIN%" -m pip install --default-timeout 60 --retries 3 --index-url https://download.pytorch.org/whl/cpu torch
+            if !ERRORLEVEL! EQU 0 (
+                "%PYTHON_BIN%" -m pip install --default-timeout 60 --retries 3 -r requirements-voice.txt
+            )
+        )
+        if !ERRORLEVEL! NEQ 0 (
+            echo [WARNING] Voice packages installation failed or offline. NeonRoute will start without voice until installed.
+        )
+    ) else (
+        echo [INFO] Voice packages installation skipped (--skip-voice / NEONROUTE_SKIP_VOICE^).
+    )
 )
 
 :: 6. Create application shortcuts
 echo.
-echo [4/5] Creating application shortcuts...
+echo [4/6] Creating application shortcuts...
 set "SHORTCUT_ARGS="
 if "%1"=="--unattended" set "SHORTCUT_ARGS=--no-desktop"
 if "%2"=="--unattended" set "SHORTCUT_ARGS=--no-desktop"
@@ -119,10 +146,11 @@ if !ERRORLEVEL! NEQ 0 (
 
 :: 7. Check and download llama-server binary
 echo.
-echo [5/5] Checking llama-server engine...
+echo [5/6] Checking llama-server engine...
 set "SKIP_LLAMA="
 if "%1"=="--skip-llama" set "SKIP_LLAMA=1"
 if "%2"=="--skip-llama" set "SKIP_LLAMA=1"
+if "%3"=="--skip-llama" set "SKIP_LLAMA=1"
 if defined NEONROUTE_SKIP_LLAMA set "SKIP_LLAMA=1"
 if exist "wheels\" set "SKIP_LLAMA=1"
 
@@ -132,6 +160,20 @@ if defined SKIP_LLAMA (
     "%PYTHON_BIN%" scripts\download_llama_server.py --if-missing
     if !ERRORLEVEL! NEQ 0 (
         echo [WARNING] llama-server auto-download skipped or failed, continuing...
+    )
+)
+
+:: 8. Check and download voice models (Silero TTS v5 / ASR / portable ffmpeg)
+echo.
+echo [6/6] Checking CPU voice models (Silero TTS v5 / ASR / ffmpeg)...
+if defined SKIP_VOICE (
+    echo [INFO] Voice model download skipped (--skip-voice / NEONROUTE_SKIP_VOICE^).
+) else (
+    set "VOICE_DL_FLAGS=--if-missing --with-ffmpeg"
+    if exist "wheels\" set "VOICE_DL_FLAGS=--if-missing --offline"
+    "%PYTHON_BIN%" scripts\download_voice_models.py !VOICE_DL_FLAGS!
+    if !ERRORLEVEL! NEQ 0 (
+        echo [WARNING] Voice model check/download encountered a warning, continuing...
     )
 )
 

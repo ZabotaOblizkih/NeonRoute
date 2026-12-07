@@ -92,13 +92,30 @@ class SendMessageRequest(BaseModel):
     text: str
     mode: str
     sampling_overrides: Optional[Dict[str, Any]] = None
+    client_source: Literal["pc", "mobile"] = "mobile"
+    request_id: Optional[str] = None
+    voice_mode: bool = False
 
 
 class StreamTokenChunk(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    event: Literal["token", "thought", "thought_end", "done", "art_started", "error"]
+    event: Literal["token", "thought", "thought_end", "done", "art_started", "tts_ready", "error"]
     data: str
+
+
+class VoiceAbortRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: Optional[str] = None
+    client_source: Literal["pc", "mobile"] = "mobile"
+
+
+class VoiceTranscribeResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    text: str
+    backend: Optional[str] = None
 
 
 # ─── Art Director & SD Forge Subsystem Schemas ───

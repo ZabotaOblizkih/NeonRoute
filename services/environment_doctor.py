@@ -54,20 +54,67 @@ DEPENDENCY_CATALOG: Dict[str, Dict[str, Any]] = {
     },
 }
 
+VOICE_DEPENDENCY_CATALOG: Dict[str, Dict[str, Any]] = {
+    "torch": {
+        "type": "python",
+        "package": "torch",
+        "extra_pip_args": ["--index-url", "https://download.pytorch.org/whl/cpu"],
+        "name": "PyTorch (CPU-only)",
+        "description": "Необходим для локального синтеза речи Silero TTS v5 на CPU.",
+        "consequence": "Локальная озвучка Silero TTS v5 будет недоступна.",
+        "is_critical": False,
+    },
+    "onnxruntime": {
+        "type": "python",
+        "package": "onnxruntime",
+        "name": "ONNX Runtime (CPU)",
+        "description": "Необходим для быстрого распознавания речи GigaAM на CPU.",
+        "consequence": "Основной движок распознавания речи GigaAM будет недоступен.",
+        "is_critical": False,
+    },
+    "faster_whisper": {
+        "type": "python",
+        "package": "faster-whisper",
+        "name": "Faster-Whisper (CPU int8)",
+        "description": "Резервный движок распознавания речи на CPU.",
+        "consequence": "Резервный голосовой ввод будет недоступен.",
+        "is_critical": False,
+    },
+    "sounddevice": {
+        "type": "python",
+        "package": "sounddevice",
+        "name": "SoundDevice (Захват микрофона)",
+        "description": "Необходим для записи речи с микрофона на ПК.",
+        "consequence": "Голосовой ввод на ПК будет недоступен.",
+        "is_critical": False,
+    },
+}
+
+
 class PipInstallWorker(QThread):
     progress = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, packages: List[str]):
+    def __init__(
+        self,
+        packages: List[str],
+        *,
+        package_extra_args: Optional[Dict[str, List[str]]] = None,
+        download_voice_models: bool = False,
+    ):
         super().__init__()
         self.packages = packages
+        self.package_extra_args = package_extra_args or {}
+        self.download_voice_models = download_voice_models
 
     def run(self):
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+        py_exe = get_python_cli_executable()
         for pkg in self.packages:
             logger.info(f"[EnvironmentDoctor] Запуск установки pip: {pkg}...")
             self.progress.emit(f"Установка {pkg}...")
-            cmd = [get_python_cli_executable(), "-m", "pip", "install", "--default-timeout", "60", "--retries", "3", pkg]
+            extra = list(self.package_extra_args.get(pkg, []))
+            cmd = [py_exe, "-m", "pip", "install", "--default-timeout", "60", "--retries", "3", *extra, pkg]
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -90,6 +137,24 @@ class PipInstallWorker(QThread):
                 logger.error(f"[EnvironmentDoctor] {err_msg}")
                 self.finished.emit(False, err_msg)
                 return
+
+        if self.download_voice_models:
+            dl_script = Path(__file__).resolve().parent.parent / "scripts" / "download_voice_models.py"
+            if dl_script.is_file():
+                self.progress.emit("Проверка и загрузка весов голосового контура...")
+                try:
+                    subprocess.run(
+                        [py_exe, str(dl_script), "--if-missing", "--with-ffmpeg"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=flags,
+                        timeout=300,
+                    )
+                except Exception as dl_err:
+                    logger.warning(f"[EnvironmentDoctor] Предупреждение загрузки голосовых моделей: {dl_err}")
+
         EnvironmentDoctor.reset_cache()
         self.finished.emit(True, "Все выбранные компоненты успешно установлены!")
 
@@ -145,3 +210,28 @@ class EnvironmentDoctor:
 
         cls._cached_missing = list(missing)
         return missing
+
+    @classmethod
+    def check_missing_voice(cls) -> List[Dict[str, Any]]:
+        """Checks optional CPU voice dependencies without blocking app startup."""
+        missing: List[Dict[str, Any]] = []
+        for key, meta in VOICE_DEPENDENCY_CATALOG.items():
+            if importlib.util.find_spec(key) is None:
+                missing.append({**meta, "key": key})
+        return missing
+
+    @classmethod
+    def create_voice_install_worker(cls) -> Optional[PipInstallWorker]:
+        """Creates a PipInstallWorker for missing CPU voice packages + on-demand weights."""
+        missing = cls.check_missing_voice()
+        packages = [m["package"] for m in missing]
+        extra_args = {
+            m["package"]: m["extra_pip_args"]
+            for m in missing
+            if m.get("extra_pip_args")
+        }
+        return PipInstallWorker(
+            packages,
+            package_extra_args=extra_args,
+            download_voice_models=True,
+        )

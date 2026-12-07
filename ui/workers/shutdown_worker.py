@@ -62,6 +62,12 @@ class ShutdownWorker(QThread):
                 self.main_window.system_monitor.wait(1000)
                 self.main_window.task_queue.wait(1000)
 
+                try:
+                    from services.voice_worker import shutdown_voice_worker
+                    shutdown_voice_worker(timeout=1.5)
+                except Exception as vw_err:
+                    logger.debug(f"Error stopping VoiceWorker on shutdown: {vw_err}")
+
                 for attr_name in (
                     "_knowledge_sync_worker",
                     "_discovery_worker",

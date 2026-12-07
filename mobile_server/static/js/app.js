@@ -46,6 +46,7 @@ const elements = {
   dotLlm: document.getElementById('dotLlm'),
   dotForge: document.getElementById('dotForge'),
   dotTts: document.getElementById('dotTts'),
+  btnMic: document.getElementById('btnMic'),
   vramText: document.getElementById('vramText'),
 
   // Sliding Drawer
@@ -89,6 +90,7 @@ async function initApp() {
   initDrawerEvents();
   initDrawerTabs();
   initInputEvents();
+  initVoiceInputEvents();
   initScrollBottomEvents();
   initForgeEvents();
   initWorldStatusEvents();
@@ -166,7 +168,7 @@ async function refreshSystemStatus() {
       status.services.forEach(srv => {
         if (srv.port === 1234) elements.dotLlm.classList.toggle('online', srv.is_online);
         if (srv.port === 7860) elements.dotForge.classList.toggle('online', srv.is_online);
-        if (srv.port === 5010) elements.dotTts.classList.toggle('online', srv.is_online);
+        if (srv.port === 0 || srv.port === 5010) elements.dotTts.classList.toggle('online', srv.is_online);
       });
     }
 
@@ -343,6 +345,102 @@ function closeActiveArtMonitor() {
   }
 }
 
+function stopMobileAudioPlayback() {
+  if (state.activeAudio) {
+    try {
+      state.activeAudio.pause();
+      state.activeAudio.currentTime = 0;
+    } catch (e) {}
+    state.activeAudio = null;
+  }
+}
+
+function playMobileAudioUrl(audioUrl) {
+  if (!audioUrl) return;
+  stopMobileAudioPlayback();
+  const audio = new Audio(audioUrl);
+  state.activeAudio = audio;
+  audio.addEventListener('ended', () => {
+    if (state.activeAudio === audio) state.activeAudio = null;
+  });
+  audio.play().catch((err) => {
+    console.debug('Auto-play blocked or failed:', err);
+  });
+}
+
+function initVoiceInputEvents() {
+  if (!elements.btnMic) return;
+  let mediaRecorder = null;
+  let audioChunks = [];
+  let activeStream = null;
+  let isRecording = false;
+
+  elements.btnMic.addEventListener('click', async () => {
+    if (isRecording && mediaRecorder) {
+      isRecording = false;
+      elements.btnMic.textContent = '🎙️';
+      try { mediaRecorder.stop(); } catch (e) {}
+      return;
+    }
+
+    // Barge-in: stop active <audio> and abort server TTS before opening mic
+    stopMobileAudioPlayback();
+    fetch('/api/voice/abort', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: state.activeSessionId, client_source: 'mobile' })
+    }).catch(() => {});
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const msg = !window.isSecureContext
+        ? `Микрофон заблокирован браузером по HTTP (${location.origin}). Откройте по HTTPS или добавьте адрес в chrome://flags/#unsafely-treat-insecure-origin-as-secure`
+        : 'Микрофон недоступен в этом браузере';
+      ui.showToast(msg, true);
+      return;
+    }
+
+    try {
+      activeStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      audioChunks = [];
+      mediaRecorder = new MediaRecorder(activeStream);
+      mediaRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
+      };
+      mediaRecorder.onstop = async () => {
+        if (activeStream) {
+          activeStream.getTracks().forEach(t => t.stop());
+          activeStream = null;
+        }
+        const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+        if (blob.size === 0) return;
+        try {
+          const resp = await fetch('/api/voice/transcribe?filename=voice.webm', {
+            method: 'POST',
+            headers: { 'Content-Type': blob.type || 'audio/webm' },
+            body: blob
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const data = await resp.json();
+          if (data.text && elements.messageInput) {
+            const cur = elements.messageInput.value.trim();
+            elements.messageInput.value = cur ? `${cur} ${data.text}` : data.text;
+            elements.messageInput.dispatchEvent(new Event('input'));
+          }
+        } catch (err) {
+          ui.showToast(`Ошибка распознавания: ${err.message}`, true);
+        }
+      };
+      mediaRecorder.start();
+      isRecording = true;
+      elements.btnMic.textContent = '🔴';
+    } catch (err) {
+      ui.showToast(`Нет доступа к микрофону: ${err.message}`, true);
+    }
+  });
+}
+
 function disconnectSessionEvents() {
   if (state.sessionEventSource) {
     state.sessionEventSource.close();
@@ -354,8 +452,19 @@ function connectSessionEvents(sessionId) {
   disconnectSessionEvents();
   if (!sessionId || typeof EventSource === 'undefined') return;
 
-  const es = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events`);
+  const qs = state.lastEventId ? `?last_event_id=${encodeURIComponent(state.lastEventId)}` : '';
+  const es = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events${qs}`);
   state.sessionEventSource = es;
+
+  es.addEventListener('tts_ready', (e) => {
+    if (e.lastEventId) state.lastEventId = e.lastEventId;
+    let data = {};
+    try { data = JSON.parse(e.data || '{}'); } catch (err) {}
+    if (data.session_id && data.session_id !== state.activeSessionId) return;
+    if (data.audio_url) {
+      playMobileAudioUrl(data.audio_url);
+    }
+  });
 
   es.addEventListener('art_completed', async (e) => {
     let data = {};
@@ -732,10 +841,17 @@ async function handleSendClick() {
 
   state.abortController = new AbortController();
 
+  const reqId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `mob_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+
   await stream.sendChatMessageStream({
     sessionId: state.activeSessionId,
     text: text,
     mode: state.activeMode,
+    clientSource: 'mobile',
+    requestId: reqId,
+    voiceMode: Boolean(state.voiceMode),
     signal: state.abortController.signal,
     ...createStreamCallbacks(placeholder, 'Ошибка стриминга')
   });

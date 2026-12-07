@@ -438,9 +438,32 @@ class UpdatesDialog(IsolatedFramelessDialog):
         self.btn_toggle_details.setText(f"Показать детали ({self.files_list.count()} файлов)")
         self.btn_apply.setEnabled(has_items and bool(self._current_meta.get("zip_url")))
 
+    @staticmethod
+    def _is_external_mobile_server_active() -> bool:
+        """Detects a standalone run_mobile_server.py process that could lock files (WinError 32)."""
+        try:
+            from mobile_server.api import _is_port_listening, is_mobile_server_running
+            from mobile_server.config import settings
+            if is_mobile_server_running():
+                return False
+            return bool(_is_port_listening(int(settings.PORT)))
+        except Exception:
+            return False
+
     def _on_apply_clicked(self) -> None:
         if self._current_report is None or not self._current_report.entries:
             show_toast(self, "Обновление", "Нет доступных файлов для обновления.", kind="warning")
+            return
+
+        if self._is_external_mobile_server_active():
+            show_toast(
+                self,
+                "Обновление заблокировано",
+                "Обнаружен внешний процесс Mobile Server (run_mobile_server.py). "
+                "Остановите его перед обновлением во избежание блокировки файлов (WinError 32).",
+                kind="warning",
+                duration=7000,
+            )
             return
 
         selected = [e.rel_path for e in self._current_report.entries]

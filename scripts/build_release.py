@@ -90,6 +90,8 @@ OPTIONAL_MODULES: Set[str] = {
     "torch",
     "faster_whisper",
     "whisper",
+    "onnxruntime",
+    "sounddevice",
     "fitz",
     "pdfplumber",
     "transformers",

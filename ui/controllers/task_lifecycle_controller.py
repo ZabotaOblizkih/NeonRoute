@@ -4,17 +4,26 @@ import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import QWidget
 
 from services.task_queue import InferenceTask
 from services.session_manager import SessionManager
 from services.memory_db import handle_memory_command
 from services.tool_engine import ToolEngine
+from services.voice_worker import get_voice_worker
 from ui.components.typing_loader import TypingLoaderWidget
 from ui.components.chat_bubble import ChatMessageWidget
 
 logger = logging.getLogger("NeonRoute.TaskLifecycle")
+
+
+class _VoiceResultBridge(QObject):
+    """Thread-safe Qt signal bridge for VoiceWorker background completions."""
+
+    tts_ready = pyqtSignal(object, object)
+    tts_failed = pyqtSignal(object, str)
+    tts_aborted = pyqtSignal(object)
 
 
 class TaskLifecycleMixin:
@@ -279,17 +288,59 @@ class TaskLifecycleMixin:
         else:
             self._enqueue_llm_task(is_roleplay=False, is_excel=is_excel, is_word=is_word, vision_content=vision_content, art_guidance=art_guidance)
 
-    def _enqueue_tts_task(self, text: str, target_message: ChatMessageWidget):
-        task = InferenceTask(
-            name="F5-TTS Озвучка",
-            task_type="tts",
-            func=self.tts_service.synthesize,
-            kwargs={"text": text},
-            abort_fn=self.tts_service.abort,
-            metadata={"target_widget": target_message}
+    def _ensure_voice_result_bridge(self) -> _VoiceResultBridge:
+        bridge = getattr(self, "_voice_result_bridge", None)
+        if bridge is None:
+            bridge = _VoiceResultBridge(parent=None)
+            bridge.tts_ready.connect(self._on_voice_tts_ready)
+            bridge.tts_failed.connect(self._on_voice_tts_failed)
+            bridge.tts_aborted.connect(self._on_voice_tts_aborted)
+            self._voice_result_bridge = bridge
+        return bridge
+
+    def _on_voice_tts_ready(self, target_message: Any, wav_path: Any) -> None:
+        if target_message is not None and isinstance(wav_path, Path):
+            try:
+                _ = target_message.objectName()
+                if hasattr(target_message, "attach_audio"):
+                    target_message.attach_audio(wav_path)
+            except RuntimeError:
+                pass
+        if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+            self.statusBar().showMessage("Озвучка готова.", 3000)
+
+    def _on_voice_tts_failed(self, target_message: Any, error_msg: str) -> None:
+        del target_message
+        logger.warning(f"[VoiceWorker] TTS failed: {error_msg}")
+        if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+            self.statusBar().showMessage(f"Ошибка озвучки: {error_msg}", 5000)
+
+    def _on_voice_tts_aborted(self, target_message: Any) -> None:
+        del target_message
+        if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+            self.statusBar().showMessage("Озвучка прервана.", 2500)
+
+    def _enqueue_tts_task(self, text: str, target_message: ChatMessageWidget, *, voice_mode: bool = False):
+        """Routes CPU TTS synthesis to VoiceWorker (never blocks TaskQueueWorker / VRAMArbiter)."""
+        bridge = self._ensure_voice_result_bridge()
+        mode_val = self.get_effective_mode() if hasattr(self, "get_effective_mode") else getattr(self, "current_mode", "assistant")
+        if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+            self.statusBar().showMessage("Озвучивание сообщения (CPU)...")
+
+        handle = get_voice_worker().submit_tts(
+            self.tts_service.synthesize,
+            kwargs={
+                "text": text,
+                "voice_mode": voice_mode,
+                "mode": str(mode_val or "assistant"),
+            },
+            on_done=lambda wav_path, w=target_message: bridge.tts_ready.emit(w, wav_path),
+            on_error=lambda exc, w=target_message: bridge.tts_failed.emit(w, str(exc)),
+            on_aborted=lambda w=target_message: bridge.tts_aborted.emit(w),
+            preempt_previous=True,
         )
-        self._active_tasks[task.id] = task
-        self.task_queue.enqueue(task)
+        self._active_tts_handle = handle
+        return handle
 
     def _on_task_started(self, task_id: str, name: str, task_type: str):
         task = self._active_tasks.get(task_id) if hasattr(self, "_active_tasks") else None
@@ -561,6 +612,25 @@ class TaskLifecycleMixin:
         self._update_header_for_current_state()
 
     def _on_stop_clicked(self):
+        has_gpu_task = bool(
+            hasattr(self, "task_queue") and self.task_queue and getattr(self.task_queue, "current_task", None) is not None
+        )
+        # Barge-in / voice-only stop: interrupt playback & CPU TTS without calling lm_client.abort()
+        try:
+            from ui.components.audio_player import AudioPlaybackCoordinator
+            AudioPlaybackCoordinator.get_instance().interrupt_all()
+        except Exception:
+            pass
+        try:
+            get_voice_worker().bump_epoch()
+        except Exception:
+            pass
+
+        if not has_gpu_task:
+            if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+                self.statusBar().showMessage("Озвучка остановлена.", 2500)
+            return
+
         self.statusBar().showMessage("Остановка активной задачи...")
         if hasattr(self, "task_queue") and self.task_queue:
             self.task_queue.abort_current()

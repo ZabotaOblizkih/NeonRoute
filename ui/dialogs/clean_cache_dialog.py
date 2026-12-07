@@ -25,7 +25,7 @@ from ui.common.palette_utils import extract_adaptive_palette
 from config import (
     FORGE_ROOT_DIR, HISTORY_DIR, BASE_DIR, LOGS_DIR, DATA_DIR,
     OUTPUTS_DIR, BACKGROUNDS_DIR, CONFIG_PATH, WORKSPACE_DIR,
-    DEFAULT_BACKGROUND_PATH, CANONICAL_BACKGROUND_NAME
+    DEFAULT_BACKGROUND_PATH, CANONICAL_BACKGROUND_NAME, TTS_CACHE_DIR
 )
 
 logger = logging.getLogger("NeonRoute.CleanCacheDialog")
@@ -472,6 +472,9 @@ class CleanCacheDialog(IsolatedFramelessDialog):
                 DATA_DIR / "cache" / "civitai_thumbs",
                 DATA_DIR / "cache" / "gallery_thumbs"
             ],
+            "tts_cache": [
+                TTS_CACHE_DIR
+            ],
             "backgrounds": [
                 BACKGROUNDS_DIR
             ],
@@ -549,6 +552,16 @@ class CleanCacheDialog(IsolatedFramelessDialog):
         row_chub.addWidget(self.lbl_size_chub)
         card_layout.addLayout(row_chub)
 
+        # 3.5. TTS Voice Cache (Checked by default)
+        row_tts = QHBoxLayout()
+        self.chk_tts = QCheckBox("Кэш озвучки (data\\cache\\tts)", card)
+        self.chk_tts.setChecked(True)
+        row_tts.addWidget(self.chk_tts, stretch=1)
+        self.lbl_size_tts = QLabel("⏳ Подсчет...", card)
+        self.lbl_size_tts.setStyleSheet("color: #38BDF8; font-weight: bold;")
+        row_tts.addWidget(self.lbl_size_tts)
+        card_layout.addLayout(row_tts)
+
         # 4. Unused backgrounds (Checked by default)
         row_bg = QHBoxLayout()
         self.chk_backgrounds = QCheckBox("Неиспользуемые обои рабочего пространства (backgrounds, кроме активного фона)", card)
@@ -614,6 +627,7 @@ class CleanCacheDialog(IsolatedFramelessDialog):
         self.lbl_size_forge.setText(format_size(sizes.get("forge_cache", 0)))
         self.lbl_size_logs.setText(format_size(sizes.get("app_logs", 0)))
         self.lbl_size_chub.setText(format_size(sizes.get("chub_cache", 0)))
+        self.lbl_size_tts.setText(format_size(sizes.get("tts_cache", 0)))
         self.lbl_size_backgrounds.setText(format_size(sizes.get("backgrounds", 0)))
         self.lbl_size_outputs.setText(format_size(sizes.get("outputs", 0)))
 
@@ -634,6 +648,8 @@ class CleanCacheDialog(IsolatedFramelessDialog):
             selected["Логи и временные файлы"] = paths_to_clean
         if self.chk_chub.isChecked():
             selected["Кэш каталога Chub.ai"] = self.target_paths["chub_cache"]
+        if self.chk_tts.isChecked():
+            selected["Кэш озвучки"] = self.target_paths["tts_cache"]
         if self.chk_backgrounds.isChecked():
             selected["Неиспользуемые обои рабочего пространства"] = self.target_paths["backgrounds"]
         if self.chk_outputs.isChecked():
@@ -660,6 +676,7 @@ class CleanCacheDialog(IsolatedFramelessDialog):
         self.chk_forge.setEnabled(False)
         self.chk_logs.setEnabled(False)
         self.chk_chub.setEnabled(False)
+        self.chk_tts.setEnabled(False)
         self.chk_backgrounds.setEnabled(False)
         self.chk_outputs.setEnabled(False)
 

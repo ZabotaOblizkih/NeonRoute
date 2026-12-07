@@ -19,6 +19,33 @@ def get_embed_threads() -> int:
     return max(1, min(4, cpu // 2))
 
 
+def get_voice_cpu_threads(override: Optional[int] = None) -> int:
+    """
+    Return bounded CPU thread count for Silero TTS v5 and GigaAM/Whisper ASR.
+    Leaves headroom for llama-server, SD Forge, Qt UI, and mobile_server.
+    Supports explicit override or NEONROUTE_VOICE_THREADS env var for advanced users.
+    """
+    cpu = os.cpu_count() or 4
+    if override is not None:
+        try:
+            val = int(override)
+            if val > 0:
+                return max(1, min(cpu, val))
+        except (TypeError, ValueError):
+            pass
+
+    env_val = os.environ.get("NEONROUTE_VOICE_THREADS", "").strip()
+    if env_val:
+        try:
+            val = int(env_val)
+            if val > 0:
+                return max(1, min(cpu, val))
+        except ValueError:
+            pass
+
+    return max(1, min(4, cpu // 2))
+
+
 def get_anyio_thread_limit() -> int:
     """Return bounded AnyIO default thread limiter tokens for the mobile gateway."""
     cpu = os.cpu_count() or 4
