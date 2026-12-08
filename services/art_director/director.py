@@ -1296,7 +1296,7 @@ class ArtDirector:
             req_enable_hr = False
             req_hr_scale = 1.0
         elif "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
-            req_enable_hr = bool(model_pipeline["enable_hr"]) and not is_bg
+            req_enable_hr = bool(model_pipeline["enable_hr"])
             req_hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if req_enable_hr else 1.0
         else:
             if arch_cfg.get("is_xl"):
@@ -1304,7 +1304,7 @@ class ArtDirector:
                 req_enable_hr = False
             else:
                 req_hr_scale = float(model_pipeline.get("hr_scale", 1.5))
-                req_enable_hr = True if not is_bg else False
+                req_enable_hr = True
 
         default_upscaler = "R-ESRGAN 4x+"
         hr_upscaler = model_pipeline.get("hires_upscaler") or model_pipeline.get("hr_upscaler") or default_upscaler
@@ -1763,7 +1763,10 @@ class ArtDirector:
         cast_data = {}
         loc_dna_active = ""
 
-        if is_assistant:
+        if is_scene_background:
+            # Чистый фон сцены: без подмешивания внешности персонажей/компаньонов
+            archetype = "scenery"
+        elif is_assistant:
             if is_elaria and archetype != "scenery":
                 clean_prompt = re.sub(r'\b(elaria|элария)\b', '', clean_prompt, flags=re.I).strip(' ,')
                 clean_prompt = f"{ELARIA_VISUAL_DNA}, {clean_prompt}".strip(' ,')
@@ -1973,7 +1976,7 @@ class ArtDirector:
         hands_enabled = ad_cfg["hands_enabled"]
 
         if "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
-            req_enable_hr = bool(model_pipeline["enable_hr"]) and not is_bg
+            req_enable_hr = bool(model_pipeline["enable_hr"])
             req_hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if req_enable_hr else 1.0
         else:
             if arch_cfg.get("is_xl"):
@@ -1981,7 +1984,7 @@ class ArtDirector:
                 req_enable_hr = False
             else:
                 req_hr_scale = float(model_pipeline.get("hr_scale", 1.5))
-                req_enable_hr = True if not is_bg else False
+                req_enable_hr = True
 
         default_upscaler = "R-ESRGAN 4x+"
         hr_upscaler = model_pipeline.get("hires_upscaler") or model_pipeline.get("hr_upscaler") or default_upscaler
@@ -2386,7 +2389,8 @@ class ArtDirector:
         use_visual_intent: bool = False,
     ) -> GenerationPlan:
         """
-        Единый SSOT-строитель плана генерации чистого фона сцены (768x512, без людей и без ADetailer).
+        Единый SSOT-строитель плана генерации чистого фона сцены (без людей и без ADetailer).
+        Разрешение и Hires.fix определяются по методике РП-чата (SDXL vs SD 1.5, бакет scenery).
         Используется как десктопным RoleplayControllerMixin, так и мобильным шлюзом.
         """
         clean_loc = (location_prompt or "").strip() or "cyberpunk city street at night, neon reflections, rain"
@@ -2401,7 +2405,7 @@ class ArtDirector:
                 prompt=bg_pos,
                 raw_user_query=clean_loc,
                 user_neg=human_neg,
-                aspect_ratio="landscape",
+                aspect_ratio="scenery",
                 session_id=session_id,
                 mode="roleplay",
                 is_scene_background=True,
@@ -2414,8 +2418,9 @@ class ArtDirector:
                 mode="roleplay",
             )
         else:
+            loc_with_ar = clean_loc if re.search(r'--ar\b', clean_loc, re.I) else f"{clean_loc} --ar scenery"
             plan = self.plan_generation(
-                raw_prompt=clean_loc,
+                raw_prompt=loc_with_ar,
                 preferred_style=preferred_style,
                 lm_client=lm_client,
                 character=None,
@@ -2427,8 +2432,6 @@ class ArtDirector:
             plan.positive_prompt = f"scenery, empty landscape, atmospheric lighting, no humans, {plan.positive_prompt}".strip(" ,")
             plan.negative_prompt = f"{human_neg}, {plan.negative_prompt}".strip(" ,") if plan.negative_prompt else human_neg
 
-        plan.width = 768
-        plan.height = 512
         plan.enable_adetailer = False
         plan.enable_hand_adetailer = False
         plan.adetailer_hands_enabled = False
