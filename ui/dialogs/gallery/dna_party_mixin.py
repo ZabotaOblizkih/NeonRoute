@@ -638,7 +638,11 @@ class GalleryDnaPartyMixin:
         if 0 <= self.active_companion_idx < len(getattr(card, "companions", [])):
             target_name = card.companions[self.active_companion_idx]["name"]
 
-        dlg = LocalLoraDialog(character_name=target_name, parent=self)
+        dlg = LocalLoraDialog(
+            character_name=target_name,
+            parent=self,
+            palette=getattr(self, "_current_palette", None),
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             lora_tag, triggers = dlg.get_result()
             if lora_tag:

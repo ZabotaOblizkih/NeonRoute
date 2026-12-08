@@ -9,14 +9,18 @@ import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QColor, QPalette, QPixmap
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
+    QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QDoubleSpinBox,
-    QFileDialog, QMessageBox, QFrame
+    QFileDialog,
 )
+from qfluentwidgets import FluentTitleBar
 
-from config import DATA_DIR, BASE_DIR, FORGE_LORA_DIRS, DEFAULT_FORGE_LORA_DIR, LORA_REGISTRY_PATH
+from config import FORGE_LORA_DIRS, DEFAULT_FORGE_LORA_DIR, LORA_REGISTRY_PATH
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
+from ui.common.palette_utils import extract_adaptive_palette
 
 logger = logging.getLogger("NeonRoute.LocalLoraDialog")
 
@@ -30,103 +34,244 @@ def get_forge_lora_dirs() -> List[Path]:
     return existing
 
 
-class LocalLoraDialog(QDialog):
-    def __init__(self, character_name: str = "", parent=None):
-        super().__init__(parent)
+class LocalLoraDialog(IsolatedFramelessDialog):
+    def __init__(self, character_name: str = "", parent=None, palette: Optional[Dict[str, str]] = None):
+        super().__init__(parent=parent)
+        self.setObjectName("LocalLoraDialog")
         self.setWindowTitle("Выбор локальной LoRA — NeonRoute")
-        self.setModal(True)
-        self.resize(580, 480)
+        self.resize(600, 520)
         self.character_name = character_name.strip()
         self.selected_lora_stem: Optional[str] = None
         self.selected_triggers: List[str] = []
 
+        title_bar = FluentTitleBar(self)
+        self.setTitleBar(title_bar)
+        self.titleBar.setFixedHeight(46)
+        if hasattr(self.titleBar, "minBtn") and self.titleBar.minBtn:
+            self.titleBar.minBtn.hide()
+        if hasattr(self.titleBar, "maxBtn") and self.titleBar.maxBtn:
+            self.titleBar.maxBtn.hide()
+        if hasattr(self.titleBar, "closeBtn") and self.titleBar.closeBtn:
+            self.titleBar.closeBtn.setVisible(True)
+            self.titleBar.closeBtn.setNormalColor(QColor("#E2E8F0"))
+            self.titleBar.closeBtn.setHoverColor(QColor("#FFFFFF"))
+            try:
+                self.titleBar.closeBtn.clicked.disconnect()
+            except Exception:
+                pass
+            self.titleBar.closeBtn.clicked.connect(self.reject)
+
         self._lora_registry = self._load_registry()
         self._all_lora_files: List[Path] = []
+        self._current_palette: Dict[str, str] = dict(palette) if isinstance(palette, dict) and palette else {}
 
         self._setup_ui()
+        self.update_adaptive_palette(palette)
         self._scan_loras()
 
-    def _setup_ui(self):
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #0E131F;
-                color: #CBD5E1;
-                border: 1px solid #1E273A;
-                border-radius: 10px;
-            }
-            QLabel {
-                color: #94A3B8;
-                font-size: 11px;
-                font-weight: bold;
-            }
-            QLineEdit, QDoubleSpinBox {
-                background-color: #0A0D14;
-                color: #F8FAFC;
-                border: 1px solid #1E2B42;
-                border-radius: 6px;
-                padding: 6px 8px;
+    def _resolve_pixmap(self) -> Optional[QPixmap]:
+        """Ищет активные обои в иерархии логических родителей для адаптивной палитры."""
+        try:
+            p = self.logical_parent()
+            while p:
+                for attr in ("_session_bg_pixmap", "background_pixmap"):
+                    pix = getattr(p, attr, None)
+                    if pix and not pix.isNull():
+                        return pix
+                win = getattr(p, "window", None)
+                if win is not None:
+                    for attr in ("_session_bg_pixmap", "background_pixmap"):
+                        pix = getattr(win, attr, None)
+                        if pix and not pix.isNull():
+                            return pix
+                cache = getattr(p, "_bg_render_cache", None)
+                if cache and not cache.isNull():
+                    return cache
+                p = p.logical_parent() if hasattr(p, "logical_parent") else (p.parent() if callable(getattr(p, "parent", None)) else None)
+            from config import DEFAULT_BACKGROUND_PATH
+            if DEFAULT_BACKGROUND_PATH.exists():
+                pix = QPixmap(str(DEFAULT_BACKGROUND_PATH))
+                if not pix.isNull():
+                    return pix
+        except Exception:
+            pass
+        return None
+
+    def update_adaptive_palette(self, explicit_palette: Optional[Dict[str, str]] = None):
+        """Применяет динамическую палитру интерфейса и единый скроллбар."""
+        if isinstance(explicit_palette, dict) and explicit_palette:
+            palette = dict(explicit_palette)
+        else:
+            parent_pal = getattr(self.logical_parent(), "_current_palette", None) if self.logical_parent() else None
+            if isinstance(parent_pal, dict) and parent_pal:
+                palette = dict(parent_pal)
+            else:
+                palette = extract_adaptive_palette(self._resolve_pixmap()) or extract_adaptive_palette(None)
+        self._current_palette = palette
+
+        bg = palette.get("bg", "#161B26")
+        border = palette.get("border", "#2D3748")
+        card = palette.get("card", "#21293B")
+        card_border = palette.get("card_border", "#334155")
+        card_hover = palette.get("card_hover", "#273144")
+        terminal_bg = palette.get("terminal_bg", "#0B0E14")
+        text_primary = palette.get("text_primary", "#F8FAFC")
+        text_secondary = palette.get("text_secondary", "#94A3B8")
+        btn_bg = palette.get("btn", "#2D3748")
+        btn_border = palette.get("btn_border", "#475569")
+        accent = palette.get("accent", "#6366F1")
+        btn_hover_text = palette.get("btn_hover_text", "#FFFFFF")
+        group_title = palette.get("group_title", accent)
+
+        self.setStyleSheet(f"""
+            LocalLoraDialog#LocalLoraDialog {{
+                background-color: {bg};
+                color: {text_primary};
+                border: 1px solid {border};
+                border-radius: 12px;
+            }}
+            FluentTitleBar {{
+                background-color: transparent;
+            }}
+            FluentTitleBar > QLabel {{
+                color: {text_primary};
+                font-size: 13px;
+                font-weight: 600;
+                padding-left: 8px;
+            }}
+            QLabel {{
+                color: {text_secondary};
                 font-size: 12px;
-            }
-            QLineEdit:focus, QDoubleSpinBox:focus {
-                border: 1px solid #00F0FF;
-            }
-            QListWidget {
-                background-color: #0A0D15;
-                border: 1px solid #1E283D;
+                font-weight: 600;
+                background: transparent;
+            }}
+            QLineEdit, QDoubleSpinBox {{
+                background-color: {terminal_bg};
+                color: {text_primary};
+                border: 1px solid {border};
                 border-radius: 6px;
-                padding: 4px;
-                color: #E2E8F0;
-            }
-            QListWidget::item {
-                background-color: #121826;
-                border: 1px solid #1E293B;
+                padding: 6px 10px;
+                font-size: 12px;
+            }}
+            QLineEdit:focus, QDoubleSpinBox:focus {{
+                border: 1px solid {accent};
+            }}
+            QListWidget {{
+                background-color: {terminal_bg};
+                border: 1px solid {border};
+                border-radius: 8px;
+                padding: 6px;
+                color: {text_primary};
+                outline: none;
+            }}
+            QListWidget::item {{
+                background-color: {card};
+                color: {text_primary};
+                border: 1px solid {card_border};
                 border-radius: 6px;
                 padding: 8px 10px;
                 margin-bottom: 4px;
-            }
-            QListWidget::item:hover {
-                border-color: #00F0FF;
-                background-color: #182236;
-            }
-            QListWidget::item:selected {
-                background-color: #16253D;
-                border: 1px solid #00F0FF;
-                color: #00F0FF;
+            }}
+            QListWidget::item:hover {{
+                border-color: {accent};
+                background-color: {card_hover};
+            }}
+            QListWidget::item:selected {{
+                background-color: {card_hover};
+                border: 1px solid {accent};
+                color: {accent};
                 font-weight: bold;
-            }
-            QPushButton {
-                background-color: #172133;
-                color: #E2E8F0;
-                border: 1px solid #283954;
+            }}
+            QPushButton {{
+                background-color: {btn_bg};
+                color: {text_primary};
+                border: 1px solid {btn_border};
                 border-radius: 6px;
                 padding: 6px 12px;
                 font-size: 12px;
                 font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: #202D45;
-                border-color: #00F0FF;
-                color: #00F0FF;
-            }
-            QPushButton#btn_primary {
-                background-color: #004D54;
-                border: 1px solid #00F0FF;
-                color: #00F0FF;
-            }
-            QPushButton#btn_primary:hover {
-                background-color: #00737D;
-                color: #FFFFFF;
-            }
+            }}
+            QPushButton:hover {{
+                background-color: {accent};
+                border-color: {accent};
+                color: {btn_hover_text};
+            }}
+            QPushButton#btn_primary {{
+                background-color: {accent};
+                border: 1px solid {accent};
+                color: {btn_hover_text};
+            }}
+            QPushButton#btn_primary:hover {{
+                background-color: {group_title};
+                border-color: {group_title};
+                color: {btn_hover_text};
+            }}
+            QPushButton#btn_primary:disabled {{
+                background-color: {btn_bg};
+                border-color: {border};
+                color: {text_secondary};
+            }}
+            QScrollBar:vertical {{
+                border: none;
+                background: transparent;
+                width: 6px;
+                margin: 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background-color: {border};
+                min-height: 24px;
+                border-radius: 3px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background-color: {accent};
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+                background: none;
+            }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+                background: none;
+            }}
+            QScrollBar:horizontal {{
+                border: none;
+                background: transparent;
+                height: 6px;
+                margin: 0px;
+            }}
+            QScrollBar::handle:horizontal {{
+                background-color: {border};
+                min-width: 24px;
+                border-radius: 3px;
+            }}
+            QScrollBar::handle:horizontal:hover {{
+                background-color: {accent};
+            }}
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+                width: 0px;
+                background: none;
+            }}
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+                background: none;
+            }}
         """)
 
+        if hasattr(self, "lbl_header") and self.lbl_header:
+            self.lbl_header.setStyleSheet(f"color: {group_title}; font-size: 14px; font-weight: bold; background: transparent;")
+        if hasattr(self, "lbl_triggers") and self.lbl_triggers:
+            self.lbl_triggers.setStyleSheet(f"color: {group_title}; font-size: 11px; background: transparent;")
+        if hasattr(self, "search_input") and self.search_input:
+            pal = self.search_input.palette()
+            pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(text_secondary))
+            self.search_input.setPalette(pal)
+
+    def _setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setContentsMargins(16, 54, 16, 16)
         layout.setSpacing(10)
 
         # Header
-        hdr = QLabel(f"📁 ЛОКАЛЬНЫЕ LoRA ФАЙЛЫ (SD WebUI Forge)")
-        hdr.setStyleSheet("color: #00F0FF; font-size: 14px; font-weight: bold;")
-        layout.addWidget(hdr)
+        self.lbl_header = QLabel("📁 ЛОКАЛЬНЫЕ LoRA ФАЙЛЫ (SD WebUI Forge)")
+        layout.addWidget(self.lbl_header)
 
         # Search bar
         self.search_input = QLineEdit()
@@ -142,7 +287,6 @@ class LocalLoraDialog(QDialog):
 
         # Triggers Preview
         self.lbl_triggers = QLabel("Активационные слова: (не заданы)")
-        self.lbl_triggers.setStyleSheet("color: #38BDF8; font-size: 11px;")
         layout.addWidget(self.lbl_triggers)
 
         # Weight Controls & Custom File
@@ -223,7 +367,8 @@ class LocalLoraDialog(QDialog):
             item = QListWidgetItem(f"{prefix}{stem}  ({size_mb:.1f} MB)")
             item.setData(Qt.ItemDataRole.UserRole, str(p))
             if is_match:
-                item.setForeground(Qt.GlobalColor.cyan)
+                accent_hex = getattr(self, "_current_palette", {}).get("accent", "#6366F1")
+                item.setForeground(QColor(accent_hex))
             self.list_widget.addItem(item)
 
         if self.list_widget.count() > 0:

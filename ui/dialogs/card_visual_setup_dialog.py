@@ -143,7 +143,11 @@ class CardVisualSetupDialog(QDialog):
             parent_gallery._on_find_lora_clicked()
 
     def _open_local_lora_picker(self):
-        dlg = LocalLoraDialog(character_name=self.card.name, parent=self)
+        dlg = LocalLoraDialog(
+            character_name=self.card.name,
+            parent=self,
+            palette=getattr(self, "_current_palette", None),
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             lora_tag, triggers = dlg.get_result()
             if lora_tag:
