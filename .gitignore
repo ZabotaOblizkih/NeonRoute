@@ -70,3 +70,8 @@ characters/
 exports/
 
 models/
+
+knowledge_base/ARCHITECTURE.md
+knowledge_base/search_index.json
+
+data/update_rollback/

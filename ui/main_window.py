@@ -782,7 +782,6 @@ class MainWindow(
         from utils.config_manager import ConfigManager
         cfg = ConfigManager.load_config()
         if not cfg.get("hardware_autotune_done", False):
-            from PyQt6.QtCore import QTimer
             QTimer.singleShot(1200, self._perform_hardware_kv_autotune)
 
         # Фоновая синхронизация базы знаний Эларии (CPU, 0 МБ VRAM)
@@ -804,7 +803,7 @@ class MainWindow(
             else:
                 _start_kb_sync_if_alive()
         except Exception as e:
-            logger.warning(f"[NeonRoute] Не удалось запустить фоновую синхронизацию знаний: {e}")
+            logger.warning(f"[NeonRoute] Не удалось запустить фоновую синхронизацию знаний: {e}", exc_info=True)
             self._emit_service_state("knowledge_sync", ServiceReadiness.DEGRADED, str(e))
             self._startup_milestone_done.emit("knowledge_sync")
 

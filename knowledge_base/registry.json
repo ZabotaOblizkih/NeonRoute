@@ -1,32 +1,6 @@
 {
   "version": 1,
-  "last_synced_at": "2026-12-08T12:30:47.691302",
-  "total_documents": 1,
-  "documents": {
-    "ARCHITECTURE.md": {
-      "filename": "ARCHITECTURE.md",
-      "relative_path": "ARCHITECTURE.md",
-      "path": "C:\\NeonRoute\\knowledge_base\\ARCHITECTURE.md",
-      "mtime": 1796510827.1089294,
-      "hash": "ca46e529400972bf6ed7f39a3ad01e1a2c5802ae9eff82c175ba91a1bb522b8b",
-      "size_bytes": 329451,
-      "size_kb": 321.73,
-      "line_count": 2123,
-      "page_count": null,
-      "updated_at": "2026-12-08T04:25:46.422954",
-      "triggers": [
-        "VRAM",
-        "NeonRoute",
-        "LLM",
-        "forge",
-        "системы",
-        "GPU",
-        "RAM",
-        "system",
-        "FastAPI",
-        "ADetailer"
-      ],
-      "status": "parsed"
-    }
-  }
+  "last_synced_at": "2026-12-09T00:00:00.915434",
+  "total_documents": 0,
+  "documents": {}
 }

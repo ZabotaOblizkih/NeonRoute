@@ -63,16 +63,27 @@ for /f "tokens=*" %%v in ('"%PYTHON_BIN%" --version 2^>^&1') do (
     echo [OK] Active Python interpreter: %%v
 )
 
-:: 4. Check / Upgrade pip
+:: 4. Check pip (skip self-upgrade if pip already works to avoid Windows self-overwrite corruption)
 echo.
-echo [2/6] Checking and upgrading pip...
-if exist "wheels\" (
-    "%PYTHON_BIN%" -m pip install --no-index --find-links=wheels --upgrade pip 2>nul
+echo [2/6] Checking pip...
+"%PYTHON_BIN%" -m pip --version >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    for /f "tokens=*" %%p in ('"%PYTHON_BIN%" -m pip --version 2^>^&1') do (
+        echo [OK] %%p ^(skipping self-upgrade^)
+    )
 ) else (
-    "%PYTHON_BIN%" -m pip install --default-timeout 60 --retries 3 --upgrade pip 2>nul
-)
-if %ERRORLEVEL% NEQ 0 (
-    echo [WARNING] Pip upgrade skipped or warning encountered, continuing...
+    echo [INFO] pip is missing or broken. Restoring via ensurepip...
+    "%PYTHON_BIN%" -m ensurepip --upgrade --default-pip
+    if !ERRORLEVEL! NEQ 0 (
+        if exist "wheels\" (
+            "%PYTHON_BIN%" -m pip install --no-index --find-links=wheels --upgrade pip
+        ) else (
+            "%PYTHON_BIN%" -m pip install --default-timeout 60 --retries 3 --upgrade pip
+        )
+        if !ERRORLEVEL! NEQ 0 (
+            echo [WARNING] Pip restore/upgrade encountered a warning, continuing...
+        )
+    )
 )
 
 :: 5. Install dependencies from requirements.txt (+ CPU voice stack)

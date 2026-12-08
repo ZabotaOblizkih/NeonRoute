@@ -402,3 +402,48 @@ def test_record_last_error_autopopulates_manual_bug_report(monkeypatch, tmp_path
         assert "ConnectionResetError: 10054" in payload.body
     finally:
         clear_last_recorded_error()
+
+
+def test_collect_recent_logs_preserves_session_warnings_and_errors_outside_tail(monkeypatch, tmp_path):
+    import sys
+    import threading
+    from collections import deque
+    from types import SimpleNamespace
+    from services.bug_report_service import clear_last_recorded_error
+
+    clear_last_recorded_error()
+    monkeypatch.setattr(config, "LOGS_DIR", tmp_path / "logs")
+
+    buf = deque(maxlen=4000)
+    buf.append(("[2026-12-08 10:00:00] [ERROR] Early DB failure", "ERROR"))
+    buf.append(("[2026-12-08 10:01:00] [WARNING] Early KB sync warning", "WARNING"))
+    for i in range(40):
+        buf.append((f"[2026-12-08 10:02:{i:02d}] [INFO] Routine info {i}", "INFO"))
+
+    fake_log_mod = SimpleNamespace(_CURRENT_SESSION_LOGS=buf, _LOGS_LOCK=threading.Lock())
+    monkeypatch.setitem(sys.modules, "ui.log_console", fake_log_mod)
+
+    payload = build_bug_report_payload(error_summary="Manual report", log_tail_lines=10, source="settings")
+    assert "### Session Log Tail" in payload.body
+    assert "### Session Warnings & Errors" in payload.body
+    assert "Early DB failure" in payload.body
+    assert "Early KB sync warning" in payload.body
+
+
+def test_build_bug_report_payload_includes_last_error_even_with_custom_summary(monkeypatch, tmp_path):
+    from services.bug_report_service import clear_last_recorded_error, record_last_error
+
+    monkeypatch.setattr(config, "LOGS_DIR", tmp_path / "logs")
+    clear_last_recorded_error()
+    try:
+        record_last_error(
+            summary="KnowledgeSync failed: UnboundLocalError",
+            traceback_text="Traceback (most recent call last):\n  File 'main_window.py', line 803\nUnboundLocalError",
+            source="startup",
+        )
+        payload = build_bug_report_payload(error_summary="Opened from settings", log_tail_lines=0, source="settings")
+        assert "## Last Error" in payload.body
+        assert "KnowledgeSync failed: UnboundLocalError" in payload.body
+        assert "UnboundLocalError" in payload.body
+    finally:
+        clear_last_recorded_error()

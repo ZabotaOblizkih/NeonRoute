@@ -471,20 +471,32 @@ def _read_tail_lines(path: Path, max_lines: int) -> List[str]:
 
 
 def _collect_recent_logs(log_tail_lines: int) -> str:
-    """Собирает хвост свежих логов из буфера сессии и/или файлов logs/."""
+    """Собирает хвост свежих логов и сводку WARNING/ERROR/CRITICAL за всю сессию."""
     if log_tail_lines <= 0:
         return ""
 
     chunks: List[str] = []
+    warn_err_chunk: Optional[str] = None
 
     # 1. Буфер текущей сессии (только если ui.log_console уже загружен или доступен)
     try:
         log_console_mod = sys.modules.get("ui.log_console")
         if log_console_mod is not None and hasattr(log_console_mod, "_CURRENT_SESSION_LOGS"):
-            session_buf = list(log_console_mod._CURRENT_SESSION_LOGS)
+            logs_lock = getattr(log_console_mod, "_LOGS_LOCK", None)
+            if logs_lock is not None:
+                with logs_lock:
+                    session_buf = list(log_console_mod._CURRENT_SESSION_LOGS)
+            else:
+                session_buf = list(log_console_mod._CURRENT_SESSION_LOGS)
             if session_buf:
                 tail = [msg for msg, _lvl in session_buf[-log_tail_lines:]]
                 chunks.append("### Session Log Tail\n" + "\n".join(tail))
+                warn_err = [
+                    msg for msg, lvl in session_buf
+                    if str(lvl).upper() in ("WARNING", "ERROR", "CRITICAL")
+                ][-30:]
+                if warn_err:
+                    warn_err_chunk = "### Session Warnings & Errors\n" + "\n".join(warn_err)
     except Exception:
         pass
 
@@ -494,9 +506,15 @@ def _collect_recent_logs(log_tail_lines: int) -> str:
 
         logs_dir = Path(getattr(_cfg, "LOGS_DIR", Path("logs")))
         if not chunks:
-            neon_lines = _read_tail_lines(logs_dir / "neonroute.log", log_tail_lines)
+            neon_lines = _read_tail_lines(logs_dir / "neonroute.log", max(log_tail_lines, 400))
             if neon_lines:
-                chunks.append("### neonroute.log (tail)\n" + "\n".join(neon_lines))
+                chunks.append("### neonroute.log (tail)\n" + "\n".join(neon_lines[-log_tail_lines:]))
+                disk_warn_err = [
+                    ln for ln in neon_lines
+                    if any(tag in ln for tag in ("[WARNING]", "[ERROR]", "[CRITICAL]"))
+                ][-30:]
+                if disk_warn_err and not warn_err_chunk:
+                    warn_err_chunk = "### neonroute.log Warnings & Errors\n" + "\n".join(disk_warn_err)
 
         crash_lines = _read_tail_lines(logs_dir / "crash.log", min(log_tail_lines, 30))
         if crash_lines:
@@ -516,6 +534,9 @@ def _collect_recent_logs(log_tail_lines: int) -> str:
     except Exception:
         pass
 
+    if warn_err_chunk:
+        chunks.append(warn_err_chunk)
+
     return "\n\n".join(chunks)
 
 
@@ -534,11 +555,12 @@ def build_bug_report_payload(
 
     eff_summary = (error_summary or "").strip()
     eff_tb = (traceback_text or "").strip()
-    if not eff_summary and not eff_tb:
-        last_err = get_last_recorded_error()
-        if last_err:
-            eff_summary = last_err.get("summary", "")
-            eff_tb = last_err.get("traceback", "")
+    last_err = get_last_recorded_error()
+    used_last_err_as_primary = False
+    if not eff_summary and not eff_tb and last_err:
+        eff_summary = last_err.get("summary", "")
+        eff_tb = last_err.get("traceback", "")
+        used_last_err_as_primary = True
 
     clean_summary = sanitize_text(eff_summary)
     if clean_summary:
@@ -570,6 +592,17 @@ def build_bug_report_payload(
     clean_tb = sanitize_text(eff_tb)
     if clean_tb:
         sections.append(f"## Traceback\n```python\n{clean_tb}\n```")
+
+    if last_err and not used_last_err_as_primary:
+        le_parts = []
+        if last_err.get("source"):
+            le_parts.append(f"- **Source**: `{sanitize_text(last_err['source'])}`")
+        if last_err.get("summary"):
+            le_parts.append(f"- **Summary**: {sanitize_text(last_err['summary'])}")
+        if last_err.get("traceback"):
+            le_parts.append(f"```python\n{sanitize_text(last_err['traceback'])}\n```")
+        if le_parts:
+            sections.append("## Last Error\n" + "\n".join(le_parts))
 
     raw_logs = _collect_recent_logs(log_tail_lines)
     clean_logs = sanitize_text(raw_logs.strip())
