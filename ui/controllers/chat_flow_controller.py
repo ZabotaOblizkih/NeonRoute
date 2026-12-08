@@ -1257,13 +1257,22 @@ class ChatFlowControllerMixin:
         if (task and task.metadata and task.metadata.get("is_scene_background")) or (isinstance(result, dict) and result.get("is_scene_background")):
             img_p = result.get("image_path") if isinstance(result, dict) else result
             if img_p and Path(img_p).exists():
-                if self.current_session:
-                    self.current_session["background_image"] = str(img_p)
-                    self._save_current_session()
-                if hasattr(self, "_apply_chat_background"):
-                    self._apply_chat_background()
-                sender_name = self.active_character.name if (hasattr(self, "active_character") and self.active_character) else "Элария"
-                self._append_message(sender_name, "🖼️ Фон сцены обновлен.", is_user=False, image_path=Path(img_p))
+                norm_img = str(Path(img_p).resolve())
+                target_sess_id = task.metadata.get("session_id") if (task and task.metadata) else None
+                cur_sess_id = self.current_session.get("id") if self.current_session else None
+                if target_sess_id and cur_sess_id != target_sess_id:
+                    target_sess = SessionManager.load_session(target_sess_id)
+                    if isinstance(target_sess, dict):
+                        target_sess["background_image"] = norm_img
+                        SessionManager.save_session(target_sess)
+                else:
+                    if self.current_session:
+                        self.current_session["background_image"] = norm_img
+                        self._save_current_session()
+                    if hasattr(self, "_apply_chat_background"):
+                        self._apply_chat_background()
+                if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+                    self.statusBar().showMessage("🖼️ Фон сцены обновлён.", 4000)
             return
 
         # 5. Генерация изображений (Scene Art vs Standalone Art)

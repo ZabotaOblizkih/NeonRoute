@@ -14,11 +14,14 @@ class WindowStateMixin:
     """Миксин для отрисовки фона окна, переключения полноэкранного режима и обработки геометрии."""
 
     def _update_background_cache(self):
-        if hasattr(self, 'background_pixmap') and self.background_pixmap and not self.background_pixmap.isNull():
+        active_pix = getattr(self, "_session_bg_pixmap", None)
+        if not active_pix or active_pix.isNull():
+            active_pix = getattr(self, "background_pixmap", None)
+        if active_pix and not active_pix.isNull():
             dpr = self.devicePixelRatioF() if hasattr(self, 'devicePixelRatioF') else self.devicePixelRatio()
             dim_alpha = getattr(self, 'background_dim_opacity', 140)
             self._bg_render_cache = create_hidpi_background_buffer(
-                self.background_pixmap,
+                active_pix,
                 self.size(),
                 dpr=dpr,
                 dim_alpha=dim_alpha,

@@ -31,33 +31,32 @@ class RoleplayControllerMixin:
     """
 
     def _apply_chat_background(self):
-        """Применяет персональный фон сцены для текущего диалога с затемнением."""
+        """Применяет персональный полноэкранный фон сцены для текущего диалога без изменения глобального фона."""
         bg_path = None
         if self.current_session:
             bg_path = self.current_session.get("background_image")
 
-        applied = False
+        applied_pix = None
         if bg_path:
             p = Path(bg_path).resolve()
             if p.exists() and p.is_file():
                 from ui.common.image_utils import load_display_master_pixmap
                 pix = load_display_master_pixmap(str(p))
                 if pix and not pix.isNull():
-                    dim_alpha = int(255 * 0.70)
-                    if hasattr(self, "chat_viewport") and self.chat_viewport:
-                        self.chat_viewport.set_background(pix, alpha=dim_alpha)
-                        applied = True
+                    applied_pix = pix
 
-        if not applied:
-            # Если у сессии нет персонального фона сцены, сбрасываем вьюпорт в прозрачный режим.
-            # Глобальный фон окна рендерится без швов и дёрганья корневым MainWindow.
-            if hasattr(self, "chat_viewport") and self.chat_viewport:
-                self.chat_viewport.set_background(None)
+        self._session_bg_pixmap = applied_pix
 
+        # Локальный вьюпорт остаётся прозрачным, чтобы фон бесшовно покрывал всё окно целиком
         if hasattr(self, "chat_viewport") and self.chat_viewport:
+            self.chat_viewport.set_background(None)
             self.chat_viewport.update()
         if hasattr(self, "scroll_area") and self.scroll_area:
             self.scroll_area.update()
+        if hasattr(self, "_update_background_cache"):
+            self._update_background_cache()
+        if hasattr(self, "update") and callable(self.update):
+            self.update()
 
     def _on_choose_background_clicked(self):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -213,7 +212,7 @@ class RoleplayControllerMixin:
             func=_bg_pipeline,
             kwargs={"context_text": scene_context, "raw_fallback": fallback_seed, "ckpt": checkpoint},
             abort_fn=self.forge_client.interrupt,
-            metadata={"is_scene_background": True, "needs_llm_prompt_gen": True}
+            metadata={"is_scene_background": True, "needs_llm_prompt_gen": True, "session_id": sess_id}
         )
         self._active_tasks[task.id] = task
         self.task_queue.enqueue(task)

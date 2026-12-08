@@ -5,3 +5,4 @@
 onnxruntime>=1.17.0
 faster-whisper>=1.0.0
 sounddevice>=0.4.6
+scipy>=1.10.0

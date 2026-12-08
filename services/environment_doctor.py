@@ -88,6 +88,14 @@ VOICE_DEPENDENCY_CATALOG: Dict[str, Dict[str, Any]] = {
         "consequence": "Голосовой ввод на ПК будет недоступен.",
         "is_critical": False,
     },
+    "scipy": {
+        "type": "python",
+        "package": "scipy",
+        "name": "SciPy (Обработка сигнала Silero TTS)",
+        "description": "Требуется для внутреннего модуля package_utils внутри весов Silero TTS v5.",
+        "consequence": "Озвучка Silero TTS v5 завершится ошибкой импорта scipy.",
+        "is_critical": False,
+    },
 }
 
 

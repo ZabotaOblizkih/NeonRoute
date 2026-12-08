@@ -71,13 +71,27 @@ class ChatBackgroundViewport(QWidget):
         else:
             self._scaled_pixmap = None
 
+    def draw_background(self, painter: QPainter):
+        """Draws cached scaled background onto the provided painter (used by ChatScrollArea.paintEvent)."""
+        if self._bg_pixmap and not self._bg_pixmap.isNull():
+            sz = self.size()
+            if (
+                not self._scaled_pixmap
+                or self._scaled_pixmap.isNull()
+                or self._scaled_pixmap.deviceIndependentSize().toSize() != sz
+            ):
+                self._update_scaled_pixmap()
+        if not self._scaled_pixmap or self._scaled_pixmap.isNull():
+            return
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.drawPixmap(0, 0, self._scaled_pixmap)
+
     def paintEvent(self, event):
         if not self._scaled_pixmap or self._scaled_pixmap.isNull():
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.drawPixmap(0, 0, self._scaled_pixmap)
+        self.draw_background(painter)
         painter.end()
 
     def _show_context_menu(self, pos):

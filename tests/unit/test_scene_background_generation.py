@@ -119,3 +119,152 @@ def test_generate_background_pipeline_uses_llm_english_prompt_and_no_qtimer_cras
     assert "tavern interior" in forge_kwargs["prompt"].lower()
     assert mock_arbiter.release_llm_for_diffusion.called
     ctrl._reload_active_lms_model_async.assert_called_once_with(delay=1.2)
+    assert task.metadata["session_id"] == "s1"
+
+
+def test_chat_scroll_area_paints_chat_viewport_background(qapp):
+    from PyQt6.QtGui import QColor, QPixmap
+    from PyQt6.QtWidgets import QWidget
+    from ui.components.chat_stream_widget import ChatStreamWidget
+
+    host = QWidget()
+    host.resize(400, 300)
+    win_stub = SimpleNamespace(
+        app_config={},
+        _open_background_settings_dialog=lambda: None,
+        _on_background_reset=lambda: None,
+    )
+    cs = ChatStreamWidget(win_stub, parent=host)
+    cs.resize(400, 300)
+    try:
+        host.show()
+        px = QPixmap(200, 150)
+        px.fill(QColor(220, 20, 20))
+        cs.chat_viewport.set_background(px, alpha=40)
+        qapp.processEvents()
+
+        img = cs.grab().toImage()
+        c = img.pixelColor(20, 20)
+        assert c.alpha() == 255
+        assert c.red() > 100
+
+        # Resize (e.g. entering fullscreen chat mode): background must rescale to new dimensions
+        host.resize(800, 600)
+        cs.resize(800, 600)
+        qapp.processEvents()
+        img_resized = cs.grab().toImage()
+        c_edge = img_resized.pixelColor(760, 560)
+        assert c_edge.alpha() == 255
+        assert c_edge.red() > 100
+
+        cs.chat_viewport.set_background(None)
+        qapp.processEvents()
+        img_cleared = cs.grab().toImage()
+        assert img_cleared.pixelColor(20, 20).alpha() == 0
+    finally:
+        host.close()
+        host.deleteLater()
+
+
+def test_scene_background_completion_no_bubble_and_session_isolation(tmp_path, monkeypatch):
+    from services.task_queue import InferenceTask
+    from ui.controllers.chat_flow_controller import ChatFlowControllerMixin
+
+    bg_img = tmp_path / "scene_bg.png"
+    bg_img.write_bytes(b"png")
+
+    saved_inactive = {}
+    monkeypatch.setattr("ui.controllers.chat_flow_controller.SessionManager.load_session", lambda sid: {"id": sid, "messages": []})
+    monkeypatch.setattr("ui.controllers.chat_flow_controller.SessionManager.save_session", lambda s: saved_inactive.update(s))
+
+    class _DummyFlow(ChatFlowControllerMixin):
+        def __init__(self, current_sid: str):
+            self.current_session = {"id": current_sid, "background_image": None}
+            self._active_tasks = {}
+            self._append_message = MagicMock()
+            self._save_current_session = MagicMock()
+            self._apply_chat_background = MagicMock()
+            self._status_bar = MagicMock()
+            self.is_busy = False
+            self.input_box = MagicMock()
+            self.header_controller = MagicMock()
+
+        def statusBar(self):
+            return self._status_bar
+
+        def _update_header_for_current_state(self):
+            pass
+
+        def _remove_typing_loader(self):
+            pass
+
+        def _flush_stream_buffer(self, force=False):
+            pass
+
+        def _force_reset_busy_state(self, task_id=None):
+            pass
+
+    # 1. Same session active: applies background without appending a chat bubble
+    flow_same = _DummyFlow("sess_A")
+    t1 = InferenceTask(name="bg", task_type="scene_background", func=lambda: None, metadata={"is_scene_background": True, "session_id": "sess_A"})
+    flow_same._active_tasks[t1.id] = t1
+    flow_same._on_task_finished(t1.id, {"image_path": str(bg_img), "is_scene_background": True})
+    flow_same._append_message.assert_not_called()
+    assert flow_same.current_session["background_image"] == str(bg_img.resolve())
+    flow_same._save_current_session.assert_called_once()
+    flow_same._apply_chat_background.assert_called_once()
+
+    # 2. User switched to sess_B during generation: updates sess_A on disk, does NOT touch sess_B viewport
+    flow_switched = _DummyFlow("sess_B")
+    t2 = InferenceTask(name="bg", task_type="scene_background", func=lambda: None, metadata={"is_scene_background": True, "session_id": "sess_A"})
+    flow_switched._active_tasks[t2.id] = t2
+    flow_switched._on_task_finished(t2.id, {"image_path": str(bg_img), "is_scene_background": True})
+    flow_switched._append_message.assert_not_called()
+    flow_switched._apply_chat_background.assert_not_called()
+    assert flow_switched.current_session["background_image"] is None
+    assert saved_inactive["id"] == "sess_A"
+    assert saved_inactive["background_image"] == str(bg_img.resolve())
+
+
+def test_apply_chat_background_uses_full_window_session_pixmap_without_mutating_global(qapp, tmp_path):
+    from PyQt6.QtGui import QColor, QPixmap
+    from PyQt6.QtWidgets import QWidget
+    from ui.controllers.window_state_controller import WindowStateMixin
+
+    bg_file = tmp_path / "full_scene.png"
+    src_pix = QPixmap(200, 150)
+    src_pix.fill(QColor(180, 40, 40))
+    assert src_pix.save(str(bg_file), "PNG")
+
+    global_pix = QPixmap(200, 150)
+    global_pix.fill(QColor(20, 40, 180))
+
+    class _DummyWin(QWidget, RoleplayControllerMixin, WindowStateMixin):
+        def __init__(self):
+            super().__init__()
+            self.resize(800, 600)
+            self.background_pixmap = global_pix
+            self.background_dim_opacity = 40
+            self.current_session = {"id": "rp_1", "background_image": str(bg_file)}
+            self.chat_viewport = MagicMock()
+            self.scroll_area = MagicMock()
+
+    win = _DummyWin()
+    try:
+        win._apply_chat_background()
+        assert win._session_bg_pixmap is not None
+        assert not win._session_bg_pixmap.isNull()
+        assert win.background_pixmap is global_pix
+        assert win._bg_render_cache is not None
+        c_scene = win._bg_render_cache.toImage().pixelColor(10, 10)
+        assert c_scene.red() > c_scene.blue()
+
+        # Switching to another session without background_image restores global wallpaper
+        win.current_session = {"id": "rp_2", "background_image": None}
+        win._apply_chat_background()
+        assert win._session_bg_pixmap is None
+        c_global = win._bg_render_cache.toImage().pixelColor(10, 10)
+        assert c_global.blue() > c_global.red()
+    finally:
+        win.close()
+        win.deleteLater()

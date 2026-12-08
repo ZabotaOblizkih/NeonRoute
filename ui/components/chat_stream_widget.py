@@ -7,7 +7,7 @@ Modernized with QFluentWidgets components under Agentrules.md.
 
 from typing import Optional, TYPE_CHECKING
 from PyQt6.QtCore import Qt, QEvent
-from PyQt6.QtGui import QCursor
+from PyQt6.QtGui import QCursor, QPainter
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QFrame,
     QPushButton, QApplication
@@ -26,6 +26,21 @@ class ChatScrollArea(SmoothScrollArea):
     Плавная скролл-арена для чата с гарантированной синхронизацией статического фона вьюпорта.
     Исключает BitBlt-дёрганье (jitter) фонового изображения при прокрутке колесом мыши.
     """
+
+    def paintEvent(self, event):
+        vp = self.viewport()
+        if vp is not None and hasattr(vp, "has_background") and vp.has_background() and hasattr(vp, "draw_background"):
+            painter = QPainter(vp)
+            vp.draw_background(painter)
+            painter.end()
+        super().paintEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        vp = self.viewport()
+        if vp is not None and hasattr(vp, "has_background") and vp.has_background() and hasattr(vp, "_update_scaled_pixmap"):
+            vp._update_scaled_pixmap()
+            vp.update()
 
     def scrollContentsBy(self, dx: int, dy: int):
         super().scrollContentsBy(dx, dy)

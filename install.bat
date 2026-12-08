@@ -89,7 +89,7 @@ if defined IS_EMBEDDED (
     if defined SKIP_VOICE (
         "%PYTHON_BIN%" -c "import PyQt6, qfluentwidgets, fastapi, lancedb" >nul 2>&1
     ) else (
-        "%PYTHON_BIN%" -c "import PyQt6, qfluentwidgets, fastapi, lancedb, torch, onnxruntime, faster_whisper, sounddevice" >nul 2>&1
+        "%PYTHON_BIN%" -c "import PyQt6, qfluentwidgets, fastapi, lancedb, torch, onnxruntime, faster_whisper, sounddevice, scipy" >nul 2>&1
     )
     if !ERRORLEVEL! EQU 0 (
         echo [OK] Pre-installed dependencies found in autonomous runtime. Skipping pip install.

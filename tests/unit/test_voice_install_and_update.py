@@ -168,7 +168,8 @@ def test_install_bat_voice_safeguards():
     assert "requirements-voice.txt" in install_text
     assert "scripts\\download_voice_models.py" in install_text
     # Ensure IS_EMBEDDED checks voice modules before setting SKIP_PIP=1
-    assert "onnxruntime, faster_whisper, sounddevice" in install_text
+    assert "onnxruntime, faster_whisper, sounddevice, scipy" in install_text
+    assert "scipy" in Path("requirements-voice.txt").read_text(encoding="utf-8")
 
 
 def test_integrity_exclusions_and_build_release_ast_audit():
