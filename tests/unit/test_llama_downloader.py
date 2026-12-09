@@ -574,19 +574,30 @@ def test_download_file_sha256_verification_and_resume(tmp_path):
         download_file("https://example.com/m1.gguf", dest1, expected_sha256=full_sha)
     assert dest1.read_bytes() == full_data
 
-    # 2. Докачка 206 с X-Linked-ETag (проверка хэша всего файла от байта 0)
+    # 2. Докачка 206 с X-Linked-ETag, .part.meta.json и Content-Range
     dest2 = tmp_path / "m2.gguf"
     part2 = dest2.with_suffix(".gguf.part")
+    meta2 = part2.with_name(part2.name + ".meta.json")
     part2.write_bytes(full_data[:200])
+    import json
+    meta2.write_text(
+        json.dumps({"etag": f'"{full_sha}"', "total_bytes": len(full_data), "sha256": full_sha}),
+        encoding="utf-8",
+    )
     resp2 = FakeResp(
         full_data[200:],
         status=206,
-        headers={"Content-Length": str(len(full_data) - 200), "X-Linked-ETag": f'"{full_sha}"'},
+        headers={
+            "Content-Length": str(len(full_data) - 200),
+            "Content-Range": f"bytes 200-{len(full_data) - 1}/{len(full_data)}",
+            "X-Linked-ETag": f'"{full_sha}"',
+        },
     )
     with patch("urllib.request.urlopen", return_value=resp2):
         download_file("https://example.com/m2.gguf", dest2, verify_etag_sha256=True)
     assert dest2.read_bytes() == full_data
     assert not part2.exists()
+    assert not meta2.exists()
 
     # 3. Несовпадение SHA256 -> ChecksumMismatchError без ретраев, .part удаляется
     dest3 = tmp_path / "m3.gguf"
@@ -609,11 +620,219 @@ def test_download_file_sha256_verification_and_resume(tmp_path):
     assert not dest3.exists()
     assert not part3.exists()
 
-    # 4. Не-SHA256 ETag (например, S3 multipart) не вызывает ложную ошибку
+    # 4. Не-SHA256 ETag (например, S3 multipart) не вызывает ложную ошибку; для .gguf проверяется заголовок GGUF
     dest4 = tmp_path / "m4.gguf"
     resp4 = FakeResp(full_data, headers={"Content-Length": str(len(full_data)), "ETag": '"deadbeef-4"'})
     with patch("urllib.request.urlopen", return_value=resp4):
         download_file("https://example.com/m4.gguf", dest4, verify_etag_sha256=True)
     assert dest4.read_bytes() == full_data
+
+
+def test_download_file_truncated_stream_resumes_206_without_deleting_part(tmp_path):
+    """Обрыв потока на 40% (downloaded < total) не удаляет .part и докачивается через 206 Range."""
+    import hashlib
+    from services.llama_downloader import download_file
+
+    full_data = b"GGUF" + (b"X" * 996)
+    full_sha = hashlib.sha256(full_data).hexdigest()
+    split_at = 400
+    seen_headers = []
+
+    class TruncatedThenResumeResp:
+        def __init__(self, data: bytes, status: int, headers: dict):
+            self._io = io.BytesIO(data)
+            self.status = status
+            self.headers = headers
+
+        def read(self, size):
+            return self._io.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    call_idx = [0]
+
+    def mock_open(req, timeout):
+        call_idx[0] += 1
+        seen_headers.append(dict(req.header_items()))
+        if call_idx[0] == 1:
+            return TruncatedThenResumeResp(
+                full_data[:split_at],
+                status=200,
+                headers={"Content-Length": str(len(full_data)), "ETag": '"cdn-etag-1"'},
+            )
+        return TruncatedThenResumeResp(
+            full_data[split_at:],
+            status=206,
+            headers={
+                "Content-Length": str(len(full_data) - split_at),
+                "Content-Range": f"bytes {split_at}-{len(full_data) - 1}/{len(full_data)}",
+                "ETag": '"cdn-etag-1"',
+            },
+        )
+
+    dest = tmp_path / "resumed.gguf"
+    with patch("urllib.request.urlopen", side_effect=mock_open), \
+         patch("time.sleep", return_value=None) as mock_sleep:
+        download_file(
+            "https://example.com/resumed.gguf",
+            dest,
+            max_retries=3,
+            retry_delay=0.1,
+            expected_sha256=full_sha,
+        )
+
+    assert call_idx[0] == 2
+    assert mock_sleep.called
+    assert seen_headers[1].get("Range") == f"bytes={split_at}-"
+    assert seen_headers[1].get("If-range") == '"cdn-etag-1"'
+    assert dest.read_bytes() == full_data
+
+
+def test_download_file_200_instead_of_206_resets_part_and_etag_change(tmp_path):
+    """Ответ 200 вместо 206 перезаписывает .part с 0; смена ETag при 206 сбрасывает .part."""
+    import hashlib
+    import json
+    from services.llama_downloader import download_file
+
+    full_data = b"GGUF" + (b"N" * 512)
+    full_sha = hashlib.sha256(full_data).hexdigest()
+
+    class FakeResp:
+        def __init__(self, data: bytes, status: int = 200, headers: dict | None = None):
+            self._io = io.BytesIO(data)
+            self.status = status
+            self.headers = headers or {}
+
+        def read(self, size):
+            return self._io.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    # 1. Сервер вернул 200 вместо 206 (проигнорировал Range / сработал If-Range) -> файл не дублируется
+    dest1 = tmp_path / "reset200.gguf"
+    part1 = dest1.with_suffix(".gguf.part")
+    meta1 = part1.with_name(part1.name + ".meta.json")
+    part1.write_bytes(b"OLD_STALE_PREFIX" * 10)
+    meta1.write_text(json.dumps({"etag": '"old-etag"', "total_bytes": len(full_data)}), encoding="utf-8")
+
+    with patch(
+        "urllib.request.urlopen",
+        return_value=FakeResp(
+            full_data,
+            status=200,
+            headers={"Content-Length": str(len(full_data)), "ETag": '"new-etag"'},
+        ),
+    ):
+        download_file("https://example.com/reset200.gguf", dest1, expected_sha256=full_sha)
+    assert dest1.read_bytes() == full_data
+
+    # 2. Смена ETag в 206 -> .part сбрасывается и на следующей попытке качается с 0
+    dest2 = tmp_path / "etag_change.gguf"
+    part2 = dest2.with_suffix(".gguf.part")
+    meta2 = part2.with_name(part2.name + ".meta.json")
+    part2.write_bytes(b"OLD" * 50)
+    meta2.write_text(json.dumps({"etag": '"etag-v1"', "total_bytes": len(full_data)}), encoding="utf-8")
+
+    attempts = [0]
+
+    def mock_open_etag_change(req, timeout):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            return FakeResp(
+                full_data[150:],
+                status=206,
+                headers={
+                    "Content-Length": str(len(full_data) - 150),
+                    "Content-Range": f"bytes 150-{len(full_data) - 1}/{len(full_data)}",
+                    "ETag": '"etag-v2"',
+                },
+            )
+        return FakeResp(
+            full_data,
+            status=200,
+            headers={"Content-Length": str(len(full_data)), "ETag": '"etag-v2"'},
+        )
+
+    with patch("urllib.request.urlopen", side_effect=mock_open_etag_change), \
+         patch("time.sleep", return_value=None):
+        download_file(
+            "https://example.com/etag_change.gguf",
+            dest2,
+            max_retries=3,
+            retry_delay=0.1,
+            expected_sha256=full_sha,
+        )
+    assert attempts[0] == 2
+    assert dest2.read_bytes() == full_data
+
+
+def test_download_file_redirect_captures_x_linked_etag_and_proxy_fallback(tmp_path):
+    """
+    Проверяет:
+    1) _RedirectHeaderCaptureHandler сохраняет X-Linked-ETag до редиректа на CDN;
+    2) При отсутствии SHA-256 (прокси без X-Linked-ETag) проверяются магические байты b'GGUF'.
+    """
+    import urllib.request
+    from services.llama_downloader import (
+        ChecksumMismatchError,
+        _RedirectHeaderCaptureHandler,
+        download_file,
+    )
+
+    captured = {}
+    handler = _RedirectHeaderCaptureHandler(captured)
+    orig_req = urllib.request.Request("https://huggingface.co/repo/resolve/main/model.gguf")
+    redirected = handler.redirect_request(
+        orig_req,
+        None,
+        302,
+        "Found",
+        {"X-Linked-ETag": f'"{"a" * 64}"', "X-Repo-Commit": "deadbeef"},
+        "https://us.aws.cdn.hf.co/xet-bridge-us/abcdef",
+    )
+    assert redirected is not None
+    assert captured["X-Linked-ETag"] == f'"{"a" * 64}"'
+    assert captured["X-Repo-Commit"] == "deadbeef"
+
+    class FakeResp:
+        def __init__(self, data: bytes):
+            self._io = io.BytesIO(data)
+            self.status = 200
+            self.headers = {"Content-Length": str(len(data))}
+
+        def read(self, size):
+            return self._io.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    # Прокси без ETag и X-Linked-ETag, но файл не GGUF (например HTML-заглушка) -> ChecksumMismatchError
+    bad_dest = tmp_path / "html_proxy.gguf"
+    with patch("urllib.request.urlopen", return_value=FakeResp(b"<html>502 Bad Gateway</html>")):
+        with pytest.raises(ChecksumMismatchError):
+            download_file("https://mirror.example.com/model.gguf", bad_dest, verify_etag_sha256=True)
+    assert not bad_dest.exists()
+
+
+def test_curated_gguf_models_have_valid_sha256():
+    """Все модели стартового каталога CURATED_GGUF_MODELS содержат валидный 64-hex sha256."""
+    import re
+    from ui.dialogs.gguf_catalog_dialog import CURATED_GGUF_MODELS
+
+    assert len(CURATED_GGUF_MODELS) >= 8
+    for item in CURATED_GGUF_MODELS:
+        sha = str(item.get("sha256") or "")
+        assert re.fullmatch(r"[0-9a-f]{64}", sha), f"Invalid sha256 for {item.get('id')}: {sha!r}"
 
 

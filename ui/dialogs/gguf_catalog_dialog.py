@@ -65,6 +65,7 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "family": "Qwen • 3B",
         "repo_id": "Qwen/Qwen2.5-3B-Instruct-GGUF",
         "filename": "qwen2.5-3b-instruct-q4_k_m.gguf",
+        "sha256": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
         "size_mb": 2010.0,
         "modes": ["assistant", "rp"],
         "badge": "⚡ Лёгкая универсальная",
@@ -76,6 +77,7 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "family": "Qwen • 3B Code",
         "repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF",
         "filename": "qwen2.5-coder-3b-instruct-q4_k_m.gguf",
+        "sha256": "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
         "size_mb": 2010.0,
         "modes": ["engineer", "assistant"],
         "badge": "🛠️ Лёгкий Инженер",
@@ -87,6 +89,7 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "family": "Llama • 3B",
         "repo_id": "bartowski/Llama-3.2-3B-Instruct-GGUF",
         "filename": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+        "sha256": "6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff",
         "size_mb": 1930.0,
         "modes": ["assistant", "rp"],
         "badge": "💬 Лёгкая Llama",
@@ -98,6 +101,7 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "family": "Qwen • 7B Code",
         "repo_id": "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
         "filename": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+        "sha256": "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c",
         "size_mb": 4470.0,
         "modes": ["engineer", "assistant"],
         "badge": "🛠️ Эталон для Инженера",
@@ -109,6 +113,7 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "family": "Llama • 8B",
         "repo_id": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
         "filename": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        "sha256": "7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c",
         "size_mb": 4690.0,
         "modes": ["assistant", "rp"],
         "badge": "💬 Универсал (Ассистент)",
@@ -120,6 +125,7 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "family": "Llama • 8B RP",
         "repo_id": "bartowski/L3-8B-Stheno-v3.2-GGUF",
         "filename": "L3-8B-Stheno-v3.2-Q4_K_M.gguf",
+        "sha256": "8e98c1953f9c04e060fd9640bbe866685c844363a2360f09099b79c6c9195fc4",
         "size_mb": 4690.0,
         "modes": ["rp", "assistant"],
         "badge": "🎭 Лучшая для Ролевого чата",
@@ -131,6 +137,7 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "family": "Qwen • 8B Reasoning",
         "repo_id": "Qwen/Qwen3-8B-GGUF",
         "filename": "Qwen3-8B-Q4_K_M.gguf",
+        "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
         "size_mb": 4800.0,
         "modes": ["engineer", "assistant"],
         "badge": "🧠 Думающая (<think>)",
@@ -142,6 +149,7 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "family": "Gemma • 12B",
         "repo_id": "bartowski/google_gemma-3-12b-it-GGUF",
         "filename": "google_gemma-3-12b-it-Q4_K_M.gguf",
+        "sha256": "fc57f67efa46d711c346e587cbef7d049e95f3df8db2eb2271153343ef0acc7b",
         "size_mb": 6960.0,
         "modes": ["assistant", "rp", "engineer"],
         "badge": "🔥 Продвинутая 12B",
@@ -386,12 +394,13 @@ class _GGUFDownloadWorker(QThread):
                 dest_path=self.dest_path,
                 progress_callback=_on_prog,
                 timeout=60,
-                max_retries=3,
-                retry_delay=2.0,
+                max_retries=5,
+                retry_delay=1.0,
                 cancel_event=self._cancel_event,
                 expected_sha256=self.expected_sha256 or None,
                 verify_etag_sha256=True,
             )
+            logger.info(f"[GGUFCatalog] Загрузка завершена: {self.filename}")
             self.finished_signal.emit(
                 True,
                 self.filename,
@@ -399,9 +408,10 @@ class _GGUFDownloadWorker(QThread):
                 f"Модель «{self.model_title}» ({self.filename}) успешно скачана в папку models!",
             )
         except InterruptedError as ie:
+            logger.info(f"[GGUFCatalog] Загрузка прервана: {self.filename} ({ie})")
             self.finished_signal.emit(False, self.filename, "", str(ie))
         except Exception as e:
-            logger.error(f"[GGUFCatalog] Ошибка загрузки {self.filename}: {e}")
+            logger.error(f"[GGUFCatalog] Ошибка загрузки {self.filename}: {e}", exc_info=True)
             self.finished_signal.emit(False, self.filename, "", f"Ошибка загрузки {self.filename}: {e}")
 
 

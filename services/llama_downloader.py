@@ -243,10 +243,16 @@ def select_download_urls(
 
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_CONTENT_RANGE_416_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
 
 
 class ChecksumMismatchError(ValueError):
     """Исключение при несовпадении контрольной суммы SHA256 скачанного файла."""
+
+
+class _IncompleteDownloadError(IOError):
+    """Внутреннее исключение при обрыве потока до получения всех Content-Length байт."""
 
 
 def _normalize_sha256(value: Optional[str]) -> Optional[str]:
@@ -270,6 +276,85 @@ def _extract_hf_sha256_from_headers(headers: Any) -> Optional[str]:
     return None
 
 
+def _parse_content_range(header_val: Optional[str]) -> Optional[Tuple[int, int, Optional[int]]]:
+    """Парсит заголовок Content-Range: bytes start-end/total -> (start, end, total|None)."""
+    if not header_val:
+        return None
+    m = _CONTENT_RANGE_RE.match(str(header_val).strip())
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total = int(m.group(3)) if m.group(3) != "*" else None
+    return start, end, total
+
+
+def _parse_416_total(header_val: Optional[str]) -> Optional[int]:
+    """Парсит Content-Range: bytes */total из ответа 416 Range Not Satisfiable."""
+    if not header_val:
+        return None
+    m = _CONTENT_RANGE_416_RE.match(str(header_val).strip())
+    return int(m.group(1)) if m else None
+
+
+def _part_meta_path(temp_path: Path) -> Path:
+    return temp_path.with_name(temp_path.name + ".meta.json")
+
+
+def _load_part_meta(meta_path: Path) -> Optional[Dict[str, Any]]:
+    if not meta_path.is_file():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _save_part_meta(meta_path: Path, data: Dict[str, Any]) -> None:
+    try:
+        meta_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        logger.debug(f"[LlamaDownloader] Не удалось сохранить метаданные .part ({meta_path.name}): {e}")
+
+
+def _cleanup_part_files(temp_path: Path, meta_path: Path) -> None:
+    for p in (temp_path, meta_path):
+        try:
+            p.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+class _RedirectHeaderCaptureHandler(urllib.request.HTTPRedirectHandler):
+    """Перехватывает X-Linked-ETag и X-Repo-Commit из ответа 302/307 до перехода на CDN."""
+
+    def __init__(self, captured: Dict[str, str]):
+        super().__init__()
+        self._captured = captured
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if headers:
+            for key in ("X-Linked-ETag", "X-Repo-Commit"):
+                val = headers.get(key)
+                if val and key not in self._captured:
+                    self._captured[key] = str(val).strip()
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url_capturing_redirects(
+    req: urllib.request.Request,
+    timeout: int,
+    captured_headers: Dict[str, str],
+):
+    """Открывает URL, перехватывая заголовки редиректа (совместимо с моками urllib.request.urlopen)."""
+    urlopen_fn = urllib.request.urlopen
+    if getattr(urlopen_fn, "__module__", "") != "urllib.request":
+        return urlopen_fn(req, timeout=timeout)
+    opener = urllib.request.build_opener(_RedirectHeaderCaptureHandler(captured_headers))
+    return opener.open(req, timeout=timeout)
+
+
 def _compute_file_sha256(
     path: Path,
     cancel_event: Optional[Any] = None,
@@ -288,6 +373,47 @@ def _compute_file_sha256(
     return hasher.hexdigest().lower()
 
 
+def _verify_completed_file(
+    temp_path: Path,
+    meta_path: Path,
+    dest_path: Path,
+    target_sha256: Optional[str],
+    cancel_event: Optional[Any] = None,
+) -> None:
+    """Проверяет целостность полностью скачанного .part-файла и переносит его в dest_path."""
+    if target_sha256:
+        actual_sha256 = _compute_file_sha256(temp_path, cancel_event=cancel_event)
+        if actual_sha256 != target_sha256:
+            _cleanup_part_files(temp_path, meta_path)
+            raise ChecksumMismatchError(
+                f"Контрольная сумма SHA256 не совпадает для {dest_path.name} "
+                f"(ожидалось {target_sha256[:12]}…, получено {actual_sha256[:12]}…). "
+                f"Повреждённый .part-файл удалён."
+            )
+    else:
+        logger.warning(
+            f"[LlamaDownloader] SHA-256 недоступен для {dest_path.name}; "
+            f"проверка выполнена по размеру файла."
+        )
+        if dest_path.suffix.lower() == ".gguf":
+            with open(temp_path, "rb") as f:
+                magic = f.read(4)
+            if magic != b"GGUF":
+                _cleanup_part_files(temp_path, meta_path)
+                raise ChecksumMismatchError(
+                    f"Файл {dest_path.name} повреждён (отсутствует заголовок GGUF). "
+                    f"Повреждённый .part-файл удалён."
+                )
+
+    if dest_path.exists():
+        dest_path.unlink()
+    temp_path.replace(dest_path)
+    try:
+        meta_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def download_file(
     url: str,
     dest_path: Path,
@@ -300,11 +426,13 @@ def download_file(
     verify_etag_sha256: bool = False,
 ) -> None:
     """
-    Скачивает файл по прямой ссылке с таймаутом 60 сек, поддержкой докачки (Range/206),
-    до 3 повторных попыток при сетевых сбоях и опциональной проверкой SHA256.
+    Скачивает файл по прямой ссылке с поддержкой безопасной докачки (Range/If-Range/Content-Range),
+    sidecar-метаданных .part.meta.json, перехватом X-Linked-ETag до 302-редиректа,
+    экспоненциальными повторами при обрывах и проверкой SHA256.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+    meta_path = _part_meta_path(temp_path)
 
     last_error: Optional[Exception] = None
     explicit_sha256 = _normalize_sha256(expected_sha256)
@@ -313,30 +441,135 @@ def download_file(
         try:
             if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
                 raise InterruptedError("Загрузка отменена пользователем.")
-            existing_bytes = temp_path.stat().st_size if temp_path.exists() else 0
+
+            existing_bytes = 0
+            part_meta = _load_part_meta(meta_path)
+            if temp_path.exists():
+                if part_meta is None or not isinstance(part_meta.get("total_bytes"), int):
+                    logger.warning(
+                        f"[LlamaDownloader] Для {temp_path.name} отсутствуют или повреждены .meta.json — сброс .part."
+                    )
+                    _cleanup_part_files(temp_path, meta_path)
+                    part_meta = None
+                else:
+                    existing_bytes = temp_path.stat().st_size
+
             headers = {"User-Agent": USER_AGENT}
             if existing_bytes > 0:
                 headers["Range"] = f"bytes={existing_bytes}-"
+                if part_meta and part_meta.get("etag"):
+                    headers["If-Range"] = str(part_meta["etag"])
 
             req = urllib.request.Request(url, headers=headers)
+            captured_redirect_headers: Dict[str, str] = {}
             target_sha256 = explicit_sha256
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+
+            try:
+                resp_ctx = _open_url_capturing_redirects(req, timeout, captured_redirect_headers)
+            except urllib.error.HTTPError as http_err:
+                if http_err.code == 416 and existing_bytes > 0:
+                    total_416 = _parse_416_total(
+                        http_err.headers.get("Content-Range") if http_err.headers else None
+                    )
+                    expected_total_meta = part_meta.get("total_bytes") if part_meta else None
+                    final_total_416 = total_416 if total_416 is not None else expected_total_meta
+                    if final_total_416 is not None and existing_bytes == final_total_416:
+                        sha_for_416 = target_sha256 or (
+                            _normalize_sha256(part_meta.get("sha256")) if part_meta else None
+                        )
+                        _verify_completed_file(
+                            temp_path, meta_path, dest_path, sha_for_416, cancel_event=cancel_event
+                        )
+                        return
+                    logger.warning(
+                        f"[LlamaDownloader] HTTP 416 для {dest_path.name} "
+                        f"(existing={existing_bytes}, total={final_total_416}) — сброс .part."
+                    )
+                    _cleanup_part_files(temp_path, meta_path)
+                    last_error = http_err
+                    if attempt < max_retries:
+                        time.sleep(min(8.0, retry_delay * (2 ** (attempt - 1))))
+                        continue
+                    raise
+                raise
+
+            with resp_ctx as resp:
                 status_code = getattr(resp, "status", getattr(resp, "code", 200))
-                content_len = resp.headers.get("Content-Length")
-                total_len = int(content_len) if content_len else 0
+                content_len_hdr = resp.headers.get("Content-Length") if resp.headers else None
+                content_len = int(content_len_hdr) if content_len_hdr else 0
+
                 if target_sha256 is None and verify_etag_sha256:
-                    target_sha256 = _extract_hf_sha256_from_headers(resp.headers)
+                    target_sha256 = (
+                        _normalize_sha256(captured_redirect_headers.get("X-Linked-ETag"))
+                        or _extract_hf_sha256_from_headers(resp.headers)
+                    )
+
+                resp_etag = ""
+                if resp.headers and resp.headers.get("ETag"):
+                    resp_etag = str(resp.headers.get("ETag")).strip()
+                elif captured_redirect_headers.get("X-Linked-ETag"):
+                    resp_etag = str(captured_redirect_headers["X-Linked-ETag"]).strip()
 
                 if status_code == 206:
+                    cr_raw = resp.headers.get("Content-Range") if resp.headers else None
+                    parsed_cr = _parse_content_range(cr_raw)
+                    if parsed_cr is None:
+                        logger.warning(
+                            f"[LlamaDownloader] Ответ 206 без валидного Content-Range ({cr_raw!r}) — сброс .part."
+                        )
+                        _cleanup_part_files(temp_path, meta_path)
+                        last_error = _IncompleteDownloadError("Некорректный Content-Range в ответе 206.")
+                        if attempt < max_retries:
+                            time.sleep(min(8.0, retry_delay * (2 ** (attempt - 1))))
+                            continue
+                        raise last_error
+
+                    cr_start, _cr_end, cr_total = parsed_cr
+                    total = cr_total if cr_total is not None else (existing_bytes + content_len)
+                    meta_total = part_meta.get("total_bytes") if part_meta else None
+                    meta_etag = str(part_meta.get("etag") or "") if part_meta else ""
+
+                    cr_mismatch = cr_start != existing_bytes
+                    total_mismatch = meta_total is not None and total > 0 and meta_total != total
+                    etag_mismatch = bool(meta_etag and resp_etag and meta_etag != resp_etag)
+                    if cr_mismatch or total_mismatch or etag_mismatch:
+                        logger.warning(
+                            f"[LlamaDownloader] Несовпадение параметров докачки 206 для {dest_path.name} "
+                            f"(start={cr_start}/{existing_bytes}, total={total}/{meta_total}, "
+                            f"etag_match={not etag_mismatch}) — сброс .part."
+                        )
+                        _cleanup_part_files(temp_path, meta_path)
+                        last_error = _IncompleteDownloadError("Ревизия или смещение .part не совпадает.")
+                        if attempt < max_retries:
+                            time.sleep(min(8.0, retry_delay * (2 ** (attempt - 1))))
+                            continue
+                        raise last_error
+
                     mode = "ab"
                     downloaded = existing_bytes
-                    total = existing_bytes + total_len
                 else:
-                    mode = "wb"
+                    if existing_bytes > 0:
+                        logger.info(
+                            f"[LlamaDownloader] Сервер вернул {status_code} вместо 206 для {dest_path.name} — "
+                            f"перезапись .part с начала."
+                        )
+                    mode = "r+b" if temp_path.exists() else "wb"
                     downloaded = 0
-                    total = total_len
+                    total = content_len
+
+                _save_part_meta(
+                    meta_path,
+                    {
+                        "etag": resp_etag,
+                        "total_bytes": total,
+                        "sha256": target_sha256 or "",
+                    },
+                )
 
                 with open(temp_path, mode) as out_f:
+                    if mode == "r+b":
+                        out_f.seek(0)
+                        out_f.truncate(0)
                     while True:
                         if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
                             raise InterruptedError("Загрузка отменена пользователем.")
@@ -348,35 +581,36 @@ def download_file(
                         if progress_callback:
                             progress_callback(downloaded, total)
 
-            if target_sha256:
-                actual_sha256 = _compute_file_sha256(temp_path, cancel_event=cancel_event)
-                if actual_sha256 != target_sha256:
-                    try:
-                        temp_path.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-                    raise ChecksumMismatchError(
-                        f"Контрольная сумма SHA256 не совпадает для {dest_path.name} "
-                        f"(ожидалось {target_sha256[:12]}…, получено {actual_sha256[:12]}…). "
-                        f"Повреждённый .part-файл удалён."
-                    )
+            if total > 0 and downloaded < total:
+                raise _IncompleteDownloadError(
+                    f"Поток оборван до завершения: получено {downloaded} из {total} байт."
+                )
+            if total > 0 and downloaded > total:
+                _cleanup_part_files(temp_path, meta_path)
+                raise _IncompleteDownloadError(
+                    f"Получено больше байт, чем ожидалось ({downloaded} > {total}). .part удалён."
+                )
 
-            if dest_path.exists():
-                dest_path.unlink()
-            temp_path.replace(dest_path)
+            _verify_completed_file(
+                temp_path, meta_path, dest_path, target_sha256, cancel_event=cancel_event
+            )
             return
 
         except Exception as e:
-            if isinstance(e, InterruptedError) or (cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)()):
+            if isinstance(e, InterruptedError) or (
+                cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)()
+            ):
                 raise InterruptedError("Загрузка отменена пользователем.")
             if isinstance(e, ChecksumMismatchError):
                 raise
             last_error = e
             logger.warning(
-                f"[LlamaDownloader] Ошибка скачивания {dest_path.name} (попытка {attempt}/{max_retries}): {e}"
+                f"[LlamaDownloader] Ошибка скачивания {dest_path.name} "
+                f"(попытка {attempt}/{max_retries}): {e}"
             )
             if attempt < max_retries:
-                time.sleep(retry_delay)
+                backoff = min(8.0, retry_delay * (2 ** (attempt - 1)))
+                time.sleep(backoff)
             else:
                 break
 
