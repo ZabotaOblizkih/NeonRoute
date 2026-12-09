@@ -137,19 +137,23 @@ def _get_embedding_engine():
                     tables_iter = getattr(raw_tables, "tables", raw_tables)
                     table_names = set(tables_iter) if isinstance(tables_iter, (list, tuple, set)) else set()
 
+                    facts_recovered = False
+                    rp_recovered = False
+
                     # 1. Глобальная память ассистента
                     if _LANCE_TABLE is None:
-                        _LANCE_TABLE = _open_or_recover_lance_table(
+                        _LANCE_TABLE, facts_recovered = _open_or_recover_lance_table(
                             db=db,
                             lance_path=lance_path,
                             table_name="facts",
                             table_names=table_names,
                             sample_row_factory=lambda vec: {"id": "init_id", "text": "init", "vector": vec},
+                            return_status=True,
                         )
 
                     # 2. Изолированная сессионная память для ролевых чатов
                     if _RP_LANCE_TABLE is None:
-                        _RP_LANCE_TABLE = _open_or_recover_lance_table(
+                        _RP_LANCE_TABLE, rp_recovered = _open_or_recover_lance_table(
                             db=db,
                             lance_path=lance_path,
                             table_name="rp_memories",
@@ -161,7 +165,16 @@ def _get_embedding_engine():
                                 "vector": vec,
                                 "timestamp": "0",
                             },
+                            return_status=True,
                         )
+
+                if (facts_recovered or rp_recovered) and not os.environ.get("PYTEST_CURRENT_TEST"):
+                    threading.Thread(
+                        target=reconcile_lancedb_from_sqlite,
+                        kwargs={"recover_facts": facts_recovered, "recover_rp": rp_recovered},
+                        daemon=True,
+                        name="LanceReconcileWorker",
+                    ).start()
 
                 logger.info("FastEmbed CPU ONNX and LanceDB (facts + rp_memories) ready.")
             except Exception as e:
@@ -177,11 +190,15 @@ def _open_or_recover_lance_table(
     table_name: str,
     table_names: set,
     sample_row_factory: Any,
+    return_status: bool = False,
 ) -> Any:
     """
     Открывает таблицу LanceDB или автоматически восстанавливает её при повреждении
     (например, при отсутствии .manifest после некорректного сохранения или очистки кэша).
     """
+    def _ret(tbl: Any, recovered: bool) -> Any:
+        return (tbl, recovered) if return_status else tbl
+
     def _dummy_vec() -> List[float]:
         if _EMBED_MODEL and hasattr(_EMBED_MODEL, "embed"):
             try:
@@ -192,33 +209,172 @@ def _open_or_recover_lance_table(
 
     if table_name in table_names:
         try:
-            return db.open_table(table_name)
+            return _ret(db.open_table(table_name), False)
         except Exception as e_open:
             logger.warning(
-                f"[MemoryDB] Повреждена таблица LanceDB '{table_name}' ({e_open}), выполняю автовосстановление..."
+                f"[MemoryDB] Обнаружена битая таблица LanceDB '{table_name}' (этап: open_table): {e_open}. Запускаю автовосстановление..."
             )
             try:
                 db.drop_table(table_name)
-            except Exception:
-                pass
+            except Exception as e_drop:
+                logger.debug(f"[MemoryDB] Этап drop_table для '{table_name}' пропущен: {e_drop}")
             broken_dir = lance_path / f"{table_name}.lance"
             if broken_dir.exists():
                 import shutil
                 shutil.rmtree(broken_dir, ignore_errors=True)
+                if broken_dir.exists():
+                    logger.warning(
+                        f"[MemoryDB] Этап rmtree: каталог '{broken_dir}' не удалён полностью (возможна блокировка файлов), пробую overwrite..."
+                    )
             try:
-                return db.create_table(table_name, data=[sample_row_factory(_dummy_vec())], mode="overwrite")
+                recovered_tbl = db.create_table(table_name, data=[sample_row_factory(_dummy_vec())], mode="overwrite")
+                logger.info(f"[MemoryDB] Таблица LanceDB '{table_name}' успешно восстановлена (пересоздана на диске).")
+                return _ret(recovered_tbl, True)
             except Exception as e_rec:
-                logger.warning(f"[MemoryDB] Автовосстановление таблицы '{table_name}' не удалось: {e_rec}")
-                return False
+                logger.error(
+                    f"[MemoryDB] Не удалось восстановить таблицу LanceDB '{table_name}' (этап: create_table_overwrite): {e_rec}",
+                    exc_info=True,
+                )
+                return _ret(False, False)
 
     try:
-        return db.create_table(table_name, data=[sample_row_factory(_dummy_vec())])
+        return _ret(db.create_table(table_name, data=[sample_row_factory(_dummy_vec())]), True)
     except Exception as e_create:
-        logger.warning(f"[MemoryDB] Создание таблицы '{table_name}' не удалось ({e_create}), пробую overwrite...")
+        logger.warning(f"[MemoryDB] Создание таблицы '{table_name}' не удалось (этап: create_table): {e_create}, пробую overwrite...")
         try:
-            return db.create_table(table_name, data=[sample_row_factory(_dummy_vec())], mode="overwrite")
+            recovered_tbl = db.create_table(table_name, data=[sample_row_factory(_dummy_vec())], mode="overwrite")
+            logger.info(f"[MemoryDB] Таблица '{table_name}' создана через overwrite.")
+            return _ret(recovered_tbl, True)
+        except Exception as e_ow:
+            logger.warning(f"[MemoryDB] Overwrite таблицы '{table_name}' не удался (этап: create_table_overwrite): {e_ow}, пробую open_table...")
+            try:
+                return _ret(db.open_table(table_name), False)
+            except Exception as e_fb:
+                logger.error(
+                    f"[MemoryDB] Критический сбой инициализации таблицы '{table_name}' (этап: open_table_fallback): {e_fb}",
+                    exc_info=True,
+                )
+                return _ret(False, False)
+
+
+def reconcile_lancedb_from_sqlite(
+    *,
+    recover_facts: bool = False,
+    recover_rp: bool = False,
+    batch_size: int = 32,
+    db_instance: Optional["MemoryDB"] = None,
+    embed_model: Optional[Any] = None,
+    facts_table: Optional[Any] = None,
+    rp_table: Optional[Any] = None,
+) -> Dict[str, int]:
+    """
+    Восстанавливает векторный индекс LanceDB из канонических таблиц SQLite (user_memory / rp_memory)
+    батчами. Эмбеддинги считаются вне _LANCE_LOCK, а запись в LanceDB дедуплицируется по id.
+    """
+    restored = {"facts": 0, "rp_memories": 0}
+    if not (recover_facts or recover_rp):
+        return restored
+
+    target_db = db_instance or globals().get("memory_db")
+    model = embed_model or _EMBED_MODEL
+    if not target_db or not model or not hasattr(model, "embed"):
+        logger.warning(
+            f"[MemoryDB] Реиндексация LanceDB из SQLite невозможна (этап: preflight, db={bool(target_db)}, embed_model={bool(model and hasattr(model, 'embed'))})."
+        )
+        return restored
+
+    def _existing_ids(tbl: Any) -> set:
+        try:
+            rows = tbl.to_arrow().select(["id"]).to_pydict().get("id", [])
+            return {str(x) for x in rows}
         except Exception:
-            return db.open_table(table_name)
+            return set()
+
+    if recover_facts:
+        f_tbl = facts_table if facts_table is not None else _LANCE_TABLE
+        if f_tbl and f_tbl is not False:
+            stage = "sqlite_read"
+            try:
+                with target_db._get_connection() as conn:
+                    rows = conn.execute(
+                        "SELECT id, fact FROM user_memory WHERE COALESCE(status, 'active') = 'active' AND TRIM(COALESCE(fact, '')) != ''"
+                    ).fetchall()
+                stage = "lancedb_scan_ids"
+                with _LANCE_LOCK:
+                    seen = _existing_ids(f_tbl)
+                pending = [{"id": str(r["id"]), "text": str(r["fact"]).strip()} for r in rows if str(r["id"]) not in seen]
+                if pending:
+                    logger.info(f"[MemoryDB] Старт реиндексации 'facts' из SQLite: {len(pending)} записей...")
+                for i in range(0, len(pending), max(1, batch_size)):
+                    batch = pending[i : i + max(1, batch_size)]
+                    stage = "embed"
+                    vecs = [_normalize_l2(v.tolist()) for v in model.embed([b["text"] for b in batch])]
+                    payload = [{"id": b["id"], "text": b["text"], "vector": vec} for b, vec in zip(batch, vecs)]
+                    stage = "lancedb_add"
+                    with _LANCE_LOCK:
+                        cur_seen = _existing_ids(f_tbl)
+                        to_add = [p for p in payload if p["id"] not in cur_seen]
+                        if to_add:
+                            f_tbl.add(to_add)
+                            restored["facts"] += len(to_add)
+            except Exception as e_rf:
+                logger.error(f"[MemoryDB] Не удалось восстановить 'facts' из SQLite (этап: {stage}): {e_rf}", exc_info=True)
+        else:
+            logger.warning("[MemoryDB] Реиндексация 'facts' пропущена (этап: preflight, таблица LanceDB недоступна).")
+
+    if recover_rp:
+        r_tbl = rp_table if rp_table is not None else _RP_LANCE_TABLE
+        if r_tbl and r_tbl is not False:
+            stage = "sqlite_read"
+            try:
+                with target_db._get_connection() as conn:
+                    rows = conn.execute(
+                        "SELECT id, session_id, fact, created_at FROM rp_memory WHERE TRIM(COALESCE(fact, '')) != '' AND TRIM(COALESCE(session_id, '')) != ''"
+                    ).fetchall()
+                stage = "lancedb_scan_ids"
+                with _LANCE_LOCK:
+                    seen = _existing_ids(r_tbl)
+                pending = [
+                    {
+                        "id": str(r["id"]),
+                        "session_id": str(r["session_id"]),
+                        "text": str(r["fact"]).strip(),
+                        "timestamp": str(r["created_at"] or "0"),
+                    }
+                    for r in rows
+                    if str(r["id"]) not in seen
+                ]
+                if pending:
+                    logger.info(f"[MemoryDB] Старт реиндексации 'rp_memories' из SQLite: {len(pending)} записей...")
+                for i in range(0, len(pending), max(1, batch_size)):
+                    batch = pending[i : i + max(1, batch_size)]
+                    stage = "embed"
+                    vecs = [_normalize_l2(v.tolist()) for v in model.embed([b["text"] for b in batch])]
+                    payload = [
+                        {
+                            "id": b["id"],
+                            "session_id": b["session_id"],
+                            "text": b["text"],
+                            "vector": vec,
+                            "timestamp": b["timestamp"],
+                        }
+                        for b, vec in zip(batch, vecs)
+                    ]
+                    stage = "lancedb_add"
+                    with _LANCE_LOCK:
+                        cur_seen = _existing_ids(r_tbl)
+                        to_add = [p for p in payload if p["id"] not in cur_seen]
+                        if to_add:
+                            r_tbl.add(to_add)
+                            restored["rp_memories"] += len(to_add)
+            except Exception as e_rr:
+                logger.error(f"[MemoryDB] Не удалось восстановить 'rp_memories' из SQLite (этап: {stage}): {e_rr}", exc_info=True)
+        else:
+            logger.warning("[MemoryDB] Реиндексация 'rp_memories' пропущена (этап: preflight, таблица LanceDB недоступна).")
+
+    if restored["facts"] or restored["rp_memories"]:
+        logger.info(f"[MemoryDB] Реиндексация LanceDB из SQLite завершена успешно: {restored}")
+    return restored
 
 _LAST_LANCE_CLEANUP = 0.0
 _WRITE_OP_COUNT = 0

@@ -284,26 +284,28 @@ class CacheCleanWorker(QThread):
 
             if not has_rp_chats:
                 import lancedb
+                import services.memory_db as _mdb
                 from config import DATA_DIR
                 lance_path = DATA_DIR / "vector_memory"
                 with _LANCE_LOCK:
+                    _mdb._RP_LANCE_TABLE = None
                     db = lancedb.connect(str(lance_path))
-                    tables = db.list_tables() if hasattr(db, "list_tables") else db.table_names()
-                    if "rp_memories" in tables:
+                    raw_tables = db.list_tables() if hasattr(db, "list_tables") else db.table_names()
+                    tables_iter = getattr(raw_tables, "tables", raw_tables)
+                    table_names = set(tables_iter) if isinstance(tables_iter, (list, tuple, set)) else set()
+                    if "rp_memories" in table_names:
                         try:
-                            # Удаление директории таблицы или drop_table
+                            db.drop_table("rp_memories")
+                        except Exception as e_drop:
+                            logger.debug(f"[CleanCache] drop_table error, fallback to rmtree: {e_drop}")
                             rp_dir = lance_path / "rp_memories.lance"
                             if rp_dir.exists():
                                 shutil.rmtree(rp_dir, ignore_errors=True)
-                            else:
-                                db.drop_table("rp_memories")
-                        except Exception as e_drop:
-                            logger.debug(f"[CleanCache] Drop table error: {e_drop}")
 
-                    if embed_model:
+                    if embed_model and hasattr(embed_model, "embed"):
                         try:
-                            dummy_vec = list(embed_model.embed(["init"]))[0].tolist()
-                            db.create_table(
+                            dummy_vec = _mdb._normalize_l2(list(embed_model.embed(["init"]))[0].tolist())
+                            _mdb._RP_LANCE_TABLE = db.create_table(
                                 "rp_memories",
                                 data=[{
                                     "id": "init_id",
@@ -311,7 +313,8 @@ class CacheCleanWorker(QThread):
                                     "text": "init",
                                     "vector": dummy_vec,
                                     "timestamp": "0"
-                                }]
+                                }],
+                                mode="overwrite",
                             )
                         except Exception as e_cr:
                             logger.debug(f"[CleanCache] Recreate table error: {e_cr}")
