@@ -353,3 +353,144 @@ def test_gguf_download_worker_verifies_etag_sha256_and_cleans_corrupt_part(tmp_p
         assert not dest_bad.with_suffix(".gguf.part").exists()
     finally:
         srv.shutdown()
+
+
+def test_gguf_download_pause_preserves_part_and_allows_resume(tmp_path):
+    """Пауза сохраняет .part и .part.meta.json, а повторный запуск докачивает модель через 206."""
+    import hashlib
+
+    payload = b"GGUF" + (b"R" * (256 * 1024))
+    valid_sha = hashlib.sha256(payload).hexdigest()
+    first_chunk_sent = threading.Event()
+    allow_more = threading.Event()
+
+    class _RangeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            range_hdr = self.headers.get("Range")
+            if range_hdr and range_hdr.startswith("bytes="):
+                start = int(range_hdr.split("=", 1)[1].split("-", 1)[0])
+                part = payload[start:]
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(part)))
+                self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+                self.send_header("ETag", f'"{valid_sha}"')
+                self.send_header("X-Linked-ETag", f'"{valid_sha}"')
+                self.end_headers()
+                self.wfile.write(part)
+                self.wfile.flush()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("ETag", f'"{valid_sha}"')
+            self.send_header("X-Linked-ETag", f'"{valid_sha}"')
+            self.end_headers()
+            self.wfile.write(payload[:65536])
+            self.wfile.flush()
+            first_chunk_sent.set()
+            allow_more.wait(timeout=2.0)
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _RangeHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        dest = tmp_path / "pausable.gguf"
+        part = dest.with_suffix(".gguf.part")
+        meta = part.with_name(part.name + ".meta.json")
+
+        # 1. Старт и пауза после записи первого чанка
+        res1 = []
+        first_progress = threading.Event()
+        w1 = _GGUFDownloadWorker(
+            url=f"http://127.0.0.1:{srv.server_port}/pausable.gguf",
+            dest_path=dest,
+            model_title="Pausable",
+            expected_sha256=valid_sha,
+        )
+        w1.progress_signal.connect(lambda *args: first_progress.set())
+        w1.finished_signal.connect(lambda *args: res1.append(args))
+        w1.start()
+        assert first_chunk_sent.wait(timeout=2.0)
+        deadline = time.monotonic() + 2.0
+        while not first_progress.is_set() and time.monotonic() < deadline:
+            _app.processEvents()
+            time.sleep(0.01)
+        assert first_progress.is_set()
+        w1.pause()
+        allow_more.set()
+        w1.wait(3000)
+        _app.processEvents()
+
+        assert res1 and res1[0][0] is False
+        assert res1[0][3].startswith("PAUSED:")
+        assert part.is_file() and part.stat().st_size > 0
+        assert meta.is_file()
+
+        # 2. Повторный запуск докачивает остаток
+        res2 = []
+        w2 = _GGUFDownloadWorker(
+            url=f"http://127.0.0.1:{srv.server_port}/pausable.gguf",
+            dest_path=dest,
+            model_title="Pausable",
+            expected_sha256=valid_sha,
+        )
+        w2.finished_signal.connect(lambda *args: res2.append(args))
+        w2.start()
+        w2.wait(3000)
+        _app.processEvents()
+
+        assert res2 and res2[0][0] is True
+        assert dest.read_bytes() == payload
+        assert not part.exists()
+        assert not meta.exists()
+    finally:
+        allow_more.set()
+        srv.shutdown()
+
+
+def test_gguf_stop_confirmation_dialog_and_cache_cleanup(tmp_path):
+    """Кнопка 'Остановить' показывает диалог подтверждения и очищает .part/.meta.json только при согласии."""
+    dlg = GGUFCatalogDialog()
+    try:
+        dlg.models_dir = tmp_path
+        fname = "stopped_model.gguf"
+        part = tmp_path / f"{fname}.part"
+        meta = tmp_path / f"{fname}.part.meta.json"
+        part.write_bytes(b"GGUF" + b"A" * 1024)
+        meta.write_text('{"etag": "\\"abc\\"", "total_bytes": 4096}', encoding="utf-8")
+
+        # 1. Проверка текста и кнопок модального окна подтверждения
+        confirm_dlg = cat_mod._ConfirmStopDownloadDialog(dlg._current_palette, fname, parent=dlg)
+        try:
+            assert "Вы точно хотите прервать скачивание?" in confirm_dlg.findChild(
+                cat_mod.QLabel, "confirmTitle"
+            ).text()
+            assert confirm_dlg.btn_keep.text() == "Продолжить скачивание"
+            assert confirm_dlg.btn_confirm.text() == "Да, остановить"
+        finally:
+            confirm_dlg.close()
+
+        # 2. Отказ в диалоге -> кэш сохраняется
+        with patch.object(cat_mod._ConfirmStopDownloadDialog, "exec", return_value=cat_mod.FramelessDialog.DialogCode.Rejected):
+            dlg._stop_download_with_confirm(fname)
+        assert part.is_file()
+        assert meta.is_file()
+
+        # 3. Подтверждение в диалоге -> кэш .part и .meta.json удаляется
+        with patch.object(cat_mod._ConfirmStopDownloadDialog, "exec", return_value=cat_mod.FramelessDialog.DialogCode.Accepted):
+            dlg._stop_download_with_confirm(fname)
+        assert not part.exists()
+        assert not meta.exists()
+
+        # 4. Проверка кнопок Пауза / Остановить на карточке
+        card = next(iter(dlg._cards_by_filename.values()))
+        card.set_downloading_state(512 * 1024, 1024 * 1024, 5.0)
+        assert not card.btn_pause_dl.isHidden()
+        assert not card.btn_cancel_dl.isHidden()
+        assert card.btn_cancel_dl.text() == "Остановить"
+    finally:
+        dlg.close()

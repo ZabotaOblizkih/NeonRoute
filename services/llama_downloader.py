@@ -610,7 +610,10 @@ def download_file(
             )
             if attempt < max_retries:
                 backoff = min(8.0, retry_delay * (2 ** (attempt - 1)))
-                time.sleep(backoff)
+                if cancel_event is not None and hasattr(cancel_event, "wait"):
+                    cancel_event.wait(backoff)
+                else:
+                    time.sleep(backoff)
             else:
                 break
 

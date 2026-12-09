@@ -50,6 +50,7 @@ import config
 from services.layer_budgeter import LayerBudgeter
 from services.llama_downloader import download_file
 from services.server_config import ServerConfigResolver
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from ui.common.palette_utils import extract_adaptive_palette
 from ui.common.toast_helper import toast_error, toast_info, toast_success, toast_warning
 from utils.config_manager import ConfigManager
@@ -354,15 +355,37 @@ class _GGUFDownloadWorker(QThread):
         self.model_title = model_title
         self.expected_sha256 = expected_sha256
         self._cancel_event = threading.Event()
+        self._stop_requested = False
+        self.stop_reason: str = ""
         self.last_downloaded: int = 0
         self.last_total: int = 0
         self.last_speed_mb: float = 0.0
 
-    def cancel(self):
+    def pause(self):
+        self.stop_reason = "paused"
+        self._stop_requested = False
         self._cancel_event.set()
+
+    def stop_and_cleanup(self):
+        self.stop_reason = "stopped"
+        self._stop_requested = True
+        self._cancel_event.set()
+
+    def cancel(self):
+        # Штатная отмена при закрытии приложения: сохраняет .part для докачки
+        self.pause()
 
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
+
+    def _cleanup_part_cache(self):
+        part_path = self.dest_path.with_suffix(self.dest_path.suffix + ".part")
+        meta_path = part_path.with_name(part_path.name + ".meta.json")
+        for p in (part_path, meta_path):
+            try:
+                p.unlink(missing_ok=True)
+            except Exception as e:
+                logger.debug(f"[GGUFCatalog] Не удалось удалить {p.name}: {e}")
 
     def run(self):
         start_ts = time.monotonic()
@@ -408,8 +431,24 @@ class _GGUFDownloadWorker(QThread):
                 f"Модель «{self.model_title}» ({self.filename}) успешно скачана в папку models!",
             )
         except InterruptedError as ie:
-            logger.info(f"[GGUFCatalog] Загрузка прервана: {self.filename} ({ie})")
-            self.finished_signal.emit(False, self.filename, "", str(ie))
+            if self._stop_requested:
+                self._cleanup_part_cache()
+                logger.info(f"[GGUFCatalog] Загрузка остановлена пользователем, кэш очищен: {self.filename}")
+                self.finished_signal.emit(
+                    False,
+                    self.filename,
+                    "",
+                    "STOPPED:Загрузка остановлена, временный кэш (.part) удалён.",
+                )
+            else:
+                self.stop_reason = "paused"
+                logger.info(f"[GGUFCatalog] Загрузка приостановлена: {self.filename} ({ie})")
+                self.finished_signal.emit(
+                    False,
+                    self.filename,
+                    "",
+                    "PAUSED:Загрузка приостановлена (прогресс .part сохранён).",
+                )
         except Exception as e:
             logger.error(f"[GGUFCatalog] Ошибка загрузки {self.filename}: {e}", exc_info=True)
             self.finished_signal.emit(False, self.filename, "", f"Ошибка загрузки {self.filename}: {e}")
@@ -451,10 +490,13 @@ def _on_global_download_finished(success: bool, filename: str, dest_path_str: st
             if success:
                 toast_success(app_win, "Модель загружена", message)
             else:
-                if "отменена" in (message or "").lower():
-                    toast_info(app_win, "Загрузка приостановлена", f"Загрузка {filename} остановлена (прогресс .part сохранён).")
+                msg = message or ""
+                if msg.startswith("STOPPED:"):
+                    toast_info(app_win, "Загрузка остановлена", f"Скачивание {filename} прервано, кэш (.part) удалён.")
+                elif msg.startswith("PAUSED:") or "отменена" in msg.lower():
+                    toast_info(app_win, "Загрузка на паузе", f"Загрузка {filename} приостановлена (прогресс .part сохранён).")
                 else:
-                    toast_error(app_win, "Ошибка загрузки модели", message)
+                    toast_error(app_win, "Ошибка загрузки модели", msg)
 
 
 class _HFSearchWorker(QThread):
@@ -630,6 +672,7 @@ class _ModelCatalogCard(QFrame):
     """Карточка отдельной GGUF-модели с индикатором совместимости, выбором квантовки и кнопкой загрузки."""
 
     download_requested = pyqtSignal(dict)
+    pause_requested = pyqtSignal()
     cancel_requested = pyqtSignal()
 
     def __init__(
@@ -729,9 +772,16 @@ class _ModelCatalogCard(QFrame):
         self.btn_download.clicked.connect(self._on_download_clicked)
         btm_row.addWidget(self.btn_download, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_cancel_dl = PushButton("Отмена", self)
+        self.btn_pause_dl = PushButton(FIF.PAUSE, "Пауза", self)
+        self.btn_pause_dl.setFixedHeight(30)
+        self.btn_pause_dl.setMinimumWidth(85)
+        self.btn_pause_dl.hide()
+        self.btn_pause_dl.clicked.connect(lambda: self.pause_requested.emit())
+        btm_row.addWidget(self.btn_pause_dl, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_cancel_dl = PushButton("Остановить", self)
         self.btn_cancel_dl.setFixedHeight(30)
-        self.btn_cancel_dl.setMinimumWidth(80)
+        self.btn_cancel_dl.setMinimumWidth(95)
         self.btn_cancel_dl.hide()
         self.btn_cancel_dl.clicked.connect(lambda: self.cancel_requested.emit())
         btm_row.addWidget(self.btn_cancel_dl, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -800,6 +850,7 @@ class _ModelCatalogCard(QFrame):
         part_file = self.models_dir / f"{fn}.part"
 
         self.progress_bar.hide()
+        self.btn_pause_dl.hide()
         self.btn_cancel_dl.hide()
         self.btn_download.show()
 
@@ -810,6 +861,7 @@ class _ModelCatalogCard(QFrame):
             part_mb = part_file.stat().st_size / (1024.0 * 1024.0)
             self.btn_download.setEnabled(True)
             self.btn_download.setText(f"Докачать ({part_mb:.0f} МБ уже на диске)")
+            self.btn_cancel_dl.show()
         else:
             self.btn_download.setEnabled(True)
             sz_gb = float(self.model_data.get("size_mb", 0.0)) / 1024.0
@@ -817,6 +869,7 @@ class _ModelCatalogCard(QFrame):
 
     def set_downloading_state(self, downloaded_bytes: int, total_bytes: int, speed_mb_s: float):
         self.progress_bar.show()
+        self.btn_pause_dl.show()
         self.btn_cancel_dl.show()
         self.btn_download.setEnabled(False)
         dl_mb = downloaded_bytes / (1024.0 * 1024.0)
@@ -830,6 +883,106 @@ class _ModelCatalogCard(QFrame):
 
     def _on_download_clicked(self):
         self.download_requested.emit(dict(self.model_data))
+
+
+class _ConfirmStopDownloadDialog(IsolatedFramelessDialog):
+    """Модальное окно подтверждения прерывания загрузки GGUF в стилистике NeonRoute."""
+
+    def __init__(self, palette: Dict[str, str], filename: str, parent: Optional[QWidget] = None):
+        super().__init__(parent=parent)
+        self.setWindowTitle("Подтверждение — NeonRoute")
+        self.setObjectName("ConfirmStopDownloadDialog")
+        self.setFixedSize(440, 210)
+
+        title_bar = FluentTitleBar(self)
+        title_bar.minBtn.hide()
+        title_bar.maxBtn.hide()
+        title_bar.setDoubleClickEnabled(False)
+        self.setTitleBar(title_bar)
+        self.titleBar.raise_()
+
+        self.setStyleSheet(f"""
+            QDialog#ConfirmStopDownloadDialog {{
+                background-color: {palette['bg']};
+                border: 1px solid {palette['card_border']};
+                border-radius: 10px;
+            }}
+            QLabel#confirmTitle {{
+                color: {palette['text_primary']};
+                font-size: 15px;
+                font-weight: 700;
+            }}
+            QLabel#confirmText {{
+                color: {palette['text_secondary']};
+                font-size: 12.5px;
+            }}
+            PushButton {{
+                background-color: {palette['btn']};
+                border: 1px solid {palette['btn_border']};
+                border-radius: 6px;
+                color: #F8FAFC;
+                font-weight: 500;
+                font-size: 12px;
+                padding: 6px 14px;
+            }}
+            PushButton:hover {{
+                background-color: {palette['btn_hover']};
+                border-color: {palette['btn_hover']};
+                color: {palette['btn_hover_text']};
+                font-weight: 600;
+            }}
+            PushButton#btnDangerStop {{
+                background-color: rgba(239, 68, 68, 0.22);
+                border: 1px solid rgba(248, 113, 113, 0.65);
+                color: #FCA5A5;
+                font-weight: 600;
+            }}
+            PushButton#btnDangerStop:hover {{
+                background-color: #EF4444;
+                border-color: #EF4444;
+                color: #FFFFFF;
+            }}
+        """)
+
+        root_lay = QVBoxLayout(self)
+        root_lay.setContentsMargins(22, title_bar.height() + 12, 22, 18)
+        root_lay.setSpacing(12)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(10)
+        icon_w = IconWidget(FIF.DELETE, self)
+        icon_w.setFixedSize(22, 22)
+        hdr_row.addWidget(icon_w)
+
+        lbl_title = QLabel("Вы точно хотите прервать скачивание?", self)
+        lbl_title.setObjectName("confirmTitle")
+        lbl_title.setWordWrap(True)
+        hdr_row.addWidget(lbl_title, 1)
+        root_lay.addLayout(hdr_row)
+
+        lbl_body = QLabel(
+            f"Недокачанный кэш модели ({filename}.part) будет полностью удалён с диска.\n"
+            f"Если хотите продолжить позже — выберите «Пауза».",
+            self,
+        )
+        lbl_body.setObjectName("confirmText")
+        lbl_body.setWordWrap(True)
+        root_lay.addWidget(lbl_body, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        btn_row.addStretch()
+
+        self.btn_keep = PushButton("Продолжить скачивание", self)
+        self.btn_keep.clicked.connect(self.reject)
+        btn_row.addWidget(self.btn_keep)
+
+        self.btn_confirm = PushButton("Да, остановить", self)
+        self.btn_confirm.setObjectName("btnDangerStop")
+        self.btn_confirm.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_confirm)
+
+        root_lay.addLayout(btn_row)
 
 
 class GGUFCatalogDialog(FramelessDialog):
@@ -1098,6 +1251,11 @@ class GGUFCatalogDialog(FramelessDialog):
         self.lbl_active_dl.setStyleSheet("color: #00F0FF; font-weight: 600; font-size: 11.5px;")
         dl_lay.addWidget(self.lbl_active_dl, 1)
 
+        self.btn_banner_pause = PushButton(FIF.PAUSE, "Пауза", self.active_dl_banner)
+        self.btn_banner_pause.setFixedHeight(26)
+        self.btn_banner_pause.clicked.connect(self._pause_active_download)
+        dl_lay.addWidget(self.btn_banner_pause)
+
         self.btn_banner_cancel = PushButton("Остановить", self.active_dl_banner)
         self.btn_banner_cancel.setFixedHeight(26)
         self.btn_banner_cancel.clicked.connect(self._cancel_active_download)
@@ -1298,7 +1456,10 @@ class GGUFCatalogDialog(FramelessDialog):
                     parent=self.cards_container,
                 )
                 card.download_requested.connect(self._start_model_download)
-                card.cancel_requested.connect(self._cancel_active_download)
+                card.pause_requested.connect(self._pause_active_download)
+                card.cancel_requested.connect(
+                    lambda c=card: self._stop_download_with_confirm(c.model_data.get("filename", ""))
+                )
                 self._cards_by_filename[item["filename"]] = card
                 self.cards_layout.addWidget(card)
 
@@ -1477,10 +1638,41 @@ class GGUFCatalogDialog(FramelessDialog):
         if success and dest_path_str:
             self.model_downloaded.emit(dest_path_str)
 
-    def _cancel_active_download(self):
+    def _pause_active_download(self):
         active = get_active_download_worker()
         if active is not None:
-            active.cancel()
+            active.pause()
+
+    def _cleanup_cached_part(self, filename: str):
+        if not filename:
+            return
+        part_path = self.models_dir / f"{filename}.part"
+        meta_path = part_path.with_name(part_path.name + ".meta.json")
+        for p in (part_path, meta_path):
+            try:
+                p.unlink(missing_ok=True)
+            except Exception as e:
+                logger.debug(f"[GGUFCatalog] Не удалось удалить {p.name}: {e}")
+
+    def _stop_download_with_confirm(self, filename: Optional[str] = None):
+        active = get_active_download_worker()
+        target_name = filename or (active.filename if active is not None else "")
+        if not target_name:
+            return
+
+        dlg = _ConfirmStopDownloadDialog(self._current_palette, target_name, parent=self)
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+
+        active_now = get_active_download_worker()
+        if active_now is not None and (not filename or active_now.filename == target_name):
+            active_now.stop_and_cleanup()
+        else:
+            self._cleanup_cached_part(target_name)
+            self._rebuild_cards()
+
+    def _cancel_active_download(self):
+        self._stop_download_with_confirm(None)
 
     def _cleanup_on_close(self):
         if self._search_worker is not None:
