@@ -450,6 +450,8 @@ class _AdaptiveConcurrencyController:
         self._prev_speed_bps: Optional[float] = None
         self.last_speed_bps: float = 0.0
         self._cooldown_until = 0.0
+        self._error_burst = 0
+        self._peak_workers_before_error = self.max_workers
 
     def record_bytes(self, nbytes: int) -> None:
         if nbytes <= 0:
@@ -458,9 +460,14 @@ class _AdaptiveConcurrencyController:
             self._window_bytes += nbytes
 
     def record_error(self) -> int:
-        """Регистрирует сетевую ошибку/429/таймаут и немедленно снижает число потоков (MD)."""
+        """Регистрирует сетевую ошибку/429/таймаут, снижает потоки вдвое (MD) и ограничивает потолок при серии сбоев."""
         with self._lock:
             self._window_errors += 1
+            if self._error_burst == 0:
+                self._peak_workers_before_error = self.current_workers
+            self._error_burst += 1
+            if self._error_burst >= 2 and self._peak_workers_before_error >= 3:
+                self.max_workers = max(2, min(self.max_workers, self._peak_workers_before_error - 1))
             self.current_workers = max(1, self.current_workers // 2)
             self._prev_speed_bps = None
             self._cooldown_until = time.monotonic() + (self.eval_interval * 2.0)
@@ -492,6 +499,7 @@ class _AdaptiveConcurrencyController:
             if now < self._cooldown_until:
                 return self.current_workers
 
+            self._error_burst = 0
             if self._prev_speed_bps is None:
                 if self.current_workers < self.max_workers and speed_bps > 0:
                     self.current_workers += 1

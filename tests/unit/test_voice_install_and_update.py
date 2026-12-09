@@ -162,11 +162,13 @@ def test_download_voice_models_cli_flags(tmp_path: Path, monkeypatch):
 
 def test_install_bat_voice_safeguards():
     install_text = Path("install.bat").read_text(encoding="utf-8")
+    setup_env_text = Path("scripts/setup_environment.py").read_text(encoding="utf-8")
     assert "NEONROUTE_SKIP_VOICE" in install_text
     assert "--skip-voice" in install_text
-    assert "https://download.pytorch.org/whl/cpu" in install_text
-    assert "requirements-voice.txt" in install_text
-    assert "scripts\\download_voice_models.py" in install_text
+    assert "scripts\\setup_environment.py --step voice" in install_text
+    assert "https://download.pytorch.org/whl/cpu" in setup_env_text
+    assert "requirements-voice.txt" in setup_env_text
+    assert "download_voice_models.py" in setup_env_text
     # Ensure IS_EMBEDDED checks voice modules before setting SKIP_PIP=1
     assert "onnxruntime, faster_whisper, sounddevice, scipy" in install_text
     assert "scipy" in Path("requirements-voice.txt").read_text(encoding="utf-8")

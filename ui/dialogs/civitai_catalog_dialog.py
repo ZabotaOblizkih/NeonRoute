@@ -4,16 +4,18 @@ Provides responsive grid browsing, tag/architecture filtering (SD 1.5 / SDXL / P
 and safe background streaming downloads directly into SD Forge models directory.
 """
 
+import collections
 import hashlib
 import io
 import json
 import logging
 import shutil
+import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Optional, List, Dict, Any
-from concurrent.futures import ThreadPoolExecutor
+from typing import Optional, List, Dict, Any, Tuple
+from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as futures_wait
 
 import requests
 from PIL import Image
@@ -34,6 +36,7 @@ from ui.common.palette_utils import extract_adaptive_palette
 from config import DATA_DIR, FORGE_ROOT_DIR
 from services.bug_report_service import sanitize_text
 from services.civitai_service import clean_civitai_description
+from services.llama_downloader import _AdaptiveConcurrencyController, _parse_content_range
 from services.model_catalog_service import parse_civitai_meta
 from utils.file_utils import atomic_write_json
 
@@ -636,15 +639,32 @@ class CivitaiDownloadWorker(QThread):
     finished_successfully = pyqtSignal(Path)
     error_occurred = pyqtSignal(str)
 
-    def __init__(self, download_url: str, dest_path: Path, api_token: Optional[str] = None, expected_sha256: Optional[str] = None, allowed_extensions: tuple = (".safetensors",), parent=None):
+    def __init__(
+        self,
+        download_url: str,
+        dest_path: Path,
+        api_token: Optional[str] = None,
+        expected_sha256: Optional[str] = None,
+        allowed_extensions: tuple = (".safetensors",),
+        parent=None,
+        adaptive_multipart: Optional[bool] = None,
+        max_connections: int = 6,
+        multipart_threshold_bytes: int = 16 * 1024 * 1024,
+        chunk_size_bytes: int = 8 * 1024 * 1024,
+    ):
         super().__init__(parent)
         self.download_url = download_url
         self.dest_path = dest_path
         self.api_token = api_token.strip() if api_token else None
         self.expected_sha256 = expected_sha256.strip().lower() if expected_sha256 else None
         self.allowed_extensions = tuple(ext.lower() for ext in allowed_extensions)
+        self.adaptive_multipart = adaptive_multipart
+        self.max_connections = max(1, int(max_connections))
+        self.multipart_threshold_bytes = max(1024, int(multipart_threshold_bytes))
+        self.chunk_size_bytes = max(1024, int(chunk_size_bytes))
         self._is_aborted = False
         self._is_paused = False
+        self._cancel_event = threading.Event()
         self._session: Optional[requests.Session] = None
         self._active_resp: Optional[Any] = None
 
@@ -672,13 +692,428 @@ class CivitaiDownloadWorker(QThread):
 
     def pause(self):
         self._is_paused = True
+        self._cancel_event.set()
         self.requestInterruption()
         self._close_active_io()
 
     def abort(self):
         self._is_aborted = True
+        self._cancel_event.set()
         self.requestInterruption()
         self._close_active_io()
+
+    @staticmethod
+    def _part_meta_path(temp_part: Path) -> Path:
+        return temp_part.with_name(f"{temp_part.name}.meta.json")
+
+    @staticmethod
+    def _cleanup_temp_files(temp_part: Path, meta_path: Path) -> None:
+        for p in (temp_part, meta_path):
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _save_meta_atomic(meta_path: Path, payload: Dict[str, Any]) -> None:
+        try:
+            tmp_meta = meta_path.with_name(f"{meta_path.name}.tmp")
+            tmp_meta.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp_meta.replace(meta_path)
+        except Exception as e:
+            logger.debug("[CivitaiDownload] Failed to save .meta.json (%s): %s", meta_path.name, e)
+
+    def _validate_redirect_response(self, resp: Any, initial_hostname: str) -> str:
+        final_parsed = urllib.parse.urlparse(resp.url)
+        final_hostname = (final_parsed.hostname or "").lower()
+        is_allowed_cdn = (
+            final_hostname == "civitai.com"
+            or final_hostname.endswith(".civitai.com")
+            or final_hostname.endswith(".r2.cloudflarestorage.com")
+        )
+        if final_parsed.scheme.lower() != "https" or not is_allowed_cdn:
+            logger.warning(
+                "[CivitaiDownload] SSRF blocked redirect target: initial_host=%s final_scheme=%s final_host=%s",
+                initial_hostname,
+                final_parsed.scheme,
+                final_hostname or "<empty>",
+            )
+            raise ValueError(
+                f"SSRF защита: итоговый хост '{final_hostname}' не входит в белый список "
+                f"(*.civitai.com, *.r2.cloudflarestorage.com)."
+            )
+
+        if resp.status_code in (401, 403):
+            logger.warning(
+                "[CivitaiDownload] Auth rejected: status=%s final_host=%s has_token=%s target=%s",
+                resp.status_code,
+                final_hostname or "<empty>",
+                bool(self.api_token),
+                self.dest_path.name,
+            )
+            raise RuntimeError("Требуется авторизация Civitai. Укажите API-токен.")
+
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "text/html" in ctype:
+            logger.warning(
+                "[CivitaiDownload] HTML response instead of model: status=%s final_host=%s has_token=%s target=%s",
+                resp.status_code,
+                final_hostname or "<empty>",
+                bool(self.api_token),
+                self.dest_path.name,
+            )
+            raise RuntimeError("Сервер Civitai вернул HTML-страницу вместо файла модели (возможно, требуется API-токен).")
+
+        return final_hostname
+
+    def _probe_multipart(self, url: str, initial_hostname: str, base_headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        req_headers = dict(base_headers)
+        req_headers["Range"] = "bytes=0-0"
+        try:
+            with self._session.get(url, headers=req_headers, stream=True, timeout=(10.0, 15.0), allow_redirects=True) as resp:
+                self._active_resp = resp
+                self._validate_redirect_response(resp, initial_hostname)
+                if resp.status_code != 206:
+                    logger.info(
+                        "[CivitaiDownload] Режим: однопоточный (сервер вернул %s на Range-пробу) | %s",
+                        resp.status_code,
+                        self.dest_path.name,
+                    )
+                    return None
+                cr_raw = resp.headers.get("content-range", "")
+                parsed_cr = _parse_content_range(cr_raw)
+                if parsed_cr is None or parsed_cr[0] != 0 or parsed_cr[2] is None:
+                    logger.warning("[CivitaiDownload] Range-проба: некорректный Content-Range=%r -> 1 поток", cr_raw)
+                    return None
+                total = int(parsed_cr[2])
+                if total < self.multipart_threshold_bytes:
+                    logger.info(
+                        "[CivitaiDownload] Режим: однопоточный (размер %.1f МБ < порога %.1f МБ) | %s",
+                        total / (1024 * 1024),
+                        self.multipart_threshold_bytes / (1024 * 1024),
+                        self.dest_path.name,
+                    )
+                    return None
+                return {
+                    "total_bytes": total,
+                    "etag": str(resp.headers.get("etag") or "").strip(),
+                    "resolved_url": str(resp.url or url),
+                }
+        except (ValueError, RuntimeError):
+            raise
+        except Exception as e:
+            logger.warning("[CivitaiDownload] Ошибка Range-пробы (откат на 1 поток): %s", sanitize_text(str(e)))
+            return None
+
+    def _run_multipart(
+        self,
+        initial_url: str,
+        initial_hostname: str,
+        base_headers: Dict[str, str],
+        temp_part: Path,
+        meta_path: Path,
+        probe_info: Dict[str, Any],
+    ) -> bool:
+        """
+        Умная многопоточная загрузка (AIMD) с проверкой SSRF/Content-Range и сохранением
+        прогресса чанков в .part.meta.json. Возвращает True при завершении файла, False при паузе/отмене.
+        """
+        total = int(probe_info["total_bytes"])
+        probe_etag = str(probe_info.get("etag") or "")
+        resolved_url = str(probe_info.get("resolved_url") or initial_url)
+        chunk_size = self.chunk_size_bytes
+
+        part_meta: Optional[Dict[str, Any]] = None
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    part_meta = loaded
+            except Exception:
+                part_meta = None
+
+        can_resume = (
+            temp_part.is_file()
+            and temp_part.stat().st_size == total
+            and part_meta is not None
+            and part_meta.get("total_bytes") == total
+            and isinstance(part_meta.get("completed_chunks"), list)
+            and int(part_meta.get("chunk_size") or 0) == chunk_size
+            and (not probe_etag or not part_meta.get("etag") or part_meta.get("etag") == probe_etag)
+        )
+
+        if can_resume:
+            completed_set = {int(i) for i in part_meta["completed_chunks"]}
+        else:
+            self._cleanup_temp_files(temp_part, meta_path)
+            completed_set = set()
+
+        all_chunks: List[Tuple[int, int, int]] = []
+        offset = 0
+        idx = 0
+        while offset < total:
+            end = min(total - 1, offset + chunk_size - 1)
+            all_chunks.append((idx, offset, end))
+            offset = end + 1
+            idx += 1
+
+        pending_queue: collections.deque = collections.deque()
+        completed_bytes = 0
+        for c_idx, c_start, c_end in all_chunks:
+            if c_idx in completed_set:
+                completed_bytes += (c_end - c_start + 1)
+            else:
+                pending_queue.append((c_idx, c_start, c_end, 0))
+
+        # Проверка свободного места на диске с запасом 100 МБ
+        needed_bytes = max(0, total - completed_bytes)
+        if not can_resume or not temp_part.is_file():
+            free_bytes = shutil.disk_usage(self.dest_path.parent).free
+            margin_bytes = 100 * 1024 * 1024
+            if free_bytes < needed_bytes + margin_bytes:
+                need_gb = needed_bytes / (1024 ** 3)
+                free_gb = free_bytes / (1024 ** 3)
+                raise ValueError(
+                    f"Недостаточно места на диске для загрузки:\n"
+                    f"Требуется: {need_gb:.2f} ГБ (+100 МБ запас), доступно: {free_gb:.2f} ГБ."
+                )
+
+        if not can_resume:
+            try:
+                with open(temp_part, "wb") as f:
+                    if total > 0:
+                        f.seek(total - 1)
+                        f.write(b"\x00")
+            except OSError as disk_err:
+                logger.error(
+                    "[CivitaiDownload] Ошибка диска при предвыделении %s (%d байт): %s",
+                    temp_part.name,
+                    total,
+                    disk_err,
+                )
+                self._cleanup_temp_files(temp_part, meta_path)
+                raise
+
+        def _meta_payload(chunks: List[int]) -> Dict[str, Any]:
+            return {
+                "etag": probe_etag,
+                "total_bytes": total,
+                "sha256": self.expected_sha256 or "",
+                "chunk_size": chunk_size,
+                "completed_chunks": chunks,
+            }
+
+        self._save_meta_atomic(meta_path, _meta_payload(sorted(completed_set)))
+        if not pending_queue:
+            return True
+
+        controller = _AdaptiveConcurrencyController(
+            max_workers=self.max_connections,
+            initial_workers=min(2, self.max_connections),
+        )
+        logger.info(
+            "[CivitaiDownload] Режим: многопоточный (AIMD старт=%d, макс=%d) | %s | %.1f МБ | чанков=%d/%d | resume=%s | sha256=%s",
+            controller.current_workers,
+            self.max_connections,
+            self.dest_path.name,
+            total / (1024 * 1024),
+            len(pending_queue),
+            len(all_chunks),
+            can_resume,
+            "да" if self.expected_sha256 else "нет",
+        )
+
+        state_lock = threading.Lock()
+        in_flight_bytes: Dict[int, int] = {}
+        url_holder = {"url": resolved_url}
+        last_progress_ts = time.time()
+        last_progress_bytes = completed_bytes
+        ema_speed_mbps = 0.0
+        last_meta_save = time.monotonic()
+        last_logged_workers = controller.current_workers
+        max_chunk_retries = 5
+        last_error: Optional[Exception] = None
+        fatal_error: Optional[Exception] = None
+
+        def _emit_progress(force: bool = False) -> None:
+            nonlocal last_progress_ts, last_progress_bytes, ema_speed_mbps
+            if self._is_aborted or self._is_paused or self.isInterruptionRequested():
+                return
+            now = time.time()
+            with state_lock:
+                cur_bytes = min(total, completed_bytes + sum(in_flight_bytes.values()))
+                if not force and (now - last_progress_ts) < 0.4:
+                    return
+                duration = max(0.01, now - last_progress_ts)
+                delta_mb = max(0.0, (cur_bytes - last_progress_bytes) / (1024 * 1024))
+                speed_mbps = delta_mb / duration
+                ema_speed_mbps = speed_mbps if ema_speed_mbps <= 0 else (0.35 * speed_mbps + 0.65 * ema_speed_mbps)
+                last_progress_ts = now
+                last_progress_bytes = cur_bytes
+
+            percent = int((cur_bytes / total) * 100) if total > 0 else 0
+            eta_sec = -1
+            if total > cur_bytes and ema_speed_mbps > 0.01:
+                rem_mb = (total - cur_bytes) / (1024 * 1024)
+                eta_sec = max(1, int(rem_mb / ema_speed_mbps))
+            self.progress_updated.emit(percent, cur_bytes / (1024 * 1024), speed_mbps, eta_sec)
+
+        def _download_chunk(c_idx: int, c_start: int, c_end: int) -> int:
+            if self._is_paused or self._is_aborted or self.isInterruptionRequested():
+                raise InterruptedError("cancelled")
+            expected_len = c_end - c_start + 1
+            req_headers = dict(base_headers)
+            req_headers["Range"] = f"bytes={c_start}-{c_end}"
+            if probe_etag:
+                req_headers["If-Range"] = probe_etag
+
+            target_url = url_holder["url"]
+            written = 0
+            with self._session.get(target_url, headers=req_headers, stream=True, timeout=(15.0, 60.0), allow_redirects=True) as resp:
+                if resp.status_code == 403 and target_url != initial_url:
+                    # Подписанный R2 URL мог истечь — перерезолвим через исходный URL Civitai
+                    with self._session.get(initial_url, headers=req_headers, stream=True, timeout=(15.0, 60.0), allow_redirects=True) as fresh_resp:
+                        self._validate_redirect_response(fresh_resp, initial_hostname)
+                        url_holder["url"] = str(fresh_resp.url or initial_url)
+                        return _consume_chunk_resp(fresh_resp, c_idx, c_start, c_end, expected_len)
+                self._validate_redirect_response(resp, initial_hostname)
+                return _consume_chunk_resp(resp, c_idx, c_start, c_end, expected_len)
+
+        def _consume_chunk_resp(resp: Any, c_idx: int, c_start: int, c_end: int, expected_len: int) -> int:
+            if resp.status_code != 206:
+                raise RuntimeError(f"Сервер вернул {resp.status_code} вместо 206 для чанка {c_idx}")
+            cr_raw = resp.headers.get("content-range", "")
+            parsed_cr = _parse_content_range(cr_raw)
+            if parsed_cr is None or parsed_cr[0] != c_start or (parsed_cr[2] is not None and parsed_cr[2] != total):
+                raise RuntimeError(f"Некорректный Content-Range для чанка {c_idx}: {cr_raw!r}")
+
+            written = 0
+            with open(temp_part, "r+b") as out_f:
+                out_f.seek(c_start)
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if self._is_paused or self._is_aborted or self.isInterruptionRequested():
+                        raise InterruptedError("cancelled")
+                    if chunk:
+                        rem = expected_len - written
+                        if rem <= 0:
+                            break
+                        piece = chunk[:rem]
+                        out_f.write(piece)
+                        written += len(piece)
+                        controller.record_bytes(len(piece))
+                        with state_lock:
+                            in_flight_bytes[c_idx] = written
+                        _emit_progress()
+            if written != expected_len:
+                raise requests.exceptions.ChunkedEncodingError(
+                    f"Чанк {c_idx} оборван: {written}/{expected_len} байт"
+                )
+            return written
+
+        active_futures: Dict[Any, Tuple[int, int, int, int]] = {}
+        with ThreadPoolExecutor(max_workers=self.max_connections) as executor:
+            while pending_queue or active_futures:
+                if self._is_paused or self._is_aborted or self.isInterruptionRequested():
+                    break
+                if fatal_error is not None:
+                    break
+
+                target_workers = controller.maybe_adjust()
+                if target_workers != last_logged_workers:
+                    if target_workers > last_logged_workers:
+                        logger.info(
+                            "[CivitaiDownload] AIMD: потоки %d -> %d (скорость %.1f МБ/с) | %s",
+                            last_logged_workers,
+                            target_workers,
+                            controller.last_speed_bps / (1024 * 1024),
+                            self.dest_path.name,
+                        )
+                    last_logged_workers = target_workers
+
+                while pending_queue and len(active_futures) < target_workers:
+                    if self._is_paused or self._is_aborted or self.isInterruptionRequested():
+                        break
+                    c_idx, c_start, c_end, attempt_no = pending_queue.popleft()
+                    fut = executor.submit(_download_chunk, c_idx, c_start, c_end)
+                    active_futures[fut] = (c_idx, c_start, c_end, attempt_no)
+
+                if not active_futures:
+                    break
+
+                done, _ = futures_wait(active_futures.keys(), timeout=0.25, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    c_idx, c_start, c_end, attempt_no = active_futures.pop(fut)
+                    with state_lock:
+                        in_flight_bytes.pop(c_idx, None)
+                    try:
+                        c_len = fut.result()
+                        with state_lock:
+                            completed_set.add(c_idx)
+                            completed_bytes += c_len
+                        now_mono = time.monotonic()
+                        if now_mono - last_meta_save >= 0.5 or not pending_queue:
+                            self._save_meta_atomic(meta_path, _meta_payload(sorted(completed_set)))
+                            last_meta_save = now_mono
+                        _emit_progress(force=not pending_queue)
+                    except InterruptedError:
+                        pending_queue.appendleft((c_idx, c_start, c_end, attempt_no))
+                    except Exception as exc:
+                        last_error = exc
+                        if isinstance(exc, ValueError) or "SSRF защита" in str(exc) or "Требуется авторизация" in str(exc):
+                            fatal_error = exc
+                            break
+                        new_w = controller.record_error()
+                        last_logged_workers = new_w
+                        next_attempt = attempt_no + 1
+                        logger.warning(
+                            "[CivitaiDownload] Ошибка чанка %d (%s, попытка %d/%d, потоки->%d): %s",
+                            c_idx,
+                            self.dest_path.name,
+                            next_attempt,
+                            max_chunk_retries,
+                            new_w,
+                            sanitize_text(str(exc)),
+                        )
+                        if next_attempt < max_chunk_retries:
+                            backoff = min(8.0, 1.0 * (2 ** attempt_no))
+                            if self._cancel_event.wait(backoff):
+                                break
+                            pending_queue.append((c_idx, c_start, c_end, next_attempt))
+                        else:
+                            logger.error(
+                                "[CivitaiDownload] Критическая ошибка чанка %d (%s): исчерпаны %d попытки",
+                                c_idx,
+                                self.dest_path.name,
+                                max_chunk_retries,
+                            )
+                            fatal_error = exc
+                            break
+
+        self._save_meta_atomic(meta_path, _meta_payload(sorted(completed_set)))
+
+        if self._is_paused:
+            pct = int((completed_bytes / total) * 100) if total > 0 else 0
+            logger.info(
+                "[CivitaiDownload] Загрузка приостановлена (%d%%, чанков=%d/%d) | %s",
+                pct,
+                len(completed_set),
+                len(all_chunks),
+                self.dest_path.name,
+            )
+            self.paused.emit(pct, completed_bytes / (1024 * 1024))
+            return False
+
+        if self._is_aborted or self.isInterruptionRequested():
+            self._cleanup_temp_files(temp_part, meta_path)
+            logger.info("[CivitaiDownload] Загрузка отменена, кэш удалён | %s", self.dest_path.name)
+            return False
+
+        if fatal_error is not None:
+            raise fatal_error
+        if last_error is not None and len(completed_set) < len(all_chunks):
+            raise last_error
+
+        return True
 
     @staticmethod
     def _parse_total_from_content_range(content_range: str) -> int:
@@ -722,6 +1157,28 @@ class CivitaiDownloadWorker(QThread):
                 raise ValueError(f"SSRF защита: домен '{hostname}' не входит в белый список разрешенных хостов (*.civitai.com).")
 
             self.dest_path.parent.mkdir(parents=True, exist_ok=True)
+            meta_path = self._part_meta_path(temp_part)
+
+            logger.info(
+                "[CivitaiDownload] Старт загрузки %s | host=%s | expected_sha256=%s",
+                self.dest_path.name,
+                hostname,
+                "да" if self.expected_sha256 else "нет",
+            )
+
+            use_multipart = (
+                self.adaptive_multipart
+                if self.adaptive_multipart is not None
+                else (getattr(requests.Session.get, "__module__", "") == "requests.sessions")
+            )
+            multipart_done = False
+            if use_multipart and self.max_connections > 1 and (not temp_part.exists() or meta_path.is_file()):
+                probe_info = self._probe_multipart(url, hostname, base_headers)
+                if probe_info is not None:
+                    completed = self._run_multipart(url, hostname, base_headers, temp_part, meta_path, probe_info)
+                    if not completed:
+                        return
+                    multipart_done = True
 
             max_consecutive_errors = 5
             max_total_retries = 25
@@ -730,7 +1187,7 @@ class CivitaiDownloadWorker(QThread):
             total_size = 0
             downloaded = 0
 
-            while True:
+            while not multipart_done:
                 if self._is_paused:
                     pct = int((downloaded / total_size) * 100) if total_size > 0 else 0
                     self.paused.emit(pct, downloaded / (1024 * 1024))
@@ -949,12 +1406,28 @@ class CivitaiDownloadWorker(QThread):
                         hasher.update(buf)
                 actual_hash = hasher.hexdigest().lower()
                 if actual_hash != self.expected_sha256:
-                    temp_part.unlink(missing_ok=True)
+                    logger.error(
+                        "[CivitaiDownload] Ошибка проверки SHA-256 для %s: ожидалось %s…, получено %s…. .part-файл удалён.",
+                        self.dest_path.name,
+                        self.expected_sha256[:12],
+                        actual_hash[:12],
+                    )
+                    self._cleanup_temp_files(temp_part, meta_path)
                     raise ValueError(f"Контрольная сумма SHA-256 повреждена!\nОжидалось: {self.expected_sha256}\nПолучено: {actual_hash}")
+                logger.info(
+                    "[CivitaiDownload] SHA-256 подтверждён (%s…) | %s",
+                    self.expected_sha256[:12],
+                    self.dest_path.name,
+                )
 
             # 4. Атомарное переименование .part -> целевое имя
             temp_part.replace(self.dest_path)
+            try:
+                meta_path.unlink(missing_ok=True)
+            except Exception:
+                pass
             if not (self._is_aborted or self._is_paused or self.isInterruptionRequested()):
+                logger.info("[CivitaiDownload] Загрузка завершена: %s", self.dest_path.name)
                 self.finished_successfully.emit(self.dest_path)
 
         except Exception as e:

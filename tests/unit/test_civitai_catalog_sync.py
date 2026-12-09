@@ -915,3 +915,149 @@ def test_background_ui_restores_card_separates_other_card_and_checks_disk_space(
     mgr.active_card = None
     mgr.active_dest = None
 
+
+def test_civitai_download_worker_multipart_pause_resume_and_logging(tmp_path, caplog):
+    """
+    Проверяет умную многопоточную загрузку CivitaiDownloadWorker:
+    - Range-проба и параллельное скачивание чанков через Cloudflare R2 CDN с SHA-256 и логами;
+    - Пауза сохраняет .part и .part.meta.json (completed_chunks), докачка скачивает только остаток;
+    - Токен API не утекает в логи.
+    """
+    import hashlib
+    import json
+    import logging
+    import threading
+    from ui.dialogs.civitai_catalog_dialog import CivitaiDownloadWorker
+
+    payload = b"SAFETENSORS_" + (b"C" * (128 * 1024 - 12))  # 128 KB
+    valid_sha = hashlib.sha256(payload).hexdigest()
+    requested_ranges = []
+    req_lock = threading.Lock()
+    pause_on_second_chunk = {"worker": None}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, url: str, headers: dict, data: bytes):
+            self.status_code = status_code
+            self.url = url
+            self.headers = headers
+            self._data = data
+
+        def iter_content(self, chunk_size=65536):
+            for off in range(0, len(self._data), chunk_size):
+                yield self._data[off : off + chunk_size]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    def fake_get(self_sess, url, headers=None, **kwargs):
+        range_hdr = (headers or {}).get("Range", "")
+        if range_hdr.startswith("bytes="):
+            spec = range_hdr.split("=", 1)[1]
+            start_s, end_s = spec.split("-", 1)
+            start = int(start_s)
+            end = int(end_s) if end_s else (len(payload) - 1)
+            end = min(end, len(payload) - 1)
+            part = payload[start : end + 1]
+            with req_lock:
+                if not (start == 0 and end == 0):
+                    requested_ranges.append((start, end))
+                    if pause_on_second_chunk["worker"] is not None and start >= 64 * 1024:
+                        pause_on_second_chunk["worker"].pause()
+            return _FakeResp(
+                206,
+                "https://cdn.r2.cloudflarestorage.com/model.safetensors",
+                {
+                    "content-length": str(len(part)),
+                    "content-range": f"bytes {start}-{end}/{len(payload)}",
+                    "etag": f'"{valid_sha}"',
+                    "content-type": "application/octet-stream",
+                },
+                part,
+            )
+        return _FakeResp(
+            200,
+            "https://cdn.r2.cloudflarestorage.com/model.safetensors",
+            {"content-length": str(len(payload)), "content-type": "application/octet-stream"},
+            payload,
+        )
+
+    caplog.set_level(logging.INFO, logger="NeonRoute.CivitaiCatalog")
+
+    # 1. Полная многопоточная загрузка с проверкой SHA-256 и логов
+    dest1 = tmp_path / "mp_civitai.safetensors"
+    w1 = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/777",
+        dest_path=dest1,
+        api_token="secret_civitai_token_123",
+        expected_sha256=valid_sha,
+        adaptive_multipart=True,
+        max_connections=4,
+        multipart_threshold_bytes=1024,
+        chunk_size_bytes=32 * 1024,
+    )
+    fin1, err1 = [], []
+    w1.finished_successfully.connect(lambda p: fin1.append(p))
+    w1.error_occurred.connect(lambda e: err1.append(e))
+    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", new=fake_get):
+        w1.run()
+
+    assert err1 == []
+    assert len(fin1) == 1
+    assert dest1.read_bytes() == payload
+    assert not dest1.with_name(f"{dest1.name}.part").exists()
+    assert not dest1.with_name(f"{dest1.name}.part.meta.json").exists()
+
+    log_txt = caplog.text
+    assert "Режим: многопоточный" in log_txt
+    assert "SHA-256 подтверждён" in log_txt
+    assert "secret_civitai_token_123" not in log_txt
+
+    # 2. Пауза и докачка оставшихся чанков
+    requested_ranges.clear()
+    dest2 = tmp_path / "mp_civitai_resume.safetensors"
+    w2 = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/778",
+        dest_path=dest2,
+        expected_sha256=valid_sha,
+        adaptive_multipart=True,
+        max_connections=2,
+        multipart_threshold_bytes=1024,
+        chunk_size_bytes=32 * 1024,
+    )
+    pause_on_second_chunk["worker"] = w2
+    paused_evts = []
+    w2.paused.connect(lambda pct, mb: paused_evts.append((pct, mb)))
+    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", new=fake_get):
+        w2.run()
+
+    part2 = dest2.with_name(f"{dest2.name}.part")
+    meta2 = dest2.with_name(f"{dest2.name}.part.meta.json")
+    assert paused_evts
+    assert part2.is_file() and meta2.is_file()
+    assert len(json.loads(meta2.read_text(encoding="utf-8"))["completed_chunks"]) >= 1
+
+    pause_on_second_chunk["worker"] = None
+    requested_ranges.clear()
+    w3 = CivitaiDownloadWorker(
+        download_url="https://civitai.com/api/download/models/778",
+        dest_path=dest2,
+        expected_sha256=valid_sha,
+        adaptive_multipart=True,
+        max_connections=4,
+        multipart_threshold_bytes=1024,
+        chunk_size_bytes=32 * 1024,
+    )
+    fin3, err3 = [], []
+    w3.finished_successfully.connect(lambda p: fin3.append(p))
+    w3.error_occurred.connect(lambda e: err3.append(e))
+    with patch("ui.dialogs.civitai_catalog_dialog.requests.Session.get", new=fake_get):
+        w3.run()
+
+    assert err3 == []
+    assert len(fin3) == 1
+    assert dest2.read_bytes() == payload
+    assert len(requested_ranges) < 4
+

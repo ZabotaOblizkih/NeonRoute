@@ -854,9 +854,10 @@ def test_adaptive_concurrency_controller_aimd():
         now_val[0] = 0.50
         ctrl.record_bytes(200_000)
         assert ctrl.maybe_adjust() == 4  # +100% скорость -> 3 -> 4
-        # Ошибка -> немедленное снижение вдвое (MD)
+        # Ошибка -> немедленное снижение вдвое (MD) и ограничение потолка при серии ошибок
         assert ctrl.record_error() == 2
         assert ctrl.record_error() == 1
+        assert ctrl.max_workers == 3
 
 
 def test_download_file_multipart_parallel_pause_resume_and_fallback(tmp_path):
