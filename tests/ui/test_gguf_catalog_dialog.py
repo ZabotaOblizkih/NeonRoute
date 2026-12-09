@@ -57,8 +57,18 @@ def test_hardware_evaluation_matrix():
     assert score16_12b < score16_8b
 
 
-def test_catalog_strict_ideal_filter_and_mode_switching():
-    with patch("ui.dialogs.gguf_catalog_dialog.get_system_config_snapshot") as mock_hw:
+def test_catalog_strict_ideal_filter_and_mode_switching(tmp_path):
+    fake_downloaded = tmp_path / "Qwen3-8B-Q4_K_M.gguf"
+    fake_downloaded.write_bytes(b"GGUF" + b"\x00" * 1024)
+    fake_part = tmp_path / "Llama-3.2-3B-Instruct-Q4_K_M.gguf.part"
+    fake_part.write_bytes(b"GGUF" + b"\x00" * 512)
+
+    with patch("ui.dialogs.gguf_catalog_dialog.get_system_config_snapshot") as mock_hw, \
+         patch("ui.dialogs.gguf_catalog_dialog.resolve_target_models_dir", return_value=tmp_path), \
+         patch(
+             "services.server_config.ServerConfigResolver.discover_gguf_models",
+             return_value={"Qwen3-8B-Q4_K_M": fake_downloaded},
+         ):
         mock_hw.return_value = {
             "gpu_name": "RTX 5050 Laptop GPU",
             "vendor": "nvidia",
@@ -72,22 +82,29 @@ def test_catalog_strict_ideal_filter_and_mode_switching():
         }
         dlg = GGUFCatalogDialog()
         try:
+            # 1. Вкладка "Модели" (по умолчанию): строгий фильтр скрывает 12B, и не предлагает уже скачанную Qwen3-8B
             assert dlg.sw_only_ideal.isChecked() is True
             shown = list(dlg._cards_by_filename.keys())
-            assert "Qwen3-8B-Q4_K_M.gguf" in shown
+            assert "qwen2.5-coder-7b-instruct-q4_k_m.gguf" in shown
+            assert "Qwen3-8B-Q4_K_M.gguf" not in shown
             assert "google_gemma-3-12b-it-Q4_K_M.gguf" not in shown
 
-            # Переключение фильтра режима на 'engineer'
-            dlg._on_mode_filter_changed("engineer")
-            eng_shown = list(dlg._cards_by_filename.keys())
-            assert "qwen2.5-coder-7b-instruct-q4_k_m.gguf" in eng_shown
-            assert "L3-8B-Stheno-v3.2-Q4_K_M.gguf" not in eng_shown
-
-            # Отключение строгого фильтра 'Только идеальные' возвращает 12B модель
-            dlg._on_mode_filter_changed("all")
+            # Отключение строгого фильтра 'Оптимизированные' возвращает 12B модель
             dlg.sw_only_ideal.setChecked(False)
             all_shown = list(dlg._cards_by_filename.keys())
             assert "google_gemma-3-12b-it-Q4_K_M.gguf" in all_shown
+
+            # 2. Вкладка "Скачанные": синхронизирована с ServerConfigResolver.discover_gguf_models()
+            dlg._on_mode_filter_changed("downloaded")
+            dl_shown = list(dlg._cards_by_filename.keys())
+            assert dl_shown == ["Qwen3-8B-Q4_K_M.gguf"]
+            assert dlg._cards_by_filename["Qwen3-8B-Q4_K_M.gguf"].btn_download.text() == "✅ Установлена"
+
+            # 3. Вкладка "Скачивание": отображает недокачанный .part файл
+            dlg._on_mode_filter_changed("downloading")
+            ing_shown = list(dlg._cards_by_filename.keys())
+            assert ing_shown == ["Llama-3.2-3B-Instruct-Q4_K_M.gguf"]
+            assert "Докачать" in dlg._cards_by_filename["Llama-3.2-3B-Instruct-Q4_K_M.gguf"].btn_download.text()
         finally:
             dlg.close()
 
@@ -494,3 +511,68 @@ def test_gguf_stop_confirmation_dialog_and_cache_cleanup(tmp_path):
         assert card.btn_cancel_dl.text() == "Остановить"
     finally:
         dlg.close()
+
+
+def test_downloading_tab_restores_repo_id_and_url_from_part_meta(tmp_path):
+    """Модель не из CURATED_GGUF_MODELS восстанавливает repo_id, url, title и sha256 из .part.meta.json."""
+    import json
+    from unittest.mock import MagicMock
+
+    fname = "Granite-4.0-H-1B-BE-Q4_K_M.gguf"
+    part = tmp_path / f"{fname}.part"
+    meta = tmp_path / f"{fname}.part.meta.json"
+    part.write_bytes(b"GGUF" + b"X" * 2048)
+    meta.write_text(
+        json.dumps(
+            {
+                "url": f"https://huggingface.co/taronaeo/Granite-4.0-H-1B-BE-GGUF/resolve/main/{fname}",
+                "repo_id": "taronaeo/Granite-4.0-H-1B-BE-GGUF",
+                "model_title": "Granite-4.0-H-1B-BE-GGUF",
+                "etag": '"abc"',
+                "total_bytes": 10485760,
+                "sha256": "b" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with patch("ui.dialogs.gguf_catalog_dialog.resolve_target_models_dir", return_value=tmp_path):
+        dlg = GGUFCatalogDialog()
+        try:
+            dlg._on_mode_filter_changed("downloading")
+            assert fname in dlg._cards_by_filename
+            card = dlg._cards_by_filename[fname]
+            assert card.model_data["repo_id"] == "taronaeo/Granite-4.0-H-1B-BE-GGUF"
+            assert card.model_data["sha256"] == "b" * 64
+            assert card.model_data["title"] == "Granite-4.0-H-1B-BE-GGUF"
+
+            captured = {}
+
+            class _FakeWorker:
+                def __init__(self, url, dest_path, model_title, expected_sha256="", repo_id=""):
+                    captured["url"] = url
+                    captured["repo_id"] = repo_id
+                    captured["sha256"] = expected_sha256
+                    self.finished_signal = MagicMock()
+                    self.finished = MagicMock()
+                    self.progress_signal = MagicMock()
+                    self.last_downloaded = 0
+                    self.last_total = 0
+                    self.last_speed_mb = 0.0
+                    self.filename = dest_path.name
+
+                def start(self):
+                    pass
+
+                def isRunning(self):
+                    return False
+
+            with patch("ui.dialogs.gguf_catalog_dialog._GGUFDownloadWorker", side_effect=_FakeWorker):
+                dlg._start_model_download(card.model_data)
+
+            assert captured["repo_id"] == "taronaeo/Granite-4.0-H-1B-BE-GGUF"
+            assert captured["url"] == f"https://huggingface.co/taronaeo/Granite-4.0-H-1B-BE-GGUF/resolve/main/{fname}"
+            assert captured["sha256"] == "b" * 64
+        finally:
+            cat_mod._ACTIVE_DOWNLOAD_WORKER = None
+            dlg.close()

@@ -836,3 +836,159 @@ def test_curated_gguf_models_have_valid_sha256():
         assert re.fullmatch(r"[0-9a-f]{64}", sha), f"Invalid sha256 for {item.get('id')}: {sha!r}"
 
 
+def test_adaptive_concurrency_controller_aimd():
+    """Проверяет AIMD-регулятор: плавный рост при увеличении скорости и резкое снижение при ошибках."""
+    from services.llama_downloader import _AdaptiveConcurrencyController
+
+    now_val = [0.0]
+
+    def fake_monotonic():
+        return now_val[0]
+
+    with patch("time.monotonic", side_effect=fake_monotonic):
+        ctrl = _AdaptiveConcurrencyController(max_workers=6, initial_workers=2, eval_interval=0.2)
+        assert ctrl.current_workers == 2
+        now_val[0] = 0.25
+        ctrl.record_bytes(100_000)
+        assert ctrl.maybe_adjust() == 3  # 2 -> 3
+        now_val[0] = 0.50
+        ctrl.record_bytes(200_000)
+        assert ctrl.maybe_adjust() == 4  # +100% скорость -> 3 -> 4
+        # Ошибка -> немедленное снижение вдвое (MD)
+        assert ctrl.record_error() == 2
+        assert ctrl.record_error() == 1
+
+
+def test_download_file_multipart_parallel_pause_resume_and_fallback(tmp_path):
+    """
+    Проверяет умную многопоточную загрузку:
+    1) Параллельное скачивание чанков через 206 Range с проверкой SHA-256;
+    2) Пауза с сохранением completed_chunks в .part.meta.json и докачка только оставшихся чанков;
+    3) Автоматический фолбэк в 1 поток, если сервер не поддерживает 206 Range.
+    """
+    import hashlib
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from services.llama_downloader import download_file
+
+    payload = b"GGUF" + (b"P" * (128 * 1024 - 4))  # 128 KB
+    valid_sha = hashlib.sha256(payload).hexdigest()
+    requested_ranges = []
+    req_lock = threading.Lock()
+    pause_after_first_chunk = threading.Event()
+    cancel_evt = threading.Event()
+    support_range = {"enabled": True}
+
+    class _MultipartHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            range_hdr = self.headers.get("Range")
+            if support_range["enabled"] and range_hdr and range_hdr.startswith("bytes="):
+                spec = range_hdr.split("=", 1)[1]
+                start_s, end_s = spec.split("-", 1)
+                start = int(start_s)
+                end = int(end_s) if end_s else (len(payload) - 1)
+                end = min(end, len(payload) - 1)
+                part = payload[start : end + 1]
+                with req_lock:
+                    requested_ranges.append((start, end))
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(part)))
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("ETag", f'"{valid_sha}"')
+                self.send_header("X-Linked-ETag", f'"{valid_sha}"')
+                self.end_headers()
+                self.wfile.write(part)
+                self.wfile.flush()
+                if pause_after_first_chunk.is_set() and start >= 64 * 1024:
+                    cancel_evt.set()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("ETag", f'"{valid_sha}"')
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MultipartHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        base_url = f"http://127.0.0.1:{srv.server_port}/model.gguf"
+
+        # 1. Полное параллельное скачивание (чанки по 32 КБ)
+        dest1 = tmp_path / "mp_full.gguf"
+        progress_points = []
+        download_file(
+            url=base_url,
+            dest_path=dest1,
+            progress_callback=lambda c, tot: progress_points.append((c, tot)),
+            expected_sha256=valid_sha,
+            adaptive_multipart=True,
+            max_connections=4,
+            multipart_threshold_bytes=1024,
+            chunk_size_bytes=32 * 1024,
+        )
+        assert dest1.read_bytes() == payload
+        assert progress_points and progress_points[-1] == (len(payload), len(payload))
+        assert not dest1.with_suffix(".gguf.part").exists()
+
+        # 2. Пауза посреди многопоточной загрузки и докачка только оставшихся чанков
+        requested_ranges.clear()
+        pause_after_first_chunk.set()
+        dest2 = tmp_path / "mp_resume.gguf"
+        with pytest.raises(InterruptedError):
+            download_file(
+                url=base_url,
+                dest_path=dest2,
+                cancel_event=cancel_evt,
+                expected_sha256=valid_sha,
+                adaptive_multipart=True,
+                max_connections=2,
+                multipart_threshold_bytes=1024,
+                chunk_size_bytes=32 * 1024,
+            )
+        part2 = dest2.with_suffix(".gguf.part")
+        meta2 = part2.with_name(part2.name + ".meta.json")
+        assert part2.is_file()
+        meta_obj = json.loads(meta2.read_text(encoding="utf-8"))
+        assert len(meta_obj["completed_chunks"]) >= 1
+
+        pause_after_first_chunk.clear()
+        cancel_evt.clear()
+        requested_ranges.clear()
+        download_file(
+            url=base_url,
+            dest_path=dest2,
+            expected_sha256=valid_sha,
+            adaptive_multipart=True,
+            max_connections=4,
+            multipart_threshold_bytes=1024,
+            chunk_size_bytes=32 * 1024,
+        )
+        assert dest2.read_bytes() == payload
+        # На докачке не запрашивались уже завершённые чанки
+        assert len(requested_ranges) < 5
+
+        # 3. Сервер не поддерживает 206 -> фолбэк в 1 поток
+        support_range["enabled"] = False
+        dest3 = tmp_path / "fallback_200.gguf"
+        download_file(
+            url=base_url,
+            dest_path=dest3,
+            expected_sha256=valid_sha,
+            adaptive_multipart=True,
+            max_connections=4,
+            multipart_threshold_bytes=1024,
+            chunk_size_bytes=32 * 1024,
+        )
+        assert dest3.read_bytes() == payload
+    finally:
+        srv.shutdown()
+
+

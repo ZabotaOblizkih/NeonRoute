@@ -347,13 +347,21 @@ class _GGUFDownloadWorker(QThread):
     progress_signal = pyqtSignal(str, int, int, float)  # filename, downloaded_bytes, total_bytes, speed_mb_s
     finished_signal = pyqtSignal(bool, str, str, str)   # success, filename, dest_path_str, message
 
-    def __init__(self, url: str, dest_path: Path, model_title: str, expected_sha256: str = ""):
+    def __init__(
+        self,
+        url: str,
+        dest_path: Path,
+        model_title: str,
+        expected_sha256: str = "",
+        repo_id: str = "",
+    ):
         super().__init__(parent=None)
         self.url = url
         self.dest_path = dest_path
         self.filename = dest_path.name
         self.model_title = model_title
         self.expected_sha256 = expected_sha256
+        self.repo_id = repo_id
         self._cancel_event = threading.Event()
         self._stop_requested = False
         self.stop_reason: str = ""
@@ -390,17 +398,13 @@ class _GGUFDownloadWorker(QThread):
     def run(self):
         start_ts = time.monotonic()
         last_emit_ts = 0.0
-        initial_bytes = 0
-        part_path = self.dest_path.with_suffix(self.dest_path.suffix + ".part")
-        if part_path.exists():
-            try:
-                initial_bytes = part_path.stat().st_size
-            except Exception:
-                initial_bytes = 0
+        initial_bytes: Optional[int] = None
 
         def _on_prog(cur: int, tot: int):
-            nonlocal last_emit_ts
+            nonlocal last_emit_ts, initial_bytes
             now = time.monotonic()
+            if initial_bytes is None:
+                initial_bytes = cur
             self.last_downloaded = cur
             self.last_total = tot
             if now - last_emit_ts >= 0.12 or (tot > 0 and cur >= tot):
@@ -412,6 +416,10 @@ class _GGUFDownloadWorker(QThread):
                 self.progress_signal.emit(self.filename, cur, tot, speed_mb)
 
         try:
+            logger.info(
+                f"[GGUFCatalog] Старт загрузки «{self.model_title}» ({self.filename}) | "
+                f"expected_sha256={'да' if self.expected_sha256 else 'нет'}"
+            )
             download_file(
                 url=self.url,
                 dest_path=self.dest_path,
@@ -422,6 +430,13 @@ class _GGUFDownloadWorker(QThread):
                 cancel_event=self._cancel_event,
                 expected_sha256=self.expected_sha256 or None,
                 verify_etag_sha256=True,
+                adaptive_multipart=True,
+                max_connections=6,
+                metadata={
+                    "url": self.url,
+                    "repo_id": self.repo_id,
+                    "model_title": self.model_title,
+                },
             )
             logger.info(f"[GGUFCatalog] Загрузка завершена: {self.filename}")
             self.finished_signal.emit(
@@ -858,7 +873,20 @@ class _ModelCatalogCard(QFrame):
             self.btn_download.setEnabled(False)
             self.btn_download.setText("✅ Установлена")
         elif part_file.is_file() and part_file.stat().st_size > 0:
-            part_mb = part_file.stat().st_size / (1024.0 * 1024.0)
+            part_bytes = part_file.stat().st_size
+            meta_file = part_file.with_name(part_file.name + ".meta.json")
+            if meta_file.is_file():
+                try:
+                    import json as _json
+                    meta_obj = _json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(meta_obj, dict) and isinstance(meta_obj.get("completed_chunks"), list):
+                        c_sz = int(meta_obj.get("chunk_size") or 0)
+                        tot_b = int(meta_obj.get("total_bytes") or part_bytes)
+                        if c_sz > 0:
+                            part_bytes = min(tot_b, len(meta_obj["completed_chunks"]) * c_sz)
+                except Exception:
+                    pass
+            part_mb = part_bytes / (1024.0 * 1024.0)
             self.btn_download.setEnabled(True)
             self.btn_download.setText(f"Докачать ({part_mb:.0f} МБ уже на диске)")
             self.btn_cancel_dl.show()
@@ -1028,7 +1056,7 @@ class GGUFCatalogDialog(FramelessDialog):
         self._current_palette: Dict[str, str] = {}
         self.hw_snap = get_system_config_snapshot()
         self.models_dir = resolve_target_models_dir()
-        self._current_mode_filter = "all"
+        self._current_mode_filter = "models"
         self._only_ideal_fit = True
         self._search_results: Optional[List[Dict[str, Any]]] = None
         self._search_worker: Optional[_HFSearchWorker] = None
@@ -1290,11 +1318,10 @@ class GGUFCatalogDialog(FramelessDialog):
         filter_row.setSpacing(10)
 
         self.seg_modes = SegmentedWidget(self.body_widget)
-        self.seg_modes.addItem("all", "Все режимы")
-        self.seg_modes.addItem("assistant", "💬 Ассистент")
-        self.seg_modes.addItem("rp", "🎭 Ролевой чат")
-        self.seg_modes.addItem("engineer", "🛠️ Инженер")
-        self.seg_modes.setCurrentItem("all")
+        self.seg_modes.addItem("models", "Модели")
+        self.seg_modes.addItem("downloaded", "Скачанные")
+        self.seg_modes.addItem("downloading", "Скачивание")
+        self.seg_modes.setCurrentItem("models")
         self.seg_modes.currentItemChanged.connect(self._on_mode_filter_changed)
         filter_row.addWidget(self.seg_modes)
 
@@ -1397,52 +1424,270 @@ class GGUFCatalogDialog(FramelessDialog):
             if w is not None:
                 w.deleteLater()
 
+    def _is_model_installed(self, item: Dict[str, Any], installed: set) -> bool:
+        fn = str(item.get("filename") or "")
+        if not fn:
+            return False
+        fn_low = fn.lower()
+        stem_low = Path(fn).stem.lower()
+        return (
+            fn_low in installed
+            or stem_low in installed
+            or (self.models_dir / fn).is_file()
+        )
+
+    def _get_downloaded_models_items(self) -> List[Dict[str, Any]]:
+        """Возвращает список скачанных GGUF-моделей, синхронизированный с ServerConfigResolver.discover_gguf_models()."""
+        vram = int(self.hw_snap.get("vram_total_mb") or 0)
+        ram = float(self.hw_snap.get("ram_total_mb") or 16384.0)
+        vendor = str(self.hw_snap.get("vendor") or "nvidia")
+        is_prim = not bool(self.hw_snap.get("is_pure_compute", False))
+        kv_type = str(self.hw_snap.get("kv_cache_type") or "q8_0")
+
+        curated_by_name: Dict[str, Dict[str, Any]] = {}
+        for m in CURATED_GGUF_MODELS:
+            curated_by_name[m["filename"].lower()] = m
+            curated_by_name[Path(m["filename"]).stem.lower()] = m
+
+        paths_by_resolved: Dict[str, Tuple[str, Path]] = {}
+        try:
+            discovered = ServerConfigResolver.discover_gguf_models()
+            for key, path_obj in discovered.items():
+                p = Path(path_obj)
+                if p.is_file():
+                    paths_by_resolved[str(p.resolve()).lower()] = (key, p)
+        except Exception:
+            pass
+
+        if self.models_dir.is_dir():
+            for f in sorted(self.models_dir.glob("*.gguf"), key=lambda p: p.name.lower()):
+                if f.is_file():
+                    rkey = str(f.resolve()).lower()
+                    if rkey not in paths_by_resolved:
+                        paths_by_resolved[rkey] = (f.stem, f)
+
+        items: List[Dict[str, Any]] = []
+        for _rkey, (disp_key, p) in sorted(paths_by_resolved.items(), key=lambda kv: kv[1][1].name.lower()):
+            fn = p.name
+            fn_low = fn.lower()
+            stem_low = p.stem.lower()
+            try:
+                sz_mb = round(p.stat().st_size / (1024.0 * 1024.0), 1)
+            except Exception:
+                sz_mb = 0.0
+
+            tier, sort_score, badge, detail = evaluate_model_for_hardware(
+                sz_mb, vram, ram, vendor, is_prim, kv_type
+            )
+            curated = curated_by_name.get(fn_low) or curated_by_name.get(stem_low)
+            if curated:
+                item = dict(curated)
+                item["size_mb"] = sz_mb or curated.get("size_mb", 0.0)
+                item["family"] = f"{curated.get('family', 'HF')} • {p.parent.name}/"
+            else:
+                item = {
+                    "id": disp_key,
+                    "title": p.stem,
+                    "family": f"HF / Локальная • {p.parent.name}/",
+                    "repo_id": "",
+                    "filename": fn,
+                    "size_mb": sz_mb,
+                    "modes": ["assistant", "rp", "engineer"],
+                    "badge": "✅ Скачанная GGUF",
+                    "desc": f"Модель синхронизирована с «Выбор моделей и режимов» ({disp_key}).",
+                }
+            item["tier"] = tier
+            item["sort_score"] = sort_score
+            item["hw_badge"] = badge
+            item["hw_detail"] = detail
+            items.append(item)
+
+        return items
+
+    def _get_downloading_models_items(self) -> List[Dict[str, Any]]:
+        """Возвращает активные и приостановленные (.part) загрузки GGUF."""
+        vram = int(self.hw_snap.get("vram_total_mb") or 0)
+        ram = float(self.hw_snap.get("ram_total_mb") or 16384.0)
+        vendor = str(self.hw_snap.get("vendor") or "nvidia")
+        is_prim = not bool(self.hw_snap.get("is_pure_compute", False))
+        kv_type = str(self.hw_snap.get("kv_cache_type") or "q8_0")
+
+        known_by_fn: Dict[str, Dict[str, Any]] = {}
+        for m in CURATED_GGUF_MODELS:
+            known_by_fn[m["filename"].lower()] = m
+        for m in (self._search_results or []):
+            for v in (m.get("variants") or []):
+                v_fn = str(v.get("filename") or "").lower()
+                if v_fn:
+                    merged = dict(m)
+                    merged.update({
+                        "filename": v["filename"],
+                        "size_mb": v.get("size_mb", m.get("size_mb", 0.0)),
+                        "sha256": v.get("sha256", m.get("sha256", "")),
+                    })
+                    known_by_fn[v_fn] = merged
+            m_fn = str(m.get("filename") or "").lower()
+            if m_fn and m_fn not in known_by_fn:
+                known_by_fn[m_fn] = m
+
+        by_fn_low: Dict[str, Dict[str, Any]] = {}
+        active = get_active_download_worker()
+        if active is not None:
+            fn = active.filename
+            fn_low = fn.lower()
+            known = known_by_fn.get(fn_low)
+            sz_mb = round((active.last_total or 0) / (1024.0 * 1024.0), 1) if active.last_total > 0 else float((known or {}).get("size_mb", 0.0))
+            tier, sort_score, badge, detail = evaluate_model_for_hardware(
+                sz_mb or 1.0, vram, ram, vendor, is_prim, kv_type
+            )
+            item = dict(known) if known else {
+                "id": fn,
+                "title": active.model_title or Path(fn).stem,
+                "family": "⏳ Активная загрузка",
+                "repo_id": "",
+                "filename": fn,
+                "size_mb": sz_mb,
+                "sha256": active.expected_sha256,
+                "modes": ["assistant", "rp", "engineer"],
+                "badge": "⏳ Загружается",
+                "desc": f"Файл: {fn}",
+            }
+            item["tier"] = tier
+            item["sort_score"] = sort_score
+            item["hw_badge"] = badge
+            item["hw_detail"] = detail
+            by_fn_low[fn_low] = item
+
+        if self.models_dir.is_dir():
+            for part_p in sorted(self.models_dir.glob("*.gguf.part"), key=lambda p: p.name.lower()):
+                if not part_p.is_file():
+                    continue
+                fn = part_p.name[:-5]  # strip ".part"
+                fn_low = fn.lower()
+                if fn_low in by_fn_low:
+                    continue
+                known = known_by_fn.get(fn_low)
+                meta_info: Dict[str, Any] = {}
+                meta_file = part_p.with_name(part_p.name + ".meta.json")
+                if meta_file.is_file():
+                    try:
+                        import json as _json
+                        loaded_meta = _json.loads(meta_file.read_text(encoding="utf-8"))
+                        if isinstance(loaded_meta, dict):
+                            meta_info = loaded_meta
+                    except Exception:
+                        pass
+
+                sz_mb = float((known or {}).get("size_mb", 0.0))
+                if sz_mb <= 0.0:
+                    total_meta = int(meta_info.get("total_bytes") or 0)
+                    if total_meta > 0:
+                        sz_mb = round(total_meta / (1024.0 * 1024.0), 1)
+                    else:
+                        try:
+                            sz_mb = round(part_p.stat().st_size / (1024.0 * 1024.0), 1)
+                        except Exception:
+                            sz_mb = 0.0
+                tier, sort_score, badge, detail = evaluate_model_for_hardware(
+                    sz_mb or 1.0, vram, ram, vendor, is_prim, kv_type
+                )
+                if known:
+                    item = dict(known)
+                else:
+                    restored_repo = str(meta_info.get("repo_id") or "").strip()
+                    restored_url = str(meta_info.get("url") or "").strip()
+                    restored_title = str(meta_info.get("model_title") or Path(fn).stem).strip()
+                    restored_sha = str(meta_info.get("sha256") or "").strip()
+                    item = {
+                        "id": restored_repo or fn,
+                        "title": restored_title,
+                        "family": f"HF • {restored_repo.split('/')[0]}" if "/" in restored_repo else "⏸ Недокачанная (.part)",
+                        "repo_id": restored_repo,
+                        "url": restored_url,
+                        "filename": fn,
+                        "size_mb": sz_mb,
+                        "sha256": restored_sha,
+                        "modes": ["assistant", "rp", "engineer"],
+                        "badge": "⏸ На паузе",
+                        "desc": f"Репозиторий: {restored_repo}" if restored_repo else f"Незавершённая загрузка в папке {self.models_dir.name}/.",
+                    }
+                item["tier"] = tier
+                item["sort_score"] = sort_score
+                item["hw_badge"] = badge
+                item["hw_detail"] = detail
+                by_fn_low[fn_low] = item
+
+        return list(by_fn_low.values())
+
     def _rebuild_cards(self):
         self._clear_cards_layout()
         installed = self._get_installed_identifiers()
+        tab = "models" if self._current_mode_filter == "all" else (self._current_mode_filter or "models")
 
-        source_list = (
-            self._search_results
-            if self._search_results is not None
-            else self._get_evaluated_curated_models()
-        )
-
-        filtered: List[Dict[str, Any]] = []
-        for item in source_list:
-            if self._current_mode_filter != "all":
-                if self._current_mode_filter not in item.get("modes", []):
-                    continue
-            if self._only_ideal_fit and int(item.get("tier", 0)) > 0:
-                continue
-            filtered.append(item)
-
-        relaxed_notice = ""
-        if not filtered and source_list and self._only_ideal_fit:
-            filtered = [
-                it for it in source_list
-                if (self._current_mode_filter == "all" or self._current_mode_filter in it.get("modes", []))
-                and int(it.get("tier", 0)) <= 1
-            ]
-            if filtered:
-                relaxed_notice = " (показаны модели с частичной выгрузкой в ОЗУ)"
-
-        if self._search_results is not None:
-            q_txt = self.search_input.text().strip()
+        if tab == "downloaded":
+            source_list = self._get_downloaded_models_items()
+            q_txt = self.search_input.text().strip().lower()
+            if q_txt:
+                filtered = [
+                    it for it in source_list
+                    if q_txt in str(it.get("title", "")).lower() or q_txt in str(it.get("filename", "")).lower()
+                ]
+            else:
+                filtered = source_list
             self.lbl_section_status.setText(
-                f"🔎 Результаты поиска по запросу «{q_txt}»: подходящих моделей — {len(filtered)}{relaxed_notice}"
+                f"✅ Скачанные модели (синхронизировано с «Выбор моделей и режимов»): {len(filtered)} шт."
             )
-        else:
-            mode_title = MODE_LABELS.get(self._current_mode_filter, "всех режимов")
+            empty_msg = "Скачанных GGUF-моделей пока нет. Перейдите во вкладку «Модели», чтобы загрузить подходящую модель."
+        elif tab == "downloading":
+            filtered = self._get_downloading_models_items()
             self.lbl_section_status.setText(
-                f"✨ Подобрано для вашей системы ({mode_title}): {len(filtered)} мод.{relaxed_notice}"
+                f"⏳ Активные и недокачанные загрузки: {len(filtered)} шт."
+            )
+            empty_msg = "Нет активных или приостановленных загрузок."
+        else:
+            source_list = (
+                self._search_results
+                if self._search_results is not None
+                else self._get_evaluated_curated_models()
+            )
+            is_search = self._search_results is not None
+
+            filtered = []
+            for item in source_list:
+                if not is_search and self._is_model_installed(item, installed):
+                    continue
+                if self._only_ideal_fit and int(item.get("tier", 0)) > 0:
+                    continue
+                filtered.append(item)
+
+            relaxed_notice = ""
+            if not filtered and source_list and self._only_ideal_fit:
+                filtered = [
+                    it for it in source_list
+                    if (is_search or not self._is_model_installed(it, installed))
+                    and int(it.get("tier", 0)) <= 1
+                ]
+                if filtered:
+                    relaxed_notice = " (показаны модели с частичной выгрузкой в ОЗУ)"
+
+            if is_search:
+                q_txt = self.search_input.text().strip()
+                self.lbl_section_status.setText(
+                    f"🔎 Результаты поиска по запросу «{q_txt}»: подходящих моделей — {len(filtered)}{relaxed_notice}"
+                )
+            else:
+                self.lbl_section_status.setText(
+                    f"✨ Подобрано для вашей системы (Модели): {len(filtered)} мод.{relaxed_notice}"
+                )
+            empty_msg = (
+                "Все подходящие модели из витрины уже скачаны (см. вкладку «Скачанные») "
+                "или отфильтрованы переключателем «Оптимизированные»."
+                if not is_search
+                else "По выбранному фильтру подходящих моделей не найдено. Попробуйте отключить фильтр «Оптимизированные» или изменить запрос."
             )
 
         if not filtered:
-            empty_lbl = BodyLabel(
-                "По выбранному фильтру подходящих моделей не найдено. "
-                "Попробуйте отключить фильтр «Оптимизированные» или изменить запрос.",
-                self.cards_container,
-            )
+            empty_lbl = BodyLabel(empty_msg, self.cards_container)
             empty_lbl.setWordWrap(True)
             empty_lbl.setStyleSheet("color: #94A3B8; padding: 24px;")
             self.cards_layout.addWidget(empty_lbl)
@@ -1467,7 +1712,7 @@ class GGUFCatalogDialog(FramelessDialog):
         self._sync_active_download_to_cards()
 
     def _on_mode_filter_changed(self, route_key: str):
-        self._current_mode_filter = route_key or "all"
+        self._current_mode_filter = "models" if (not route_key or route_key == "all") else route_key
         self._rebuild_cards()
 
     def _on_ideal_toggle_changed(self, checked: bool):
@@ -1533,8 +1778,17 @@ class GGUFCatalogDialog(FramelessDialog):
             )
             return
 
-        repo_id = model_data["repo_id"]
-        filename = model_data["filename"]
+        repo_id = str(model_data.get("repo_id") or "").strip()
+        filename = str(model_data.get("filename") or "").strip()
+        direct_url = str(model_data.get("url") or "").strip()
+        if not filename or (not repo_id and not direct_url):
+            toast_warning(
+                self,
+                "Источник модели не найден",
+                "Не удалось определить репозиторий для докачки. Найдите модель через поиск, чтобы продолжить загрузку.",
+            )
+            return
+
         size_mb = float(model_data.get("size_mb", 0.0))
         title = model_data.get("title", filename)
 
@@ -1557,13 +1811,14 @@ class GGUFCatalogDialog(FramelessDialog):
         except Exception as e:
             logger.debug(f"[GGUFCatalog] disk_usage check skipped: {e}")
 
-        url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+        url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}" if repo_id else direct_url
         expected_sha256 = str(model_data.get("sha256") or "")
         worker = _GGUFDownloadWorker(
             url=url,
             dest_path=dest_path,
             model_title=title,
             expected_sha256=expected_sha256,
+            repo_id=repo_id,
         )
         worker.finished_signal.connect(_on_global_download_finished)
         worker.finished.connect(lambda w=worker: _on_global_download_worker_finished(w))

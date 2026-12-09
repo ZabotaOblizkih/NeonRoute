@@ -7,6 +7,8 @@ services/llama_downloader.py
 скачивает и распаковывает в bin/, проверяя работоспособность.
 """
 
+import collections
+import concurrent.futures
 import errno
 import hashlib
 import json
@@ -313,7 +315,9 @@ def _load_part_meta(meta_path: Path) -> Optional[Dict[str, Any]]:
 
 def _save_part_meta(meta_path: Path, data: Dict[str, Any]) -> None:
     try:
-        meta_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp_meta = meta_path.with_name(meta_path.name + ".tmp")
+        tmp_meta.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp_meta.replace(meta_path)
     except Exception as e:
         logger.debug(f"[LlamaDownloader] Не удалось сохранить метаданные .part ({meta_path.name}): {e}")
 
@@ -384,12 +388,18 @@ def _verify_completed_file(
     if target_sha256:
         actual_sha256 = _compute_file_sha256(temp_path, cancel_event=cancel_event)
         if actual_sha256 != target_sha256:
+            logger.error(
+                f"[LlamaDownloader] Ошибка проверки SHA-256 для {dest_path.name}: "
+                f"ожидалось {target_sha256[:12]}…, получено {actual_sha256[:12]}…. "
+                f"Повреждённый .part-файл удалён."
+            )
             _cleanup_part_files(temp_path, meta_path)
             raise ChecksumMismatchError(
                 f"Контрольная сумма SHA256 не совпадает для {dest_path.name} "
                 f"(ожидалось {target_sha256[:12]}…, получено {actual_sha256[:12]}…). "
                 f"Повреждённый .part-файл удалён."
             )
+        logger.info(f"[LlamaDownloader] SHA-256 подтверждён ({target_sha256[:12]}…) | {dest_path.name}")
     else:
         logger.warning(
             f"[LlamaDownloader] SHA-256 недоступен для {dest_path.name}; "
@@ -399,6 +409,10 @@ def _verify_completed_file(
             with open(temp_path, "rb") as f:
                 magic = f.read(4)
             if magic != b"GGUF":
+                logger.error(
+                    f"[LlamaDownloader] Повреждённый GGUF {dest_path.name}: "
+                    f"ожидался заголовок b'GGUF', получено {magic!r}. .part-файл удалён."
+                )
                 _cleanup_part_files(temp_path, meta_path)
                 raise ChecksumMismatchError(
                     f"Файл {dest_path.name} повреждён (отсутствует заголовок GGUF). "
@@ -414,6 +428,381 @@ def _verify_completed_file(
         pass
 
 
+class _AdaptiveConcurrencyController:
+    """
+    AIMD-регулятор числа параллельных потоков скачивания под текущую пропускную способность сети.
+    Стартует с 2 потоков, плавно наращивает при росте скорости (+12% и выше) и снижает вдвое при ошибках/429/503.
+    """
+
+    def __init__(
+        self,
+        max_workers: int = 6,
+        initial_workers: int = 2,
+        eval_interval: float = 2.0,
+    ):
+        self.max_workers = max(1, int(max_workers))
+        self.current_workers = max(1, min(self.max_workers, int(initial_workers)))
+        self.eval_interval = max(0.2, float(eval_interval))
+        self._lock = threading.Lock()
+        self._window_bytes = 0
+        self._window_errors = 0
+        self._window_start = time.monotonic()
+        self._prev_speed_bps: Optional[float] = None
+        self.last_speed_bps: float = 0.0
+        self._cooldown_until = 0.0
+
+    def record_bytes(self, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        with self._lock:
+            self._window_bytes += nbytes
+
+    def record_error(self) -> int:
+        """Регистрирует сетевую ошибку/429/таймаут и немедленно снижает число потоков (MD)."""
+        with self._lock:
+            self._window_errors += 1
+            self.current_workers = max(1, self.current_workers // 2)
+            self._prev_speed_bps = None
+            self._cooldown_until = time.monotonic() + (self.eval_interval * 2.0)
+            self._window_bytes = 0
+            self._window_start = time.monotonic()
+            return self.current_workers
+
+    def maybe_adjust(self) -> int:
+        """Периодически пересчитывает целевое число потоков на основе измеренной скорости."""
+        now = time.monotonic()
+        with self._lock:
+            elapsed = now - self._window_start
+            if elapsed < self.eval_interval:
+                return self.current_workers
+
+            speed_bps = self._window_bytes / max(0.001, elapsed)
+            self.last_speed_bps = speed_bps
+            errors = self._window_errors
+            self._window_bytes = 0
+            self._window_errors = 0
+            self._window_start = now
+
+            if errors > 0:
+                self.current_workers = max(1, self.current_workers // 2)
+                self._prev_speed_bps = None
+                self._cooldown_until = now + (self.eval_interval * 2.0)
+                return self.current_workers
+
+            if now < self._cooldown_until:
+                return self.current_workers
+
+            if self._prev_speed_bps is None:
+                if self.current_workers < self.max_workers and speed_bps > 0:
+                    self.current_workers += 1
+                self._prev_speed_bps = speed_bps
+            elif speed_bps >= self._prev_speed_bps * 1.12:
+                if self.current_workers < self.max_workers:
+                    self.current_workers += 1
+                self._prev_speed_bps = speed_bps
+            else:
+                self._prev_speed_bps = max(self._prev_speed_bps * 0.9, speed_bps)
+
+            return self.current_workers
+
+
+def _probe_multipart_support(
+    url: str,
+    timeout: int,
+    explicit_sha256: Optional[str],
+    verify_etag_sha256: bool,
+    multipart_threshold_bytes: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    Проверяет поддержку Range/206 и полный размер файла через Range: bytes=0-0.
+    Возвращает метаданные для многопоточной загрузки или None (fallback на 1 поток).
+    """
+    headers = {"User-Agent": USER_AGENT, "Range": "bytes=0-0"}
+    req = urllib.request.Request(url, headers=headers)
+    captured_redirect_headers: Dict[str, str] = {}
+    try:
+        with _open_url_capturing_redirects(req, timeout, captured_redirect_headers) as resp:
+            status_code = getattr(resp, "status", getattr(resp, "code", 200))
+            if status_code != 206:
+                logger.info(
+                    f"[LlamaDownloader] Сервер вернул {status_code} на Range-пробу (многопоточность не поддерживается)"
+                )
+                return None
+            cr_raw = resp.headers.get("Content-Range") if resp.headers else None
+            parsed_cr = _parse_content_range(cr_raw)
+            if parsed_cr is None:
+                logger.warning(f"[LlamaDownloader] Range-проба: некорректный Content-Range={cr_raw!r} -> 1 поток")
+                return None
+            cr_start, _cr_end, total = parsed_cr
+            if cr_start != 0 or total is None or total < multipart_threshold_bytes:
+                return None
+
+            target_sha256 = explicit_sha256
+            if target_sha256 is None and verify_etag_sha256:
+                target_sha256 = (
+                    _normalize_sha256(captured_redirect_headers.get("X-Linked-ETag"))
+                    or _extract_hf_sha256_from_headers(resp.headers)
+                )
+
+            resp_etag = ""
+            if resp.headers and resp.headers.get("ETag"):
+                resp_etag = str(resp.headers.get("ETag")).strip()
+            elif captured_redirect_headers.get("X-Linked-ETag"):
+                resp_etag = str(captured_redirect_headers["X-Linked-ETag"]).strip()
+
+            return {
+                "total_bytes": total,
+                "etag": resp_etag,
+                "sha256": target_sha256,
+            }
+    except Exception as e:
+        logger.warning(f"[LlamaDownloader] Ошибка Range-пробы (откат на 1 поток): {e}")
+        return None
+
+
+def _download_file_multipart(
+    url: str,
+    dest_path: Path,
+    temp_path: Path,
+    meta_path: Path,
+    probe_info: Dict[str, Any],
+    progress_callback: Optional[Callable[[int, int], None]],
+    timeout: int,
+    max_retries: int,
+    retry_delay: float,
+    cancel_event: Optional[Any],
+    max_connections: int,
+    chunk_size_bytes: int,
+    extra_meta: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Умная многопоточная загрузка файла чанками с динамическим AIMD-подбором числа потоков,
+    независимыми файловыми дескрипторами (seek+write) и сохранением карты чанков для паузы/докачки.
+    """
+    total = int(probe_info["total_bytes"])
+    probe_etag = str(probe_info.get("etag") or "")
+    target_sha256 = probe_info.get("sha256")
+    chunk_size = max(1024, int(chunk_size_bytes))
+
+    part_meta = _load_part_meta(meta_path)
+    can_resume = (
+        temp_path.is_file()
+        and temp_path.stat().st_size == total
+        and part_meta is not None
+        and part_meta.get("total_bytes") == total
+        and isinstance(part_meta.get("completed_chunks"), list)
+        and int(part_meta.get("chunk_size") or 0) == chunk_size
+        and (not probe_etag or not part_meta.get("etag") or part_meta.get("etag") == probe_etag)
+    )
+
+    persisted_extra: Dict[str, Any] = {"url": url}
+    if isinstance(part_meta, dict):
+        for k in ("repo_id", "model_title", "url"):
+            if part_meta.get(k):
+                persisted_extra[k] = part_meta[k]
+    if isinstance(extra_meta, dict):
+        for k, v in extra_meta.items():
+            if v:
+                persisted_extra[k] = v
+
+    def _build_meta_payload(chunks: List[int]) -> Dict[str, Any]:
+        payload = dict(persisted_extra)
+        payload.update({
+            "etag": probe_etag,
+            "total_bytes": total,
+            "sha256": target_sha256 or "",
+            "chunk_size": chunk_size,
+            "completed_chunks": chunks,
+        })
+        return payload
+
+    if can_resume:
+        completed_set = {int(i) for i in part_meta["completed_chunks"]}
+    else:
+        _cleanup_part_files(temp_path, meta_path)
+        try:
+            with open(temp_path, "wb") as f:
+                if total > 0:
+                    f.seek(total - 1)
+                    f.write(b"\x00")
+        except OSError as disk_err:
+            logger.error(
+                f"[LlamaDownloader] Ошибка диска при предвыделении {temp_path.name} ({total} байт): {disk_err}"
+            )
+            _cleanup_part_files(temp_path, meta_path)
+            raise
+        completed_set = set()
+        _save_part_meta(meta_path, _build_meta_payload([]))
+
+    all_chunks: List[Tuple[int, int, int]] = []
+    offset = 0
+    idx = 0
+    while offset < total:
+        end = min(total - 1, offset + chunk_size - 1)
+        all_chunks.append((idx, offset, end))
+        offset = end + 1
+        idx += 1
+
+    pending_queue: collections.deque = collections.deque()
+    completed_bytes = 0
+    for c_idx, c_start, c_end in all_chunks:
+        if c_idx in completed_set:
+            completed_bytes += (c_end - c_start + 1)
+        else:
+            pending_queue.append((c_idx, c_start, c_end, 0))
+
+    if not pending_queue:
+        _verify_completed_file(temp_path, meta_path, dest_path, target_sha256, cancel_event=cancel_event)
+        return
+
+    controller = _AdaptiveConcurrencyController(max_workers=max_connections, initial_workers=min(2, max_connections))
+    state_lock = threading.Lock()
+    in_flight_bytes: Dict[int, int] = {}
+    last_error: Optional[Exception] = None
+    fatal_error: Optional[Exception] = None
+    last_meta_save = time.monotonic()
+
+    def _emit_progress() -> None:
+        if not progress_callback:
+            return
+        with state_lock:
+            cur_bytes = completed_bytes + sum(in_flight_bytes.values())
+        progress_callback(min(total, cur_bytes), total)
+
+    def _download_chunk(c_idx: int, c_start: int, c_end: int) -> int:
+        if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+            raise InterruptedError("Загрузка отменена пользователем.")
+        expected_len = c_end - c_start + 1
+        headers = {"User-Agent": USER_AGENT, "Range": f"bytes={c_start}-{c_end}"}
+        if probe_etag:
+            headers["If-Range"] = probe_etag
+
+        req = urllib.request.Request(url, headers=headers)
+        captured: Dict[str, str] = {}
+        written = 0
+        with _open_url_capturing_redirects(req, timeout, captured) as resp:
+            status_code = getattr(resp, "status", getattr(resp, "code", 200))
+            if status_code != 206:
+                raise _IncompleteDownloadError(
+                    f"Сервер вернул {status_code} вместо 206 для чанка {c_idx} ({c_start}-{c_end})."
+                )
+            cr_raw = resp.headers.get("Content-Range") if resp.headers else None
+            parsed_cr = _parse_content_range(cr_raw)
+            if parsed_cr is None or parsed_cr[0] != c_start or (parsed_cr[2] is not None and parsed_cr[2] != total):
+                raise _IncompleteDownloadError(f"Некорректный Content-Range для чанка {c_idx}: {cr_raw!r}")
+
+            with open(temp_path, "r+b") as out_f:
+                out_f.seek(c_start)
+                while written < expected_len:
+                    if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                        raise InterruptedError("Загрузка отменена пользователем.")
+                    to_read = min(65536, expected_len - written)
+                    chunk = resp.read(to_read)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    written += len(chunk)
+                    controller.record_bytes(len(chunk))
+                    with state_lock:
+                        in_flight_bytes[c_idx] = written
+                    _emit_progress()
+
+        if written != expected_len:
+            raise _IncompleteDownloadError(f"Чанк {c_idx} оборван: {written}/{expected_len} байт.")
+        return expected_len
+
+    _emit_progress()
+    logger.info(
+        f"[LlamaDownloader] Режим: многопоточный (AIMD старт={controller.current_workers}, макс={max_connections}) | "
+        f"{dest_path.name} | {total / (1024 * 1024):.1f} МБ | чанков={len(pending_queue)}/{len(all_chunks)} | "
+        f"resume={can_resume} | sha256={'да' if target_sha256 else 'нет'}"
+    )
+
+    last_logged_workers = controller.current_workers
+    active_futures: Dict[concurrent.futures.Future, Tuple[int, int, int, int]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_connections)) as executor:
+        while pending_queue or active_futures:
+            if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                break
+            if fatal_error is not None:
+                break
+
+            target_workers = controller.maybe_adjust()
+            if target_workers != last_logged_workers:
+                if target_workers > last_logged_workers:
+                    logger.info(
+                        f"[LlamaDownloader] AIMD: потоки {last_logged_workers} -> {target_workers} "
+                        f"(скорость {controller.last_speed_bps / (1024 * 1024):.1f} МБ/с) | {dest_path.name}"
+                    )
+                last_logged_workers = target_workers
+            while pending_queue and len(active_futures) < target_workers:
+                if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                    break
+                c_idx, c_start, c_end, attempt_no = pending_queue.popleft()
+                fut = executor.submit(_download_chunk, c_idx, c_start, c_end)
+                active_futures[fut] = (c_idx, c_start, c_end, attempt_no)
+
+            if not active_futures:
+                break
+
+            done, _ = concurrent.futures.wait(
+                active_futures.keys(),
+                timeout=0.25,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                c_idx, c_start, c_end, attempt_no = active_futures.pop(fut)
+                with state_lock:
+                    in_flight_bytes.pop(c_idx, None)
+                try:
+                    chunk_len = fut.result()
+                    with state_lock:
+                        completed_set.add(c_idx)
+                        completed_bytes += chunk_len
+                    now_ts = time.monotonic()
+                    if now_ts - last_meta_save >= 0.5 or not pending_queue:
+                        _save_part_meta(meta_path, _build_meta_payload(sorted(completed_set)))
+                        last_meta_save = now_ts
+                    _emit_progress()
+                except InterruptedError:
+                    pending_queue.appendleft((c_idx, c_start, c_end, attempt_no))
+                except Exception as exc:
+                    last_error = exc
+                    new_w = controller.record_error()
+                    last_logged_workers = new_w
+                    next_attempt = attempt_no + 1
+                    logger.warning(
+                        f"[LlamaDownloader] Ошибка чанка {c_idx} ({dest_path.name}, "
+                        f"попытка {next_attempt}/{max_retries}, потоки->{new_w}): {exc}"
+                    )
+                    if next_attempt < max_retries:
+                        backoff = min(8.0, retry_delay * (2 ** attempt_no))
+                        if cancel_event is not None and hasattr(cancel_event, "wait"):
+                            if cancel_event.wait(backoff):
+                                break
+                        else:
+                            time.sleep(backoff)
+                        pending_queue.append((c_idx, c_start, c_end, next_attempt))
+                    else:
+                        logger.error(
+                            f"[LlamaDownloader] Критическая ошибка чанка {c_idx} ({dest_path.name}): "
+                            f"исчерпаны {max_retries} попытки ({exc})"
+                        )
+                        fatal_error = exc
+                        break
+
+    _save_part_meta(meta_path, _build_meta_payload(sorted(completed_set)))
+
+    if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+        raise InterruptedError("Загрузка отменена пользователем.")
+    if fatal_error is not None:
+        raise fatal_error
+    if last_error is not None and len(completed_set) < len(all_chunks):
+        raise last_error
+
+    _verify_completed_file(temp_path, meta_path, dest_path, target_sha256, cancel_event=cancel_event)
+
+
 def download_file(
     url: str,
     dest_path: Path,
@@ -424,11 +813,16 @@ def download_file(
     cancel_event: Optional[Any] = None,
     expected_sha256: Optional[str] = None,
     verify_etag_sha256: bool = False,
+    adaptive_multipart: bool = False,
+    max_connections: int = 6,
+    multipart_threshold_bytes: int = 16 * 1024 * 1024,
+    chunk_size_bytes: int = 8 * 1024 * 1024,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Скачивает файл по прямой ссылке с поддержкой безопасной докачки (Range/If-Range/Content-Range),
     sidecar-метаданных .part.meta.json, перехватом X-Linked-ETag до 302-редиректа,
-    экспоненциальными повторами при обрывах и проверкой SHA256.
+    опциональной умной многопоточностью (AIMD), экспоненциальными повторами и проверкой SHA256.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = dest_path.with_suffix(dest_path.suffix + ".part")
@@ -436,6 +830,35 @@ def download_file(
 
     last_error: Optional[Exception] = None
     explicit_sha256 = _normalize_sha256(expected_sha256)
+
+    if adaptive_multipart and max_connections > 1:
+        if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+            raise InterruptedError("Загрузка отменена пользователем.")
+        probe_info = _probe_multipart_support(
+            url=url,
+            timeout=timeout,
+            explicit_sha256=explicit_sha256,
+            verify_etag_sha256=verify_etag_sha256,
+            multipart_threshold_bytes=multipart_threshold_bytes,
+        )
+        if probe_info is not None:
+            _download_file_multipart(
+                url=url,
+                dest_path=dest_path,
+                temp_path=temp_path,
+                meta_path=meta_path,
+                probe_info=probe_info,
+                progress_callback=progress_callback,
+                timeout=timeout,
+                max_retries=max_retries,
+                retry_delay=retry_delay,
+                cancel_event=cancel_event,
+                max_connections=max_connections,
+                chunk_size_bytes=chunk_size_bytes,
+                extra_meta=metadata,
+            )
+            return
+        logger.info(f"[LlamaDownloader] Режим: однопоточный (Range/порог не активен) | {dest_path.name}")
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -557,14 +980,21 @@ def download_file(
                     downloaded = 0
                     total = content_len
 
-                _save_part_meta(
-                    meta_path,
-                    {
-                        "etag": resp_etag,
-                        "total_bytes": total,
-                        "sha256": target_sha256 or "",
-                    },
-                )
+                meta_payload: Dict[str, Any] = {"url": url}
+                if isinstance(part_meta, dict):
+                    for k in ("repo_id", "model_title", "url"):
+                        if part_meta.get(k):
+                            meta_payload[k] = part_meta[k]
+                if isinstance(metadata, dict):
+                    for k, v in metadata.items():
+                        if v:
+                            meta_payload[k] = v
+                meta_payload.update({
+                    "etag": resp_etag,
+                    "total_bytes": total,
+                    "sha256": target_sha256 or "",
+                })
+                _save_part_meta(meta_path, meta_payload)
 
                 with open(temp_path, mode) as out_f:
                     if mode == "r+b":
@@ -618,6 +1048,9 @@ def download_file(
                 break
 
     if last_error:
+        logger.error(
+            f"[LlamaDownloader] Загрузка {dest_path.name} провалена после {max_retries} попыток: {last_error}"
+        )
         raise last_error
 
 
