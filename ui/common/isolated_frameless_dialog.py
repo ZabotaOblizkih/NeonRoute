@@ -8,8 +8,9 @@ while preserving logical parent references for adaptive palette & centering.
 from typing import Optional
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from qframelesswindow import FramelessDialog
+from qfluentwidgets import FluentTitleBar, PrimaryPushButton, PushButton
 
 
 class IsolatedFramelessDialog(FramelessDialog):
@@ -57,3 +58,85 @@ class IsolatedFramelessDialog(FramelessDialog):
         while QApplication.overrideCursor() is not None:
             QApplication.restoreOverrideCursor()
         super().accept()
+
+
+class ConfirmDialog(IsolatedFramelessDialog):
+    """
+    Унифицированный модальный диалог подтверждения на базе IsolatedFramelessDialog.
+    Заменяет вложенный qfluentwidgets.MessageBox (MaskDialogBase) поверх модальных окон,
+    исключая дедлоки фокуса/маски и сохраняя совместимость с yesButton / cancelButton.
+    """
+
+    def __init__(
+        self,
+        title: str,
+        content: str,
+        parent: Optional[QWidget] = None,
+        yes_text: str = "Да",
+        cancel_text: str = "Отмена",
+    ):
+        super().__init__(parent=parent)
+        self.setObjectName("ConfirmDialog")
+        self.setWindowTitle(f"{title} — NeonRoute" if title else "Подтверждение — NeonRoute")
+        self.setMinimumWidth(420)
+        self.setMaximumWidth(560)
+
+        title_bar = FluentTitleBar(self)
+        title_bar.minBtn.hide()
+        title_bar.maxBtn.hide()
+        title_bar.setDoubleClickEnabled(False)
+        self.setTitleBar(title_bar)
+        self.titleBar.raise_()
+
+        self.setStyleSheet("""
+            QDialog#ConfirmDialog {
+                background-color: #111827;
+                border: 1px solid rgba(148, 163, 184, 0.25);
+                border-radius: 12px;
+            }
+            QLabel#confirmTitleLabel {
+                color: #F8FAFC;
+                font-size: 16px;
+                font-weight: 700;
+            }
+            QLabel#confirmContentLabel {
+                color: #CBD5E1;
+                font-size: 13px;
+            }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 52, 24, 22)
+        layout.setSpacing(12)
+
+        self.titleLabel = QLabel(title, self)
+        self.titleLabel.setObjectName("confirmTitleLabel")
+        self.titleLabel.setWordWrap(True)
+        layout.addWidget(self.titleLabel)
+
+        self.contentLabel = QLabel(content, self)
+        self.contentLabel.setObjectName("confirmContentLabel")
+        self.contentLabel.setWordWrap(True)
+        self.contentLabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.contentLabel)
+
+        layout.addSpacing(8)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        btn_row.addStretch(1)
+
+        self.yesButton = PrimaryPushButton(yes_text, self)
+        self.yesButton.setMinimumWidth(110)
+        self.yesButton.setDefault(True)
+        self.yesButton.clicked.connect(self.accept)
+
+        self.cancelButton = PushButton(cancel_text, self)
+        self.cancelButton.setMinimumWidth(110)
+        self.cancelButton.clicked.connect(self.reject)
+
+        btn_row.addWidget(self.yesButton)
+        btn_row.addWidget(self.cancelButton)
+        layout.addLayout(btn_row)
+
+        self.adjustSize()

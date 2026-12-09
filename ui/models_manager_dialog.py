@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
     QHeaderView, QMessageBox, QFrame, QWidget, QApplication,
     QSplitter, QFormLayout, QScrollArea
 )
-from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog, ConfirmDialog as MessageBox
 from qfluentwidgets import (
     FluentTitleBar,
     LineEdit,
@@ -37,7 +37,6 @@ from qfluentwidgets import (
     qconfig,
     InfoBar,
     InfoBarPosition,
-    MessageBox,
 )
 
 from services.model_router import ModelRouter

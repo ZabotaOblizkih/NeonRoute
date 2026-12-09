@@ -473,6 +473,29 @@ def fetch_github_catalog(
     return data, None
 
 
+_GENERIC_ALIAS_STOPWORDS = frozenset({
+    "anime",
+    "realistic",
+    "fantasy",
+    "artistic",
+    "cyber",
+    "photo",
+    "portrait",
+    "hentai",
+    "nsfw",
+    "illustration",
+    "cartoon",
+    "style",
+    "model",
+    "checkpoint",
+    "diffusion",
+    "hyper",
+    "turbo",
+    "lightning",
+    "illustrious",
+})
+
+
 def match_catalog_entry(
     catalog: Dict[str, Any],
     checkpoint_name: str,
@@ -485,7 +508,7 @@ def match_catalog_entry(
     1. Exact SHA-256
     2. Exact canonical_key (with architecture)
     3. Exact alias / normalized candidate match
-    4. Safe token match (tokens >= 5 chars only, no arch conflict)
+    4. Safe token match (tokens >= 6 chars, excluding generic style stopwords, no arch conflict)
     """
     models = catalog.get("models", [])
     if not models:
@@ -526,10 +549,10 @@ def match_catalog_entry(
         aliases = safe_str_list(match_sec.get("aliases"))
         for alias in aliases:
             alias_clean = re.sub(r"[^a-z0-9а-яё]", "", alias.lower())
-            if alias_clean and alias_clean in candidates_clean:
+            if alias_clean and alias_clean not in _GENERIC_ALIAS_STOPWORDS and alias_clean in candidates_clean:
                 return entry
 
-    # 4. Safe long-token match (>= 5 chars, avoiding generic short names)
+    # 4. Safe long-token match (>= 6 chars, excluding generic style stopwords)
     for entry in models:
         match_sec = entry.get("match") or {}
         pipe_sec = entry.get("pipeline") or {}
@@ -540,7 +563,11 @@ def match_catalog_entry(
         c_key_base = safe_str(match_sec.get("canonical_key")).split("::")[-1]
         for ref in [c_key_base] + aliases:
             ref_clean = re.sub(r"[^a-z0-9а-яё]", "", ref.lower())
-            if len(ref_clean) >= 5 and any(len(c) >= 5 and (ref_clean == c or ref_clean in c) for c in candidates_clean):
+            if (
+                len(ref_clean) >= 6
+                and ref_clean not in _GENERIC_ALIAS_STOPWORDS
+                and any(len(c) >= 6 and (ref_clean == c or ref_clean in c) for c in candidates_clean)
+            ):
                 return entry
 
     return None

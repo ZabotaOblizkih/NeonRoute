@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QFrame, QLabel,
     QStackedWidget, QSplitter, QListWidgetItem
 )
-from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog, ConfirmDialog
 from qfluentwidgets import (
     FluentTitleBar,
     TitleLabel,
@@ -31,7 +31,6 @@ from qfluentwidgets import (
     FlowLayout,
     InfoBar,
     InfoBarPosition,
-    MessageBox,
     IconWidget,
     SegmentedWidget,
     LineEdit,
@@ -899,13 +898,13 @@ class KnowledgeManagerDialog(IsolatedFramelessDialog):
             )
             return
 
-        box = MessageBox(
+        box = ConfirmDialog(
             "Удаление скилла",
             f"Вы действительно хотите удалить скилл «{title}»?",
-            self
+            self,
+            yes_text="Удалить",
+            cancel_text="Отмена",
         )
-        box.yesButton.setText("Удалить")
-        box.cancelButton.setText("Отмена")
 
         if box.exec():
             router = self._get_router()
@@ -1102,13 +1101,13 @@ class KnowledgeManagerDialog(IsolatedFramelessDialog):
 
     def _on_delete_document(self, filename: str):
         """Удаление документа с подтверждением пользователя."""
-        box = MessageBox(
+        box = ConfirmDialog(
             "Удаление документа",
             f"Вы действительно хотите удалить документ «{filename}» из базы знаний?",
-            self
+            self,
+            yes_text="Удалить",
+            cancel_text="Отмена",
         )
-        box.yesButton.setText("Удалить")
-        box.cancelButton.setText("Отмена")
 
         if box.exec():
             success = KnowledgeManager.delete_file(filename)

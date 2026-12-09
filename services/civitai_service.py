@@ -398,6 +398,7 @@ def fetch_civitai_parameters(
     checkpoint_name: str,
     cancel_check: Optional[Callable[[], bool]] = None,
     autofill_id: Optional[str] = None,
+    architecture: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Каскадный резолвер параметров модели:
@@ -408,6 +409,7 @@ def fetch_civitai_parameters(
     from services.model_catalog_service import resolve_model_presets
     return resolve_model_presets(
         checkpoint_name=checkpoint_name,
+        architecture=architecture,
         cancel_check=cancel_check,
         autofill_id=autofill_id,
     )

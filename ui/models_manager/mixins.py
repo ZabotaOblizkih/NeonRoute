@@ -22,9 +22,9 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     InfoBar as _QFWInfoBar,
     InfoBarPosition as _QFWInfoBarPosition,
-    MessageBox as _QFWMessageBox,
     FluentIcon as FIF,
 )
+from ui.common.isolated_frameless_dialog import ConfirmDialog as _SafeConfirmDialog
 
 
 def _reset_cursor_start(widget: Any) -> None:
@@ -53,7 +53,7 @@ class _DynamicModuleProxy:
 
 
 InfoBar = _DynamicModuleProxy("InfoBar", _QFWInfoBar)
-MessageBox = _DynamicModuleProxy("MessageBox", _QFWMessageBox)
+MessageBox = _DynamicModuleProxy("MessageBox", _SafeConfirmDialog)
 InfoBarPosition = _DynamicModuleProxy("InfoBarPosition", _QFWInfoBarPosition)
 
 from services.art_director.geometry import is_xl_model
@@ -1045,7 +1045,18 @@ class ForgeCivitaiSyncMixin:
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
 
         try:
-            worker = CivitaiParamsWorker(checkpoint, autofill_id=autofill_id, parent=None)
+            row_data = self.row_widgets[target_row]
+            row_arch = safe_str(
+                (row_data.get("pipeline") or {}).get("architecture") or row_data.get("architecture")
+            ) or None
+            if not row_arch and is_xl_model(model_name):
+                row_arch = "sdxl"
+            worker = CivitaiParamsWorker(
+                checkpoint,
+                autofill_id=autofill_id,
+                architecture=row_arch,
+                parent=None,
+            )
             self._civitai_worker = worker
             worker.params_ready.connect(self._on_civitai_params_ready)
             worker.error_occurred.connect(self._on_civitai_params_error)

@@ -183,10 +183,17 @@ class CivitaiParamsWorker(QThread):
     params_ready = pyqtSignal(dict)
     error_occurred = pyqtSignal(str)
 
-    def __init__(self, checkpoint: str, autofill_id: Optional[str] = None, parent=None):
+    def __init__(
+        self,
+        checkpoint: str,
+        autofill_id: Optional[str] = None,
+        architecture: Optional[str] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.checkpoint = checkpoint
         self.autofill_id = autofill_id
+        self.architecture = architecture
         self._is_aborted = False
 
     def abort(self):
@@ -205,6 +212,7 @@ class CivitaiParamsWorker(QThread):
                 self.checkpoint,
                 cancel_check=self.isInterruptionRequested,
                 autofill_id=self.autofill_id,
+                architecture=self.architecture,
             )
             if not (self._is_aborted or self.isInterruptionRequested()):
                 logger.info(

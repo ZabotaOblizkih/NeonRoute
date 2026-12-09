@@ -306,3 +306,61 @@ def test_build_model_catalog_append_upsert_never_deletes_entries(tmp_path):
     assert "sd15::model_c" in by_key2
     assert by_key2["sdxl::model_b"]["pipeline"]["steps"] == 32
     assert by_key2["sd15::model_c"]["style_and_prompts"]["routing_description"] == "Desc C"
+
+
+def test_match_catalog_entry_rejects_generic_style_aliases():
+    """
+    Регрессия: общие жанровые алиасы ('anime', 'cyber', 'realistic', 'fantasy')
+    не должны приводить к ложному совпадению несвязанных чекпоинтов
+    вроде NovaAnimeILV190.safetensors с sd15::meinahentai_v5final.
+    """
+    from services.model_catalog_service import match_catalog_entry
+
+    catalog = {
+        "schema_version": 1,
+        "models": [
+            {
+                "match": {
+                    "canonical_key": "sd15::meinahentai_v5final",
+                    "aliases": ["meinahentai_v5Final", "meinahentai", "anime"],
+                    "sha256": None,
+                },
+                "pipeline": {"architecture": "sd15"},
+            },
+            {
+                "match": {
+                    "canonical_key": "sd15::cyberrealistic_classic",
+                    "aliases": ["cyberrealistic", "cyber"],
+                    "sha256": None,
+                },
+                "pipeline": {"architecture": "sd15"},
+            },
+            {
+                "match": {
+                    "canonical_key": "sd15::realisticvisionv60b1_v51hypervae",
+                    "aliases": ["realisticvision", "realistic"],
+                    "sha256": None,
+                },
+                "pipeline": {"architecture": "sd15"},
+            },
+            {
+                "match": {
+                    "canonical_key": "sd15::dreamshaper_8",
+                    "aliases": ["dreamshaper_8", "fantasy", "artistic"],
+                    "sha256": None,
+                },
+                "pipeline": {"architecture": "sd15"},
+            },
+        ],
+    }
+
+    assert match_catalog_entry(catalog, "NovaAnimeILV190.safetensors", architecture=None) is None
+    assert match_catalog_entry(catalog, "CyberpunkWorldXL.safetensors", architecture=None) is None
+    assert match_catalog_entry(catalog, "RealisticPonyV3.safetensors", architecture=None) is None
+    assert match_catalog_entry(catalog, "FantasyArtXL.safetensors", architecture=None) is None
+
+    # Легитимные совпадения по реальному имени модели сохраняются
+    hit_meina = match_catalog_entry(catalog, "meinahentai_v5Final.safetensors", architecture=None)
+    assert hit_meina is not None and hit_meina["match"]["canonical_key"] == "sd15::meinahentai_v5final"
+    hit_ds = match_catalog_entry(catalog, "DreamShaper_8_pruned.safetensors", architecture=None)
+    assert hit_ds is not None and hit_ds["match"]["canonical_key"] == "sd15::dreamshaper_8"

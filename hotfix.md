@@ -1,5 +1,20 @@
 # История изменений и релизов NeonRoute
 
+## Модальная безопасность подтверждений и защита матчинга каталога моделей (2026-12-10)
+
+> **Ключевое обновление:** устранено зависание интерфейса при автонастройке модели в `ModelsManagerDialog` из-за вложенного `qfluentwidgets.MessageBox` (`MaskDialogBase`) и исправлено ложное срабатывание каталога пресетов по общим жанровым алиасам (`"anime"` и др.).
+
+### Что изменилось
+
+- **Единый модальный диалог подтверждения (`ui/common/isolated_frameless_dialog.py`, `ui/models_manager_dialog.py`, `ui/models_manager/mixins.py`, `ui/dialogs/knowledge_manager_dialog.py`):**
+  - Добавлен `ConfirmDialog(IsolatedFramelessDialog)` — полноценное top-level модальное окно (`ApplicationModal`, центрирование от `logical_parent()`, сброс `overrideCursor` в `accept()`/`reject()`) с совместимым интерфейсом `yesButton` / `cancelButton`.
+  - Все вложенные вызовы `qfluentwidgets.MessageBox` (`MaskDialogBase`) в `ModelsManagerDialog` и `KnowledgeManagerDialog` переведены на `ConfirmDialog`, что исключает блокировку ввода/фокуса поверх модальных окон (Инвариант 8).
+- **Защита матчинга каталога и проброс архитектуры (`services/model_catalog_service.py`, `services/civitai_service.py`, `ui/models_manager/workers.py`, `ui/models_manager/mixins.py`):**
+  - В `match_catalog_entry()` добавлен фильтр `_GENERIC_ALIAS_STOPWORDS` (`"anime"`, `"realistic"`, `"fantasy"`, `"artistic"`, `"cyber"`, `"photo"`, `"illustrious"` и др.) и повышен порог длины токена до 6 символов, чтобы модели вроде `NovaAnimeILV190.safetensors` не матчились с чужими профилями (`sd15::meinahentai_v5final`).
+  - Из выбранной строки `ModelsManagerDialog` в `CivitaiParamsWorker` -> `fetch_civitai_parameters()` -> `resolve_model_presets()` теперь передаётся известная архитектура строки.
+- **Тесты (`tests/unit/test_modal_safety_guard.py`, `tests/unit/test_model_catalog_service.py`):**
+  - Добавлен AST-аудит на запрет импортов `MessageBox`/`MessageBoxBase`/`MaskDialogBase` в модальных диалогах (`ui/models_manager/`, `ui/dialogs/`), тесты `ConfirmDialog` и регрессионный тест `test_match_catalog_entry_rejects_generic_style_aliases`.
+
 ## Надёжная многопоточная загрузка моделей (HuggingFace GGUF + Civitai), пауза/остановка и редизайн вкладок (2026-12-09 — 2026-12-10)
 
 > **Ключевое обновление:** устранена причина ложных сбоев сверки SHA-256 и удаления `.part`-файлов при скачивании GGUF с HuggingFace/XetHub CDN, внедрена адаптивная многопоточная загрузка (AIMD) с автоподстройкой под сеть для обоих каталогов (GGUF и Civitai), безопасная докачка с `.part.meta.json`, управление загрузкой («Пауза» / «Остановить» с подтверждением и очисткой кэша) и обновлённые вкладки каталога GGUF («Модели» / «Скачанные» / «Скачивание»).
