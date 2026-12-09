@@ -394,9 +394,32 @@ class CleanCacheDialog(IsolatedFramelessDialog):
                 border-radius: 10px;
                 padding: 12px;
             }}
-            QLabel {{
-                color: #E2E8F0;
+            QWidget#CleanCacheBody QLabel {{
+                color: {palette['text_primary']};
                 background: transparent;
+            }}
+            QMessageBox {{
+                background-color: {palette['bg']};
+                color: {palette['text_primary']};
+            }}
+            QMessageBox QLabel {{
+                color: {palette['text_primary']};
+                background: transparent;
+                font-size: 13px;
+            }}
+            QMessageBox QPushButton {{
+                background-color: {palette['btn']};
+                color: {palette['text_primary']};
+                border: 1px solid {palette['btn_border']};
+                border-radius: 6px;
+                padding: 6px 18px;
+                min-width: 72px;
+                font-weight: 600;
+            }}
+            QMessageBox QPushButton:hover {{
+                background-color: {palette['accent']};
+                border-color: {palette['accent']};
+                color: {palette['btn_hover_text']};
             }}
             QCheckBox {{
                 color: #E2E8F0;

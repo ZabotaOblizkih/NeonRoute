@@ -576,25 +576,62 @@ class GalleryDnaPartyMixin:
         if not self.active_entry:
             return
         card = self.active_entry["card"]
-        
+        card_path = Path(self.active_entry["path"]).resolve()
+
         # Определяем целевое имя: если выбран конкретный сопартиец — ищем его
         target_name = card.name
         if 0 <= self.active_companion_idx < len(getattr(card, "companions", [])):
             target_name = card.companions[self.active_companion_idx]["name"]
-        
+
         # Очищаем имя от лишних приписок ("Кай и Эйла - Рабыни" -> "Кай", отсекаем скобки)
         clean_query = re.sub(r'[\(\[].*?[\)\]]', '', target_name)
         clean_query = clean_query.split('-')[0].split('—')[0].strip()
 
-        from ui.dialogs.civitai_lora_dialog import CivitaiLoraDialog
-        dlg = CivitaiLoraDialog(
-            character_name=target_name,
+        from ui.dialogs.civitai_catalog_dialog import CivitaiCatalogDialog
+        dlg = CivitaiCatalogDialog(
+            target_dir=None,
+            parent=self,
             initial_query=clean_query,
-            active_architecture="SD 1.5",
-            parent=self
+            initial_type="LORA",
         )
-        dlg.lora_installed.connect(self._on_lora_installed_for_card)
-        dlg.exec()
+
+        def _on_installed(model_info: dict, _name=target_name, _path=card_path):
+            self._on_civitai_catalog_lora_installed(model_info, _name, _path)
+
+        dlg.model_installed.connect(_on_installed)
+        try:
+            dlg.exec()
+        finally:
+            try:
+                dlg.model_installed.disconnect(_on_installed)
+            except Exception:
+                pass
+
+    def _on_civitai_catalog_lora_installed(
+        self,
+        model_info: dict,
+        character_name: str,
+        expected_card_path: Optional[Path] = None,
+    ):
+        """Обрабатывает установку LoRA из единого CivitaiCatalogDialog для активной карточки."""
+        if not isinstance(model_info, dict):
+            return
+        m_type = str(model_info.get("type") or "").strip().upper()
+        if m_type not in ("LORA", "LOCON", "DORA"):
+            return
+        if getattr(self, "_is_closing", False) or not self.isVisible():
+            return
+        if not self.active_entry:
+            return
+        if expected_card_path is not None and Path(self.active_entry["path"]).resolve() != expected_card_path:
+            return
+
+        raw_path = model_info.get("path") or model_info.get("filename") or ""
+        file_stem = Path(raw_path).stem if raw_path else ""
+        if not file_stem:
+            return
+        trained_words = list(model_info.get("trained_words") or model_info.get("triggers") or [])
+        self._on_lora_installed_for_card(file_stem, character_name, trained_words)
 
     def _on_lora_installed_for_card(self, file_stem: str, character_name: str, trained_words: list):
         """Предлагает добавить тег LoRA и триггерные слова в поле Visual DNA карточки."""

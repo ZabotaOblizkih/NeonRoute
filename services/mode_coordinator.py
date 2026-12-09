@@ -187,7 +187,33 @@ class ModeCoordinator:
         if hasattr(self.mw, "_remove_typing_loader"):
             self.mw._remove_typing_loader()
 
-        # 8. Принудительная сборка мусора (освобождение RAM/VRAM-ссылок)
+        # 8. Безопасное отложенное планирование сборки мусора после завершения цикла DeferredDelete Qt
+        self._schedule_deferred_gc()
+
+    def _schedule_deferred_gc(self):
+        """Планирует gc.collect() асинхронно после обработки очереди DeferredDelete/destroyed в Qt."""
+        if getattr(self, "_gc_scheduled", False):
+            return
+        try:
+            from PyQt6.QtWidgets import QApplication
+            from PyQt6.QtCore import QTimer
+            if QApplication.instance() is None:
+                return
+            self._gc_scheduled = True
+            QTimer.singleShot(250, self._run_deferred_gc)
+        except Exception:
+            self._gc_scheduled = False
+
+    def _run_deferred_gc(self):
+        self._gc_scheduled = False
+        if not self.mw or getattr(self.mw, "_is_closing", False) or getattr(self.mw, "_shutdown_started", False):
+            return
+        try:
+            from PyQt6 import sip
+            if hasattr(self.mw, "__class__") and sip.isdeleted(self.mw):
+                return
+        except Exception:
+            pass
         gc.collect()
 
     def _teardown_engineer_subsystem(self):

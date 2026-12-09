@@ -21,7 +21,7 @@ logger = logging.getLogger("NeonRoute.TaskLifecycle")
 class _VoiceResultBridge(QObject):
     """Thread-safe Qt signal bridge for VoiceWorker background completions."""
 
-    tts_ready = pyqtSignal(object, object)
+    tts_ready = pyqtSignal(object, object, object)
     tts_failed = pyqtSignal(object, str)
     tts_aborted = pyqtSignal(object)
 
@@ -298,14 +298,91 @@ class TaskLifecycleMixin:
             self._voice_result_bridge = bridge
         return bridge
 
-    def _on_voice_tts_ready(self, target_message: Any, wav_path: Any) -> None:
-        if target_message is not None and isinstance(wav_path, Path):
+    def _persist_message_audio_path(
+        self,
+        wav_path: Path,
+        *,
+        target_message: Any = None,
+        session_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+        message_text: Optional[str] = None,
+    ) -> bool:
+        """Persists generated TTS audio_path into active or background session without crashing on deleted bubbles."""
+        if not wav_path:
+            return False
+        norm_audio = str(Path(wav_path).resolve())
+
+        mid = message_id or getattr(target_message, "message_id", None)
+        mtxt = message_text
+        if not mtxt and target_message is not None:
             try:
-                _ = target_message.objectName()
-                if hasattr(target_message, "attach_audio"):
-                    target_message.attach_audio(wav_path)
+                mtxt = getattr(target_message, "original_text", None) or getattr(target_message, "raw_text", None)
             except RuntimeError:
-                pass
+                mtxt = None
+
+        def _apply_to_messages(msgs: Any) -> bool:
+            if not isinstance(msgs, list):
+                return False
+            if mid:
+                for m in reversed(msgs):
+                    if isinstance(m, dict) and m.get("id") == mid:
+                        m["audio_path"] = norm_audio
+                        return True
+                return False
+            if mtxt:
+                for m in reversed(msgs):
+                    if isinstance(m, dict) and not m.get("is_user") and m.get("text") == mtxt:
+                        m["audio_path"] = norm_audio
+                        return True
+            return False
+
+        cur_sess_id = self.current_session.get("id") if getattr(self, "current_session", None) else None
+        if session_id and cur_sess_id != session_id:
+            target_sess = SessionManager.load_session(session_id)
+            if isinstance(target_sess, dict) and _apply_to_messages(target_sess.get("messages")):
+                SessionManager.save_session(target_sess)
+                return True
+            return False
+
+        if getattr(self, "current_session", None) and _apply_to_messages(self.current_session.get("messages")):
+            if hasattr(self, "_save_current_session"):
+                self._save_current_session()
+            return True
+        return False
+
+    def _on_voice_tts_ready(self, target_message: Any, wav_path: Any, tts_ctx: Any = None) -> None:
+        ctx = tts_ctx if isinstance(tts_ctx, dict) else {}
+        sess_id = ctx.get("session_id")
+        msg_id = ctx.get("message_id")
+        msg_text = ctx.get("message_text")
+
+        if isinstance(wav_path, (Path, str)) and wav_path:
+            wav_p = Path(wav_path)
+            widget_alive = False
+            if target_message is not None and not getattr(target_message, "_is_deleted", False):
+                try:
+                    from PyQt6 import sip
+                    if not sip.isdeleted(target_message):
+                        _ = target_message.objectName()
+                        widget_alive = True
+                        if hasattr(target_message, "attach_audio"):
+                            target_message.attach_audio(wav_p)
+                except (RuntimeError, Exception):
+                    widget_alive = False
+
+            cur_sess_id = self.current_session.get("id") if getattr(self, "current_session", None) else None
+            # Если мы остались в той же сессии, но виджет уже удалён пользователем — не пишем audio_path обратно
+            same_session_deleted = bool(
+                target_message is not None and not widget_alive and (sess_id is None or sess_id == cur_sess_id)
+            )
+            if not same_session_deleted:
+                self._persist_message_audio_path(
+                    wav_p,
+                    target_message=target_message if widget_alive else None,
+                    session_id=sess_id,
+                    message_id=msg_id,
+                    message_text=msg_text,
+                )
         if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
             self.statusBar().showMessage("Озвучка готова.", 3000)
 
@@ -327,6 +404,14 @@ class TaskLifecycleMixin:
         if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
             self.statusBar().showMessage("Озвучивание сообщения (CPU)...")
 
+        tts_ctx = {
+            "session_id": self.current_session.get("id") if getattr(self, "current_session", None) else None,
+            "message_id": getattr(target_message, "message_id", None) if target_message is not None else None,
+            "message_text": (
+                getattr(target_message, "original_text", None) or getattr(target_message, "raw_text", None)
+            ) if target_message is not None else None,
+        }
+
         handle = get_voice_worker().submit_tts(
             self.tts_service.synthesize,
             kwargs={
@@ -334,7 +419,7 @@ class TaskLifecycleMixin:
                 "voice_mode": voice_mode,
                 "mode": str(mode_val or "assistant"),
             },
-            on_done=lambda wav_path, w=target_message: bridge.tts_ready.emit(w, wav_path),
+            on_done=lambda wav_path, w=target_message, ctx=tts_ctx: bridge.tts_ready.emit(w, wav_path, ctx),
             on_error=lambda exc, w=target_message: bridge.tts_failed.emit(w, str(exc)),
             on_aborted=lambda w=target_message: bridge.tts_aborted.emit(w),
             preempt_previous=True,

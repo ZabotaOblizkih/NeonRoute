@@ -69,7 +69,7 @@ echo [2/6] Checking pip...
 "%PYTHON_BIN%" -m pip --version >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
     for /f "tokens=*" %%p in ('"%PYTHON_BIN%" -m pip --version 2^>^&1') do (
-        echo [OK] %%p ^(skipping self-upgrade^)
+        echo [OK] %%p - skipping self-upgrade
     )
 ) else (
     echo [INFO] pip is missing or broken. Restoring via ensurepip...

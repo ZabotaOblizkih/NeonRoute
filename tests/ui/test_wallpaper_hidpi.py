@@ -180,15 +180,17 @@ def test_apply_chat_background_transparency_and_session_switching(tmp_path, qtbo
     win._apply_chat_background()
     assert not win.chat_viewport.has_background()
 
-    # 2. Session with a valid personal scene background -> viewport must render scene background
+    # 2. Session with a valid personal scene background -> full-window _session_bg_pixmap is set, viewport stays transparent
     test_img = tmp_path / "scene.png"
     global_pix.save(str(test_img))
     win.current_session = {"id": "sess_2", "background_image": str(test_img)}
     win._apply_chat_background()
-    assert win.chat_viewport.has_background()
+    assert not win.chat_viewport.has_background()
+    assert getattr(win, "_session_bg_pixmap", None) is not None and not win._session_bg_pixmap.isNull()
 
-    # 3. Switching back to session 1 without background -> viewport MUST reset to transparent mode
+    # 3. Switching back to session 1 without background -> _session_bg_pixmap MUST reset to None
     win.current_session = {"id": "sess_1", "background_image": None}
     win._apply_chat_background()
     assert not win.chat_viewport.has_background()
+    assert getattr(win, "_session_bg_pixmap", None) is None
 

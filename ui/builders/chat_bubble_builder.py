@@ -557,8 +557,15 @@ class ChatBubbleBuilderMixin:
         if is_streaming_widget:
             self._current_streaming_widget = None
 
+        widget._is_deleted = True
         if hasattr(widget, "audio_widget") and widget.audio_widget:
-            widget.audio_widget.cleanup()
+            try:
+                widget.audio_widget.cleanup()
+            except RuntimeError:
+                pass
+            widget.audio_widget = None
+        if hasattr(widget, "audio_path"):
+            widget.audio_path = None
         self.chat_layout.removeWidget(widget)
         widget.deleteLater()
 

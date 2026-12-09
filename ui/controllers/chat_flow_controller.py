@@ -1411,10 +1411,17 @@ class ChatFlowControllerMixin:
         # 7. Аудио TTS (fallback если задача пришла через общую очередь)
         elif isinstance(result, Path) and result.suffix.lower() == ".wav":
             target_widget = task.metadata.get("target_widget") if (task and task.metadata) else None
-            if target_widget and hasattr(target_widget, "attach_audio"):
+            sess_id_meta = task.metadata.get("session_id") if (task and task.metadata) else None
+            if target_widget and not getattr(target_widget, "_is_deleted", False) and hasattr(target_widget, "attach_audio"):
                 try:
                     _ = target_widget.objectName()
                     target_widget.attach_audio(result)
+                    if hasattr(self, "_persist_message_audio_path"):
+                        self._persist_message_audio_path(
+                            result,
+                            target_message=target_widget,
+                            session_id=sess_id_meta,
+                        )
                     return
                 except RuntimeError:
                     pass

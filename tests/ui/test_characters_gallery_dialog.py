@@ -307,3 +307,80 @@ def test_gallery_dialog_visual_dna_and_section_headers_layout(qapp, make_gallery
     placeholder_color = dialog.input_visual_dna.palette().color(QPalette.ColorRole.PlaceholderText).name().upper()
     expected_placeholder = QColor(text_secondary).name().upper()
     assert placeholder_color == expected_placeholder
+
+
+def test_civitai_catalog_prefills_lora_and_query_without_double_search(qapp, tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from ui.dialogs.civitai_catalog_dialog import CivitaiCatalogDialog
+
+    with patch.object(CivitaiCatalogDialog, "_on_search_clicked") as mock_search, \
+         patch.object(CivitaiCatalogDialog, "_restore_active_download_ui"):
+        dlg = CivitaiCatalogDialog(
+            target_dir=tmp_path,
+            initial_query="YoRHa 2B",
+            initial_type="LORA",
+        )
+        try:
+            assert dlg.input_search.text() == "YoRHa 2B"
+            assert dlg.combo_type.currentData() == "LORA"
+            mock_search.assert_called_once_with(reset_page=True)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+
+def test_gallery_find_lora_opens_civitai_catalog_and_guards_installed_lora(qapp, make_gallery_dialog, tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from ui.dialogs.civitai_catalog_dialog import CivitaiCatalogDialog
+
+    dialog = make_gallery_dialog()
+    card_path = tmp_path / "2b.json"
+    other_path = tmp_path / "other.json"
+    dialog.active_entry = {
+        "card": SimpleNamespace(name="YoRHa 2B (Nier) - Android", companions=[]),
+        "path": card_path,
+    }
+    dialog.show()
+
+    with patch("ui.dialogs.civitai_catalog_dialog.CivitaiCatalogDialog") as mock_cls:
+        inst = mock_cls.return_value
+        inst.exec.return_value = 0
+        dialog._on_find_lora_clicked()
+
+        mock_cls.assert_called_once()
+        kw = mock_cls.call_args.kwargs
+        assert kw["target_dir"] is None
+        assert kw["parent"] is dialog
+        assert kw["initial_query"] == "YoRHa 2B"
+        assert kw["initial_type"] == "LORA"
+        inst.model_installed.connect.assert_called_once()
+        inst.model_installed.disconnect.assert_called_once()
+
+    # Edge cases for _on_civitai_catalog_lora_installed
+    dialog._on_lora_installed_for_card = MagicMock()
+
+    # 1. Checkpoint must be ignored (only LORA/LOCON/DORA)
+    dialog._on_civitai_catalog_lora_installed(
+        {"type": "Checkpoint", "path": str(tmp_path / "model.safetensors")},
+        "YoRHa 2B",
+        card_path.resolve(),
+    )
+    dialog._on_lora_installed_for_card.assert_not_called()
+
+    # 2. Switched character card must be ignored
+    dialog._on_civitai_catalog_lora_installed(
+        {"type": "LORA", "path": str(tmp_path / "yorha2b.safetensors"), "trained_words": ["2b"]},
+        "YoRHa 2B",
+        other_path.resolve(),
+    )
+    dialog._on_lora_installed_for_card.assert_not_called()
+
+    # 3. Valid LORA for active card invokes _on_lora_installed_for_card
+    dialog._on_civitai_catalog_lora_installed(
+        {"type": "LORA", "path": str(tmp_path / "yorha2b.safetensors"), "trained_words": ["2b", "blindfold"]},
+        "YoRHa 2B",
+        card_path.resolve(),
+    )
+    dialog._on_lora_installed_for_card.assert_called_once_with("yorha2b", "YoRHa 2B", ["2b", "blindfold"])

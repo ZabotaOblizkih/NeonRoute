@@ -139,40 +139,29 @@ def _get_embedding_engine():
 
                     # 1. Глобальная память ассистента
                     if _LANCE_TABLE is None:
-                        try:
-                            if "facts" in table_names:
-                                _LANCE_TABLE = db.open_table("facts")
-                            else:
-                                if _EMBED_MODEL and hasattr(_EMBED_MODEL, "embed"):
-                                    dummy_vec = _normalize_l2(list(_EMBED_MODEL.embed(["init"]))[0].tolist())
-                                else:
-                                    dummy_vec = [0.0] * 384
-                                _LANCE_TABLE = db.create_table("facts", data=[{"id": "init_id", "text": "init", "vector": dummy_vec}])
-                        except Exception:
-                            _LANCE_TABLE = db.open_table("facts")
+                        _LANCE_TABLE = _open_or_recover_lance_table(
+                            db=db,
+                            lance_path=lance_path,
+                            table_name="facts",
+                            table_names=table_names,
+                            sample_row_factory=lambda vec: {"id": "init_id", "text": "init", "vector": vec},
+                        )
 
                     # 2. Изолированная сессионная память для ролевых чатов
                     if _RP_LANCE_TABLE is None:
-                        try:
-                            if "rp_memories" in table_names:
-                                _RP_LANCE_TABLE = db.open_table("rp_memories")
-                            else:
-                                if _EMBED_MODEL and hasattr(_EMBED_MODEL, "embed"):
-                                    dummy_vec = _normalize_l2(list(_EMBED_MODEL.embed(["init"]))[0].tolist())
-                                else:
-                                    dummy_vec = [0.0] * 384
-                                _RP_LANCE_TABLE = db.create_table(
-                                    "rp_memories",
-                                    data=[{
-                                        "id": "init_id",
-                                        "session_id": "init_sess",
-                                        "text": "init",
-                                        "vector": dummy_vec,
-                                        "timestamp": "0"
-                                    }]
-                                )
-                        except Exception:
-                            _RP_LANCE_TABLE = db.open_table("rp_memories")
+                        _RP_LANCE_TABLE = _open_or_recover_lance_table(
+                            db=db,
+                            lance_path=lance_path,
+                            table_name="rp_memories",
+                            table_names=table_names,
+                            sample_row_factory=lambda vec: {
+                                "id": "init_id",
+                                "session_id": "init_sess",
+                                "text": "init",
+                                "vector": vec,
+                                "timestamp": "0",
+                            },
+                        )
 
                 logger.info("FastEmbed CPU ONNX and LanceDB (facts + rp_memories) ready.")
             except Exception as e:
@@ -180,6 +169,56 @@ def _get_embedding_engine():
                 _LANCE_TABLE = False
                 _RP_LANCE_TABLE = False
     return _EMBED_MODEL, _LANCE_TABLE, _RP_LANCE_TABLE
+
+
+def _open_or_recover_lance_table(
+    db: Any,
+    lance_path: Path,
+    table_name: str,
+    table_names: set,
+    sample_row_factory: Any,
+) -> Any:
+    """
+    Открывает таблицу LanceDB или автоматически восстанавливает её при повреждении
+    (например, при отсутствии .manifest после некорректного сохранения или очистки кэша).
+    """
+    def _dummy_vec() -> List[float]:
+        if _EMBED_MODEL and hasattr(_EMBED_MODEL, "embed"):
+            try:
+                return _normalize_l2(list(_EMBED_MODEL.embed(["init"]))[0].tolist())
+            except Exception:
+                pass
+        return [0.0] * 384
+
+    if table_name in table_names:
+        try:
+            return db.open_table(table_name)
+        except Exception as e_open:
+            logger.warning(
+                f"[MemoryDB] Повреждена таблица LanceDB '{table_name}' ({e_open}), выполняю автовосстановление..."
+            )
+            try:
+                db.drop_table(table_name)
+            except Exception:
+                pass
+            broken_dir = lance_path / f"{table_name}.lance"
+            if broken_dir.exists():
+                import shutil
+                shutil.rmtree(broken_dir, ignore_errors=True)
+            try:
+                return db.create_table(table_name, data=[sample_row_factory(_dummy_vec())], mode="overwrite")
+            except Exception as e_rec:
+                logger.warning(f"[MemoryDB] Автовосстановление таблицы '{table_name}' не удалось: {e_rec}")
+                return False
+
+    try:
+        return db.create_table(table_name, data=[sample_row_factory(_dummy_vec())])
+    except Exception as e_create:
+        logger.warning(f"[MemoryDB] Создание таблицы '{table_name}' не удалось ({e_create}), пробую overwrite...")
+        try:
+            return db.create_table(table_name, data=[sample_row_factory(_dummy_vec())], mode="overwrite")
+        except Exception:
+            return db.open_table(table_name)
 
 _LAST_LANCE_CLEANUP = 0.0
 _WRITE_OP_COUNT = 0

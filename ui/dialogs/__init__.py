@@ -29,7 +29,6 @@ _LAZY_EXPORTS = {
     "ForgeSettingsDialog": (".forge_settings_dialog", "ForgeSettingsDialog"),
     "ForgeOnboardingDialog": (".forge_onboarding_dialog", "ForgeOnboardingDialog"),
     "LocalLoraDialog": (".local_lora_dialog", "LocalLoraDialog"),
-    "CivitaiLoraDialog": (".civitai_lora_dialog", "CivitaiLoraDialog"),
     "ChubCatalogDialog": (".chub_catalog_dialog", "ChubCatalogDialog"),
     "CardVisualSetupDialog": (".card_visual_setup_dialog", "CardVisualSetupDialog"),
     "CampaignInfoDialog": (".campaign_info_dialog", "CampaignInfoDialog"),
@@ -63,7 +62,6 @@ if TYPE_CHECKING:
     from .llm_engine_settings_dialog import LLMEngineSettingsDialog
     from .forge_settings_dialog import ForgeSettingsDialog
     from .local_lora_dialog import LocalLoraDialog
-    from .civitai_lora_dialog import CivitaiLoraDialog
     from .chub_catalog_dialog import ChubCatalogDialog
     from .card_visual_setup_dialog import CardVisualSetupDialog
     from .campaign_info_dialog import CampaignInfoDialog

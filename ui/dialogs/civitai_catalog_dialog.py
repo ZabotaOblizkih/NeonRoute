@@ -1205,7 +1205,13 @@ def pause_active_civitai_download(wait_ms: int = 1500) -> None:
 class CivitaiCatalogDialog(FramelessDialog):
     model_installed = pyqtSignal(dict)  # emitted when file is saved and ready for router
 
-    def __init__(self, target_dir: Optional[Path] = None, parent=None):
+    def __init__(
+        self,
+        target_dir: Optional[Path] = None,
+        parent=None,
+        initial_query: str = "",
+        initial_type: Optional[str] = None,
+    ):
         super().__init__(parent)
         self.setObjectName("CivitaiCatalogDialog")
         self.setWindowTitle("Каталог Civitai / Civitai Red — Модели и LoRA")
@@ -1256,18 +1262,32 @@ class CivitaiCatalogDialog(FramelessDialog):
         self._active_recent_entry: Optional[Dict[str, Any]] = None
 
         self._setup_ui()
+        if initial_query:
+            self.input_search.setText(str(initial_query).strip())
+        if initial_type:
+            type_idx = self.combo_type.findData(initial_type)
+            if type_idx >= 0:
+                self.combo_type.blockSignals(True)
+                self.combo_type.setCurrentIndex(type_idx)
+                self.combo_type.blockSignals(False)
         self._connect_dl_manager()
         self._restore_active_download_ui()
         self._on_search_clicked(reset_page=True)
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
-        p = self.parent()
+        p = self.logical_parent() if hasattr(self, "logical_parent") else self.parent()
         while p:
-            if hasattr(p, "background_pixmap") and p.background_pixmap and not p.background_pixmap.isNull():
-                return p.background_pixmap
-            if hasattr(p, "window") and hasattr(p.window, "background_pixmap") and p.window.background_pixmap:
-                return p.window.background_pixmap
-            p = p.parent()
+            for attr in ("_session_bg_pixmap", "background_pixmap"):
+                pix = getattr(p, attr, None)
+                if pix and not pix.isNull():
+                    return pix
+            win = getattr(p, "window", None)
+            if win is not None:
+                for attr in ("_session_bg_pixmap", "background_pixmap"):
+                    pix = getattr(win, attr, None)
+                    if pix and not pix.isNull():
+                        return pix
+            p = p.logical_parent() if hasattr(p, "logical_parent") else (p.parent() if callable(getattr(p, "parent", None)) else None)
         return None
 
     def _setup_ui(self):

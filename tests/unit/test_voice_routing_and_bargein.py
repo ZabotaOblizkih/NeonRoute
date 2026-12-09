@@ -288,3 +288,72 @@ def test_audio_input_service_cleanup_closes_stream_without_asr():
     assert svc._frames == []
     mock_stream.stop.assert_called_once()
     mock_stream.close.assert_called_once()
+
+
+def test_voice_tts_ready_persists_audio_path_across_sessions_and_handles_deleted_bubble(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QWidget
+    from ui.controllers.task_lifecycle_controller import TaskLifecycleMixin
+    from ui.builders.chat_bubble_builder import ChatBubbleBuilderMixin
+
+    wav_file = tmp_path / "reply.wav"
+    wav_file.write_bytes(b"RIFF0000WAVE")
+
+    saved_inactive = {}
+    monkeypatch.setattr(
+        "ui.controllers.task_lifecycle_controller.SessionManager.load_session",
+        lambda sid: {"id": sid, "messages": [{"id": "m1", "is_user": False, "text": "Привет", "audio_path": None}]},
+    )
+    monkeypatch.setattr(
+        "ui.controllers.task_lifecycle_controller.SessionManager.save_session",
+        lambda s: saved_inactive.update(s),
+    )
+
+    class _DummyHost(TaskLifecycleMixin, ChatBubbleBuilderMixin):
+        def __init__(self, sess):
+            self.current_session = sess
+            self._save_current_session = MagicMock()
+            self._status = MagicMock()
+            self.chat_layout = MagicMock()
+
+        def statusBar(self):
+            return self._status
+
+    # 1. Active session: attaches audio to widget and saves audio_path in current_session
+    w1 = QWidget()
+    w1.message_id = "m1"
+    w1.original_text = "Привет"
+    w1.attach_audio = MagicMock()
+    host1 = _DummyHost({"id": "sess_A", "messages": [{"id": "m1", "is_user": False, "text": "Привет", "audio_path": None}]})
+    try:
+        host1._on_voice_tts_ready(w1, wav_file, {"session_id": "sess_A", "message_id": "m1", "message_text": "Привет"})
+        w1.attach_audio.assert_called_once_with(wav_file)
+        assert host1.current_session["messages"][0]["audio_path"] == str(wav_file.resolve())
+        host1._save_current_session.assert_called_once()
+    finally:
+        w1.deleteLater()
+
+    # 2. User switched to sess_B while TTS was synthesizing for sess_A (old widget deleted) -> saves to sess_A on disk
+    w_old = QWidget()
+    w_old.message_id = "m1"
+    w_old.deleteLater()
+    qapp.processEvents()
+    host2 = _DummyHost({"id": "sess_B", "messages": []})
+    host2._on_voice_tts_ready(w_old, wav_file, {"session_id": "sess_A", "message_id": "m1", "message_text": "Привет"})
+    assert saved_inactive["id"] == "sess_A"
+    assert saved_inactive["messages"][0]["audio_path"] == str(wav_file.resolve())
+    host2._save_current_session.assert_not_called()
+
+    # 3. Bubble deleted in the SAME session via _remove_message_widget -> no crash, audio cleaned up, nothing persisted
+    w_del = QWidget()
+    w_del.message_id = "m1"
+    w_del.audio_widget = MagicMock()
+    w_del.audio_path = wav_file
+    host3 = _DummyHost({"id": "sess_A", "messages": [{"id": "m1", "is_user": False, "text": "Привет", "audio_path": None}]})
+    host3._remove_message_widget(w_del)
+    assert w_del._is_deleted is True
+    assert w_del.audio_path is None
+    assert w_del.audio_widget is None
+    qapp.processEvents()
+    host3._on_voice_tts_ready(w_del, wav_file, {"session_id": "sess_A", "message_id": "m1", "message_text": "Привет"})
+    assert host3.current_session["messages"][0]["audio_path"] is None
+    host3._save_current_session.assert_not_called()
