@@ -254,7 +254,8 @@ PORTABLE_PYTHON_ARCHIVE_NAME = "cpython-3.10.16+20250106-x86_64-pc-windows-msvc-
 def ensure_embedded_python(repo_root: Path, target_runtime_dir: Path) -> bool:
     """
     Downloads and caches portable CPython 3.10 x64 (Astral python-build-standalone)
-    into .cache/portable_python/ and unpacks it into release_dir/runtime/python/.
+    into .cache/portable_python/ and unpacks the lightweight base runtime into
+    release_dir/runtime/python/ (packages are installed during Setup.exe execution).
     """
     cache_dir = repo_root / ".cache" / "portable_python"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -294,6 +295,8 @@ def ensure_embedded_python(repo_root: Path, target_runtime_dir: Path) -> bool:
         print(f"Using cached portable Python archive:\n  {archive_path.resolve()}")
 
     target_python_dir = target_runtime_dir / "python"
+    if target_python_dir.exists():
+        shutil.rmtree(target_python_dir, onerror=on_rm_error)
     target_python_dir.mkdir(parents=True, exist_ok=True)
     print(f"Unpacking portable Python into:\n  {target_python_dir.resolve()} ...")
 
@@ -310,7 +313,9 @@ def ensure_embedded_python(repo_root: Path, target_runtime_dir: Path) -> bool:
                     if clean_lower == "lib/ensurepip" or clean_lower.startswith("lib/ensurepip/"):
                         continue
                     tar.extract(member, target_python_dir)
-        if not (target_python_dir / "python.exe").is_file():
+
+        python_exe = target_python_dir / "python.exe"
+        if not python_exe.is_file():
             print(f"  [ERROR] Unpacked runtime is missing python.exe in {target_python_dir}")
             return False
         base_dlls = [
@@ -323,7 +328,20 @@ def ensure_embedded_python(repo_root: Path, target_runtime_dir: Path) -> bool:
         if missing_dlls:
             print(f"  [ERROR] Unpacked runtime is missing base DLLs in {target_python_dir}: {', '.join(missing_dlls)}")
             return False
-        print("  [OK] Portable Python runtime unpacked successfully.")
+
+        pip_check = subprocess.run(
+            [str(python_exe), "-m", "pip", "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+        )
+        if pip_check.returncode != 0:
+            print(f"  [ERROR] Unpacked runtime pip check failed: {pip_check.stderr or pip_check.stdout}")
+            return False
+
+        print(f"  [OK] Portable Python runtime unpacked ({pip_check.stdout.strip()}).")
         return True
     except Exception as e:
         print(f"  [ERROR] Failed to unpack portable Python: {e}")
@@ -477,6 +495,74 @@ def assemble_release(
                 zf.write(abs_f, arcname=str(rel_f))
 
     return release_dir, zip_path
+
+
+def find_iscc_executable() -> Optional[Path]:
+    """Locates Inno Setup 6 compiler (ISCC.exe) on Windows."""
+    env_iscc = os.environ.get("ISCC_EXE", "").strip()
+    if env_iscc:
+        p = Path(env_iscc)
+        if p.is_file():
+            return p
+
+    which_iscc = shutil.which("ISCC.exe") or shutil.which("iscc")
+    if which_iscc:
+        return Path(which_iscc)
+
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Inno Setup 6" / "ISCC.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Inno Setup 6" / "ISCC.exe",
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def build_inno_setup_installer(
+    repo_root: Path,
+    release_dir: Path,
+    dist_dir: Path,
+    version: str,
+) -> Optional[Path]:
+    """
+    Compiles installer/NeonRoute.iss via ISCC.exe if Inno Setup is installed.
+    Returns path to NeonRoute_v{version}_Setup.exe, or None if ISCC.exe/.iss is unavailable.
+    Raises RuntimeError if ISCC.exe fails.
+    """
+    iss_path = repo_root / "installer" / "NeonRoute.iss"
+    if not iss_path.is_file():
+        print(f"\n[INFO] Inno Setup script not found ({iss_path}); skipping Setup.exe build.")
+        return None
+
+    iscc = find_iscc_executable()
+    if iscc is None:
+        print("\n[INFO] Inno Setup compiler (ISCC.exe) not found; skipping Setup.exe build.")
+        return None
+
+    setup_exe = dist_dir / f"NeonRoute_v{version}_Setup.exe"
+    cmd = [
+        str(iscc),
+        f"/DAppVersion={version}",
+        f"/DSourceDir={release_dir.resolve()}",
+        f"/O{dist_dir.resolve()}",
+        str(iss_path),
+    ]
+    print(f"\n[Stage D] Building Setup.exe via Inno Setup: {iscc}")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    res = subprocess.run(cmd, cwd=str(repo_root), creationflags=creationflags)
+    if res.returncode != 0:
+        raise RuntimeError(f"ISCC.exe failed with exit code {res.returncode}")
+
+    if not setup_exe.is_file():
+        raise RuntimeError(f"ISCC.exe finished with 0, but {setup_exe} was not created.")
+
+    print(f"  [OK] Installer created: {setup_exe.name}")
+    return setup_exe
 
 
 def _copy_clean_tree(src: Path, dst: Path):
@@ -1004,6 +1090,7 @@ def publish_github_release(
     repo: str = GITHUB_REPO,
     target_branch: str = TARGET_BRANCH,
     token: Optional[str] = None,
+    setup_exe_path: Optional[Path] = None,
 ) -> bool:
     """
     Публикует релиз v<version> на GitHub Releases:
@@ -1067,6 +1154,9 @@ def publish_github_release(
         (zip_path, "application/zip"),
         (manifest_path, "application/json"),
     ]
+    resolved_setup = setup_exe_path or (zip_path.parent / f"NeonRoute_v{version}_Setup.exe")
+    if resolved_setup.is_file():
+        assets_to_upload.append((resolved_setup, "application/vnd.microsoft.portable-executable"))
 
     def _upload_release_asset_with_progress(
         requests_mod,
@@ -1240,6 +1330,13 @@ def main():
         no_embedded_python=args.no_embedded_python
     )
 
+    setup_exe_path = build_inno_setup_installer(
+        repo_root=REPO_ROOT,
+        release_dir=release_dir,
+        dist_dir=release_dir.parent,
+        version=version,
+    )
+
     dir_size_mb = sum(f.stat().st_size for f in release_dir.rglob("*") if f.is_file()) / (1024 * 1024)
     zip_size_mb = zip_path.stat().st_size / (1024 * 1024)
     file_count = sum(1 for f in release_dir.rglob("*") if f.is_file())
@@ -1249,6 +1346,9 @@ def main():
     print(f"  Directory: {release_dir.resolve()}")
     print(f"  Files:     {file_count} files ({dir_size_mb:.2f} MB)")
     print(f"  Archive:   {zip_path.resolve()} ({zip_size_mb:.2f} MB)")
+    if setup_exe_path and setup_exe_path.is_file():
+        setup_size_mb = setup_exe_path.stat().st_size / (1024 * 1024)
+        print(f"  Installer: {setup_exe_path.resolve()} ({setup_size_mb:.2f} MB)")
     print("=" * 65)
 
     # Stage D: Automatic Git Release Commit

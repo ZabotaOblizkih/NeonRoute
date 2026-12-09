@@ -69,11 +69,14 @@ def test_install_bat_embedded_python_priority():
 
 def test_install_bat_llama_server_downloader_integration():
     """
-    Проверяет интеграцию install.bat со скриптом download_llama_server.py
+    Проверяет интеграцию install.bat со скриптом setup_environment.py / download_llama_server.py
     и поддержку флага --skip-llama и переменной NEONROUTE_SKIP_LLAMA=1.
     """
     install_bat = (BASE_DIR / "install.bat").read_text(encoding="utf-8")
-    assert 'scripts\\download_llama_server.py --if-missing' in install_bat
+    setup_env = (BASE_DIR / "scripts" / "setup_environment.py").read_text(encoding="utf-8")
+    assert 'scripts\\setup_environment.py --step llama' in install_bat
+    assert 'download_llama_server.py' in setup_env
+    assert '--if-missing' in setup_env
     assert 'NEONROUTE_SKIP_LLAMA' in install_bat
     assert '--skip-llama' in install_bat
 
@@ -83,6 +86,7 @@ def test_install_bat_referenced_scripts_exist():
     Проверяет физическое наличие и синтаксическую валидность всех скриптов и файлов,
     вызываемых и проверяемых в install.bat:
     - requirements.txt (зависимости)
+    - scripts/setup_environment.py (единый оркестратор установки)
     - scripts/download_llama_server.py (загрузка движка LLM)
     - scripts/create_shortcuts.py (создание ярлыков)
     - run.bat и run_debug.bat (запуск приложения)
@@ -93,7 +97,7 @@ def test_install_bat_referenced_scripts_exist():
 
     required_files = {
         "requirements.txt": BASE_DIR / "requirements.txt",
-        "download_llama_server.py": BASE_DIR / "scripts" / "download_llama_server.py",
+        "setup_environment.py": BASE_DIR / "scripts" / "setup_environment.py",
         "create_shortcuts.py": BASE_DIR / "scripts" / "create_shortcuts.py",
         "run.bat": BASE_DIR / "run.bat",
         "run_debug.bat": BASE_DIR / "run_debug.bat",
@@ -101,9 +105,14 @@ def test_install_bat_referenced_scripts_exist():
 
     for name, file_path in required_files.items():
         assert file_path.is_file(), f"Критический файл для install.bat '{name}' отсутствует по пути: {file_path}"
-        assert name in install_bat_content, f"install.bat не содержит упоминания целевого файла '{name}'"
+        if name != "requirements.txt":
+            assert name in install_bat_content, f"install.bat не содержит упоминания целевого файла '{name}'"
 
-    for py_script in [required_files["download_llama_server.py"], required_files["create_shortcuts.py"]]:
+    for py_script in [
+        required_files["setup_environment.py"],
+        BASE_DIR / "scripts" / "download_llama_server.py",
+        required_files["create_shortcuts.py"],
+    ]:
         code = py_script.read_text(encoding="utf-8")
         compiled = compile(code, str(py_script), "exec")
         assert compiled is not None, f"Ошибка компиляции скрипта {py_script.name}"

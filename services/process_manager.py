@@ -2664,7 +2664,7 @@ class ProcessManager(QObject):
                 # Очищаем COMMANDLINE_ARGS из env, чтобы Forge (modules/paths_internal.py) не дублировал их.
                 clean_env.pop("COMMANDLINE_ARGS", None)
             elif "startup_flags" in locals() and startup_flags:
-                clean_env["COMMANDLINE_ARGS"] = " ".join(startup_flags)
+                clean_env["COMMANDLINE_ARGS"] = subprocess.list2cmdline(startup_flags)
             try:
                 self._forge_process = subprocess.Popen(
                     cmd,

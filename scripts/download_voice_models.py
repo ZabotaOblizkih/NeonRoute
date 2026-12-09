@@ -64,19 +64,57 @@ def _validate_torch_package(path: Path) -> bool:
 
 def _make_cli_progress(label: str) -> Callable[[int, int], None]:
     last_print = [0.0]
+    start_t = [None]
+    progress_file = os.environ.get("NEONROUTE_INSTALL_PROGRESS_FILE", "").strip()
+
+    def _format_speed(bps: float) -> str:
+        if bps >= 1024 * 1024:
+            return f"{bps / (1024 * 1024):.1f} МБ/с"
+        if bps >= 1024:
+            return f"{bps / 1024:.0f} КБ/с"
+        return f"{bps:.0f} Б/с"
+
+    def _format_eta(seconds: float) -> str:
+        sec = max(0, int(round(seconds)))
+        mins, rem = divmod(sec, 60)
+        hrs, mins = divmod(mins, 60)
+        if hrs > 0:
+            return f"{hrs}:{mins:02d}:{rem:02d}"
+        return f"{mins}:{rem:02d}"
 
     def _cb(downloaded: int, total: int) -> None:
         now = time.monotonic()
-        if total > 0 and downloaded < total and (now - last_print[0]) < 0.15:
+        if start_t[0] is None and downloaded > 0:
+            start_t[0] = now
+        if total > 0 and downloaded < total and (now - last_print[0]) < 0.2:
             return
         last_print[0] = now
+
+        speed_str = ""
+        bps = 0.0
+        if downloaded > 0 and start_t[0] is not None:
+            elapsed = max(0.05, now - start_t[0])
+            bps = downloaded / elapsed
+            speed_str = _format_speed(bps)
+
         dl_mb = downloaded / (1024 * 1024)
         if total > 0:
             tot_mb = total / (1024 * 1024)
             pct = min(100.0, (downloaded / total) * 100.0)
-            print(f"\r  {label}: [{pct:5.1f}%] ({dl_mb:.1f} / {tot_mb:.1f} МБ)   ", end="", flush=True)
+            line = f"{label}: [{pct:5.1f}%] ({dl_mb:.1f} / {tot_mb:.1f} МБ)"
         else:
-            print(f"\r  {label}: {dl_mb:.1f} МБ   ", end="", flush=True)
+            line = f"{label}: {dl_mb:.1f} МБ"
+        if speed_str:
+            line += f" — {speed_str}"
+            if total > 0 and bps > 0 and downloaded < total:
+                line += f" • ост. {_format_eta((total - downloaded) / bps)}"
+
+        if progress_file:
+            try:
+                Path(progress_file).write_text(line, encoding="utf-8")
+            except Exception:
+                pass
+        print(f"\r  {line}   ", end="", flush=True)
 
     return _cb
 
@@ -105,7 +143,7 @@ def ensure_silero_v5(
         )
         return True, f"Silero TTS v5 загружен в {dest}"
     except Exception as exc:
-        return False, f"Не удалось загрузить Silero TTS v5: {exc}"
+        return False, f"Не удалось загрузить Silero TTS v5 ({url}): {exc}"
 
 
 def ensure_asr_model(
@@ -175,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"[{'OK' if asr_ok else 'WARNING'}] {asr_msg}")
 
+    ff_ok = True
     if args.with_ffmpeg:
         ff_cb = None if args.offline else _make_cli_progress("FFmpeg")
         if not args.offline:
@@ -188,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
             print()
         print(f"[{'OK' if ff_ok else 'WARNING'}] {ff_msg}")
 
-    if not silero_ok and not args.if_missing and not args.offline:
+    if not args.offline and (not silero_ok or not asr_ok or (args.with_ffmpeg and not ff_ok)):
         return 1
     return 0
 

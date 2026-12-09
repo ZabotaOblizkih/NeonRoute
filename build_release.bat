@@ -75,11 +75,14 @@ if %ERRORLEVEL% EQU 0 (
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo =======================================================
-    echo [ERROR] Release build failed!
+    echo [ERROR] Release build or Setup.exe compilation failed!
     echo =======================================================
-    pause
+    if not "%1"=="--non-interactive" if not defined CI pause
     exit /b %ERRORLEVEL%
 )
+
+if "%1"=="--non-interactive" exit /b 0
+if defined CI exit /b 0
 
 echo.
 set "PUBLISH_ANS="

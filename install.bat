@@ -109,14 +109,7 @@ if defined IS_EMBEDDED (
 )
 
 if not defined SKIP_PIP (
-    if exist "wheels\" (
-        echo [OFFLINE] Found wheels directory. Installing from local cache...
-        "%PYTHON_BIN%" -m pip install --no-index --find-links=wheels -r requirements.txt
-    ) else (
-        echo [ONLINE] Installing dependencies from PyPI...
-        "%PYTHON_BIN%" -m pip install --default-timeout 60 --retries 3 -r requirements.txt
-    )
-
+    "%PYTHON_BIN%" scripts\setup_environment.py --step deps
     if !ERRORLEVEL! NEQ 0 (
         echo.
         echo [ERROR] Package installation failed.
@@ -124,23 +117,6 @@ if not defined SKIP_PIP (
         echo =======================================================
         if not "%1"=="--unattended" if not defined CI pause
         exit /b !ERRORLEVEL!
-    )
-
-    if not defined SKIP_VOICE (
-        echo [VOICE] Installing CPU-only PyTorch and voice packages...
-        if exist "wheels\" (
-            "%PYTHON_BIN%" -m pip install --no-index --find-links=wheels torch -r requirements-voice.txt
-        ) else (
-            "%PYTHON_BIN%" -m pip install --default-timeout 60 --retries 3 --index-url https://download.pytorch.org/whl/cpu torch
-            if !ERRORLEVEL! EQU 0 (
-                "%PYTHON_BIN%" -m pip install --default-timeout 60 --retries 3 -r requirements-voice.txt
-            )
-        )
-        if !ERRORLEVEL! NEQ 0 (
-            echo [WARNING] Voice packages installation failed or offline. NeonRoute will start without voice until installed.
-        )
-    ) else (
-        echo [INFO] Voice packages installation skipped: --skip-voice / NEONROUTE_SKIP_VOICE.
     )
 )
 
@@ -168,23 +144,21 @@ if exist "wheels\" set "SKIP_LLAMA=1"
 if defined SKIP_LLAMA (
     echo [INFO] llama-server download skipped.
 ) else (
-    "%PYTHON_BIN%" scripts\download_llama_server.py --if-missing
+    "%PYTHON_BIN%" scripts\setup_environment.py --step llama
     if !ERRORLEVEL! NEQ 0 (
         echo [WARNING] llama-server auto-download skipped or failed, continuing...
     )
 )
 
-:: 8. Check and download voice models (Silero TTS v5 / ASR / portable ffmpeg)
+:: 8. Check and download voice stack (CPU PyTorch / Silero TTS v5 / ASR / portable ffmpeg)
 echo.
-echo [6/6] Checking CPU voice models: Silero TTS v5 / ASR / ffmpeg...
+echo [6/6] Checking CPU voice stack and models: Silero TTS v5 / ASR / ffmpeg...
 if defined SKIP_VOICE (
-    echo [INFO] Voice model download skipped: --skip-voice / NEONROUTE_SKIP_VOICE.
+    echo [INFO] Voice stack installation skipped: --skip-voice / NEONROUTE_SKIP_VOICE.
 ) else (
-    set "VOICE_DL_FLAGS=--if-missing --with-ffmpeg"
-    if exist "wheels\" set "VOICE_DL_FLAGS=--if-missing --offline"
-    "%PYTHON_BIN%" scripts\download_voice_models.py !VOICE_DL_FLAGS!
+    "%PYTHON_BIN%" scripts\setup_environment.py --step voice
     if !ERRORLEVEL! NEQ 0 (
-        echo [WARNING] Voice model check/download encountered a warning, continuing...
+        echo [WARNING] Voice stack installation encountered a warning, continuing...
     )
 )
 

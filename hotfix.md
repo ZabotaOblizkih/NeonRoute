@@ -1,5 +1,40 @@
 # История изменений и релизов NeonRoute
 
+## Инсталлятор `Setup.exe` (Inno Setup), единый CLI установки и защита тихого запуска (2026-12-09)
+
+> **Ключевое обновление:** внедрена сборка лёгкого установщика `NeonRoute_v<version>_Setup.exe` (~23.8 МБ) на базе Inno Setup 6 поверх автономного `runtime/python/`, единый оркестратор установки `scripts/setup_environment.py` для `install.bat` и `Setup.exe`, отображение скорости загрузки и оставшегося времени (ETA), отмена с откатом при первичной установке и итоговая сводка на экране `wpFinished`.
+
+### Что изменилось
+
+- **Установщик Inno Setup (`installer/NeonRoute.iss`):**
+  - Добавлен сценарий сборки `Setup.exe` с параметрами `/DAppVersion` и `/DSourceDir`, установкой по умолчанию в `{sd}\NeonRoute` (`PrivilegesRequired=lowest`), блокировкой записи в `Program Files` и предупреждением о не-ASCII путях.
+  - Настроена сохранность пользовательских данных при обновлении поверх: `[InstallDelete]` очищает только каталоги кода и `runtime\python`, а `server_config.ini`, `data\user_personas.json` и `characters\Серафина*` устанавливаются с флагами `onlyifdoesntexist uninsneveruninstall`.
+  - Реализованы скрытые этапы `ssPostInstall` (`SW_HIDE`, запись в `logs\install.log`) через `scripts/setup_environment.py`: обязательная установка `requirements.txt`, опциональная загрузка `llama-server.exe` и голосового стека (`CPU PyTorch`, `requirements-voice.txt`, Silero TTS v5, Whisper, FFmpeg).
+  - Добавлены живое отображение скорости (`МБ/с` / `КБ/с`) и оставшегося времени (`ETA`), диалог обработки сбоев `Повтор / Пропустить / Прервать` с выводом последних строк лога, активная кнопка «Отмена» с завершением дерева процессов (`taskkill /F /T /PID`) и откатом при первичной установке, а также итоговая сводка статусов компонентов на финальном экране `wpFinished`.
+- **Единый CLI-оркестратор и загрузчики (`scripts/setup_environment.py`, `install.bat`, `scripts/download_llama_server.py`, `scripts/download_voice_models.py`):**
+  - Создан `scripts/setup_environment.py` (`--step all|deps|llama|voice`, поддержка `wheels/`, `--progress-file`, `--done-file`, `--pid-file`, сохранение статуса в `logs/install_state.json`), на который переведён `install.bat`.
+  - В `download_llama_server.py` и `download_voice_models.py` добавлены расчёт скорости и `ETA` (с трансляцией в `NEONROUTE_INSTALL_PROGRESS_FILE`), а в `download_voice_models.py` исправлен возврат ненулевого кода при сетевых сбоях с флагом `--if-missing`.
+- **Релизный пайплайн и тихий запуск (`scripts/build_release.py`, `build_release.bat`, `services/integrity_service.py`, `ui/widgets/splash_screen.py`, `services/process_manager.py`):**
+  - В `build_release.py` добавлены поиск/вызов `ISCC.exe`, проверка `pip --version` внутри распакованного `runtime/python` и загрузка `Setup.exe` в `publish_github_release()`; `requirements-voice.txt` добавлен в `RELEASE_ROOT_FILES`.
+  - В `ui/widgets/splash_screen.py` (`_run_standalone_splash_entry`) добавлена защита от `sys.stdout`/`sys.stderr is None` при запуске через `pythonw.exe`; в `services/process_manager.py` склейка `COMMANDLINE_ARGS` для Forge переведена на `subprocess.list2cmdline()`.
+- **Тесты (`tests/unit/test_setup_environment.py`, `tests/smoke/test_release_pipeline_smoke.py`):**
+  - Добавлены изолированные unit-тесты для `setup_environment.py` (online/`wheels`, запись `install_state.json`, парсинг скорости и `eta` из `pip`, жизненный цикл `--pid-file`, проверка периметра `integrity_service`) и обновлены smoke-тесты `install.bat`.
+
+## Автовосстановление и защита векторной памяти LanceDB (2026-12-09)
+
+> **Ключевое обновление:** добавлено автоматическое восстановление повреждённых таблиц LanceDB (`facts`, `rp_memories`) с фоновой реиндексацией из SQLite и поэтапным логированием, а также исправлена безопасная очистка `rp_memories` в `CleanCacheDialog`.
+
+### Что изменилось
+
+- **Автовосстановление и реиндексация LanceDB (`services/memory_db.py`):**
+  - Добавлен `_open_or_recover_lance_table()` с независимым восстановлением `facts` и `rp_memories`: при повреждении таблицы (например, отсутствии `.manifest` после сбоя сохранения или блокировки файлов) каталог сбрасывается и таблица пересоздаётся через `create_table(..., mode="overwrite")`.
+  - Добавлена фоновая батчевая реиндексация `reconcile_lancedb_from_sqlite()` из канонических таблиц SQLite (`user_memory` / `rp_memory`) с вычислением эмбеддингов вне `_LANCE_LOCK` и дедупликацией по `id`.
+  - Добавлено подробное поэтапное логирование обнаружения битой таблицы, успешного восстановления и ошибок с указанием конкретного этапа (`open_table`, `drop_table`, `rmtree`, `create_table_overwrite`, `sqlite_read`, `embed`, `lancedb_add`).
+- **Безопасная очистка в `CleanCacheDialog` (`ui/dialogs/clean_cache_dialog.py`):**
+  - Исправлен разбор ответа `db.list_tables()` (`.tables`), удаление `rp_memories` переведено на штатный `db.drop_table("rp_memories")` под `_LANCE_LOCK` со сбросом `_RP_LANCE_TABLE = None` вместо прямого `shutil.rmtree`.
+- **Тесты (`tests/unit/test_lancedb_autorecovery.py`):**
+  - Добавлены изолированные тесты автовосстановления битой таблицы без `.manifest`, проверки логов и идемпотентной реиндексации из SQLite.
+
 ## v0.9.9.9-beta (2026-12-09)
 
 > **Ключевое обновление:** генерация и бесшовный полноэкранный фон сцены в РП-чате (изолированный на уровне конкретного диалога с LLM-подготовкой окружения без людей), сохранение озвучки сообщений в историю сессии при переключении чатов, быстрый поиск и установка недостающих LoRA прямо из галереи персонажей через каталог Civitai, защита от перезаписи `pip` в `install.bat`, расширенная диагностика ошибок в баг-репортах и исправление запуска фоновой синхронизации знаний.

@@ -51,6 +51,7 @@ RELEASE_ROOT_FILES: Tuple[str, ...] = (
     "config.py",
     "server_config.ini",
     "requirements.txt",
+    "requirements-voice.txt",
     "run.bat",
     "run_debug.bat",
     "run_llama_server.bat",

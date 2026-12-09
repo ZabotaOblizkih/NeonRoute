@@ -171,8 +171,10 @@ flowchart TD
 
 ```text
 NeonRoute/
-├── build_release.bat                    # Однокликовый батник сборщика стерильного релизного архива
-├── install.bat                          # Автоматический установщик окружения (поиск Python 3.10+, оффлайн wheels\)
+├── build_release.bat                    # Однокликовый батник сборщика стерильного релизного архива и Setup.exe
+├── install.bat                          # Установщик окружения для dev/ZIP-сборки (поиск Python/venv, делегирует в setup_environment.py)
+├── installer/                           # Сценарий классического Windows-инсталлятора (Inno Setup 6)
+│   └── NeonRoute.iss                    # Сборка лёгкого Setup.exe (~24 МБ) поверх runtime/python/ со скрытой установкой шагов, ETA и откатом
 ├── README.md                            # Документация пользователя, быстрый старт, режимы LLM/Forge и CLI
 ├── config.py                            # Единый источник правды (SSOT): пути, лимиты VRAM, get_forge_models_dir()
 ├── main.py                              # Точка входа: QApplication, setup_environment_and_logging, exception handler
@@ -436,8 +438,10 @@ NeonRoute/
 │   ├── apply_staged_update.py           # Внешний апдейтер: ожидание PID NeonRoute, применение staging/rollback и автоперезапуск
 │   ├── assistant_prompt_stand.py        # Интерактивный CLI-стенд инспекции системного промпта, скиллов и арт-пайплайна Ассистента
 │   ├── build_model_catalog.py           # Детерминированный генератор и merger версионированного каталога data/model_presets_catalog.json (вызывается в build_release.bat)
-│   ├── build_release.py                 # Автоматический конвейер релизной сборки (AST-аудит, Quality Gate, release_manifest.json, ZIP, GitHub Releases)
-│   ├── download_llama_server.py         # CLI-утилита загрузки и распаковки бинарников llama-server с верификацией версии
+│   ├── build_release.py                 # Автоматический конвейер релизной сборки (AST-аудит, Quality Gate, release_manifest.json, ZIP, ISCC Setup.exe, GitHub Releases)
+│   ├── download_llama_server.py         # CLI-утилита загрузки и распаковки бинарников llama-server с верификацией версии и ETA
+│   ├── download_voice_models.py         # CLI-утилита загрузки Silero TTS v5, Whisper ASR и портативного FFmpeg с ETA
+│   ├── setup_environment.py             # Единый CLI-оркестратор установки (deps/llama/voice) для install.bat и Setup.exe (progress/done/pid-файлы, install_state.json)
 │   ├── forge_neonroute.patch            # Эталонный git diff патча ядра Forge 2.0 (free-vram, VRAM offload, config=None)
 │   └── patch_forge.py                   # CLI-утилита инспекции, авто-бэкапа, применения и отката патчей Forge
 │
@@ -546,6 +550,7 @@ NeonRoute/
         ├── test_lm_studio.py            # SSE reasoning_content, обрывы ChunkedEncodingError/ReadTimeout, HTTP 400
         ├── test_logging_hygiene.py      # Гигиена pythonw.exe, stdout/stderr, crash.log и threading.excepthook
         ├── test_markdown_sanitization.py# Санитизация Markdown и защита от инъекций
+        ├── test_lancedb_autorecovery.py # Автовосстановление битых таблиц LanceDB и реиндексация из SQLite
         ├── test_memory_db_migrations.py # Идемпотентная миграция схемы SQLite (PRAGMA table_info + ALTER TABLE)
         ├── test_memory_db_normalization_and_syntax.py # L2-нормализация, косинусная метрика и дедупликация
         ├── test_memory_extractor_reasoning.py # Экстрактор фактов и фильтрация рассуждений
@@ -1696,6 +1701,10 @@ flowchart TD
    - В `RPCastExtractor` используется ограниченный словарь подписей последнего хода по сессиям (`_last_turn_signatures: Dict[str, str]`, до 64 `session_id`), а вызов LLM работает в прерываемом потоковом режиме (`stream=True`, `purpose="rp_cast_extraction"`, `abort_event=task.is_aborted`).
    - В `mobile_server/services/chat_service.py` (`_trigger_rp_cast_extractor`) вызов `RPCastExtractor.extract_cast_async()` синхронизирован с десктопом.
    - В `RPCastManager.load_cast()` отслеживается `active_persona_key`: при смене персоны игрока внутри той же сессии автоматически сбрасываются `player_state` и `relationship_context` с сохранением локации, мира и общего каста сцены.
+3. **Автовосстановление, безопасная очистка и реиндексация LanceDB (`_open_or_recover_lance_table`, `reconcile_lancedb_from_sqlite`)**:
+   - Инициализация таблиц `facts` и `rp_memories` изолирована через `_open_or_recover_lance_table()` (`services/memory_db.py`): при сбое `open_table()` на повреждённом каталоге `.lance` (например, без `.manifest` после прерванного удаления) таблица автоматически сбрасывается (`drop_table` / очистка каталога) и пересоздаётся с `mode="overwrite"` без отключения исправной второй таблицы.
+   - При срабатывании восстановления (`was_recovered=True`) запускается фоновый поток `LanceReconcileWorker` (`reconcile_lancedb_from_sqlite()`), который батчами восстанавливает векторный индекс из канонических таблиц SQLite WAL (`user_memory` / `rp_memory`): эмбеддинги `FastEmbed` вычисляются вне `_LANCE_LOCK`, а запись в LanceDB выполняется под `_LANCE_LOCK` с дедупликацией по `id` и поэтапным логированием сбоев (`open_table`, `drop_table`, `rmtree`, `create_table_overwrite`, `sqlite_read`, `embed`, `lancedb_add`).
+   - В `CleanCacheDialog` (`ui/dialogs/clean_cache_dialog.py`) сброс `rp_memories` при отсутствии РП-чатов выполняется через `db.drop_table("rp_memories")` под `_LANCE_LOCK` (с разбором `ListTablesResponse.tables` и обнулением `_RP_LANCE_TABLE = None`) вместо прямого `shutil.rmtree()`.
 
 ### 6.6. Архитектура генерации арта сцены в РП-чате и дата-дривен диалекты (Data-Driven Prompt Dialect Resolution)
 
@@ -2063,10 +2072,12 @@ $$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text
    - Пользовательские настройки, БД, кэши, буферы апдейтера и рантайм (`config.json`, `server_config.ini`, `data/memory.db*`, `data/user_personas.json`, `data/cache/`, `data/update_staging/`, `data/update_rollback/`, `history/`, `logs/`, `models/`, `bin/`, `runtime/`, `*.pyc`, `*.log`, `*.bak`, `hotfix_*`, а также сам `release_manifest.json`) строго исключены из периметра и расчёта `aggregate_hash`.
    - Пофайловый SHA-256 считается в бинарном режиме (`rb`) чанками по 128 КБ (hex в нижнем регистре), а `aggregate_hash` — от канонической UTF-8 строки `f"{rel_path}:{sha256}:{size}\n"` по отсортированным POSIX-путям.
 
-2. **Релизный конвейер (`build_release.bat` / `scripts/build_release.py`)**:
+2. **Релизный конвейер (`build_release.bat` / `scripts/build_release.py`) и инсталлятор `Setup.exe` (`installer/NeonRoute.iss`)**:
    - На этапе версионирования обновляется `config.APP_VERSION` без автоматической перезаписи `hotfix.md`. Описание релиза (`body`) при публикации читается из `hotfix.md` строго в режиме чтения (`read_hotfix_section`).
-   - В `assemble_release()` перед генерацией манифеста и упаковкой ZIP проверяется строгое совпадение `config.py APP_VERSION`, версии релиза и `release_manifest.json["app_version"]`, затем формируется `release_manifest.json` (`schema_version = 1`, `app_version`, `tag`, `target_branch = "ui-fluent-redesign"`, `aggregate_hash`, `files`), который упаковывается в `dist/NeonRoute_v{version}.zip` и дублируется в `dist/release_manifest.json`.
-   - После успешного прохождения всех этапов сборки и тестов `build_release.bat` запрашивает `[Y/N]` на публикацию в GitHub Releases (`ZabotaOblizkih/NeonRoute`) через `--publish-only` с авторизацией через `git credential fill`, удалением одноимённых ассетов и загрузкой ZIP + `release_manifest.json`.
+   - В `assemble_release()` перед генерацией манифеста и упаковкой ZIP проверяется строгое совпадение `config.py APP_VERSION`, версии релиза и `release_manifest.json["app_version"]`, затем формируется `release_manifest.json` (`schema_version = 1`, `app_version`, `tag`, `target_branch = "ui-fluent-redesign"`, `aggregate_hash`, `files`), который упаковывается в `dist/NeonRoute_v{version}.zip` и дублируется в `dist/release_manifest.json`. В `RELEASE_ROOT_FILES` включён `requirements-voice.txt`, а в `runtime/python/` распаковывается лёгкий базовый CPython 3.10.16 с проверкой `pip --version`.
+   - При наличии Inno Setup 6 (`ISCC.exe`) вызывается `build_inno_setup_installer()`, компилирующий `installer/NeonRoute.iss` в `dist/NeonRoute_v{version}_Setup.exe` (~24 МБ).
+   - **Единый источник правды установки (`scripts/setup_environment.py`)**: и `install.bat`, и `installer/NeonRoute.iss` (`ssPostInstall`) выполняют шаги `--step deps|llama|voice` через `scripts/setup_environment.py` (скрыто через `SW_HIDE`/`CREATE_NO_WINDOW` с записью лога в `logs/install.log` и статуса в `logs/install_state.json`). `NeonRoute.iss` отображает живую скорость (`МБ/с`/`КБ/с`) и `ETA` через `NEONROUTE_INSTALL_PROGRESS_FILE`, обрабатывает сбои сети (`Повтор / Пропустить / Прервать`), поддерживает отмену на лету (`taskkill /F /T /PID` с полным откатом при первичной установке и сохранением данных при обновлении поверх) и выводит сводку на `wpFinished`.
+   - После успешного прохождения всех этапов сборки и тестов `build_release.bat` запрашивает `[Y/N]` на публикацию в GitHub Releases (`ZabotaOblizkih/NeonRoute`) через `--publish-only` с авторизацией через `git credential fill`, удалением одноимённых ассетов и загрузкой ZIP, `release_manifest.json` и `Setup.exe` (при наличии).
 
 3. **Фоновая проверка при старте и контроль версий (Warn-Only)**:
    - `LocalIntegrityWorker` (`QThread`, `parent=None`) запускается через `QTimer.singleShot` уже после `startup_ready` и не входит в `StartupBarrier`, не задерживая скрытие splash-экрана. Тело `LocalIntegrityWorker.run()` обёрнуто в защитный контур `try ... except Exception` с `logger.exception(...)` и безопасной эмиссией `check_completed.emit(None)` при сбоях.

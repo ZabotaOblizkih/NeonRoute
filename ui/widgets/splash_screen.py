@@ -244,6 +244,11 @@ def launch_isolated_splash(asset_path: Path) -> Any:
 
 def _run_standalone_splash_entry() -> None:
     """Точка входа для запуска сплэш-процесса из командной строки."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
     if len(sys.argv) < 5:
         return
 

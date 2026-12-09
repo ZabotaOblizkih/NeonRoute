@@ -12,6 +12,7 @@ CLI утилита для автоматической или ручной за�
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 # Корень проекта
@@ -54,11 +55,61 @@ def main():
     print(f"  Тип сборки    : {build_type.upper()}")
     print("  Поиск релизов на GitHub ggml-org/llama.cpp ...")
 
+    progress_file = os.environ.get("NEONROUTE_INSTALL_PROGRESS_FILE", "").strip()
+    dl_state = {"t0": None, "last_t": 0.0, "last_cur": 0}
+
+    def _write_progress_file(text: str) -> None:
+        if not progress_file:
+            return
+        try:
+            Path(progress_file).write_text(text, encoding="utf-8")
+        except Exception:
+            pass
+
+    def _format_speed(bps: float) -> str:
+        if bps >= 1024 * 1024:
+            return f"{bps / (1024 * 1024):.1f} МБ/с"
+        if bps >= 1024:
+            return f"{bps / 1024:.0f} КБ/с"
+        return f"{bps:.0f} Б/с"
+
+    def _format_eta(seconds: float) -> str:
+        sec = max(0, int(round(seconds)))
+        mins, rem = divmod(sec, 60)
+        hrs, mins = divmod(mins, 60)
+        if hrs > 0:
+            return f"{hrs}:{mins:02d}:{rem:02d}"
+        return f"{mins}:{rem:02d}"
+
     def _progress(msg, cur, tot):
+        now = time.monotonic()
+        if dl_state["t0"] is None and cur > 0:
+            dl_state["t0"] = now
+            dl_state["last_t"] = now
+            dl_state["last_cur"] = cur
+
+        speed_str = ""
+        bps = 0.0
+        if cur > 0 and dl_state["t0"] is not None:
+            elapsed = max(0.05, now - dl_state["t0"])
+            bps = cur / elapsed
+            speed_str = _format_speed(bps)
+
         if tot > 0:
             pct = (cur / tot) * 100
-            print(f"\r  {msg} [{pct:.1f}%] ({cur // (1024*1024)}/{tot // (1024*1024)} МБ)", end="", flush=True)
+            line = f"{msg} [{pct:.1f}%] ({cur / (1024*1024):.1f}/{tot / (1024*1024):.1f} МБ)"
+            if speed_str:
+                line += f" — {speed_str}"
+                if bps > 0 and cur < tot:
+                    line += f" • ост. {_format_eta((tot - cur) / bps)}"
+            if cur >= tot or (now - dl_state["last_t"]) >= 0.2:
+                dl_state["last_t"] = now
+                _write_progress_file(line)
+            print(f"\r  {line}   ", end="", flush=True)
         else:
+            if (now - dl_state["last_t"]) >= 0.2:
+                dl_state["last_t"] = now
+                _write_progress_file(f"{msg} ({speed_str})" if speed_str else str(msg))
             print(f"\r  {msg}", end="", flush=True)
 
     success, info = download_and_extract_llama_server(
