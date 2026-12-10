@@ -971,3 +971,59 @@ def test_session_events_broker_art_completed_and_interrupted(tmp_path, monkeypat
     finally:
         app.dependency_overrides.clear()
         SessionManager.delete_session(sid)
+
+
+def test_mobile_gateway_token_auth_enforcement(monkeypatch, tmp_path):
+    """Verifies Bearer/header/query token enforcement across /api/* and /media/* while keeping health open."""
+    from mobile_server.config import get_mobile_auth_token, settings
+    from utils.config_manager import ConfigManager
+
+    monkeypatch.setenv("NEONROUTE_MOBILE_TOKEN", "apk-secret-token-123")
+    monkeypatch.setattr(settings, "AUTH_TOKEN", None)
+    assert get_mobile_auth_token(auto_create=False) == "apk-secret-token-123"
+
+    mock_hc = MagicMock()
+    mock_hc.get_health_snapshot.return_value = {"lm_ok": True, "forge_ok": False, "tts_ok": False}
+    mock_sm = MagicMock()
+    mock_sm.get_hardware_snapshot.return_value = {
+        "gpu_name": "Mock GPU",
+        "vram_used_mb": 512.0,
+        "vram_total_mb": 8192.0,
+        "vram_percent": 6.25,
+        "ram_used_mb": 4096.0,
+        "ram_total_mb": 16384.0,
+        "ram_percent": 25.0,
+    }
+    app.dependency_overrides[get_health_checker] = lambda: mock_hc
+    app.dependency_overrides[get_system_monitor] = lambda: mock_sm
+
+    try:
+        client = TestClient(app)
+
+        # Public healthchecks remain accessible without token
+        assert client.get("/health").status_code == 200
+        assert client.get("/api/system/health").status_code == 200
+
+        # Protected API & media routes reject missing or wrong token with 401
+        r_no_auth = client.get("/api/system/status")
+        assert r_no_auth.status_code == 401
+        assert "Bearer" in r_no_auth.headers.get("www-authenticate", "")
+
+        assert client.get("/api/system/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert client.get("/media/character-avatar/elaria").status_code == 401
+
+        # Valid Bearer header, X-Mobile-Token header, and ?token= query param succeed
+        assert client.get("/api/system/status", headers={"Authorization": "Bearer apk-secret-token-123"}).status_code == 200
+        assert client.get("/api/system/status", headers={"X-Mobile-Token": "apk-secret-token-123"}).status_code == 200
+        assert client.get("/media/character-avatar/elaria?token=apk-secret-token-123").status_code == 200
+
+        # ConfigManager fallback when env var is unset
+        monkeypatch.delenv("NEONROUTE_MOBILE_TOKEN", raising=False)
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(json.dumps({"mobile_auth_token": "cfg-token-456"}), encoding="utf-8")
+        monkeypatch.setattr(ConfigManager, "load_config", classmethod(lambda cls: json.loads(cfg_file.read_text(encoding="utf-8"))))
+        assert get_mobile_auth_token(auto_create=False) == "cfg-token-456"
+        assert client.get("/api/system/status", headers={"Authorization": "Bearer cfg-token-456"}).status_code == 200
+        assert client.get("/api/system/status", headers={"Authorization": "Bearer apk-secret-token-123"}).status_code == 401
+    finally:
+        app.dependency_overrides.clear()

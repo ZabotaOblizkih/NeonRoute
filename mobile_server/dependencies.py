@@ -2,8 +2,13 @@
 Dependency injection and singletons for NeonRoute Mobile Server.
 """
 
+import hmac
 import logging
 from typing import Dict, Any, List, Optional
+
+from fastapi import HTTPException, Request
+
+from mobile_server.config import get_mobile_auth_token, settings
 
 from utils.health_checker import HealthChecker
 from utils.system_monitor import SystemMonitor
@@ -129,3 +134,53 @@ def get_task_queue_worker() -> TaskQueueWorker:
 
 def get_art_director() -> ArtDirector:
     return _art_director
+
+
+def _extract_request_token(request: Request) -> Optional[str]:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if token:
+            return token
+    header_token = (request.headers.get("x-mobile-token") or "").strip()
+    if header_token:
+        return header_token
+    query_token = (request.query_params.get("token") or "").strip()
+    if query_token:
+        return query_token
+    return None
+
+
+def _is_direct_localhost(request: Request) -> bool:
+    if not settings.ALLOW_LOCALHOST_BYPASS:
+        return False
+    if request.headers.get("x-forwarded-for") or request.headers.get("forwarded"):
+        return False
+    client_host = (request.client.host if request.client else "") or ""
+    return client_host in ("127.0.0.1", "::1", "localhost")
+
+
+def verify_mobile_access(request: Request) -> None:
+    """
+    Unified FastAPI dependency enforcing Bearer/token auth on /api/* and /media/*
+    while allowing /health, /api/system/health, and direct localhost requests.
+    """
+    if request.method == "OPTIONS":
+        return
+    if request.url.path in ("/health", "/api/system/health"):
+        return
+
+    expected_token = get_mobile_auth_token(auto_create=True)
+    if not expected_token:
+        return
+
+    if _is_direct_localhost(request):
+        return
+
+    provided_token = _extract_request_token(request)
+    if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: invalid or missing mobile access token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )

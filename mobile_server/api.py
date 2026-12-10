@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 import anyio
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 from mobile_server.config import is_https_enabled, resolve_ssl_files, settings
+from mobile_server.dependencies import verify_mobile_access
 from mobile_server.routes import system, sessions, chat, characters, art, media, voice
 from utils.concurrency import get_anyio_thread_limit
 
@@ -91,14 +92,15 @@ async def _no_cache_mobile_shell_middleware(request: Request, call_next):
         response.headers["Expires"] = "0"
     return response
 
-# Mount API routers
-app.include_router(system.router, prefix="/api/system", tags=["System"])
-app.include_router(sessions.router, prefix="/api/sessions", tags=["Sessions"])
-app.include_router(chat.router, prefix="/api/chat", tags=["Chat"])
-app.include_router(characters.router, prefix="/api/characters", tags=["Characters"])
-app.include_router(art.router, prefix="/api/art", tags=["Art"])
-app.include_router(media.router, prefix="/media", tags=["Media"])
-app.include_router(voice.router, prefix="/api/voice", tags=["Voice"])
+# Mount API routers (protected by unified mobile access token verification)
+_auth_deps = [Depends(verify_mobile_access)]
+app.include_router(system.router, prefix="/api/system", tags=["System"], dependencies=_auth_deps)
+app.include_router(sessions.router, prefix="/api/sessions", tags=["Sessions"], dependencies=_auth_deps)
+app.include_router(chat.router, prefix="/api/chat", tags=["Chat"], dependencies=_auth_deps)
+app.include_router(characters.router, prefix="/api/characters", tags=["Characters"], dependencies=_auth_deps)
+app.include_router(art.router, prefix="/api/art", tags=["Art"], dependencies=_auth_deps)
+app.include_router(media.router, prefix="/media", tags=["Media"], dependencies=_auth_deps)
+app.include_router(voice.router, prefix="/api/voice", tags=["Voice"], dependencies=_auth_deps)
 
 
 @app.get("/health", tags=["Health"])

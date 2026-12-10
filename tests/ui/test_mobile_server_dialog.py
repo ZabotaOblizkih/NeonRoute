@@ -120,3 +120,33 @@ def test_preview_dialog_to_mobile_server_dialog_lifecycle(qapp, tmp_path):
     assert qapp.overrideCursor() is None
 
     parent_win.close()
+
+
+def test_mobile_server_dialog_isolated_and_qr_token_payload(qapp):
+    """
+    Verifies Invariant 8 (IsolatedFramelessDialog: parent=None, ApplicationModal, logical_parent)
+    and inclusion of auth token in QR payload without breaking clean active_url/url_lbl.
+    """
+    from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
+
+    parent_win = QWidget()
+    urls = ["http://192.168.1.50:8000", "http://100.64.0.9:8000"]
+    dlg = MobileServerDialog(parent=parent_win, urls=urls, auth_token="tok_abc+123")
+    dlg.show()
+    try:
+        assert isinstance(dlg, IsolatedFramelessDialog)
+        assert dlg.parent() is None
+        assert dlg.logical_parent() is parent_win
+        assert dlg.windowModality() == Qt.WindowModality.ApplicationModal
+
+        assert dlg.active_url == urls[0]
+        assert dlg.url_lbl.text() == urls[0]
+        assert dlg.qr_payload == "http://192.168.1.50:8000?token=tok_abc%2B123"
+        assert hasattr(dlg, "btn_copy_token")
+
+        dlg.addr_combo.setCurrentIndex(1)
+        assert dlg.active_url == urls[1]
+        assert dlg.qr_payload == "http://100.64.0.9:8000?token=tok_abc%2B123"
+    finally:
+        dlg.close()
+        parent_win.close()

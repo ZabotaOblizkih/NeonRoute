@@ -5,6 +5,7 @@ and server lifecycle controls in Windows 11 Fluent Design (FramelessDialog, Flue
 """
 
 from typing import List, Optional
+from urllib.parse import quote
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPixmap, QCursor
 from PyQt6.QtWidgets import (
@@ -15,7 +16,6 @@ from PyQt6.QtWidgets import (
     QFrame,
     QApplication,
 )
-from qframelesswindow import FramelessDialog
 from qfluentwidgets import (
     FluentTitleBar,
     PushButton,
@@ -26,27 +26,32 @@ from qfluentwidgets import (
     FluentIcon as FIF,
 )
 
-from mobile_server.api import get_mobile_server_urls, stop_mobile_server_thread
+from mobile_server.api import get_mobile_server_urls
+from mobile_server.config import get_mobile_auth_token
 from ui.common.icon_utils import render_qr_pixmap
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
 from ui.common.palette_utils import extract_adaptive_palette
 from ui.common.toast_helper import toast_success
 
 
-class MobileServerDialog(FramelessDialog):
+class MobileServerDialog(IsolatedFramelessDialog):
     """
     Модальное окно управления мобильным сервером и отображения QR-кода
-    в стиле Windows 11 Fluent Design.
+    в стиле Windows 11 Fluent Design (изолировано от Win32 owner HWND).
     """
 
-    def __init__(self, parent=None, urls: Optional[List[str]] = None):
+    def __init__(self, parent=None, urls: Optional[List[str]] = None, auth_token: Optional[str] = None):
         super().__init__(parent=parent)
         self.setObjectName("MobileServerDialog")
         self.setWindowTitle("Мобильный сервер NeonRoute")
-        self.resize(440, 540)
-        self.setMinimumSize(400, 500)
+        self.resize(440, 580)
+        self.setMinimumSize(400, 520)
 
         self.urls: List[str] = urls or get_mobile_server_urls()
         self.active_url: str = self.urls[0] if self.urls else "http://127.0.0.1:8000"
+        resolved_token = auth_token if auth_token is not None else get_mobile_auth_token(auto_create=True)
+        self.auth_token: str = str(resolved_token or "").strip()
+        self.qr_payload: str = self.build_qr_payload(self.active_url, self.auth_token)
         self.stop_server_requested: bool = False
 
         # 1. Fluent TitleBar с [X] в правом верхнем углу
@@ -68,8 +73,18 @@ class MobileServerDialog(FramelessDialog):
         self._init_ui()
         self._apply_palette()
 
+    @staticmethod
+    def build_qr_payload(url: str, token: Optional[str] = None) -> str:
+        """Формирует строку подключения для QR-кода (с ?token=... для автосопряжения APK)."""
+        clean_url = (url or "").strip()
+        clean_token = (token or "").strip()
+        if not clean_token:
+            return clean_url
+        sep = "&" if "?" in clean_url else "?"
+        return f"{clean_url}{sep}token={quote(clean_token, safe='')}"
+
     def _resolve_pixmap(self) -> Optional[QPixmap]:
-        p = self.parent()
+        p = self.logical_parent()
         while p:
             if hasattr(p, "background_pixmap") and p.background_pixmap:
                 return p.background_pixmap
@@ -157,7 +172,7 @@ class MobileServerDialog(FramelessDialog):
 
         self.qr_label = QLabel(self.qr_frame)
         self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.qr_label.setPixmap(render_qr_pixmap(self.active_url, module_px=6, quiet_modules=2))
+        self.qr_label.setPixmap(render_qr_pixmap(self.qr_payload, module_px=6, quiet_modules=2))
         qr_layout.addWidget(self.qr_label)
 
         qr_row = QHBoxLayout()
@@ -181,11 +196,26 @@ class MobileServerDialog(FramelessDialog):
             self.addr_combo.currentTextChanged.connect(self._on_addr_changed)
             body_layout.addWidget(self.addr_combo)
 
-        # 5. Кнопка копирования
+        # 5. Кнопка копирования ссылки (и токена при наличии)
         self.btn_copy = PushButton(FIF.COPY, "Копировать ссылку", self.body_widget)
         self.btn_copy.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_copy.clicked.connect(self._copy_url)
         body_layout.addWidget(self.btn_copy)
+
+        if self.auth_token:
+            token_row = QHBoxLayout()
+            token_row.setSpacing(8)
+            masked = f"{self.auth_token[:6]}...{self.auth_token[-4:]}" if len(self.auth_token) > 12 else self.auth_token
+            self.token_lbl = BodyLabel(f"Токен доступа: {masked}", self.body_widget)
+            self.token_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
+            self.token_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            token_row.addWidget(self.token_lbl, 1)
+
+            self.btn_copy_token = PushButton(FIF.VPN, "Копировать токен", self.body_widget)
+            self.btn_copy_token.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            self.btn_copy_token.clicked.connect(self._copy_token)
+            token_row.addWidget(self.btn_copy_token)
+            body_layout.addLayout(token_row)
 
         body_layout.addStretch(1)
 
@@ -224,17 +254,31 @@ class MobileServerDialog(FramelessDialog):
             return
         self.active_url = new_url
         self.url_lbl.setText(new_url)
-        self.qr_label.setPixmap(render_qr_pixmap(new_url, module_px=6, quiet_modules=2))
+        self.qr_payload = self.build_qr_payload(new_url, self.auth_token)
+        self.qr_label.setPixmap(render_qr_pixmap(self.qr_payload, module_px=6, quiet_modules=2))
 
     def _copy_url(self):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(self.url_lbl.text())
-        parent_for_toast = self.parent() or self
+        parent_for_toast = self.logical_parent() or self
         toast_success(
             parent_for_toast,
             title="Скопировано",
             content=self.url_lbl.text(),
+        )
+
+    def _copy_token(self):
+        if not self.auth_token:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.auth_token)
+        parent_for_toast = self.logical_parent() or self
+        toast_success(
+            parent_for_toast,
+            title="Токен скопирован",
+            content="Токен доступа помещён в буфер обмена",
         )
 
     def _on_stop_clicked(self):
