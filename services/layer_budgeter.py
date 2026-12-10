@@ -50,6 +50,129 @@ class LayerBudgeter:
     # Резидентный CUDA-контекст SD Forge в VRAM после выгрузки чекпоинта (~526-550 МБ на 8 ГБ картах)
     FORGE_RESIDENT_CUDA_MB: float = 550.0
 
+    @staticmethod
+    def _query_windows_memory_status() -> Optional[Dict[str, float]]:
+        """Возвращает срез GlobalMemoryStatusEx в МБ (или None вне Windows / при ошибке)."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                mb = 1024.0 * 1024.0
+                return {
+                    "memory_load_pct": float(stat.dwMemoryLoad),
+                    "total_phys_mb": stat.ullTotalPhys / mb,
+                    "avail_phys_mb": stat.ullAvailPhys / mb,
+                    "total_pagefile_mb": stat.ullTotalPageFile / mb,
+                    "avail_pagefile_mb": stat.ullAvailPageFile / mb,
+                }
+        except Exception as e:
+            logger.debug(f"[LayerBudgeter] GlobalMemoryStatusEx fallback to psutil: {e}")
+        return None
+
+    @staticmethod
+    def _get_proc_tree_mem_mb(pid: Optional[int]) -> Optional[Dict[str, float]]:
+        """Возвращает суммарные RSS и Commit (vms) процесса и его дочерних процессов в МБ."""
+        if not pid:
+            return None
+        try:
+            import psutil
+            root = psutil.Process(int(pid))
+            procs = [root]
+            try:
+                procs.extend(root.children(recursive=True))
+            except Exception:
+                pass
+            rss_bytes = 0
+            commit_bytes = 0
+            for proc in procs:
+                try:
+                    mi = proc.memory_info()
+                    rss_bytes += int(getattr(mi, "rss", 0) or 0)
+                    commit_bytes += int(getattr(mi, "vms", 0) or 0)
+                except Exception:
+                    continue
+            mb = 1024.0 * 1024.0
+            return {
+                "rss_mb": round(rss_bytes / mb, 1),
+                "commit_mb": round(commit_bytes / mb, 1),
+                "procs": len(procs),
+            }
+        except Exception:
+            return None
+
+    @classmethod
+    def get_host_memory_diagnostics(cls, include_processes: bool = False) -> Dict[str, Any]:
+        """Собирает расширенную телеметрию хост-памяти (Phys/Commit/PageFile и опционально процессы)."""
+        import psutil
+        mb = 1024.0 * 1024.0
+        diag: Dict[str, Any] = {}
+        try:
+            vm = psutil.virtual_memory()
+            diag["avail_ram_mb"] = round(vm.available / mb, 1)
+            diag["total_ram_mb"] = round(vm.total / mb, 1)
+        except Exception:
+            diag["avail_ram_mb"] = None
+            diag["total_ram_mb"] = None
+
+        win_mem = cls._query_windows_memory_status()
+        if win_mem:
+            diag["avail_phys_mb"] = round(win_mem["avail_phys_mb"], 1)
+            diag["avail_pagefile_mb"] = round(win_mem["avail_pagefile_mb"], 1)
+            diag["total_pagefile_mb"] = round(win_mem["total_pagefile_mb"], 1)
+            diag["memory_load_pct"] = int(win_mem["memory_load_pct"])
+
+        if include_processes:
+            diag["neonroute_mem"] = cls._get_proc_tree_mem_mb(os.getpid())
+            try:
+                from services.process_manager import ProcessManager
+                pm = ProcessManager.get_instance()
+                forge_proc = getattr(pm, "forge_process", None)
+                llm_proc = getattr(pm, "process", None)
+                if forge_proc is not None and forge_proc.poll() is None:
+                    diag["forge_mem"] = cls._get_proc_tree_mem_mb(forge_proc.pid)
+                if llm_proc is not None and llm_proc.poll() is None:
+                    diag["llm_mem"] = cls._get_proc_tree_mem_mb(llm_proc.pid)
+            except Exception:
+                pass
+
+            top_procs = []
+            try:
+                for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+                    try:
+                        mi = proc.info.get("memory_info")
+                        if not mi:
+                            continue
+                        rss_mb = (getattr(mi, "rss", 0) or 0) / mb
+                        commit_mb = (getattr(mi, "vms", 0) or 0) / mb
+                        top_procs.append((rss_mb, commit_mb, proc.info.get("name") or "?", proc.info.get("pid")))
+                    except Exception:
+                        continue
+                top_procs.sort(key=lambda x: x[0], reverse=True)
+                diag["top_processes"] = [
+                    {"name": name, "pid": pid, "rss_mb": round(rss, 1), "commit_mb": round(commit, 1)}
+                    for rss, commit, name, pid in top_procs[:5]
+                ]
+            except Exception:
+                pass
+        return diag
+
     @classmethod
     def get_available_host_memory_mb(cls) -> float:
         """
@@ -66,40 +189,20 @@ class LayerBudgeter:
         except Exception:
             avail_ram_mb = 4096.0
 
-        if sys.platform == "win32":
-            try:
-                import ctypes
+        win_mem = cls._query_windows_memory_status()
+        if win_mem:
+            avail_phys_mb = win_mem["avail_phys_mb"]
+            avail_pagefile_mb = win_mem["avail_pagefile_mb"]
 
-                class MEMORYSTATUSEX(ctypes.Structure):
-                    _fields_ = [
-                        ("dwLength", ctypes.c_ulong),
-                        ("dwMemoryLoad", ctypes.c_ulong),
-                        ("ullTotalPhys", ctypes.c_ulonglong),
-                        ("ullAvailPhys", ctypes.c_ulonglong),
-                        ("ullTotalPageFile", ctypes.c_ulonglong),
-                        ("ullAvailPageFile", ctypes.c_ulonglong),
-                        ("ullTotalVirtual", ctypes.c_ulonglong),
-                        ("ullAvailVirtual", ctypes.c_ulonglong),
-                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                    ]
+            # Если свободной физической RAM достаточно (>= OS_HEADROOM_RAM_MB),
+            # не блокируем запуск малым текущим размером pagefile (ullAvailPageFile),
+            # так как Windows динамически расширяет pagefile или размещает память в RAM.
+            if avail_phys_mb >= cls.OS_HEADROOM_RAM_MB:
+                return max(0.0, max(avail_phys_mb, avail_ram_mb))
 
-                stat = MEMORYSTATUSEX()
-                stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                    avail_phys_mb = stat.ullAvailPhys / (1024.0 * 1024.0)
-                    avail_pagefile_mb = stat.ullAvailPageFile / (1024.0 * 1024.0)
-
-                    # Если свободной физической RAM достаточно (>= OS_HEADROOM_RAM_MB),
-                    # не блокируем запуск малым текущим размером pagefile (ullAvailPageFile),
-                    # так как Windows динамически расширяет pagefile или размещает память в RAM.
-                    if avail_phys_mb >= cls.OS_HEADROOM_RAM_MB:
-                        return max(0.0, max(avail_phys_mb, avail_ram_mb))
-
-                    # При дефиците физической RAM берем доступную память с учетом коммита
-                    effective_mb = max(avail_phys_mb, min(avail_ram_mb, avail_pagefile_mb))
-                    return max(0.0, effective_mb)
-            except Exception as e:
-                logger.debug(f"[LayerBudgeter] GlobalMemoryStatusEx fallback to psutil: {e}")
+            # При дефиците физической RAM берем доступную память с учетом коммита
+            effective_mb = max(avail_phys_mb, min(avail_ram_mb, avail_pagefile_mb))
+            return max(0.0, effective_mb)
 
         return max(0.0, avail_ram_mb)
 
@@ -1421,6 +1524,10 @@ class LayerBudgeter:
                 "reason": reason,
             }
             if not silent:
+                try:
+                    audit_data["host_mem_diag"] = cls.get_host_memory_diagnostics(include_processes=True)
+                except Exception:
+                    pass
                 cls.log_audit_report(audit_data)
             return (0, can_run, reason, audit_data)
         else:
@@ -1471,6 +1578,12 @@ class LayerBudgeter:
         }
         final_reason = "Безопасный CPU-режим: видеокарта не обнаружена или VRAM <= 512 МБ (ngl=0)" if total_vram <= 512 else reason
         if not silent:
+            try:
+                audit_data["host_mem_diag"] = cls.get_host_memory_diagnostics(
+                    include_processes=(available_ram_mb < 3072.0)
+                )
+            except Exception:
+                pass
             cls.log_audit_report(audit_data)
         return (calculated_ngl, can_run, final_reason, audit_data)
 
@@ -1500,6 +1613,15 @@ class LayerBudgeter:
                 f"(nextn={audit_data.get('nextn_predict_layers', 0)}, {audit_data.get('mtp_weight_mb', 0.0)} MB)"
             )
 
+        host_diag = audit_data.get("host_mem_diag") or {}
+        host_diag_str = ""
+        if host_diag and "avail_phys_mb" in host_diag:
+            host_diag_str = (
+                f" (Phys={host_diag.get('avail_phys_mb')} MB, "
+                f"CommitFree={host_diag.get('avail_pagefile_mb')}/{host_diag.get('total_pagefile_mb')} MB, "
+                f"Load={host_diag.get('memory_load_pct')}%)"
+            )
+
         report = (
             f"\n[LayerBudgeter Diagnostic Passport]\n"
             f"  ├── 1. Топология GPU: {topo_str} | Резерв ОС: {audit_data.get('os_reserve_mb')} MB "
@@ -1515,13 +1637,37 @@ class LayerBudgeter:
             f"Base Overhead={audit_data.get('base_overhead_mb')} MB | Вес слоя={audit_data.get('layer_weight_mb')} MB | "
             f"Vocab={audit_data.get('vocab_size', 0)} | ubatch={audit_data.get('ubatch_size', DEFAULT_LLAMA_UBATCH_SIZE)} (Logits={audit_data.get('logits_buffer_mb', 0)} MB){mtp_str}\n"
             f"  ├── 4. Доступно под блоки: {audit_data.get('available_for_blocks_mb')} MB | "
-            f"RAM: CPU слои={audit_data.get('cpu_weights_mb', 0.0)} MB | Свободно RAM={audit_data.get('available_ram_mb', 0.0)} MB\n"
+            f"RAM: CPU слои={audit_data.get('cpu_weights_mb', 0.0)} MB | Свободно RAM={audit_data.get('available_ram_mb', 0.0)} MB{host_diag_str}\n"
             f"  └── 5. Вердикт оффлоада: NGL = {audit_data.get('final_ngl')} | "
             f"Can Run = {audit_data.get('can_run')} | "
             f"Гистерезис = {audit_data.get('hysteresis_applied')} | "
             f"Статус: {audit_data.get('reason')}"
         )
         logger.info(report)
+        if host_diag and (
+            host_diag.get("neonroute_mem")
+            or host_diag.get("forge_mem")
+            or host_diag.get("top_processes")
+        ):
+            parts = []
+            nr_mem = host_diag.get("neonroute_mem")
+            if nr_mem:
+                parts.append(f"NeonRoute(RSS={nr_mem['rss_mb']}MB, Commit={nr_mem['commit_mb']}MB)")
+            fg_mem = host_diag.get("forge_mem")
+            if fg_mem:
+                parts.append(f"Forge(RSS={fg_mem['rss_mb']}MB, Commit={fg_mem['commit_mb']}MB, procs={fg_mem['procs']})")
+            llm_mem = host_diag.get("llm_mem")
+            if llm_mem:
+                parts.append(f"LLM(RSS={llm_mem['rss_mb']}MB, Commit={llm_mem['commit_mb']}MB)")
+            top_procs = host_diag.get("top_processes") or []
+            if top_procs:
+                top_str = ", ".join(
+                    f"{p['name']}({p['pid']}): RSS={p['rss_mb']}MB/Commit={p['commit_mb']}MB"
+                    for p in top_procs
+                )
+                parts.append(f"Top=[{top_str}]")
+            if parts:
+                logger.info(f"[LayerBudgeter] Host RAM Breakdown: {' | '.join(parts)}")
 
     # -------------------------------------------------------------------------
     # 6. Адаптивный подбор контекста и единый резолвер (SSOT)

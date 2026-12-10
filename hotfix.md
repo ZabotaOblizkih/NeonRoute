@@ -1,74 +1,45 @@
 # История изменений и релизов NeonRoute
 
-## Модальная безопасность подтверждений и защита матчинга каталога моделей (2026-12-10)
+## v1.0.0.0-beta (2026-12-10)
 
-> **Ключевое обновление:** устранено зависание интерфейса при автонастройке модели в `ModelsManagerDialog` из-за вложенного `qfluentwidgets.MessageBox` (`MaskDialogBase`) и исправлено ложное срабатывание каталога пресетов по общим жанровым алиасам (`"anime"` и др.).
-
-### Что изменилось
-
-- **Единый модальный диалог подтверждения (`ui/common/isolated_frameless_dialog.py`, `ui/models_manager_dialog.py`, `ui/models_manager/mixins.py`, `ui/dialogs/knowledge_manager_dialog.py`):**
-  - Добавлен `ConfirmDialog(IsolatedFramelessDialog)` — полноценное top-level модальное окно (`ApplicationModal`, центрирование от `logical_parent()`, сброс `overrideCursor` в `accept()`/`reject()`) с совместимым интерфейсом `yesButton` / `cancelButton`.
-  - Все вложенные вызовы `qfluentwidgets.MessageBox` (`MaskDialogBase`) в `ModelsManagerDialog` и `KnowledgeManagerDialog` переведены на `ConfirmDialog`, что исключает блокировку ввода/фокуса поверх модальных окон (Инвариант 8).
-- **Защита матчинга каталога и проброс архитектуры (`services/model_catalog_service.py`, `services/civitai_service.py`, `ui/models_manager/workers.py`, `ui/models_manager/mixins.py`):**
-  - В `match_catalog_entry()` добавлен фильтр `_GENERIC_ALIAS_STOPWORDS` (`"anime"`, `"realistic"`, `"fantasy"`, `"artistic"`, `"cyber"`, `"photo"`, `"illustrious"` и др.) и повышен порог длины токена до 6 символов, чтобы модели вроде `NovaAnimeILV190.safetensors` не матчились с чужими профилями (`sd15::meinahentai_v5final`).
-  - Из выбранной строки `ModelsManagerDialog` в `CivitaiParamsWorker` -> `fetch_civitai_parameters()` -> `resolve_model_presets()` теперь передаётся известная архитектура строки.
-- **Тесты (`tests/unit/test_modal_safety_guard.py`, `tests/unit/test_model_catalog_service.py`):**
-  - Добавлен AST-аудит на запрет импортов `MessageBox`/`MessageBoxBase`/`MaskDialogBase` в модальных диалогах (`ui/models_manager/`, `ui/dialogs/`), тесты `ConfirmDialog` и регрессионный тест `test_match_catalog_entry_rejects_generic_style_aliases`.
-
-## Надёжная многопоточная загрузка моделей (HuggingFace GGUF + Civitai), пауза/остановка и редизайн вкладок (2026-12-09 — 2026-12-10)
-
-> **Ключевое обновление:** устранена причина ложных сбоев сверки SHA-256 и удаления `.part`-файлов при скачивании GGUF с HuggingFace/XetHub CDN, внедрена адаптивная многопоточная загрузка (AIMD) с автоподстройкой под сеть для обоих каталогов (GGUF и Civitai), безопасная докачка с `.part.meta.json`, управление загрузкой («Пауза» / «Остановить» с подтверждением и очисткой кэша) и обновлённые вкладки каталога GGUF («Модели» / «Скачанные» / «Скачивание»).
+> **Ключевое обновление:** первый крупный веховый релиз `1.0.0.0-beta` — полноценный Windows-инсталлятор `Setup.exe` (Inno Setup 6) с живым прогрессом и скоростью, адаптивная многопоточная загрузка моделей (`AIMD`) для каталогов HuggingFace GGUF и Civitai с паузой, докачкой и переработанными вкладками, устранение ложных сбоев проверки `SHA-256` на XetHub CDN, единый изолированный диалог подтверждения `ConfirmDialog` без зависаний поверх модальных окон и автоматическое восстановление векторной памяти `LanceDB` из SQLite.
 
 ### Что изменилось
 
-- **Умная многопоточность и безопасная докачка (`services/llama_downloader.py`):**
-  - Разделены неполная загрузка (`downloaded < total` -> сохранение `.part` и повтор с `Range` с экспоненциальной паузой `1s → 2s → 4s → 8s`) и реальное повреждение файла (`ChecksumMismatchError` только при `downloaded == total` или неверном заголовке `b"GGUF"`).
-  - Добавлен перехват `X-Linked-ETag` до `302`-редиректа через `_RedirectHeaderCaptureHandler` (XetHub CDN отдаёт в `ETag` свой CAS-хэш, отличающийся от git-lfs SHA-256), строгая проверка `206 Content-Range` / `If-Range`, сброс при `200 OK`, обработка `HTTP 416` и атомарные sidecar-метаданные `.part.meta.json` (`url`, `repo_id`, `model_title`, `completed_chunks`).
-  - Реализованы Range-проба и AIMD-регулятор `_AdaptiveConcurrencyController` (старт с 2 потоков, рост до 6 при увеличении скорости >= 12%, снижение вдвое при ошибках и запоминание/снижение потолка `max_workers` при серии таймаутов) с Windows-безопасной записью (`seek` + `write`).
-- **Адаптивная многопоточность и логирование в каталоге Civitai (`ui/dialogs/civitai_catalog_dialog.py`):**
-  - В `CivitaiDownloadWorker` добавлены Range-проба (`bytes=0-0`), многопоточная загрузка чанками по 8 МБ с переиспользованием `_AdaptiveConcurrencyController`, таймаут `(15.0, 60.0)` на чанк, пере-резолв подписанных URL Cloudflare R2 при `403`, атомарный `.part.meta.json` для паузы/докачки и автоматический фолбэк в 1 поток (включая сохранение старых `.part` без `.meta.json`).
-  - Сохранены SSRF-валидация (`*.civitai.com` -> `*.r2.cloudflarestorage.com`), проверка свободного места и маскирование `api_token` через `sanitize_text`; добавлено неспамное логирование режимов, шагов AIMD и проверки SHA-256.
-- **Каталог GGUF-моделей (`ui/dialogs/gguf_catalog_dialog.py`):**
-  - В `CURATED_GGUF_MODELS` прописаны эталонные `sha256` для всех 8 базовых моделей.
-  - Добавлены кнопки **«Пауза»** и **«Остановить»** с модальным окном подтверждения `_ConfirmStopDownloadDialog` (`IsolatedFramelessDialog`, «Вы точно хотите прервать скачивание?») и удалением `.part`/`.part.meta.json`.
-  - Вкладки каталога переработаны в **«Модели»** (скрывает уже скачанные), **«Скачанные»** (синхронизировано с `ServerConfigResolver.discover_gguf_models()`) и **«Скачивание»** (активные и приостановленные `.part` с восстановлением `repo_id`, `url`, `model_title`, `sha256` из `.part.meta.json`).
-- **Тесты (`tests/unit/test_llama_downloader.py`, `tests/ui/test_gguf_catalog_dialog.py`, `tests/unit/test_civitai_catalog_sync.py`):**
-  - Покрыты обрыв потока, `200` вместо `206`, смена `ETag`, перехват `X-Linked-ETag`, AIMD-регулятор (включая снижение потолка при серии ошибок), многопоточная пауза/докачка/фолбэк для GGUF и Civitai, диалог остановки, 3 вкладки и восстановление метаданных.
+#### Полноценный установщик `Setup.exe` (Inno Setup 6) и единый оркестратор установки
 
-## Инсталлятор `Setup.exe` (Inno Setup), единый CLI установки и защита тихого запуска (2026-12-09)
+- **Лёгкий Windows-инсталлятор `NeonRoute_v1.0.0.0-beta_Setup.exe` (~23.8 МБ):** добавлена сборка полноценного установщика поверх автономного окружения `runtime/python/`. При обновлении поверх существующей установки пользовательские настройки, базы знаний, персонажи (`Серафина`) и модели бережно сохраняются.
+- **Живой прогресс со скоростью и ETA, откат при сбоях и итоговая сводка:** во время установки зависимостей (`requirements.txt`), `llama-server.exe` и голосового стека (`CPU PyTorch`, `Silero TTS v5`, `Whisper`, `FFmpeg`) отображаются текущая скорость загрузки и оставшееся время (`ETA`). Кнопка «Отмена» корректно завершает дерево процессов и откатывает первичную установку, при сбоях доступен выбор `Повтор / Пропустить / Прервать` с выводом последних строк лога, а в конце выводится итоговая сводка статусов компонентов.
 
-> **Ключевое обновление:** внедрена сборка лёгкого установщика `NeonRoute_v<version>_Setup.exe` (~23.8 МБ) на базе Inno Setup 6 поверх автономного `runtime/python/`, единый оркестратор установки `scripts/setup_environment.py` для `install.bat` и `Setup.exe`, отображение скорости загрузки и оставшегося времени (ETA), отмена с откатом при первичной установке и итоговая сводка на экране `wpFinished`.
+#### Адаптивная многопоточная загрузка моделей (GGUF + Civitai) и обновлённый каталог
 
-### Что изменилось
+- **Адаптивная многопоточная загрузка (`AIMD`) и устранение ложных ошибок `SHA-256`:** для каталогов HuggingFace GGUF и Civitai внедрён регулятор параллельных потоков (старт с 2 потоков, разгон до 6 при росте скорости и автоматическое снижение при ошибках/таймаутах). Исправлена проверка `SHA-256` при работе через XetHub CDN (`X-Linked-ETag` до редиректа), а обрыв сети больше не удаляет недокачанный `.part`-файл — загрузка безопасно возобновляется через `HTTP Range` и sidecar-метаданные `.part.meta.json`.
+- **Кнопки «Пауза» / «Остановить» и 3 вкладки в каталоге GGUF:** в каталоге GGUF добавлены управление паузой и остановкой загрузки (с модальным подтверждением и очисткой `.part`), эталонные `SHA-256` для всех 8 базовых моделей и разделение интерфейса на вкладки **«Модели»**, **«Скачанные»** и **«Скачивание»**.
 
-- **Установщик Inno Setup (`installer/NeonRoute.iss`):**
-  - Добавлен сценарий сборки `Setup.exe` с параметрами `/DAppVersion` и `/DSourceDir`, установкой по умолчанию в `{sd}\NeonRoute` (`PrivilegesRequired=lowest`), блокировкой записи в `Program Files` и предупреждением о не-ASCII путях.
-  - Настроена сохранность пользовательских данных при обновлении поверх: `[InstallDelete]` очищает только каталоги кода и `runtime\python`, а `server_config.ini`, `data\user_personas.json` и `characters\Серафина*` устанавливаются с флагами `onlyifdoesntexist uninsneveruninstall`.
-  - Реализованы скрытые этапы `ssPostInstall` (`SW_HIDE`, запись в `logs\install.log`) через `scripts/setup_environment.py`: обязательная установка `requirements.txt`, опциональная загрузка `llama-server.exe` и голосового стека (`CPU PyTorch`, `requirements-voice.txt`, Silero TTS v5, Whisper, FFmpeg).
-  - Добавлены живое отображение скорости (`МБ/с` / `КБ/с`) и оставшегося времени (`ETA`), диалог обработки сбоев `Повтор / Пропустить / Прервать` с выводом последних строк лога, активная кнопка «Отмена» с завершением дерева процессов (`taskkill /F /T /PID`) и откатом при первичной установке, а также итоговая сводка статусов компонентов на финальном экране `wpFinished`.
-- **Единый CLI-оркестратор и загрузчики (`scripts/setup_environment.py`, `install.bat`, `scripts/download_llama_server.py`, `scripts/download_voice_models.py`):**
-  - Создан `scripts/setup_environment.py` (`--step all|deps|llama|voice`, поддержка `wheels/`, `--progress-file`, `--done-file`, `--pid-file`, сохранение статуса в `logs/install_state.json`), на который переведён `install.bat`.
-  - В `download_llama_server.py` и `download_voice_models.py` добавлены расчёт скорости и `ETA` (с трансляцией в `NEONROUTE_INSTALL_PROGRESS_FILE`), а в `download_voice_models.py` исправлен возврат ненулевого кода при сетевых сбоях с флагом `--if-missing`.
-- **Релизный пайплайн и тихий запуск (`scripts/build_release.py`, `build_release.bat`, `services/integrity_service.py`, `ui/widgets/splash_screen.py`, `services/process_manager.py`):**
-  - В `build_release.py` добавлены поиск/вызов `ISCC.exe`, проверка `pip --version` внутри распакованного `runtime/python` и загрузка `Setup.exe` в `publish_github_release()`; `requirements-voice.txt` добавлен в `RELEASE_ROOT_FILES`.
-  - В `ui/widgets/splash_screen.py` (`_run_standalone_splash_entry`) добавлена защита от `sys.stdout`/`sys.stderr is None` при запуске через `pythonw.exe`; в `services/process_manager.py` склейка `COMMANDLINE_ARGS` для Forge переведена на `subprocess.list2cmdline()`.
-- **Тесты (`tests/unit/test_setup_environment.py`, `tests/smoke/test_release_pipeline_smoke.py`):**
-  - Добавлены изолированные unit-тесты для `setup_environment.py` (online/`wheels`, запись `install_state.json`, парсинг скорости и `eta` из `pip`, жизненный цикл `--pid-file`, проверка периметра `integrity_service`) и обновлены smoke-тесты `install.bat`.
+#### Модальная безопасность, автовосстановление LanceDB и точность подбора пресетов
 
-## Автовосстановление и защита векторной памяти LanceDB (2026-12-09)
+- **Устранение зависаний поверх модальных окон (`ConfirmDialog`):** вложенные диалоги подтверждения в «Моделях генерации» и «Базе знаний» переведены на единое верхнеуровневое окно `ConfirmDialog(IsolatedFramelessDialog)`, что полностью исключило блокировку фокуса и ввода.
+- **Защита матчинга каталога моделей от общих тегов:** из сопоставления пресетов исключены общие жанровые слова (`"anime"`, `"realistic"`, `"fantasy"`, `"illustrious"` и др.), а в поиск передаётся архитектура выбранной строки — модели вроде `NovaAnimeILV190` больше не подхватывают чужие профили от SD 1.5.
+- **Автовосстановление повреждённой векторной памяти `LanceDB`:** при повреждении индексов `facts` или `rp_memories` (например, отсутствии `.manifest` после сбоя) таблицы автоматически пересоздаются и в фоне реиндексируются из SQLite без потери накопленной памяти, а очистка `rp_memories` в окне очистки кэша переведена на штатный вызов `drop_table()`.
 
-> **Ключевое обновление:** добавлено автоматическое восстановление повреждённых таблиц LanceDB (`facts`, `rp_memories`) с фоновой реиндексацией из SQLite и поэтапным логированием, а также исправлена безопасная очистка `rp_memories` в `CleanCacheDialog`.
+---
 
-### Что изменилось
+### Технический список изменений (Changelog)
 
-- **Автовосстановление и реиндексация LanceDB (`services/memory_db.py`):**
-  - Добавлен `_open_or_recover_lance_table()` с независимым восстановлением `facts` и `rp_memories`: при повреждении таблицы (например, отсутствии `.manifest` после сбоя сохранения или блокировки файлов) каталог сбрасывается и таблица пересоздаётся через `create_table(..., mode="overwrite")`.
-  - Добавлена фоновая батчевая реиндексация `reconcile_lancedb_from_sqlite()` из канонических таблиц SQLite (`user_memory` / `rp_memory`) с вычислением эмбеддингов вне `_LANCE_LOCK` и дедупликацией по `id`.
-  - Добавлено подробное поэтапное логирование обнаружения битой таблицы, успешного восстановления и ошибок с указанием конкретного этапа (`open_table`, `drop_table`, `rmtree`, `create_table_overwrite`, `sqlite_read`, `embed`, `lancedb_add`).
-- **Безопасная очистка в `CleanCacheDialog` (`ui/dialogs/clean_cache_dialog.py`):**
-  - Исправлен разбор ответа `db.list_tables()` (`.tables`), удаление `rp_memories` переведено на штатный `db.drop_table("rp_memories")` под `_LANCE_LOCK` со сбросом `_RP_LANCE_TABLE = None` вместо прямого `shutil.rmtree`.
-- **Тесты (`tests/unit/test_lancedb_autorecovery.py`):**
-  - Добавлены изолированные тесты автовосстановления битой таблицы без `.manifest`, проверки логов и идемпотентной реиндексации из SQLite.
+- **Установщик Inno Setup, единый CLI-оркестратор и тихий запуск (`installer/NeonRoute.iss`, `scripts/setup_environment.py`, `install.bat`, `scripts/download_llama_server.py`, `scripts/download_voice_models.py`, `scripts/build_release.py`, `services/integrity_service.py`, `ui/widgets/splash_screen.py`, `services/process_manager.py`):**
+  - Реализован сценарий `installer/NeonRoute.iss` с сохранением пользовательских данных (`[InstallDelete]` + `onlyifdoesntexist uninsneveruninstall`), скрытыми этапами `ssPostInstall`, трекингом скорости/`ETA`, диалогом `Повтор / Пропустить / Прервать`, отменой с откатом (`taskkill /F /T /PID`) и итоговой сводкой на `wpFinished`.
+  - Создан единый оркестратор `scripts/setup_environment.py` (`--step all|deps|llama|voice`, `wheels/`, `--progress-file`, `--done-file`, `--pid-file`, `logs/install_state.json`), на который переведён `install.bat`; в `download_llama_server.py` и `download_voice_models.py` добавлены расчёт скорости/`ETA` и корректный код возврата при сетевых ошибках с `--if-missing`.
+  - В `build_release.py` добавлены сборка через `ISCC.exe`, проверка `pip --version` в `runtime/python` и загрузка `Setup.exe` в `publish_github_release()`; `requirements-voice.txt` включён в `RELEASE_ROOT_FILES`; в `splash_screen.py` добавлена защита от `sys.stdout`/`sys.stderr is None` под `pythonw.exe`, а в `process_manager.py` аргументы `COMMANDLINE_ARGS` для Forge собираются через `subprocess.list2cmdline()`.
+- **Многопоточная загрузка (`AIMD`), докачка и каталог GGUF (`services/llama_downloader.py`, `ui/dialogs/civitai_catalog_dialog.py`, `ui/dialogs/gguf_catalog_dialog.py`):**
+  - В `services/llama_downloader.py` реализованы `_AdaptiveConcurrencyController` (`AIMD`), перехват `X-Linked-ETag` до `302`-редиректа через `_RedirectHeaderCaptureHandler`, строгая проверка `206 Content-Range` / `If-Range`, сохранение `.part` при обрыве потока (`downloaded < total`) с экспоненциальным ретраем и sidecar-метаданные `.part.meta.json`.
+  - В `CivitaiDownloadWorker` внедрены Range-проба (`bytes=0-0`), многопоточная загрузка чанками по 8 МБ под управлением `_AdaptiveConcurrencyController`, пере-резолв подписанных URL Cloudflare R2 при `403`, `.part.meta.json` и фолбэк в 1 поток.
+  - В `GGUFCatalogDialog` прописаны эталонные `sha256` для всех 8 моделей `CURATED_GGUF_MODELS`, добавлены кнопки **«Пауза»** и **«Остановить»** с модальным подтверждением `_ConfirmStopDownloadDialog` и разделение интерфейса на вкладки **«Модели»**, **«Скачанные»** и **«Скачивание»**.
+- **Модальная безопасность и защита матчинга каталога (`ui/common/isolated_frameless_dialog.py`, `ui/models_manager_dialog.py`, `ui/models_manager/mixins.py`, `ui/models_manager/workers.py`, `ui/dialogs/knowledge_manager_dialog.py`, `services/model_catalog_service.py`, `services/civitai_service.py`):**
+  - Реализован `ConfirmDialog(IsolatedFramelessDialog)` и переведены все вложенные подтверждения в `ModelsManagerDialog` и `KnowledgeManagerDialog`.
+  - В `match_catalog_entry()` добавлен стоп-лист `_GENERIC_ALIAS_STOPWORDS` и минимальная длина токена 6 символов, а архитектура выбранной строки проброшена в `CivitaiParamsWorker` -> `fetch_civitai_parameters()` -> `resolve_model_presets()`.
+- **Автовосстановление векторной памяти LanceDB (`services/memory_db.py`, `ui/dialogs/clean_cache_dialog.py`):**
+  - В `services/memory_db.py` добавлены `_open_or_recover_lance_table()` и фоновая батчевая реиндексация `reconcile_lancedb_from_sqlite()` из SQLite (`user_memory` / `rp_memory`) с поэтапным диагностическим логированием.
+  - В `CleanCacheDialog` исправлен разбор `db.list_tables()` и переведено удаление `rp_memories` на штатный `db.drop_table("rp_memories")` под `_LANCE_LOCK`.
 
 ## v0.9.9.9-beta (2026-12-09)
 

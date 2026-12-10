@@ -811,14 +811,31 @@ class ForgeClient(QObject):
                     self._has_loaded_model_in_vram = False
                     used_vram_mb: Any = "?"
                     avail_ram_mb: Any = "?"
+                    ram_extra = ""
                     try:
                         from services.layer_budgeter import LayerBudgeter
                         import psutil
                         used_vram_mb = round(LayerBudgeter.get_current_used_vram_mb(), 1)
                         avail_ram_mb = round(psutil.virtual_memory().available / 1048576, 1)
+                        diag = LayerBudgeter.get_host_memory_diagnostics(include_processes=True)
+                        extra_parts = []
+                        if "avail_phys_mb" in diag:
+                            extra_parts.append(
+                                f"Phys={diag['avail_phys_mb']} MB, CommitFree={diag.get('avail_pagefile_mb')}/{diag.get('total_pagefile_mb')} MB"
+                            )
+                        fg_mem = diag.get("forge_mem")
+                        if fg_mem:
+                            extra_parts.append(f"Forge(RSS={fg_mem['rss_mb']}MB, Commit={fg_mem['commit_mb']}MB)")
+                        nr_mem = diag.get("neonroute_mem")
+                        if nr_mem:
+                            extra_parts.append(f"NeonRoute(RSS={nr_mem['rss_mb']}MB, Commit={nr_mem['commit_mb']}MB)")
+                        if extra_parts:
+                            ram_extra = " | " + " | ".join(extra_parts)
                     except Exception:
                         pass
-                    logger.info(f"Successfully unloaded Forge checkpoint (VRAM used: {used_vram_mb} MB | RAM free: {avail_ram_mb} MB).")
+                    logger.info(
+                        f"Successfully unloaded Forge checkpoint (VRAM used: {used_vram_mb} MB | RAM free: {avail_ram_mb} MB{ram_extra})."
+                    )
                     return True
                 else:
                     logger.warning(f"Forge unload-checkpoint status {resp.status_code}: {resp.text[:100]}")
