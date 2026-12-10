@@ -1027,3 +1027,172 @@ def test_mobile_gateway_token_auth_enforcement(monkeypatch, tmp_path):
         assert client.get("/api/system/status", headers={"Authorization": "Bearer apk-secret-token-123"}).status_code == 401
     finally:
         app.dependency_overrides.clear()
+
+
+def test_chat_abort_endpoint_calls_task_queue():
+    mock_queue = MagicMock()
+    mock_queue.current_task = SimpleNamespace(
+        task_type="llm",
+        metadata={"session_id": "s-abort-1", "request_id": "req-abort-1"},
+    )
+    mock_queue.abort_current_if_type.return_value = True
+    app.dependency_overrides[get_task_queue_worker] = lambda: mock_queue
+
+    try:
+        client = TestClient(app)
+        res = client.post("/api/chat/abort", json={"session_id": "s-abort-1", "request_id": "req-abort-1"})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["success"] is True
+        assert body["aborted"] is True
+        mock_queue.abort_current_if_type.assert_called_once_with(("llm",), reason="mobile_chat_abort")
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_stream_chat_sse_cancelled_does_not_abort_and_inflight_recovers(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from mobile_server.services import chat_service
+    from services.voice_session_coordinator import VoiceSessionCoordinator
+
+    monkeypatch.setattr("services.session_manager.HISTORY_DIR", tmp_path)
+    SessionManager._sessions_cache.clear()
+    VoiceSessionCoordinator.reset_instance_for_tests()
+
+    sess = SessionManager.create_session(mode="assistant", title="SSE Resilience", append_greeting=False)
+    sid = sess["id"]
+    sess["messages"] = [{"id": "u1", "role": "user", "content": "Привет"}]
+    sess["chat_history"] = [{"role": "user", "content": "Привет"}]
+    SessionManager.save_session(sess)
+
+    class FakeQueue:
+        def __init__(self):
+            self.tasks = []
+
+        def enqueue(self, task):
+            self.tasks.append(task)
+            t = threading.Thread(target=task.func, daemon=True)
+            t.start()
+
+    fake_queue = FakeQueue()
+    mock_lm = MagicMock()
+    release_gate = threading.Event()
+
+    def _slow_stream(messages, **kwargs):
+        yield "Часть1 "
+        release_gate.wait(timeout=2.0)
+        yield "Часть2"
+
+    mock_lm.stream_chat_completion.side_effect = _slow_stream
+    mock_forge = MagicMock()
+    mock_forge.is_server_ready.return_value = False
+
+    coord = VoiceSessionCoordinator.get_instance()
+    req_id = "req-resilient-1"
+    coord.register_request(req_id, sid, "mobile")
+
+    async def _run_cancel_and_recover():
+        gen = chat_service.stream_chat_sse(
+            session_id=sid,
+            session=sess,
+            user_text="Привет",
+            lm_client=mock_lm,
+            task_queue=fake_queue,
+            forge_client=mock_forge,
+            client_source="mobile",
+            request_id=req_id,
+        )
+        first = await gen.__anext__()
+        assert first["event"] == "token"
+        assert first["data"] == "Часть1 "
+
+        # Simulate SSE network drop (CancelledError)
+        with pytest.raises(asyncio.CancelledError):
+            await gen.athrow(asyncio.CancelledError())
+
+        # Task must NOT be aborted
+        assert len(fake_queue.tasks) == 1
+        assert not fake_queue.tasks[0].is_aborted.is_set()
+        mock_lm.abort.assert_not_called()
+
+        # Reconnect while in_flight and let background task finish
+        from mobile_server.routes.chat import _replay_or_wait_request_sse
+        replay_gen = _replay_or_wait_request_sse(coord, req_id, sid, "mobile")
+        ev_status = await replay_gen.__anext__()
+        assert ev_status["event"] == "status"
+        release_gate.set()
+
+        events = []
+        async for ev in replay_gen:
+            events.append(ev)
+        return events
+
+    recovered_events = asyncio.run(_run_cancel_and_recover())
+    assert any(e["event"] == "done" and "Часть1 Часть2" in e["data"] for e in recovered_events)
+    reloaded = SessionManager.load_session(sid)
+    assert any(m.get("role") == "assistant" and "Часть1 Часть2" in m.get("content", "") for m in reloaded["messages"])
+    SessionManager.delete_session(sid)
+    VoiceSessionCoordinator.reset_instance_for_tests()
+
+
+def test_regenerate_request_fields_and_async_art_generate(tmp_path, monkeypatch):
+    import threading
+    from mobile_server.schemas import RegenerateRequest
+    from services.art_director.plan import GenerationPlan
+
+    reg = RegenerateRequest(session_id="s1", mode="assistant", client_source="mobile", request_id="r-1", voice_mode=True)
+    assert reg.request_id == "r-1"
+    assert reg.client_source == "mobile"
+    assert reg.voice_mode is True
+
+    monkeypatch.setattr("services.session_manager.HISTORY_DIR", tmp_path)
+    monkeypatch.setattr("services.session_manager.OUTPUTS_DIR", tmp_path / "outputs")
+    monkeypatch.setattr("mobile_server.services.art_service.OUTPUTS_DIR", tmp_path / "outputs")
+    SessionManager._sessions_cache.clear()
+
+    sess = SessionManager.create_session(mode="assistant", title="Async Art", append_greeting=False)
+    sid = sess["id"]
+    SessionManager.save_session(sess)
+
+    img_out = tmp_path / "outputs" / "sessions" / sid / "test_art.png"
+    img_out.parent.mkdir(parents=True, exist_ok=True)
+    img_out.write_bytes(b"PNGDATA")
+
+    mock_forge = MagicMock()
+    mock_forge.is_server_ready.return_value = True
+    mock_plan = GenerationPlan(positive_prompt="neon city", negative_prompt="bad", model_title="SDXL")
+
+    class SyncThreadQueue:
+        def enqueue(self, task):
+            t = threading.Thread(target=task.func, daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+
+    app.dependency_overrides[get_forge_client] = lambda: mock_forge
+    app.dependency_overrides[get_task_queue_worker] = lambda: SyncThreadQueue()
+
+    try:
+        with patch(
+            "mobile_server.routes.art.run_scene_art_pipeline",
+            return_value={"image_path": img_out, "forge_kwargs": {"steps": 20}, "plan": mock_plan},
+        ):
+            client = TestClient(app)
+            res = client.post(
+                "/api/art/generate",
+                json={"session_id": sid, "prompt": "neon city", "async_mode": True, "request_id": "art-req-1"},
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["success"] is True
+            assert data["task_id"] == "art-req-1"
+            assert data["status"] == "queued"
+
+            st_res = client.get("/api/art/status/art-req-1")
+            assert st_res.status_code == 200
+            st_data = st_res.json()
+            assert st_data["status"] == "completed"
+            assert st_data["image_url"]
+    finally:
+        app.dependency_overrides.clear()
+        SessionManager.delete_session(sid)

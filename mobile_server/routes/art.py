@@ -6,6 +6,7 @@ Enforces 8 GB VRAM mutual exclusion via TaskQueueWorker and VRAMArbiter.
 import re
 import asyncio
 import logging
+import uuid
 from pathlib import Path
 from datetime import datetime
 from typing import List, Optional, Dict, Any
@@ -28,6 +29,7 @@ from services.session_manager import SessionManager
 from services.task_queue import InferenceTask, PRIORITY_NORMAL, TaskQueueWorker
 from services.tavern_parser import CharacterCard
 from services.vram_arbiter import VRAMArbiter
+from services.voice_session_coordinator import VoiceSessionCoordinator
 
 from mobile_server.schemas import (
     ArtModelItem,
@@ -36,6 +38,7 @@ from mobile_server.schemas import (
     GenerateArtRequest,
     GenerateArtResponse,
     ArtProgressResponse,
+    ArtTaskStatusResponse,
     GenerationParamsPayload,
     DirectArtCommandRequest,
     ArtGalleryItem,
@@ -52,10 +55,14 @@ from mobile_server.dependencies import (
 from mobile_server.services.art_service import (
     build_media_image_url,
     enqueue_forge_generation_async,
+    get_art_task,
     get_session_forge_model,
+    register_art_task,
     save_art_message_to_session,
     set_session_forge_model,
+    update_art_task,
 )
+from mobile_server.services.chat_service import publish_session_event
 
 logger = logging.getLogger("NeonRoute.MobileServer.Art")
 router = APIRouter()
@@ -225,9 +232,26 @@ async def generate_scene_art(
         )
 
     loop = asyncio.get_running_loop()
-    fut: asyncio.Future = loop.create_future()
+    fut: Optional[asyncio.Future] = None if req.async_mode else loop.create_future()
+    task_id = (req.request_id or "").strip() or str(uuid.uuid4())
+    register_art_task(task_id, req.session_id, req.request_id)
+
+    def _resolve_fut_result(val: Any) -> None:
+        if fut is not None and not fut.done() and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(fut.set_result, val)
+            except RuntimeError:
+                pass
+
+    def _resolve_fut_exc(exc: Exception) -> None:
+        if fut is not None and not fut.done() and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(fut.set_exception, exc)
+            except RuntimeError:
+                pass
 
     def _run_unified_scene_art():
+        update_art_task(task_id, status="running")
         try:
             res = run_scene_art_pipeline(
                 forge_client=forge,
@@ -245,9 +269,74 @@ async def generate_scene_art(
                 unload_after=True,
                 prompt_label=getattr(intent, "prompt", None) or scene_text,
             )
-            loop.call_soon_threadsafe(fut.set_result, res)
+            if not isinstance(res, dict) or res.get("error") or not res.get("image_path"):
+                err_msg = (res.get("error") if isinstance(res, dict) else None) or "Не удалось сформировать изображение сцены"
+                update_art_task(task_id, status="failed", error=err_msg)
+                publish_session_event(
+                    req.session_id,
+                    "art_failed",
+                    {
+                        "session_id": req.session_id,
+                        "task_id": task_id,
+                        "request_id": req.request_id,
+                        "error": err_msg,
+                    },
+                )
+                _resolve_fut_result({"error": err_msg})
+                return
+
+            image_path = res["image_path"]
+            forge_kwargs = res["forge_kwargs"]
+            plan = res["plan"]
+            gen_params = GenerationParamsPayload.from_plan(
+                plan, forge_kwargs, image_path, fallback_model=chosen_model
+            )
+            gen_params_dict = gen_params.model_dump()
+            image_url = save_art_message_to_session(
+                req.session_id,
+                image_path,
+                "Сгенерирована сцена",
+                gen_params_dict,
+                f"[Сгенерирована сцена: {gen_params.prompt[:80]}]",
+            )
+            update_art_task(
+                task_id,
+                status="completed",
+                image_url=image_url,
+                image_path=str(image_path),
+                generation_params=gen_params_dict,
+            )
+            publish_session_event(
+                req.session_id,
+                "art_completed",
+                {
+                    "session_id": req.session_id,
+                    "task_id": task_id,
+                    "request_id": req.request_id,
+                    "image_url": image_url,
+                    "image_path": str(image_path),
+                    "generation_params": gen_params_dict,
+                },
+            )
+            _resolve_fut_result({
+                "image_url": image_url,
+                "image_path": str(image_path),
+                "generation_params": gen_params,
+            })
         except Exception as exc:
-            loop.call_soon_threadsafe(fut.set_exception, exc)
+            err_msg = str(exc)
+            update_art_task(task_id, status="failed", error=err_msg)
+            publish_session_event(
+                req.session_id,
+                "art_failed",
+                {
+                    "session_id": req.session_id,
+                    "task_id": task_id,
+                    "request_id": req.request_id,
+                    "error": err_msg,
+                },
+            )
+            _resolve_fut_exc(exc)
 
     is_rp_scene = mode == "roleplay" and intent is None
     task_queue.enqueue(
@@ -257,51 +346,69 @@ async def generate_scene_art(
             func=_run_unified_scene_art,
             abort_fn=getattr(forge, "interrupt", None),
             priority=PRIORITY_NORMAL,
-            metadata={"session_id": req.session_id, "is_scene_art": is_rp_scene},
+            metadata={
+                "session_id": req.session_id,
+                "is_scene_art": is_rp_scene,
+                "task_id": task_id,
+                "request_id": req.request_id,
+            },
         )
     )
 
-    try:
-        logger.info(
-            f"[MobileArt] /generate session={req.session_id} mode={mode} "
-            f"model={chosen_model or 'auto'} ar={req.aspect_ratio or 'portrait'} rp_ephemeral={is_rp_scene}"
+    logger.info(
+        f"[MobileArt] /generate session={req.session_id} mode={mode} "
+        f"model={chosen_model or 'auto'} ar={req.aspect_ratio or 'portrait'} "
+        f"rp_ephemeral={is_rp_scene} async_mode={req.async_mode} task_id={task_id}"
+    )
+
+    if req.async_mode:
+        return GenerateArtResponse(
+            success=True,
+            task_id=task_id,
+            request_id=req.request_id,
+            status="queued",
         )
+
+    try:
+        assert fut is not None
         gen_res = await fut
     except Exception as exc:
         logger.error(f"[ArtRoute] Generation failed: {exc}", exc_info=True)
         return GenerateArtResponse(
             success=False,
             error=f"Ошибка генерации изображения: {exc}",
+            task_id=task_id,
+            request_id=req.request_id,
+            status="failed",
         )
 
     if gen_res.get("error") or not gen_res.get("image_path"):
         return GenerateArtResponse(
             success=False,
             error=gen_res.get("error") or "Не удалось сформировать изображение сцены",
+            task_id=task_id,
+            request_id=req.request_id,
+            status="failed",
         )
-
-    image_path = gen_res["image_path"]
-    forge_kwargs = gen_res["forge_kwargs"]
-    plan = gen_res["plan"]
-
-    gen_params = GenerationParamsPayload.from_plan(
-        plan, forge_kwargs, image_path, fallback_model=chosen_model
-    )
-    image_url = await asyncio.to_thread(
-        save_art_message_to_session,
-        req.session_id,
-        image_path,
-        "Сгенерирована сцена",
-        gen_params.model_dump(),
-        f"[Сгенерирована сцена: {gen_params.prompt[:80]}]",
-    )
 
     return GenerateArtResponse(
         success=True,
-        image_url=image_url,
-        image_path=str(image_path),
-        generation_params=gen_params,
+        image_url=gen_res["image_url"],
+        image_path=gen_res["image_path"],
+        generation_params=gen_res["generation_params"],
+        task_id=task_id,
+        request_id=req.request_id,
+        status="completed",
     )
+
+
+@router.get("/status/{task_id}", response_model=ArtTaskStatusResponse)
+async def get_art_task_status(task_id: str) -> ArtTaskStatusResponse:
+    """Returns status and result for an async /api/art/generate task_id."""
+    rec = get_art_task(task_id)
+    if rec is None:
+        return ArtTaskStatusResponse(task_id=task_id, status="unknown")
+    return ArtTaskStatusResponse(**rec)
 
 
 @router.post("/direct-command", response_model=GenerateArtResponse)
@@ -487,11 +594,12 @@ async def generate_scene_background(
         except Exception as e_cast:
             logger.debug(f"[ArtRoute] Cast update error: {e_cast}")
 
-        s_data = SessionManager.load_session(req.session_id)
-        if isinstance(s_data, dict):
-            s_data["background_image"] = str(bg_path.resolve())
-            s_data["scene_background_url"] = bg_url
-            SessionManager.save_session(s_data)
+        with VoiceSessionCoordinator.get_instance().session_guard(req.session_id):
+            s_data = SessionManager.load_session(req.session_id)
+            if isinstance(s_data, dict):
+                s_data["background_image"] = str(bg_path.resolve())
+                s_data["scene_background_url"] = bg_url
+                SessionManager.save_session(s_data)
 
     await asyncio.to_thread(_save_bg)
 

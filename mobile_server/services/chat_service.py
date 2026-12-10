@@ -704,9 +704,18 @@ async def stream_chat_sse(
     """
     queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
-    state_holder: Dict[str, Any] = {}
+
+    def _safe_put(item: Tuple[str, Any]) -> None:
+        if loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:
+            pass
 
     def _run_inference_task():
+        from services.voice_session_coordinator import VoiceSessionCoordinator
+        coordinator = VoiceSessionCoordinator.get_instance()
         try:
             loaded_model = getattr(lm_client, "_last_loaded_model_id", None)
             context_msgs, sampling_params, target_mode, profile, card_obj = build_chat_context_and_params(
@@ -717,16 +726,239 @@ async def stream_chat_sse(
                 sampling_overrides=sampling_overrides,
                 active_model_name=loaded_model if isinstance(loaded_model, str) else None,
             )
-            state_holder["target_mode"] = target_mode
-            state_holder["profile"] = profile
-            state_holder["card_obj"] = card_obj
 
+            worker_parser = ThoughtStreamParser()
             for token in lm_client.stream_chat_completion(context_msgs, **sampling_params):
-                loop.call_soon_threadsafe(queue.put_nowait, ("token", token))
-            loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+                for _ev, _txt in worker_parser.feed(token):
+                    pass
+                _safe_put(("token", token))
+            for _ev, _txt in worker_parser.finalize():
+                pass
+
+            full_normal_raw = worker_parser.normal_text
+            thought_data = worker_parser.get_thought_data()
+            selected_ckpt = get_session_forge_model(session_id, session)
+
+            has_gallery = False
+            extracted_image_prompt: Optional[str] = None
+            rp_visual_intent: Optional[Any] = None
+            rp_pref_style: Optional[str] = None
+            memory_content = full_normal_raw
+
+            if target_mode == AppMode.ASSISTANT:
+                user_asked_art = should_trigger_assistant_art(user_text)
+                full_normal, has_gallery, extracted_image_prompt = sanitize_assistant_art_and_markdown(
+                    full_normal_raw,
+                    user_requested_art=user_asked_art,
+                )
+                if not full_normal and (has_gallery or extracted_image_prompt):
+                    full_normal = "Секунду, перевожу образ в кадр..."
+                memory_content = full_normal
+                if extracted_image_prompt and "[IMAGE_PROMPT:" not in memory_content:
+                    memory_content = (full_normal + f"\n\n[IMAGE_PROMPT: {extracted_image_prompt}]").strip()
+                full_normal, _tool_summaries = _execute_mobile_tool_calls(session_id, full_normal)
+                memory_content = full_normal
+            elif target_mode == AppMode.ROLEPLAY:
+                fin = finalize_roleplay_turn_output(
+                    raw_text=full_normal_raw,
+                    session_id=session_id,
+                    user_query=user_text,
+                    selected_forge_checkpoint=selected_ckpt,
+                    character_card=card_obj,
+                )
+                full_normal = fin["text"]
+                extracted_image_prompt = fin["extracted_image_prompt"]
+                rp_visual_intent = fin["visual_intent"]
+                rp_pref_style = fin["preferred_style"]
+                memory_content = full_normal
+            else:
+                full_normal, _tool_summaries = _execute_mobile_tool_calls(session_id, full_normal_raw)
+                full_normal = full_normal.strip()
+                memory_content = full_normal
+
+            asst_msg_id = str(uuid.uuid4())
+            with coordinator.session_guard(session_id):
+                fresh = SessionManager.load_session(session_id) or session
+                asst_msg: Dict[str, Any] = {
+                    "id": asst_msg_id,
+                    "role": "assistant",
+                    "content": full_normal,
+                    "timestamp": datetime.now().isoformat(),
+                }
+                if request_id:
+                    asst_msg["request_id"] = request_id
+                if thought_data:
+                    asst_msg["thought"] = thought_data
+                if extracted_image_prompt:
+                    asst_msg["image_prompt"] = extracted_image_prompt
+                if rp_visual_intent is not None and hasattr(rp_visual_intent, "to_dict"):
+                    asst_msg["visual_intent"] = rp_visual_intent.to_dict()
+
+                fresh.setdefault("messages", []).append(asst_msg)
+                fresh.setdefault("chat_history", []).append({
+                    "role": "assistant",
+                    "content": memory_content,
+                })
+                SessionManager.save_session(fresh)
+                coordinator.mark_request_completed(
+                    request_id,
+                    message_id=asst_msg_id,
+                    text=full_normal,
+                )
+
+            if target_mode == AppMode.ASSISTANT and not extracted_image_prompt:
+                try:
+                    from services.memory_extractor import MemoryExtractor
+                    from services.assistant_flow import sanitize_messages_for_memory
+                    raw_msgs = fresh.get("messages", [])
+                    clean_msgs = sanitize_messages_for_memory(raw_msgs)
+                    if clean_msgs and len(clean_msgs) >= 2:
+                        MemoryExtractor.extract_facts_async(clean_msgs, lm_client=lm_client)
+                except Exception as e_mem:
+                    logger.warning(f"[MobileChatService] Ошибка вызова экстракции памяти: {e_mem}")
+
+            publish_session_event(
+                session_id,
+                "chat_completed",
+                {
+                    "session_id": session_id,
+                    "message_id": asst_msg_id,
+                    "request_id": request_id,
+                    "text": full_normal,
+                },
+            )
+
+            coord_state = coordinator.get_session_state(session_id)
+            if voice_mode or coord_state.auto_tts:
+                _dispatch_mobile_auto_tts(
+                    session_id=session_id,
+                    message_id=asst_msg_id,
+                    request_id=request_id,
+                    text=full_normal,
+                    mode_value=target_mode.value,
+                    client_source=client_source,
+                )
+
+            art_events: List[Dict[str, str]] = []
+            forge = forge_client or get_forge_client()
+            ad = art_director or get_art_director()
+
+            if target_mode == AppMode.ASSISTANT and extracted_image_prompt:
+                if forge.is_server_ready(1.0):
+                    v_intent, eff_style, _is_self, target_char = prepare_assistant_art_dispatch(
+                        extracted_image_prompt=extracted_image_prompt,
+                        user_query=user_text,
+                        selected_forge_checkpoint=selected_ckpt,
+                        session=session,
+                        session_id=session_id,
+                    )
+                    art_events.append({
+                        "event": "art_started",
+                        "data": json.dumps({
+                            "session_id": session_id,
+                            "message_id": asst_msg_id,
+                            "trigger": "image_prompt",
+                        }),
+                    })
+                    _enqueue_visual_intent_art(
+                        session_id=session_id,
+                        task_queue=task_queue,
+                        visual_intent=v_intent,
+                        forge_client=forge,
+                        art_director=ad,
+                        mode="assistant",
+                        preferred_style=eff_style,
+                        character_name=target_char,
+                        target_msg_id=asst_msg_id,
+                        fallback_label="Иллюстрация",
+                    )
+                else:
+                    art_events.append({
+                        "event": "art_error",
+                        "data": json.dumps({
+                            "session_id": session_id,
+                            "error": "SD Forge offline (порт 7860 недоступен). Запустите Forge на ПК.",
+                        }),
+                    })
+            elif target_mode == AppMode.ASSISTANT and has_gallery:
+                if forge.is_server_ready(1.0):
+                    art_events.append({
+                        "event": "art_started",
+                        "data": json.dumps({
+                            "session_id": session_id,
+                            "message_id": asst_msg_id,
+                            "trigger": "gallery",
+                        }),
+                    })
+                    _trigger_gallery_art_pass(
+                        session_id=session_id,
+                        session=session,
+                        user_text=user_text,
+                        profile=profile,
+                        target_mode=target_mode,
+                        lm_client=lm_client,
+                        task_queue=task_queue,
+                        sampling_overrides=sampling_overrides,
+                        target_msg_id=asst_msg_id,
+                        forge_client=forge,
+                        art_director=ad,
+                        active_skill=profile.get("active_assistant_skill") or "gallery",
+                    )
+                else:
+                    art_events.append({
+                        "event": "art_error",
+                        "data": json.dumps({
+                            "session_id": session_id,
+                            "error": "SD Forge offline (порт 7860 недоступен). Запустите Forge на ПК.",
+                        }),
+                    })
+            elif target_mode == AppMode.ROLEPLAY and rp_visual_intent is not None:
+                auto_art = bool(ConfigManager.load_config().get("auto_generate_art", False))
+                if auto_art:
+                    if forge.is_server_ready(1.0):
+                        art_events.append({
+                            "event": "art_started",
+                            "data": json.dumps({
+                                "session_id": session_id,
+                                "message_id": asst_msg_id,
+                                "trigger": "rp_inline",
+                            }),
+                        })
+                        _enqueue_visual_intent_art(
+                            session_id=session_id,
+                            task_queue=task_queue,
+                            visual_intent=rp_visual_intent,
+                            forge_client=forge,
+                            art_director=ad,
+                            mode="roleplay",
+                            preferred_style=rp_pref_style,
+                            character=card_obj,
+                            character_name=(card_obj.name if card_obj else None),
+                            target_msg_id=asst_msg_id,
+                            fallback_label="Иллюстрация сцены",
+                        )
+                    else:
+                        art_events.append({
+                            "event": "art_error",
+                            "data": json.dumps({
+                                "session_id": session_id,
+                                "error": "SD Forge offline (порт 7860 недоступен). Запустите Forge на ПК.",
+                            }),
+                        })
+
+            if target_mode == AppMode.ROLEPLAY:
+                _trigger_rp_cast_extractor(session_id, session, card_obj)
+
+            _safe_put(("done", {"full_normal": full_normal, "art_events": art_events}))
         except Exception as exc:
             logger.error(f"[{log_prefix}] Inference error: {exc}", exc_info=True)
-            loop.call_soon_threadsafe(queue.put_nowait, ("error", str(exc)))
+            coordinator.mark_request_failed(request_id, str(exc))
+            publish_session_event(
+                session_id,
+                "chat_failed",
+                {"session_id": session_id, "request_id": request_id, "error": str(exc)},
+            )
+            _safe_put(("error", str(exc)))
 
     inference_task = InferenceTask(
         name=f"{log_prefix}_{session_id}",
@@ -734,7 +966,7 @@ async def stream_chat_sse(
         func=_run_inference_task,
         abort_fn=getattr(lm_client, "abort", None),
         priority=PRIORITY_HIGH,
-        metadata={"session_id": session_id, "source": "mobile"},
+        metadata={"session_id": session_id, "source": client_source, "request_id": request_id},
     )
     task_queue.enqueue(inference_task)
 
@@ -785,243 +1017,17 @@ async def stream_chat_sse(
                 if tail_yield:
                     yield {"event": "token", "data": tail_yield}
 
-                full_normal_raw = parser.normal_text
-                thought_data = parser.get_thought_data()
-                target_mode: AppMode = state_holder.get("target_mode") or AppMode.from_session(session, mode_override)
-                profile: Dict[str, Any] = state_holder.get("profile") or MODE_PROFILES.get(
-                    target_mode.value, MODE_PROFILES["assistant"]
-                )
-                card_obj: Optional[CharacterCard] = state_holder.get("card_obj")
-                selected_ckpt = get_session_forge_model(session_id, session)
-
-                has_gallery = False
-                extracted_image_prompt: Optional[str] = None
-                rp_visual_intent: Optional[Any] = None
-                rp_pref_style: Optional[str] = None
-                memory_content = full_normal_raw
-
-                if target_mode == AppMode.ASSISTANT:
-                    user_asked_art = should_trigger_assistant_art(user_text)
-                    full_normal, has_gallery, extracted_image_prompt = sanitize_assistant_art_and_markdown(
-                        full_normal_raw,
-                        user_requested_art=user_asked_art,
-                    )
-                    if not full_normal and (has_gallery or extracted_image_prompt):
-                        full_normal = "Секунду, перевожу образ в кадр..."
-                    memory_content = full_normal
-                    if extracted_image_prompt and "[IMAGE_PROMPT:" not in memory_content:
-                        memory_content = (full_normal + f"\n\n[IMAGE_PROMPT: {extracted_image_prompt}]").strip()
-
-                elif target_mode == AppMode.ROLEPLAY:
-                    fin = finalize_roleplay_turn_output(
-                        raw_text=full_normal_raw,
-                        session_id=session_id,
-                        user_query=user_text,
-                        selected_forge_checkpoint=selected_ckpt,
-                        character_card=card_obj,
-                    )
-                    full_normal = fin["text"]
-                    extracted_image_prompt = fin["extracted_image_prompt"]
-                    rp_visual_intent = fin["visual_intent"]
-                    rp_pref_style = fin["preferred_style"]
-                    memory_content = full_normal
-
-                else:
-                    full_normal, _tool_summaries = await asyncio.to_thread(
-                        _execute_mobile_tool_calls, session_id, full_normal_raw
-                    )
-                    full_normal = full_normal.strip()
-                    memory_content = full_normal
-
-                if target_mode == AppMode.ASSISTANT:
-                    full_normal, _tool_summaries = await asyncio.to_thread(
-                        _execute_mobile_tool_calls, session_id, full_normal
-                    )
-                    memory_content = full_normal
-
-                asst_msg_id = str(uuid.uuid4())
-
-                def _save_assistant():
-                    from services.voice_session_coordinator import VoiceSessionCoordinator
-                    coordinator = VoiceSessionCoordinator.get_instance()
-                    with coordinator.session_guard(session_id):
-                        fresh = SessionManager.load_session(session_id) or session
-                        asst_msg: Dict[str, Any] = {
-                            "id": asst_msg_id,
-                            "role": "assistant",
-                            "content": full_normal,
-                            "timestamp": datetime.now().isoformat(),
-                        }
-                        if request_id:
-                            asst_msg["request_id"] = request_id
-                        if thought_data:
-                            asst_msg["thought"] = thought_data
-                        if extracted_image_prompt:
-                            asst_msg["image_prompt"] = extracted_image_prompt
-                        if rp_visual_intent is not None and hasattr(rp_visual_intent, "to_dict"):
-                            asst_msg["visual_intent"] = rp_visual_intent.to_dict()
-
-                        fresh.setdefault("messages", []).append(asst_msg)
-                        fresh.setdefault("chat_history", []).append({
-                            "role": "assistant",
-                            "content": memory_content,
-                        })
-                        SessionManager.save_session(fresh)
-                        coordinator.mark_request_completed(
-                            request_id,
-                            message_id=asst_msg_id,
-                            text=full_normal,
-                        )
-
-                    if target_mode == AppMode.ASSISTANT and not extracted_image_prompt:
-                        try:
-                            from services.memory_extractor import MemoryExtractor
-                            from services.assistant_flow import sanitize_messages_for_memory
-                            raw_msgs = fresh.get("messages", [])
-                            clean_msgs = sanitize_messages_for_memory(raw_msgs)
-                            if clean_msgs and len(clean_msgs) >= 2:
-                                MemoryExtractor.extract_facts_async(clean_msgs, lm_client=lm_client)
-                        except Exception as e_mem:
-                            logger.warning(f"[MobileChatService] Ошибка вызова экстракции памяти: {e_mem}")
-
-                await asyncio.to_thread(_save_assistant)
+                done_info = payload if isinstance(payload, dict) else {}
+                full_normal = str(done_info.get("full_normal") if done_info.get("full_normal") is not None else parser.normal_text)
                 yield {"event": "done", "data": full_normal}
-
-                from services.voice_session_coordinator import VoiceSessionCoordinator
-                coord_state = VoiceSessionCoordinator.get_instance().get_session_state(session_id)
-                if voice_mode or coord_state.auto_tts:
-                    _dispatch_mobile_auto_tts(
-                        session_id=session_id,
-                        message_id=asst_msg_id,
-                        request_id=request_id,
-                        text=full_normal,
-                        mode_value=target_mode.value,
-                        client_source=client_source,
-                    )
-
-                forge = forge_client or get_forge_client()
-                ad = art_director or get_art_director()
-
-                if target_mode == AppMode.ASSISTANT and extracted_image_prompt:
-                    forge_ready = await asyncio.to_thread(forge.is_server_ready, 1.0)
-                    if forge_ready:
-                        v_intent, eff_style, _is_self, target_char = prepare_assistant_art_dispatch(
-                            extracted_image_prompt=extracted_image_prompt,
-                            user_query=user_text,
-                            selected_forge_checkpoint=selected_ckpt,
-                            session=session,
-                            session_id=session_id,
-                        )
-                        yield {
-                            "event": "art_started",
-                            "data": json.dumps({
-                                "session_id": session_id,
-                                "message_id": asst_msg_id,
-                                "trigger": "image_prompt",
-                            }),
-                        }
-                        _enqueue_visual_intent_art(
-                            session_id=session_id,
-                            task_queue=task_queue,
-                            visual_intent=v_intent,
-                            forge_client=forge,
-                            art_director=ad,
-                            mode="assistant",
-                            preferred_style=eff_style,
-                            character_name=target_char,
-                            target_msg_id=asst_msg_id,
-                            fallback_label="Иллюстрация",
-                        )
-                    else:
-                        yield {
-                            "event": "art_error",
-                            "data": json.dumps({
-                                "session_id": session_id,
-                                "error": "SD Forge offline (порт 7860 недоступен). Запустите Forge на ПК.",
-                            }),
-                        }
-
-                elif target_mode == AppMode.ASSISTANT and has_gallery:
-                    forge_ready = await asyncio.to_thread(forge.is_server_ready, 1.0)
-                    if forge_ready:
-                        yield {
-                            "event": "art_started",
-                            "data": json.dumps({
-                                "session_id": session_id,
-                                "message_id": asst_msg_id,
-                                "trigger": "gallery",
-                            }),
-                        }
-                        _trigger_gallery_art_pass(
-                            session_id=session_id,
-                            session=session,
-                            user_text=user_text,
-                            profile=profile,
-                            target_mode=target_mode,
-                            lm_client=lm_client,
-                            task_queue=task_queue,
-                            sampling_overrides=sampling_overrides,
-                            target_msg_id=asst_msg_id,
-                            forge_client=forge,
-                            art_director=ad,
-                            active_skill=profile.get("active_assistant_skill") or "gallery",
-                        )
-                    else:
-                        yield {
-                            "event": "art_error",
-                            "data": json.dumps({
-                                "session_id": session_id,
-                                "error": "SD Forge offline (порт 7860 недоступен). Запустите Forge на ПК.",
-                            }),
-                        }
-
-                elif target_mode == AppMode.ROLEPLAY and rp_visual_intent is not None:
-                    auto_art = bool(ConfigManager.load_config().get("auto_generate_art", False))
-                    if auto_art:
-                        forge_ready = await asyncio.to_thread(forge.is_server_ready, 1.0)
-                        if forge_ready:
-                            yield {
-                                "event": "art_started",
-                                "data": json.dumps({
-                                    "session_id": session_id,
-                                    "message_id": asst_msg_id,
-                                    "trigger": "rp_inline",
-                                }),
-                            }
-                            _enqueue_visual_intent_art(
-                                session_id=session_id,
-                                task_queue=task_queue,
-                                visual_intent=rp_visual_intent,
-                                forge_client=forge,
-                                art_director=ad,
-                                mode="roleplay",
-                                preferred_style=rp_pref_style,
-                                character=card_obj,
-                                character_name=(card_obj.name if card_obj else None),
-                                target_msg_id=asst_msg_id,
-                                fallback_label="Иллюстрация сцены",
-                            )
-                        else:
-                            yield {
-                                "event": "art_error",
-                                "data": json.dumps({
-                                    "session_id": session_id,
-                                    "error": "SD Forge offline (порт 7860 недоступен). Запустите Forge на ПК.",
-                                }),
-                            }
-
-                if target_mode == AppMode.ROLEPLAY:
-                    _trigger_rp_cast_extractor(session_id, session, card_obj)
-
+                for art_evt in done_info.get("art_events") or ():
+                    yield art_evt
                 break
 
             elif kind == "error":
-                from services.voice_session_coordinator import VoiceSessionCoordinator
-                VoiceSessionCoordinator.get_instance().mark_request_failed(request_id, str(payload))
                 yield {"event": "error", "data": str(payload)}
                 break
 
     except asyncio.CancelledError:
-        logger.info(f"[{log_prefix}] Stream cancelled for session {session_id}")
-        inference_task.abort()
+        logger.info(f"[{log_prefix}] SSE client disconnected for session {session_id}; background task continues")
         raise

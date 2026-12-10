@@ -97,10 +97,27 @@ class SendMessageRequest(BaseModel):
     voice_mode: bool = False
 
 
+class RegenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: str
+    mode: Optional[str] = None
+    client_source: Literal["pc", "mobile"] = "mobile"
+    request_id: Optional[str] = None
+    voice_mode: bool = False
+
+
+class ChatAbortRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: Optional[str] = None
+    request_id: Optional[str] = None
+
+
 class StreamTokenChunk(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    event: Literal["token", "thought", "thought_end", "done", "art_started", "tts_ready", "error"]
+    event: Literal["token", "thought", "thought_end", "done", "art_started", "art_error", "tts_ready", "status", "error"]
     data: str
 
 
@@ -159,6 +176,8 @@ class GenerateArtRequest(BaseModel):
     override_params: Optional[Dict[str, Any]] = None
     text: Optional[str] = None
     prompt_override: Optional[str] = None
+    async_mode: bool = False
+    request_id: Optional[str] = None
 
 
 class ArtProgressResponse(BaseModel):
@@ -230,6 +249,22 @@ class GenerateArtResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     success: bool
+    image_url: Optional[str] = None
+    image_path: Optional[str] = None
+    generation_params: Optional[GenerationParamsPayload] = None
+    error: Optional[str] = None
+    task_id: Optional[str] = None
+    request_id: Optional[str] = None
+    status: Optional[str] = None
+
+
+class ArtTaskStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    task_id: str
+    request_id: Optional[str] = None
+    session_id: Optional[str] = None
+    status: Literal["queued", "running", "completed", "failed", "unknown"]
     image_url: Optional[str] = None
     image_path: Optional[str] = None
     generation_params: Optional[GenerationParamsPayload] = None

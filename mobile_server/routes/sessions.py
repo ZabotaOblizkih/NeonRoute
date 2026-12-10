@@ -15,6 +15,7 @@ from config import HISTORY_DIR
 from services.mode_coordinator import AppMode
 from services.session_manager import SessionManager, get_default_sampling_params
 from services.tavern_parser import CharacterCard, TavernParser
+from services.voice_session_coordinator import VoiceSessionCoordinator
 from mobile_server.schemas import (
     SessionSummary,
     SessionDetailResponse,
@@ -298,20 +299,21 @@ async def delete_last_message(session_id: str):
     Removes the last message from the session (useful for retries/undo).
     """
     def _remove():
-        data = SessionManager.load_session(session_id)
-        if not data:
-            raise HTTPException(status_code=404, detail="Session not found")
+        with VoiceSessionCoordinator.get_instance().session_guard(session_id):
+            data = SessionManager.load_session(session_id)
+            if not data:
+                raise HTTPException(status_code=404, detail="Session not found")
 
-        msgs = data.get("messages", [])
-        hist = data.get("chat_history", [])
-        removed = msgs.pop() if msgs else None
-        if hist:
-            hist.pop()
+            msgs = data.get("messages", [])
+            hist = data.get("chat_history", [])
+            removed = msgs.pop() if msgs else None
+            if hist:
+                hist.pop()
 
-        data["messages"] = msgs
-        data["chat_history"] = hist
-        SessionManager.save_session(data)
-        return removed
+            data["messages"] = msgs
+            data["chat_history"] = hist
+            SessionManager.save_session(data)
+            return removed
 
     removed = await asyncio.to_thread(_remove)
     return {"success": True, "removed": removed}
