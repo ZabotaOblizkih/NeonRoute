@@ -20,6 +20,7 @@ from mobile_server.schemas import (
     SessionSummary,
     SessionDetailResponse,
     CreateSessionRequest,
+    UpdateSessionRequest,
     SessionMutationResponse,
 )
 from mobile_server.dependencies import get_session_manager
@@ -208,6 +209,45 @@ async def create_session(
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to create session: {e}")
+
+
+@router.patch("/{session_id}", response_model=SessionMutationResponse)
+async def update_session(
+    session_id: str,
+    req: UpdateSessionRequest,
+    _manager: SessionManager = Depends(get_session_manager),
+) -> SessionMutationResponse:
+    """
+    Updates session title and/or sampling_params atomically under session_guard.
+    """
+    def _update_sync():
+        with VoiceSessionCoordinator.get_instance().session_guard(session_id):
+            data = SessionManager.load_session(session_id)
+            if not data:
+                return False
+            if req.title is not None:
+                clean_title = req.title.strip()
+                if clean_title:
+                    data["title"] = clean_title
+                    data["is_custom_titled"] = True
+            if req.sampling_params is not None:
+                merged = dict(data.get("sampling_params") or {})
+                merged.update(req.sampling_params)
+                data["sampling_params"] = merged
+                data["is_custom_sampling"] = True
+            SessionManager.save_session(data)
+            return True
+
+    found = await asyncio.to_thread(_update_sync)
+    if not found:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    logger.info(f"[MobileSessions] Updated session={session_id}")
+    return SessionMutationResponse(
+        success=True,
+        session_id=session_id,
+        message="Session updated successfully",
+    )
 
 
 @router.delete("/{session_id}", response_model=SessionMutationResponse)

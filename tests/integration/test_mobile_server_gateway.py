@@ -1196,3 +1196,53 @@ def test_regenerate_request_fields_and_async_art_generate(tmp_path, monkeypatch)
     finally:
         app.dependency_overrides.clear()
         SessionManager.delete_session(sid)
+
+
+def test_dynamic_dependencies_and_patch_session_and_schemas(tmp_path, monkeypatch):
+    from mobile_server import dependencies as deps
+    from mobile_server.schemas import CharacterSummary, StreamTokenChunk
+
+    # StreamTokenChunk supports art_error & status, CharacterSummary lives in schemas
+    assert StreamTokenChunk(event="art_error", data="{}").event == "art_error"
+    assert StreamTokenChunk(event="status", data="{}").event == "status"
+    cs = CharacterSummary(id="c1", name="Elaria", avatar_url="/media/character-avatar/c1", archetype="AI")
+    assert cs.name == "Elaria"
+
+    # Dynamic getters reflect updated VRAMArbiter clients
+    arbiter = VRAMArbiter.get_instance()
+    orig_lm, orig_forge = arbiter.lm_client, arbiter.forge_client
+    sentinel_lm = MagicMock()
+    sentinel_forge = MagicMock()
+    try:
+        arbiter.set_clients(sentinel_lm, sentinel_forge)
+        assert deps.get_lm_studio_client() is sentinel_lm
+        assert deps.get_forge_client() is sentinel_forge
+    finally:
+        arbiter.set_clients(orig_lm, orig_forge)
+
+    # PATCH /api/sessions/{session_id}
+    monkeypatch.setattr("services.session_manager.HISTORY_DIR", tmp_path)
+    SessionManager._sessions_cache.clear()
+    sess = SessionManager.create_session(mode="assistant", title="Old Title", append_greeting=False)
+    sid = sess["id"]
+    SessionManager.save_session(sess)
+
+    try:
+        client = TestClient(app)
+        res = client.patch(
+            f"/api/sessions/{sid}",
+            json={"title": "Renamed Mobile", "sampling_params": {"temperature": 0.42}},
+        )
+        assert res.status_code == 200
+        assert res.json()["success"] is True
+
+        reloaded = SessionManager.load_session(sid)
+        assert reloaded["title"] == "Renamed Mobile"
+        assert reloaded["is_custom_titled"] is True
+        assert reloaded["sampling_params"]["temperature"] == 0.42
+        assert reloaded["is_custom_sampling"] is True
+
+        r_404 = client.patch("/api/sessions/nonexistent-id-999", json={"title": "X"})
+        assert r_404.status_code == 404
+    finally:
+        SessionManager.delete_session(sid)

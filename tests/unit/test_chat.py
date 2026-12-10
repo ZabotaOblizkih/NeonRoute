@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from config import HISTORY_DIR
 from mobile_server.api import app
-from mobile_server.dependencies import get_lm_studio_client
+from mobile_server.dependencies import get_lm_studio_client, get_task_queue_worker
 from mobile_server.schemas import SendMessageRequest
 from services.assistant_flow import resolve_gallery_art_temperature
 from services.lm_studio import LMStudioClient
@@ -143,6 +143,15 @@ def test_chat_stream_session_not_found():
     assert response.json()["detail"] == "Session not found"
 
 
+class _ThreadTaskQueue:
+    """Lightweight non-QThread task runner for FastAPI TestClient AnyIO threads."""
+
+    def enqueue(self, task):
+        import threading
+        t = threading.Thread(target=task.func, daemon=True)
+        t.start()
+
+
 def test_chat_stream_success_flow():
     """
     Сквозной тест стриминга SSE:
@@ -170,6 +179,7 @@ def test_chat_stream_success_flow():
     mock_lm.chat_completion.return_value = "Привет из мобильного API!"
 
     app.dependency_overrides[get_lm_studio_client] = lambda: mock_lm
+    app.dependency_overrides[get_task_queue_worker] = lambda: _ThreadTaskQueue()
 
     try:
         client = TestClient(app)
@@ -228,6 +238,7 @@ def test_mobile_chat_stream_thinking_mode_off_and_on(monkeypatch):
     mock_lm.stream_chat_completion.return_value = ["Ответ без размышлений"]
     mock_lm._last_loaded_model_id = "Qwen3.5-35B"
     app.dependency_overrides[get_lm_studio_client] = lambda: mock_lm
+    app.dependency_overrides[get_task_queue_worker] = lambda: _ThreadTaskQueue()
 
     try:
         client = TestClient(app)
@@ -291,6 +302,7 @@ def test_mobile_chat_stream_gallery_override(monkeypatch):
     mock_lm.stream_chat_completion.return_value = ["Перевожу образ в кадр..."]
     mock_lm._last_loaded_model_id = "Qwen3.5-35B"
     app.dependency_overrides[get_lm_studio_client] = lambda: mock_lm
+    app.dependency_overrides[get_task_queue_worker] = lambda: _ThreadTaskQueue()
 
     try:
         client = TestClient(app)

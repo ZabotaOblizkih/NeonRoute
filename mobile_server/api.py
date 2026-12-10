@@ -3,6 +3,7 @@ FastAPI application and embedded lifecycle helpers for NeonRoute Mobile Server.
 """
 
 import logging
+import os
 import socket
 import threading
 import time
@@ -17,7 +18,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 from mobile_server.config import is_https_enabled, resolve_ssl_files, settings
-from mobile_server.dependencies import verify_mobile_access
+from mobile_server.dependencies import (
+    initialize_mobile_runtime,
+    shutdown_mobile_runtime,
+    verify_mobile_access,
+)
 from mobile_server.routes import system, sessions, chat, characters, art, media, voice
 from utils.concurrency import get_anyio_thread_limit
 
@@ -30,7 +35,13 @@ async def _lifespan(_app: FastAPI):
         anyio.to_thread.current_default_thread_limiter().total_tokens = get_anyio_thread_limit()
     except Exception as exc:
         logger.debug(f"[MobileServer] Failed to set AnyIO thread limiter: {exc}")
-    yield
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        initialize_mobile_runtime(start_queue=True)
+    try:
+        yield
+    finally:
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            shutdown_mobile_runtime()
 
 
 app = FastAPI(

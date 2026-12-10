@@ -3,30 +3,14 @@ Character card gallery routes for Roleplay mode.
 """
 
 import asyncio
-from pathlib import Path
-from typing import List, Optional
-from pydantic import BaseModel, ConfigDict
+from typing import List
 from fastapi import APIRouter
 
 from config import CHARACTERS_DIR
-from services.tavern_parser import TavernParser, CharacterCard
+from services.tavern_parser import TavernParser
+from mobile_server.schemas import CharacterSummary
 
 router = APIRouter()
-
-
-class CharacterSummary(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    id: str
-    name: str
-    avatar_url: str
-    archetype: str
-    author: Optional[str] = None
-    description: Optional[str] = None
-    personality: Optional[str] = None
-    scenario: Optional[str] = None
-    first_mes: Optional[str] = None
-    tags: List[str] = []
 
 
 def _scan_characters_sync() -> List[CharacterSummary]:

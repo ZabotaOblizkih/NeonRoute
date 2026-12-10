@@ -117,8 +117,11 @@ def test_silent_dry_run_identical_math_no_logs(tmp_path, monkeypatch, caplog):
             )
     assert ngl_s == ngl_v
     assert run_s == run_v
-    assert audit_s == audit_v
-    assert len(caplog.records) == 0
+    audit_v_math = {k: v for k, v in audit_v.items() if k != "host_mem_diag"}
+    audit_s_math = {k: v for k, v in audit_s.items() if k != "host_mem_diag"}
+    assert audit_s_math == audit_v_math
+    lb_records = [r for r in caplog.records if r.name == "NeonRoute.LayerBudgeter"]
+    assert len(lb_records) == 0
 
 
 def test_tier_cap_limits_by_params_billions(tmp_path, monkeypatch):

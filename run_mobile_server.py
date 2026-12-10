@@ -7,6 +7,7 @@ import logging
 import uvicorn
 
 from mobile_server.config import resolve_ssl_files, settings
+from mobile_server.dependencies import shutdown_mobile_runtime
 
 
 def setup_logging():
@@ -64,6 +65,8 @@ def main():
     except Exception as exc:
         logger.critical(f"Server encountered an unexpected error: {exc}", exc_info=True)
         sys.exit(1)
+    finally:
+        shutdown_mobile_runtime()
 
 
 if __name__ == "__main__":

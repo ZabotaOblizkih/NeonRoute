@@ -4,6 +4,8 @@ Dependency injection and singletons for NeonRoute Mobile Server.
 
 import hmac
 import logging
+import os
+import threading
 from typing import Dict, Any, List, Optional
 
 from fastapi import HTTPException, Request
@@ -68,72 +70,121 @@ class HeadlessModeCoordinator(ModeCoordinator):
         self.mw.chat_history = list(session_data.get("chat_history", []))
 
 
-# Singleton instances (reuse MainWindow / VRAMArbiter singletons when running in-process)
-_health_checker = HealthChecker()
-_system_monitor = SystemMonitor()
-_session_manager = SessionManager.get_instance()
-_mode_coordinator = HeadlessModeCoordinator()
-
-_vram_arbiter = VRAMArbiter.get_instance()
-_lm_studio_client = _vram_arbiter.lm_client if _vram_arbiter.lm_client is not None else LMStudioClient()
-_forge_client = _vram_arbiter.forge_client if _vram_arbiter.forge_client is not None else ForgeClient.get_instance()
-if _vram_arbiter.lm_client is None or _vram_arbiter.forge_client is None:
-    _vram_arbiter.set_clients(_lm_studio_client, _forge_client)
-
-_process_manager = get_or_create_process_manager()
-if getattr(_lm_studio_client, "process_manager", None) is None:
-    _lm_studio_client.set_process_manager(_process_manager)
-if getattr(_process_manager, "lm_client", None) is None:
-    _process_manager.lm_client = _lm_studio_client
-
-_task_queue = get_task_queue()
-if _task_queue is None:
-    _task_queue = TaskQueueWorker()
-    if not _task_queue.isRunning():
-        _task_queue.start()
-
-_art_director = ArtDirector()
+# Lazy thread-safe holders (never spawn QThread at module import time)
+_deps_lock = threading.RLock()
+_health_checker: Optional[HealthChecker] = None
+_system_monitor: Optional[SystemMonitor] = None
+_mode_coordinator: Optional[HeadlessModeCoordinator] = None
+_art_director: Optional[ArtDirector] = None
+_fallback_lm_client: Optional[LMStudioClient] = None
+_fallback_forge_client: Optional[ForgeClient] = None
+_owned_task_queue: Optional[TaskQueueWorker] = None
 
 
 def get_health_checker() -> HealthChecker:
-    return _health_checker
+    global _health_checker
+    with _deps_lock:
+        if _health_checker is None:
+            _health_checker = HealthChecker()
+        return _health_checker
 
 
 def get_system_monitor() -> SystemMonitor:
-    return _system_monitor
+    global _system_monitor
+    with _deps_lock:
+        if _system_monitor is None:
+            _system_monitor = SystemMonitor()
+        return _system_monitor
 
 
 def get_session_manager() -> SessionManager:
-    return _session_manager
-
-
-def get_lm_studio_client() -> LMStudioClient:
-    return _lm_studio_client
-
-
-def get_mode_coordinator() -> HeadlessModeCoordinator:
-    return _mode_coordinator
-
-
-def get_forge_client() -> ForgeClient:
-    return _forge_client
+    return SessionManager.get_instance()
 
 
 def get_vram_arbiter() -> VRAMArbiter:
-    return _vram_arbiter
+    return VRAMArbiter.get_instance()
 
 
-def get_task_queue_worker() -> TaskQueueWorker:
-    global _task_queue
-    if _task_queue is None or not _task_queue.isRunning():
-        _task_queue = get_task_queue() or TaskQueueWorker()
-        if not _task_queue.isRunning():
-            _task_queue.start()
-    return _task_queue
+def get_lm_studio_client() -> LMStudioClient:
+    global _fallback_lm_client
+    with _deps_lock:
+        arbiter = VRAMArbiter.get_instance()
+        client = arbiter.lm_client
+        if client is None:
+            if _fallback_lm_client is None:
+                _fallback_lm_client = LMStudioClient()
+            client = _fallback_lm_client
+            arbiter.set_clients(client, arbiter.forge_client or get_forge_client())
+
+        pm = get_or_create_process_manager()
+        if getattr(client, "process_manager", None) is None:
+            client.set_process_manager(pm)
+        if getattr(pm, "lm_client", None) is None:
+            pm.lm_client = client
+        return client
+
+
+def get_mode_coordinator() -> HeadlessModeCoordinator:
+    global _mode_coordinator
+    with _deps_lock:
+        if _mode_coordinator is None:
+            _mode_coordinator = HeadlessModeCoordinator()
+        return _mode_coordinator
+
+
+def get_forge_client() -> ForgeClient:
+    global _fallback_forge_client
+    with _deps_lock:
+        arbiter = VRAMArbiter.get_instance()
+        client = arbiter.forge_client
+        if client is None:
+            if _fallback_forge_client is None:
+                _fallback_forge_client = ForgeClient.get_instance()
+            client = _fallback_forge_client
+            arbiter.set_clients(arbiter.lm_client, client)
+        return client
+
+
+def get_task_queue_worker(auto_start: bool = True) -> TaskQueueWorker:
+    global _owned_task_queue
+    with _deps_lock:
+        tq = get_task_queue()
+        if tq is None:
+            tq = TaskQueueWorker()
+            _owned_task_queue = tq
+        if auto_start and not tq.isRunning():
+            tq.start()
+        return tq
 
 
 def get_art_director() -> ArtDirector:
-    return _art_director
+    global _art_director
+    with _deps_lock:
+        if _art_director is None:
+            _art_director = ArtDirector()
+        return _art_director
+
+
+def initialize_mobile_runtime(start_queue: bool = True) -> None:
+    """Initializes runtime singletons and optionally starts TaskQueueWorker (outside import time)."""
+    get_forge_client()
+    get_lm_studio_client()
+    if start_queue:
+        get_task_queue_worker(auto_start=True)
+
+
+def shutdown_mobile_runtime() -> None:
+    """Stops TaskQueueWorker only if it was created by Mobile Gateway (never stops MainWindow's queue)."""
+    global _owned_task_queue
+    with _deps_lock:
+        tq = _owned_task_queue
+        _owned_task_queue = None
+    if tq is not None and get_task_queue() is tq:
+        try:
+            if tq.isRunning():
+                tq.stop()
+        except Exception as exc:
+            logger.debug(f"[MobileDeps] Failed to stop owned TaskQueueWorker: {exc}")
 
 
 def _extract_request_token(request: Request) -> Optional[str]:

@@ -77,12 +77,34 @@ class CreateSessionRequest(BaseModel):
     character_id: Optional[str] = None
 
 
+class UpdateSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: Optional[str] = None
+    sampling_params: Optional[Dict[str, Any]] = None
+
+
 class SessionMutationResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     success: bool
     session_id: str
     message: str
+
+
+class CharacterSummary(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    name: str
+    avatar_url: str
+    archetype: str
+    author: Optional[str] = None
+    description: Optional[str] = None
+    personality: Optional[str] = None
+    scenario: Optional[str] = None
+    first_mes: Optional[str] = None
+    tags: List[str] = Field(default_factory=list)
 
 
 class SendMessageRequest(BaseModel):

@@ -235,6 +235,12 @@ def fast_test_guards(request, monkeypatch):
         VRAMArbiter.get_instance().cancel_llm_reload(reason="pytest_cleanup")
     except Exception:
         pass
+    mob_deps = sys.modules.get("mobile_server.dependencies")
+    if mob_deps is not None and hasattr(mob_deps, "shutdown_mobile_runtime"):
+        try:
+            mob_deps.shutdown_mobile_runtime()
+        except Exception:
+            pass
 
 
 @pytest.fixture(autouse=True)
