@@ -14,7 +14,10 @@ object NeonPalette {
     val BgDeep = Color(0xFF0B0F17)
     val SurfaceGraphite = Color(0xFF121826)
     val SurfaceElevated = Color(0xFF182032)
-    val SurfaceCode = Color(0xFF0E131F)
+    val SurfaceCode = Color(0xFF080B11)
+    val TableBg = Color(0xFF0A0E17)
+    val TableRowAltBg = Color(0xFF0D131F)
+    val TableHeaderBg = Color(0xFF0F172A)
     val BorderSubtle = Color(0xFF26324A)
 
     val TextPrimary = Color(0xFFF1F5F9)

@@ -23,7 +23,11 @@ from services.lm_studio import LMStudioClient
 from services.mode_coordinator import AppMode
 from services.model_router import normalize_model_choice
 from services.regex_filter import TextRegexFilter
-from services.roleplay_flow_controller import run_scene_art_pipeline
+from services.roleplay_flow_controller import (
+    collect_scene_background_context,
+    run_scene_art_pipeline,
+    run_scene_background_pipeline,
+)
 from services.rp_cast_manager import RPCastManager
 from services.session_manager import SessionManager
 from services.task_queue import InferenceTask, PRIORITY_NORMAL, TaskQueueWorker
@@ -579,35 +583,69 @@ async def generate_scene_background(
     req: GenerateArtRequest,
     forge: ForgeClient = Depends(get_forge_client),
     art_director: ArtDirector = Depends(get_art_director),
+    lm_client: LMStudioClient = Depends(get_lm_studio_client),
     task_queue: TaskQueueWorker = Depends(get_task_queue_worker),
 ) -> SceneBackgroundResponse:
     """
-    Generates pure environment scenery without humans (768x512).
+    Generates pure environment scenery without humans via the unified desktop SSOT
+    (collect_scene_background_context + run_scene_background_pipeline).
     Saves background in history/cast_{session_id}.json and session via SessionManager.
     """
-    location = req.prompt or "cyberpunk city street at night, neon reflections, rain"
+    is_ready = await asyncio.to_thread(forge.is_server_ready, timeout=0.8)
+    if not is_ready:
+        return SceneBackgroundResponse(
+            success=False,
+            error="SD Forge offline (порт 7860 недоступен). Убедитесь, что Forge запущен.",
+        )
 
-    plan = await asyncio.to_thread(
-        art_director.build_scene_background_plan,
-        location_prompt=location,
-        preferred_style="realistic",
-        session_id=req.session_id,
-        use_visual_intent=True,
+    session_data = await asyncio.to_thread(SessionManager.load_session, req.session_id) or {}
+    chosen_model = req.model_id or get_session_forge_model(req.session_id, session_data)
+    scene_context, fallback_seed = await asyncio.to_thread(
+        collect_scene_background_context,
+        req.session_id,
+        session_data.get("character_data"),
+        req.prompt or "",
     )
+    sess_images_dir = SessionManager.get_session_images_dir(req.session_id)
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+
+    def _run_bg():
+        try:
+            res = run_scene_background_pipeline(
+                forge_client=forge,
+                art_director=art_director,
+                lm_client=lm_client,
+                session_id=req.session_id,
+                preferred_style=chosen_model,
+                context_text=scene_context,
+                raw_fallback=fallback_seed,
+                output_dir=sess_images_dir,
+                unload_after=True,
+            )
+            loop.call_soon_threadsafe(fut.set_result, res)
+        except Exception as exc:
+            loop.call_soon_threadsafe(fut.set_exception, exc)
 
     try:
-        logger.info(f"[MobileArt] /scene-background session={req.session_id} location={location[:60]!r}")
-        gen_res = await enqueue_forge_generation_async(
-            task_queue=task_queue,
-            forge=forge,
-            art_director=art_director,
-            task_name=f"SceneBg_{req.session_id}",
-            task_type="scene_background",
-            session_id=req.session_id,
-            plan=plan,
-            prompt_label=location,
+        logger.info(
+            f"[MobileArt] /scene-background session={req.session_id} "
+            f"model={chosen_model!r} prompt={(req.prompt or '')[:60]!r}"
         )
+        task_queue.enqueue(
+            InferenceTask(
+                name=f"SceneBg_{req.session_id}",
+                task_type="scene_background",
+                func=_run_bg,
+                abort_fn=getattr(forge, "interrupt", None),
+                priority=PRIORITY_NORMAL,
+                metadata={"is_scene_background": True, "session_id": req.session_id},
+            )
+        )
+        gen_res = await fut
         bg_path = gen_res["image_path"]
+        location = (req.prompt or "").strip() or gen_res.get("location_prompt") or fallback_seed
     except Exception as exc:
         return SceneBackgroundResponse(success=False, error=str(exc))
 

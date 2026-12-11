@@ -1,6 +1,9 @@
 package com.neonroute.mobile
 
 import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.neonroute.mobile.data.ApiHttpException
@@ -13,6 +16,7 @@ import com.neonroute.mobile.data.ChatMessageDto
 import com.neonroute.mobile.data.ConnectionConfig
 import com.neonroute.mobile.data.ConnectionMode
 import com.neonroute.mobile.data.ConnectionStore
+import com.neonroute.mobile.data.DocumentUploadResponse
 import com.neonroute.mobile.data.GenerateArtRequest
 import com.neonroute.mobile.data.NeonRouteApi
 import com.neonroute.mobile.data.RegenerateRequest
@@ -24,6 +28,7 @@ import com.neonroute.mobile.data.SseChatEvent
 import com.neonroute.mobile.data.SystemStatusResponse
 import com.neonroute.mobile.data.UnauthorizedException
 import com.neonroute.mobile.data.VoiceAudioManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +36,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.UUID
@@ -62,6 +68,8 @@ data class MainUiState(
     val characters: List<CharacterSummaryDto> = emptyList(),
     val galleryItems: List<ArtGalleryItemDto> = emptyList(),
     val systemStatus: SystemStatusResponse? = null,
+    val attachedDocuments: List<DocumentUploadResponse> = emptyList(),
+    val isUploadingDocument: Boolean = false,
     val snackbarMessage: String? = null,
 )
 
@@ -249,11 +257,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         sceneBackgroundUrl = bgUrl,
                         artStatusBanner = null,
                         artProgress = null,
+                        attachedDocuments = emptyList(),
                     )
                 }
+                refreshArtModels(detail.id)
                 if (detail.mode != "roleplay") {
                     refreshLlmModels(detail.mode)
-                    refreshArtModels(detail.id)
                 }
                 subscribeToSessionEvents(sessionId)
             } catch (_: UnauthorizedException) {
@@ -371,13 +380,72 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun resolveDisplayName(context: Context, uri: Uri): String {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val name = c.getString(idx)?.trim()
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "document.txt"
+    }
+
+    fun attachDocument(context: Context, uri: Uri) {
+        val sid = _uiState.value.activeSession?.id
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUploadingDocument = true) }
+            try {
+                val (filename, bytes) = withContext(Dispatchers.IO) {
+                    val name = resolveDisplayName(context, uri)
+                    val data = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Не удалось прочитать файл")
+                    name to data
+                }
+                val uploaded = api.uploadDocument(filename = filename, bytes = bytes, sessionId = sid)
+                _uiState.update {
+                    it.copy(
+                        attachedDocuments = it.attachedDocuments + uploaded,
+                        isUploadingDocument = false,
+                        snackbarMessage = "Прикреплён: ${uploaded.filename} (${uploaded.summary})",
+                    )
+                }
+            } catch (e: UnauthorizedException) {
+                _uiState.update { it.copy(isUploadingDocument = false) }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isUploadingDocument = false,
+                        snackbarMessage = e.message ?: "Ошибка прикрепления документа",
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeAttachedDocument(documentId: String) {
+        _uiState.update { state ->
+            state.copy(attachedDocuments = state.attachedDocuments.filterNot { it.documentId == documentId })
+        }
+    }
+
     fun sendMessage(text: String) {
         val sess = _uiState.value.activeSession ?: return
         val clean = text.trim()
-        if (clean.isEmpty() || _uiState.value.isStreaming) return
+        val attachedDocs = _uiState.value.attachedDocuments
+        if ((clean.isEmpty() && attachedDocs.isEmpty()) || _uiState.value.isStreaming) return
 
         val reqId = UUID.randomUUID().toString()
-        val userMsg = ChatMessageDto(id = UUID.randomUUID().toString(), role = "user", content = clean)
+        val displayUserText = buildString {
+            if (clean.isNotEmpty()) append(clean)
+            if (attachedDocs.isNotEmpty()) {
+                if (isNotEmpty()) append("\n\n")
+                append(attachedDocs.joinToString("\n") { "📎 ${it.filename} (${it.summary})" })
+            }
+        }
+        val userMsg = ChatMessageDto(id = UUID.randomUUID().toString(), role = "user", content = displayUserText)
         val placeholderId = UUID.randomUUID().toString()
         val assistantPlaceholder = ChatMessageDto(
             id = placeholderId,
@@ -393,6 +461,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 isStreaming = true,
                 isThinking = false,
                 activeRequestId = reqId,
+                attachedDocuments = emptyList(),
             )
         }
 
@@ -403,6 +472,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             clientSource = "mobile",
             requestId = reqId,
             voiceMode = false,
+            documentIds = attachedDocs.map { it.documentId }.takeIf { it.isNotEmpty() },
         )
         collectChatStream(sess.id, placeholderId, api.streamChat(req))
     }

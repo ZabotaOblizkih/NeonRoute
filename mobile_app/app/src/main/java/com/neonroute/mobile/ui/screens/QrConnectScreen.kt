@@ -45,6 +45,7 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.neonroute.mobile.ui.theme.NeonPalette
+import com.neonroute.mobile.ui.theme.rememberHapticTap
 import java.util.concurrent.Executors
 
 @Composable
@@ -55,6 +56,7 @@ fun QrConnectScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val hapticTap = rememberHapticTap()
     var hasCameraPerm by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -181,7 +183,10 @@ fun QrConnectScreen(
                     }
                 }
             } else {
-                Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }) {
+                Button(onClick = {
+                    hapticTap()
+                    launcher.launch(Manifest.permission.CAMERA)
+                }) {
                     Text("Разрешить доступ к камере")
                 }
             }

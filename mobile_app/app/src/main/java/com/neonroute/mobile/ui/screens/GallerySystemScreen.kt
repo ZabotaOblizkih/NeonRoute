@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -21,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,10 +58,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.neonroute.mobile.data.ArtGalleryItemDto
+import com.neonroute.mobile.data.ArtModelItemDto
 import com.neonroute.mobile.data.ConnectionConfig
 import com.neonroute.mobile.data.ConnectionMode
 import com.neonroute.mobile.data.SystemStatusResponse
 import com.neonroute.mobile.ui.theme.NeonPalette
+import com.neonroute.mobile.ui.theme.rememberHapticTap
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -66,9 +71,14 @@ import kotlin.math.roundToInt
 fun GallerySystemScreen(
     systemStatus: SystemStatusResponse?,
     connectionConfig: ConnectionConfig?,
+    artModels: List<ArtModelItemDto>,
+    activeArtModelId: String,
+    isSwitchingArtModel: Boolean,
     galleryItems: List<ArtGalleryItemDto>,
     resolveMediaUrl: (String?) -> String?,
     onRefresh: () -> Unit,
+    onRefreshArtModels: () -> Unit,
+    onSelectArtModel: (String) -> Unit,
     onUnloadVram: () -> Unit,
     onSaveConnectionSettings: (ConnectionMode, String, String) -> Unit,
     onResetQr: () -> Unit,
@@ -76,11 +86,15 @@ fun GallerySystemScreen(
     onDownloadImage: (String) -> Unit,
     onShareImage: (String) -> Unit,
 ) {
+    val hapticTap = rememberHapticTap()
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Галерея и Система", color = NeonPalette.TextPrimary) },
             actions = {
-                IconButton(onClick = onRefresh) {
+                IconButton(onClick = {
+                    hapticTap()
+                    onRefresh()
+                }) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = NeonPalette.TextPrimary)
                 }
             },
@@ -160,7 +174,10 @@ fun GallerySystemScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Button(
-                                onClick = onUnloadVram,
+                                onClick = {
+                                    hapticTap()
+                                    onUnloadVram()
+                                },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = NeonPalette.SurfaceElevated,
                                     contentColor = NeonPalette.AccentCyan,
@@ -172,7 +189,10 @@ fun GallerySystemScreen(
                                 Text("Выгрузить VRAM")
                             }
                             OutlinedButton(
-                                onClick = onResetQr,
+                                onClick = {
+                                    hapticTap()
+                                    onResetQr()
+                                },
                                 border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
                             ) {
                                 Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Переподключить QR")
@@ -220,7 +240,10 @@ fun GallerySystemScreen(
                             ConnectionMode.entries.forEach { mode ->
                                 FilterChip(
                                     selected = selectedMode == mode,
-                                    onClick = { selectedMode = mode },
+                                    onClick = {
+                                        hapticTap()
+                                        selectedMode = mode
+                                    },
                                     label = { Text(mode.label) },
                                 )
                             }
@@ -255,7 +278,10 @@ fun GallerySystemScreen(
                         )
                         Spacer(Modifier.height(10.dp))
                         Button(
-                            onClick = { onSaveConnectionSettings(selectedMode, localInput, vpnInput) },
+                            onClick = {
+                                hapticTap()
+                                onSaveConnectionSettings(selectedMode, localInput, vpnInput)
+                            },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = NeonPalette.AccentCyan,
                                 contentColor = NeonPalette.BgDeep,
@@ -263,6 +289,106 @@ fun GallerySystemScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Применить подключение")
+                        }
+                    }
+                }
+            }
+
+            item(span = { GridItemSpan(2) }) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = NeonPalette.SurfaceGraphite,
+                    border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Модель генерации арта",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = NeonPalette.TextPrimary,
+                            )
+                            IconButton(onClick = {
+                                hapticTap()
+                                onRefreshArtModels()
+                            }) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "Обновить модели", tint = NeonPalette.AccentCyan)
+                            }
+                        }
+                        if (isSwitchingArtModel) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(vertical = 4.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = NeonPalette.AccentCyan,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text("Сохранение выбора...", style = MaterialTheme.typography.bodySmall, color = NeonPalette.TextSecondary)
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        if (artModels.isEmpty()) {
+                            Text(
+                                text = "Список арт-моделей пуст",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NeonPalette.TextSecondary,
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                artModels.forEach { item ->
+                                    val isActive = item.isActive || item.id == activeArtModelId
+                                    Surface(
+                                        onClick = {
+                                            hapticTap()
+                                            onSelectArtModel(item.id)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isActive) NeonPalette.SurfaceElevated else NeonPalette.BgDeep,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isActive) NeonPalette.AccentCyan else NeonPalette.BorderSubtle,
+                                        ),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = item.name,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = if (isActive) NeonPalette.AccentCyan else NeonPalette.TextPrimary,
+                                                )
+                                                val desc = item.description?.takeIf { it.isNotBlank() }
+                                                if (desc != null) {
+                                                    Text(
+                                                        text = desc,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = NeonPalette.TextSecondary,
+                                                    )
+                                                }
+                                            }
+                                            if (isActive) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = NeonPalette.AccentCyan,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -290,9 +416,11 @@ fun GallerySystemScreen(
                             .aspectRatio(0.75f)
                             .combinedClickable(
                                 onClick = {
+                                    hapticTap()
                                     if (!fullUrl.isNullOrBlank()) onOpenImage(fullUrl)
                                 },
                                 onLongClick = {
+                                    hapticTap()
                                     if (!fullUrl.isNullOrBlank()) imgMenuExpanded = true
                                 },
                             ),

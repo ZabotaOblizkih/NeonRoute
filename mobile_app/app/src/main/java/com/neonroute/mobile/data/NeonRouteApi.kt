@@ -1,8 +1,14 @@
 package com.neonroute.mobile.data
 
 import android.content.Context
+import android.net.Uri
 import coil3.ImageLoader
+import coil3.disk.DiskCache
+import coil3.key.Keyer
+import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.Options
+import okio.Path.Companion.toOkioPath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -64,9 +70,42 @@ class NeonRouteApi(
             .build()
     )
 
+    private fun stableMediaCacheKey(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return trimmed
+        val path = parsed.encodedPath?.takeIf { it.isNotBlank() } ?: return trimmed
+        if (!path.startsWith("/media/")) return trimmed
+        val keptParams = parsed.queryParameterNames
+            .filter { it != "token" }
+            .sorted()
+            .mapNotNull { key ->
+                parsed.getQueryParameter(key)?.let { value ->
+                    "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
+                }
+            }
+        return if (keptParams.isEmpty()) path else "$path?${keptParams.joinToString("&")}"
+    }
+
     fun createImageLoader(context: Context): ImageLoader {
+        val cacheDir = context.cacheDir.resolve("coil_image_cache")
         return ImageLoader.Builder(context)
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(cacheDir.toOkioPath())
+                    .maxSizeBytes(256L * 1024 * 1024)
+                    .build()
+            }
             .components {
+                add(
+                    Keyer<String> { data, _: Options ->
+                        if (data.contains("/media/")) stableMediaCacheKey(data) else null
+                    }
+                )
                 add(OkHttpNetworkFetcherFactory(callFactory = { httpClient }))
             }
             .build()
@@ -324,6 +363,25 @@ class NeonRouteApi(
         val body = wavBytes.toRequestBody("audio/wav".toMediaType())
         val req = Request.Builder()
             .url("${requireBaseUrl()}/api/voice/transcribe?sample_rate=$sampleRate&filename=voice.wav")
+            .post(body)
+            .build()
+        return executeJson(req)
+    }
+
+    suspend fun uploadDocument(
+        filename: String,
+        bytes: ByteArray,
+        sessionId: String? = null,
+    ): DocumentUploadResponse {
+        val encodedName = URLEncoder.encode(filename, "UTF-8")
+        val sidPart = if (!sessionId.isNullOrBlank()) {
+            "&session_id=${URLEncoder.encode(sessionId, "UTF-8")}"
+        } else {
+            ""
+        }
+        val body = bytes.toRequestBody("application/octet-stream".toMediaType())
+        val req = Request.Builder()
+            .url("${requireBaseUrl()}/api/chat/document?filename=$encodedName$sidPart")
             .post(body)
             .build()
         return executeJson(req)

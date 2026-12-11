@@ -112,12 +112,25 @@ class SendMessageRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     session_id: str
-    text: str
+    text: str = ""
     mode: str
     sampling_overrides: Optional[Dict[str, Any]] = None
     client_source: Literal["pc", "mobile"] = "mobile"
     request_id: Optional[str] = None
     voice_mode: bool = False
+    document_ids: Optional[List[str]] = None
+
+
+class DocumentUploadResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    document_id: str
+    filename: str
+    extension: str
+    summary: str
+    is_truncated: bool = False
+    size_kb: float = 0.0
+    page_count: Optional[int] = None
 
 
 class RegenerateRequest(BaseModel):

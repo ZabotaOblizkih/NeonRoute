@@ -137,6 +137,18 @@ data class SendMessageRequest(
     @SerialName("client_source") val clientSource: String = "mobile",
     @SerialName("request_id") val requestId: String? = null,
     @SerialName("voice_mode") val voiceMode: Boolean = false,
+    @SerialName("document_ids") val documentIds: List<String>? = null,
+)
+
+@Serializable
+data class DocumentUploadResponse(
+    @SerialName("document_id") val documentId: String,
+    val filename: String,
+    val extension: String = "",
+    val summary: String = "",
+    @SerialName("is_truncated") val isTruncated: Boolean = false,
+    @SerialName("size_kb") val sizeKb: Float = 0f,
+    @SerialName("page_count") val pageCount: Int? = null,
 )
 
 @Serializable

@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.neonroute.mobile.data.CharacterSummaryDto
 import com.neonroute.mobile.ui.theme.NeonPalette
+import com.neonroute.mobile.ui.theme.rememberHapticTap
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -58,12 +59,16 @@ fun CharactersScreen(
     onStartRoleplay: (CharacterSummaryDto) -> Unit,
 ) {
     var selectedCard by remember { mutableStateOf<CharacterSummaryDto?>(null) }
+    val hapticTap = rememberHapticTap()
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Персонажи", color = NeonPalette.TextPrimary) },
             actions = {
-                IconButton(onClick = onRefresh) {
+                IconButton(onClick = {
+                    hapticTap()
+                    onRefresh()
+                }) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = NeonPalette.TextPrimary)
                 }
             },
@@ -86,7 +91,10 @@ fun CharactersScreen(
             ) {
                 items(characters, key = { it.id }) { card ->
                     Surface(
-                        onClick = { selectedCard = card },
+                        onClick = {
+                            hapticTap()
+                            selectedCard = card
+                        },
                         shape = RoundedCornerShape(14.dp),
                         color = NeonPalette.SurfaceGraphite,
                         border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
@@ -191,6 +199,7 @@ fun CharactersScreen(
                 Spacer(Modifier.height(18.dp))
                 Button(
                     onClick = {
+                        hapticTap()
                         selectedCard = null
                         onStartRoleplay(card)
                     },

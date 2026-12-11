@@ -2,6 +2,7 @@ package com.neonroute.mobile.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -75,6 +76,7 @@ import com.neonroute.mobile.data.ChatMessageDto
 import com.neonroute.mobile.ui.components.ChatInputBar
 import com.neonroute.mobile.ui.components.MessageBubble
 import com.neonroute.mobile.ui.theme.NeonPalette
+import com.neonroute.mobile.ui.theme.rememberHapticTap
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -94,6 +96,8 @@ fun ChatScreen(
     onRefreshArtModels: () -> Unit,
     onSelectArtModel: (String) -> Unit,
     onToggleRecord: ((String) -> Unit) -> Unit,
+    onAttachDocument: (Uri) -> Unit,
+    onRemoveDocument: (String) -> Unit,
     onPlayAudio: (String) -> Unit,
     onOpenImage: (String) -> Unit,
     onDownloadImage: (String) -> Unit,
@@ -110,6 +114,13 @@ fun ChatScreen(
     val imeVisible = WindowInsets.isImeVisible
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val hapticTap = rememberHapticTap()
+
+    val docPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onAttachDocument(uri)
+    }
 
     val micLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -152,7 +163,10 @@ fun ChatScreen(
                 actions = {
                     if (isRoleplay) {
                         OutlinedButton(
-                            onClick = onGenerateSceneBackground,
+                            onClick = {
+                                hapticTap()
+                                onGenerateSceneBackground()
+                            },
                             border = BorderStroke(1.dp, NeonPalette.AccentRose),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.padding(end = 4.dp),
@@ -166,7 +180,10 @@ fun ChatScreen(
                             Text("Фон сцены", color = NeonPalette.TextPrimary)
                         }
                     }
-                    IconButton(onClick = { showSessionsSheet = true }) {
+                    IconButton(onClick = {
+                        hapticTap()
+                        showSessionsSheet = true
+                    }) {
                         Icon(Icons.Rounded.Forum, contentDescription = "Сессии", tint = NeonPalette.TextPrimary)
                     }
                 },
@@ -271,19 +288,18 @@ fun ChatScreen(
                 onTextChange = { inputText = it },
                 isStreaming = state.isStreaming,
                 isRecording = state.isRecording,
-                isRoleplayMode = isRoleplay,
                 asrReady = state.asrReady,
                 asrStatusText = state.asrStatusText,
+                attachedDocuments = state.attachedDocuments,
+                isUploadingDocument = state.isUploadingDocument,
                 onSend = {
                     val toSend = inputText
                     inputText = ""
                     onSend(toSend)
                 },
                 onAbort = onAbort,
-                onOpenArtModels = {
-                    onRefreshArtModels()
-                    scope.launch { drawerState.open() }
-                },
+                onAttachDocument = { docPicker.launch(arrayOf("*/*")) },
+                onRemoveDocument = onRemoveDocument,
                 onToggleRecord = {
                     val granted = ContextCompat.checkSelfPermission(
                         context,
@@ -301,101 +317,101 @@ fun ChatScreen(
         }
     }
 
-    if (!isRoleplay) {
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-            ModalNavigationDrawer(
-                drawerState = drawerState,
-                gesturesEnabled = true,
-                drawerContent = {
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        ModalDrawerSheet(
-                            drawerContainerColor = NeonPalette.SurfaceGraphite,
-                            modifier = Modifier.width(300.dp),
-                        ) {
-                            Column(modifier = Modifier.padding(16.dp)) {
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            gesturesEnabled = true,
+            drawerContent = {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    ModalDrawerSheet(
+                        drawerContainerColor = NeonPalette.SurfaceGraphite,
+                        modifier = Modifier.width(300.dp),
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Модель генерации арта",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = NeonPalette.TextPrimary,
+                                )
+                                IconButton(onClick = {
+                                    hapticTap()
+                                    onRefreshArtModels()
+                                }) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = NeonPalette.AccentCyan)
+                                }
+                            }
+                            if (state.isSwitchingArtModel) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(vertical = 6.dp),
                                 ) {
-                                    Text(
-                                        text = "Модель генерации арта",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = NeonPalette.TextPrimary,
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        color = NeonPalette.AccentCyan,
+                                        modifier = Modifier.size(16.dp),
                                     )
-                                    IconButton(onClick = onRefreshArtModels) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = NeonPalette.AccentCyan)
-                                    }
+                                    Text("Сохранение выбора...", style = MaterialTheme.typography.bodySmall, color = NeonPalette.TextSecondary)
                                 }
-                                if (state.isSwitchingArtModel) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.padding(vertical = 6.dp),
-                                    ) {
-                                        CircularProgressIndicator(
-                                            strokeWidth = 2.dp,
-                                            color = NeonPalette.AccentCyan,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Text("Сохранение выбора...", style = MaterialTheme.typography.bodySmall, color = NeonPalette.TextSecondary)
-                                    }
-                                }
-                                Spacer(Modifier.height(8.dp))
-                                if (state.artModels.isEmpty()) {
-                                    Text(
-                                        text = "Список арт-моделей пуст (проверьте /api/art/models).",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = NeonPalette.TextSecondary,
-                                    )
-                                } else {
-                                    state.artModels.forEach { item ->
-                                        val isActive = item.isActive || item.id == state.activeArtModelId
-                                        NavigationDrawerItem(
-                                            label = {
-                                                Column {
-                                                    Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                                    val desc = item.description?.takeIf { it.isNotBlank() }
-                                                    if (desc != null) {
-                                                        Text(
-                                                            desc,
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = NeonPalette.TextSecondary,
-                                                            maxLines = 2,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                    }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            if (state.artModels.isEmpty()) {
+                                Text(
+                                    text = "Список арт-моделей пуст (проверьте /api/art/models).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NeonPalette.TextSecondary,
+                                )
+                            } else {
+                                state.artModels.forEach { item ->
+                                    val isActive = item.isActive || item.id == state.activeArtModelId
+                                    NavigationDrawerItem(
+                                        label = {
+                                            Column {
+                                                Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                val desc = item.description?.takeIf { it.isNotBlank() }
+                                                if (desc != null) {
+                                                    Text(
+                                                        desc,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = NeonPalette.TextSecondary,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
                                                 }
-                                            },
-                                            selected = isActive,
-                                            icon = {
-                                                if (isActive) Icon(Icons.Rounded.Check, contentDescription = null)
-                                            },
-                                            colors = NavigationDrawerItemDefaults.colors(
-                                                selectedContainerColor = NeonPalette.SurfaceElevated,
-                                                selectedTextColor = NeonPalette.AccentCyan,
-                                                selectedIconColor = NeonPalette.AccentCyan,
-                                                unselectedTextColor = NeonPalette.TextPrimary,
-                                            ),
-                                            onClick = {
-                                                onSelectArtModel(item.id)
-                                                scope.launch { drawerState.close() }
-                                            },
-                                        )
-                                    }
+                                            }
+                                        },
+                                        selected = isActive,
+                                        icon = {
+                                            if (isActive) Icon(Icons.Rounded.Check, contentDescription = null)
+                                        },
+                                        colors = NavigationDrawerItemDefaults.colors(
+                                            selectedContainerColor = NeonPalette.SurfaceElevated,
+                                            selectedTextColor = NeonPalette.AccentCyan,
+                                            selectedIconColor = NeonPalette.AccentCyan,
+                                            unselectedTextColor = NeonPalette.TextPrimary,
+                                        ),
+                                        onClick = {
+                                            hapticTap()
+                                            onSelectArtModel(item.id)
+                                            scope.launch { drawerState.close() }
+                                        },
+                                    )
                                 }
                             }
                         }
                     }
-                },
-            ) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    chatContent()
                 }
+            },
+        ) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                chatContent()
             }
         }
-    } else {
-        chatContent()
     }
 
     if (showSessionsSheet) {
@@ -416,6 +432,7 @@ fun ChatScreen(
                     )
                     OutlinedButton(
                         onClick = {
+                            hapticTap()
                             showSessionsSheet = false
                             onCreateAssistantSession()
                         },
@@ -431,6 +448,7 @@ fun ChatScreen(
                         val selected = item.id == session?.id
                         Surface(
                             onClick = {
+                                hapticTap()
                                 showSessionsSheet = false
                                 onSelectSession(item.id)
                             },
