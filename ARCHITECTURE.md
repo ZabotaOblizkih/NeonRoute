@@ -148,9 +148,10 @@ flowchart TD
    - `services/knowledge_manager.py`, `services/hybrid_search.py`, `services/memory_db.py`: гибридный поиск RAG (BM25 TF + FastEmbed ONNX + RRF + непрерывность соседних чанков) и двухконтурная память с `LanceDB.table.optimize()`.
    - `services/mode_coordinator.py`: конечный автомат переключения режимов (Ассистент, Ролевой чат, Инженер).
 3. **Headless Mobile Gateway (`mobile_server/`)**:
-   - `mobile_server/api.py`: FastAPI приложение, CORS-настройки для локальной сети и VPN (Tailscale), монтирование статики и роутеров.
-   - `mobile_server/dependencies.py`: внедрение зависимостей синглтонов `TaskQueueWorker`, `SessionManager`, `VRAMArbiter`, `LMStudioClient`, `ForgeClient`.
-   - `mobile_server/routes/`: асинхронные эндпоинты генерации (`art.py`), чата и SSE-стриминга (`chat.py`), управления сессиями (`sessions.py`), персонажей (`characters.py`), телеметрии VRAM (`system.py`) и статических медиа (`media.py`).
+   - `mobile_server/api.py`: FastAPI приложение с управляемым `lifespan`, CORS-настройками для локальной сети и VPN (Tailscale), единой проверкой токена доступа `verify_mobile_access` и монтированием роутеров.
+   - `mobile_server/config.py`: конфигурация шлюза (`HOST`, `PORT`, `AUTH_TOKEN`, `ALLOW_LOCALHOST_BYPASS`, автогенерация/обновление `mobile_auth_token` в `ConfigManager`).
+   - `mobile_server/dependencies.py`: ленивое/динамическое разрешение синглтонов `TaskQueueWorker`, `SessionManager`, `VRAMArbiter`, `LMStudioClient`, `ForgeClient`, `ProcessManager` с жизненным циклом `initialize_mobile_runtime()` / `shutdown_mobile_runtime()`.
+   - `mobile_server/routes/`: асинхронные эндпоинты генерации (`art.py`), чата, отмены и SSE-стриминга (`chat.py`), управления сессиями и `PATCH`-метаданных (`sessions.py`), персонажей (`characters.py`), телеметрии VRAM и управления LLM-моделью (`system.py`), статических медиа (`media.py`).
 4. **Presentation Layer (`ui/`)**:
    - `ui/main_window.py`: главное окно с 3-колоночным сплиттером (`SidebarWidget` | `MainContent` | `WorkspaceInspectorWidget`), интегрированное с `UIContext`.
    - `ui/controllers/`: 13 специализированных миксинов контроллеров без прямого наследования от `QObject`, включая отложенные раннеры контекста и кинематику скролла в `ChatFlowControllerMixin`.
@@ -194,18 +195,21 @@ NeonRoute/
 │
 ├── mobile_server/                       # Headless Mobile Gateway Server (FastAPI / BFF)
 │   ├── __init__.py                      # Инициализация пакета mobile_server
-│   ├── api.py                           # FastAPI приложение, CORS, эндпоинты, монтирование static
-│   ├── config.py                        # Pydantic-настройки мобильного шлюза (HOST=0.0.0.0, PORT=8000)
-│   ├── dependencies.py                  # DI-провайдеры: get_task_queue, get_vram_arbiter, get_session_manager
-│   ├── schemas.py                       # Pydantic-схемы валидации запросов и ответов
+│   ├── api.py                           # FastAPI приложение, lifespan, CORS, verify_mobile_access, эндпоинты
+│   ├── config.py                        # Настройки мобильного шлюза (HOST=0.0.0.0, PORT=8000, AUTH_TOKEN, bypass)
+│   ├── dependencies.py                  # Динамические DI-провайдеры и runtime lifecycle (initialize/shutdown)
+│   ├── schemas.py                       # Pydantic-схемы валидации запросов, ответов и SSE-событий
+│   ├── services/                        # Сервисные адаптеры мобильного шлюза
+│   │   ├── art_service.py               # Генерация арта, трекинг async-задач, session_guard при сохранении в сессию
+│   │   └── chat_service.py              # Стриминг чата, восстановление in_flight запросов, прикрепление арта и RPG-парсинг
 │   └── routes/                          # Асинхронные REST и SSE эндпоинты
 │       ├── __init__.py                  # Экспорт роутеров
-│       ├── art.py                       # REST API генерации изображений через TaskQueue и ForgeClient
+│       ├── art.py                       # REST API генерации арта (sync/async), статуса задач, фона сцены и выбора SD-модели
 │       ├── characters.py                # REST API карточек персонажей и аватаров
-│       ├── chat.py                      # REST/SSE эндпоинты чата, стриминг токенов, SSOT-флаги арта (--self)
+│       ├── chat.py                      # REST/SSE эндпоинты чата, стриминг токенов, POST /api/chat/abort, SSOT-флаги арта (--self)
 │       ├── media.py                     # Эндпоинты отдачи сгенерированных артов и медиа
-│       ├── sessions.py                  # Управление сессиями (листинг, создание, удаление, экспорт)
-│       └── system.py                    # Телеметрия VRAM, статус процессов, системный healthcheck
+│       ├── sessions.py                  # Управление сессиями (листинг, создание, PATCH, удаление, экспорт, SSE /events)
+│       └── system.py                    # Телеметрия VRAM, статус процессов, выбор активной LLM-модели, healthcheck
 │
 ├── services/                            # Сервисный слой и бизнес-логика (Business Logic Layer)
 │   ├── __init__.py                      # Инициализация пакета services
@@ -265,6 +269,7 @@ NeonRoute/
 │   ├── rp_cast_manager.py               # Менеджер состояния кампании (history/cast_<id>.json): сопартийцы
 │   ├── rp_constants.py                  # Словарь ключевых слов триггеров анализа сцены (SCAN_KEYWORDS)
 │   ├── rp_scene_updater.py              # Транзакционное применение изменений сцены к cast_data
+│   ├── rpg_parser.py                    # SSOT-парсер РП-тегов (RPGContentParser, RPGBundle) для десктопа и mobile_server
 │   ├── sandbox_guard.py                 # Периметр безопасности рантайма: sys.addaudithook, блокировка сети
 │   ├── sandbox_manager.py               # Менеджер песочницы: изоляция проектов, Headless GUI Smoke Harness
 │   ├── sandbox_runner.py                # Изолированный раннер пользовательских скриптов
@@ -366,7 +371,7 @@ NeonRoute/
 │   │   ├── llm_engine_settings_dialog.py# Выбор LLM бэкенда, KV/FA, и управление Thinking Mode
 │   │   ├── local_lora_dialog.py         # Менеджер локальных LoRA моделей с превью весов
 │   │   ├── media_gallery_dialog.py      # Галерея сгенерированных изображений сессии
-│   │   ├── mobile_server_dialog.py      # QR-код и управление мобильным сервером (FramelessDialog, FluentTitleBar)
+│   │   ├── mobile_server_dialog.py      # QR-код сопряжения (?token=), токен доступа и управление сервером (IsolatedFramelessDialog)
 │   │   ├── model_sampling_dialog.py     # Тюнинг и автонастройка сэмплирования (temp, min_p, DRY, XTC, n_ctx, spinbox sync)
 │   │   ├── new_chat_dialog.py           # Мастер создания нового диалога с выбором режима
 │   │   ├── prompt_viewer_dialog.py      # Инспектор сырых токенов и скомпилированного системного промпта
@@ -1372,40 +1377,53 @@ classDiagram
 
 ### 5.5. Архитектура Headless Mobile Gateway (`mobile_server/`)
 
-Пакет `mobile_server/` реализует архитектурный паттерн Backend-for-Frontend (BFF) на базе FastAPI для подключения мобильных веб-клиентов и нативных мобильных оболочек через локальную сеть (Wi-Fi) или зашифрованный туннель Tailscale VPN:
+Пакет `mobile_server/` реализует архитектурный паттерн Backend-for-Frontend (BFF) на базе FastAPI для подключения мобильных клиентов через локальную сеть (Wi-Fi) или зашифрованный туннель Tailscale VPN:
 
-1. **Единая очередь инференса**: мобильный сервер не создает собственных фоновых воркеров для тяжелых вычислений, а импортирует глобальные синглтоны `get_task_queue()` и `get_vram_arbiter()`. Это исключает состояние гонки за VRAM между десктопным интерфейсом и мобильным клиентом.
-2. **Server-Sent Events (SSE)**: эндпоинт `/api/chat/stream` транслирует чанки сгенерированного текста и мысли `<think>` в реальном времени с поддержкой переподключения без потери позиции в диалоге через общий `ThoughtStreamParser` с гардиантом от одиночного стартового тега `</think>`.
-3. **Сквозная интеграция `thinking_mode`, паритет памяти и runtime-override для SDXL**:
+1. **Единая очередь инференса и управляемый жизненный цикл**: мобильный сервер не создает собственных фоновых воркеров на уровне импорта и не замораживает устаревшие ссылки на клиенты. Геттеры в `mobile_server/dependencies.py` (`get_task_queue_worker`, `get_lm_studio_client`, `get_forge_client` и др.) под `threading.RLock()` динамически разрешают актуальные синглтоны `get_task_queue()`, `VRAMArbiter.get_instance()` и `get_or_create_process_manager()`. Запуск и остановка рантайма вынесены в `initialize_mobile_runtime()` / `shutdown_mobile_runtime()` внутри `_lifespan` (с пропуском автозапуска под `PYTEST_CURRENT_TEST`), а `run_mobile_server.py` гарантированно останавливает `task_queue` в `finally`.
+2. **Аутентификация по токену и защита маршрутов (`mobile_server/config.py`, `dependencies.py`)**:
+   - В `mobile_server/config.py` реализованы `AUTH_TOKEN` (`NEONROUTE_MOBILE_TOKEN`), `ALLOW_LOCALHOST_BYPASS` (`NEONROUTE_MOBILE_LOCALHOST_BYPASS`), `get_mobile_auth_token(auto_create=True)` (env -> `ConfigManager` ключ `mobile_auth_token` -> автогенерация `secrets.token_urlsafe(24)` вне `PYTEST_CURRENT_TEST`) и `regenerate_mobile_auth_token()`.
+   - Единая зависимость `verify_mobile_access(request)` подключена ко всем роутерам `/api/*` и `/media/*`: проверяет токен через `hmac.compare_digest` из `Authorization: Bearer <token>`, `X-Mobile-Token` или query-параметра `?token=`, пропуская только `/health`, `/api/system/health`, `OPTIONS` и прямые обращения с `127.0.0.1`/`::1`/`localhost` (при отсутствии `X-Forwarded-For` / `Forwarded`). При ошибке возвращается `401` с заголовком `WWW-Authenticate: Bearer`.
+3. **Server-Sent Events (SSE), явная отмена и устойчивость к обрыву сети**:
+   - Эндпоинт `/api/chat/stream` транслирует чанки сгенерированного текста и мысли `<think>` через `ThoughtStreamParser` с гардиантом от одиночного стартового тега `</think>`.
+   - При сетевом обрыве (`asyncio.CancelledError`) фоновая LLM-задача в `TaskQueueWorker` **не прерывается**: пост-обработка, сохранение истории, `mark_request_completed`/`failed`, события `chat_completed`/`chat_failed`, авто-TTS и запуск арта выполняются внутри `_run_inference_task()`. При переподключении с тем же `request_id` (`in_flight`) работает `_replay_or_wait_request_sse`, а через `/api/sessions/{id}/events` доставляются финальные события.
+   - Для явной остановки генерации добавлен `POST /api/chat/abort` (`ChatAbortRequest`), вызывающий `task_queue.abort_current_if_type(("llm",), reason="mobile_chat_abort")` и публикующий `chat_aborted`.
+   - В `RegenerateRequest` передаются `request_id`, `client_source` и `voice_mode`.
+4. **Неблокирующая генерация арта, защита записей (`session_guard`) и SSOT-парсинг РП-тегов**:
+   - В `POST /api/art/generate` (`GenerateArtRequest`) поддержаны `async_mode: bool = False`, `request_id` и `message_id: Optional[str] = None` (переиспользование `visual_intent`/`image_prompt`/`content` целевого сообщения и привязка арта через `attach_art_to_session_message` с передачей `message_id` в `art_completed`), а также трекинг статуса через ограниченный реестр `_art_tasks` и `GET /api/art/status/{task_id}` (`ArtTaskStatusResponse`).
+   - Мутации сессий (`set_session_forge_model`, `attach_art_to_session_message`, `save_art_message_to_session`, `generate_scene_background`, `PATCH /api/sessions/{session_id}`, `delete_last_message`) выполняются под `VoiceSessionCoordinator.get_instance().session_guard(session_id)`.
+   - `generate_scene_background` публикует SSE-событие `scene_background_updated`, а `SessionDetailResponse` заполняет `scene_background_url` (с fallback на `build_media_image_url(Path(background_image))`). В `_normalize_messages` исправлен fallback определения роли по `is_user`, чтобы сообщения модели без явного `role` не превращались в `"user"`.
+   - Логика `RPGContentParser` и `RPGBundle` вынесена из `ui/components/rpg_elements.py` в чистый Python-SSOT `services/rpg_parser.py`; метод `parse_for_mobile()` отдаёт структурированные поля (`clean_content`, `choices`, `stats`, `meters`, `inline_blocks`) при загрузке сессии и в SSE-событии `rpg_parsed`.
+5. **Сквозная интеграция `thinking_mode`, паритет памяти и runtime-override для SDXL**:
    - В `/api/chat/stream` и `/api/chat/regenerate` (`mobile_server/routes/chat.py`) фиксируется активность пользователя (`VRAMArbiter.notify_user_activity("mobile_chat")`). Для `AppMode.ASSISTANT` до запуска генерации перехватываются команды `handle_memory_command(req.text)` (локальное сохранение с `trigger_memory=False` без вызова LLM/`MemoryExtractor`), а для обычных реплик обновляются CPU-метрики стиля `update_user_style_metrics()` и используется общий `assemble_assistant_context()` (с `<UserDossier>` и гибридным поиском памяти).
    - Функция `build_chat_context_and_params` обращается к SSOT-резолверу `resolve_effective_thinking(mode, model_id, active_skill, explicit_override)` и словарю `THINKING_MODEL_KEYWORDS`, транслируя `enable_thinking` в `sampling_params`.
    - Временный per-request override для скилла `'gallery'` в мобильном чате: принудительное выставление `temperature=0.4` и `enable_thinking=False` в памяти без мутации дискового `config.json`.
    - Фаза 2 генерации тегов SDXL (`build_gallery_art_plan`) безусловно передаёт `enable_thinking=False` в `lm_client.chat_completion(...)`.
-4. **Маршрутизация по доменам**:
-   - `/api/system`: статус здоровья, доступность Forge и LLM, текущая загрузка видеопамяти NVML.
-   - `/api/sessions`: листинг и управление диалогами, зеркалирование изменений в SQLite WAL.
-   - `/api/chat`: отправка текстовых запросов, отмена генерации.
-   - `/api/art`: заказ генерации артов через `ArtDirector` и Forge API с контролем очередей.
-   - `/api/characters`: каталог карточек персонажей, переключение спутников.
+6. **Маршрутизация по доменам**:
+   - `/api/system`: статус здоровья, доступность Forge и LLM, текущая загрузка видеопамяти NVML, листинг и переключение активной LLM-модели (`GET /api/system/llm-models`, `POST /api/system/llm-model` поверх `LMStudioClient` + `ConfigManager` с проверкой занятости `TaskQueueWorker`).
+   - `/api/sessions`: листинг, создание, переименование/обновление `sampling_params` (`PATCH /api/sessions/{session_id}`), удаление, экспорт и SSE-поток событий `/events`, зеркалирование изменений в SQLite WAL.
+   - `/api/chat`: отправка текстовых запросов, регенерация, явная отмена генерации (`POST /api/chat/abort`).
+   - `/api/art`: синхронная и асинхронная генерация артов через `ArtDirector` и Forge API с контролем очередей, поллинг статуса (`GET /api/art/status/{task_id}`), генерация фона сцены и выбор SD-модели.
+   - `/api/characters`: каталог карточек персонажей (`CharacterSummary` в `schemas.py`), переключение спутников.
    - `/media`: раздача сохраненных артов, аватаров и фонов сцены с динамическим кэшированием HTTP ETag 304 через `_file_response` и `_svg_response`.
-5. **Прозрачное логирование в общий лог (`logs/neonroute.log`)**:
+7. **Прозрачное логирование в общий лог (`logs/neonroute.log`)**:
    - В `mobile_server/api.py` добавлен `_access_log_middleware`, логирующий входящие HTTP-запросы в формате `[MobileHTTP] <ip> <method> <path> -> <status> (<ms>)` (шумный поллинг `/health`, `/api/system/health`, `/api/system/status`, `/api/art/progress` и `/static/*` при ответах 2xx/3xx пишется на уровне `DEBUG`), а также события старта/остановки шлюза (`start_mobile_server_thread`, `stop_mobile_server_thread`).
    - В роутах `chat.py`, `art.py`, `sessions.py` и `system.py` добавлено структурированное `INFO`-логирование ключевых действий (`[MobileChat]`, `[MobileArt]`, `[MobileSessions]`, `[MobileSystem]`).
    - В автономной точке входа `run_mobile_server.py` подключен `TimedRotatingFileHandler` в `logs/neonroute.log` с единым форматом, совпадающим с `main.py`.
-6. **Сквозной возврат LLM после мобильной генерации арта**:
+8. **Сквозной возврат LLM после мобильной генерации арта**:
    - Оба мобильных пути рендеринга (`chat_service.py` и `art_service.py`) вызывают `run_forge_art_generation(..., unload_after=True)`, который после `release_diffusion_for_llm()` планирует отложенный возврат активной LLM в VRAM через `VRAMArbiter.schedule_llm_reload()`.
 
 ### 5.6. Диалог управления мобильным сервером (`MobileServerDialog`) и модальная безопасность
 
 Для запуска и мониторинга мобильного шлюза реализован выделенный диалог `ui/dialogs/mobile_server_dialog.py`:
 
-1. **Ликвидация оконных дедлоков `MaskDialogBase`**:
-   - В старой реализации использовалась дочерняя маска `MessageBoxBase` библиотеки `qfluentwidgets`. При открытии диалога после интерактивного превью баблов оверлей маски накладывался на все приложение и намертво блокировал события мыши и фокуса в главном окне.
-   - Решение: перевод на полноценный класс `MobileServerDialog(FramelessDialog)` с собственным кастомным заголовком `FluentTitleBar`, корректным модальным циклом `exec()` и регистрацией в карте ленивого экспорта `ui/dialogs/_LAZY_EXPORTS`.
+1. **Изоляция модальности (`IsolatedFramelessDialog`, инвариант №8)**:
+   - В старой реализации использовались `MessageBoxBase` (вызывавший дедлоки `MaskDialogBase`) и затем `FramelessDialog` с родительским окном.
+   - Итоговое решение: перевод на `MobileServerDialog(IsolatedFramelessDialog)` (`parent=None`, `Qt.WindowModality.ApplicationModal`, доступ к главному окну через `self.logical_parent()`), собственным заголовком `FluentTitleBar` и регистрацией в карте ленивого экспорта `ui/dialogs/_LAZY_EXPORTS`.
 2. **Неблокирующий запуск сервера (`mobile_server/api.py`)**:
    - В функции `start_mobile_server_thread` цикл ожидания биндинга сетевого порта (`deadline = time.monotonic() + timeout`) прокачивает очередь событий интерфейса через `qapp.processEvents()`. Это полностью устраняет кратковременное замерзание UI при запуске сервера Uvicorn.
 3. **Функциональные возможности диалога**:
    - Автоматическое определение всех локальных и VPN (Tailscale) IP-адресов машины через `get_mobile_server_urls()`.
+   - Формирование QR-пейлоада с токеном доступа через `build_qr_payload(url, token)` (`?token=...`), отображение токена (`token_lbl`) и кнопка копирования токена (`btn_copy_token`).
    - Селектор сетевых интерфейсов `ComboBox`: при смене интерфейса QR-код динамически перерисовывается через `render_qr_pixmap`.
    - Кнопка быстрого копирования URL в буфер обмена с показом Fluent-тоста `toast_success`.
    - Кнопка «Остановить сервер» (`stop_server_requested = True`), обеспечивающая грациозную остановку потока сервера через `stop_mobile_server_thread()`.

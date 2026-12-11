@@ -1,5 +1,27 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: Mobile Gateway (`mobile_server`) и десктопная часть
+
+> **Ключевое обновление:** защита мобильного шлюза токеном доступа с QR-сопряжением и изолированным диалогом `MobileServerDialog`, устойчивый к обрывам SSE-стриминг и явная отмена чата, неблокирующая генерация арта, управление LLM-моделями через API, единый SSOT-парсер РП-тегов и управляемый жизненный цикл воркеров.
+
+### Что изменилось
+
+#### Безопасность доступа, QR-сопряжение и модальная безопасность
+- **Токен доступа и единая авторизация шлюза (`mobile_server/config.py`, `mobile_server/dependencies.py`, `mobile_server/api.py`):** добавлена поддержка `AUTH_TOKEN` (`NEONROUTE_MOBILE_TOKEN`) с автогенерацией и хранением `mobile_auth_token` в `ConfigManager`, а также единая проверка `verify_mobile_access` (`Authorization: Bearer`, `X-Mobile-Token`, `?token=`) для всех роутеров `/api/*` и `/media/*` с контролируемым localhost-bypass (`ALLOW_LOCALHOST_BYPASS`) и исключением системных healthcheck-проверок.
+- **Изолированный диалог и QR с токеном (`ui/dialogs/mobile_server_dialog.py`):** `MobileServerDialog` переведён на `IsolatedFramelessDialog` (инвариант №8: `parent=None`, `ApplicationModal`), добавлено формирование QR-пейлоада с `?token=` (`build_qr_payload`), отображение и копирование токена доступа.
+
+#### Устойчивость чата, неблокирующий арт и защита сессий
+- **Явная отмена и устойчивость SSE к обрывам (`mobile_server/routes/chat.py`, `mobile_server/services/chat_service.py`, `mobile_server/schemas.py`):** добавлен эндпоинт `POST /api/chat/abort` поверх `TaskQueueWorker.abort_current_if_type`; разрыв клиентского SSE-соединения (`asyncio.CancelledError`) больше не убивает фоновую LLM-задачу — пост-обработка, сохранение истории и публикация финальных событий (`chat_completed` / `chat_failed`) выполняются в `_run_inference_task()`, а при переподключении по `request_id` (`in_flight`) работает дочитывание/ожидание ответа (`_replay_or_wait_request_sse`). В `RegenerateRequest` добавлены `request_id`, `client_source` и `voice_mode`.
+- **Неблокирующая генерация арта и привязка к сообщению (`mobile_server/routes/art.py`, `mobile_server/services/art_service.py`, `mobile_server/schemas.py`):** в `POST /api/art/generate` поддержаны `async_mode` с отслеживанием статуса через `GET /api/art/status/{task_id}` и опциональный `message_id` (переиспользование `visual_intent`/`image_prompt` сообщения и привязка результата через `attach_art_to_session_message` с передачей `message_id` в `art_completed`). `generate_scene_background` публикует SSE-событие `scene_background_updated`.
+- **Защита конкурентных записей (`session_guard`):** операции модификации сессии в `art_service.py`, `art.py` и `sessions.py` (`delete_last_message`, `PATCH /api/sessions/{session_id}`) обёрнуты в `VoiceSessionCoordinator.get_instance().session_guard(session_id)`.
+
+#### Жизненный цикл, контракты API и единый парсер РП-тегов
+- **Управляемый жизненный цикл (`mobile_server/dependencies.py`, `mobile_server/api.py`, `run_mobile_server.py`):** убран запуск `TaskQueueWorker().start()` при импорте модуля; DI-геттеры переведены на динамическое разрешение синглтонов под `RLock`, запуск/остановка рантайма вынесены в `initialize_mobile_runtime()` / `shutdown_mobile_runtime()` (`_lifespan` и `finally` в `run_mobile_server.py`) с сохранением изоляции тестов (`PYTEST_CURRENT_TEST`).
+- **Новые эндпоинты и исправление контрактов (`mobile_server/routes/sessions.py`, `system.py`, `schemas.py`):** добавлены `PATCH /api/sessions/{session_id}` (переименование/обновление `sampling_params`), `GET /api/system/llm-models` и `POST /api/system/llm-model` поверх `LMStudioClient` и `ConfigManager`; в `SessionDetailResponse` добавлено поле `scene_background_url`, схема `CharacterSummary` перенесена в `schemas.py`. В `_normalize_messages` исправлен fallback определения роли по `is_user`, чтобы сообщения модели без явного `role` не отображались как пользовательские.
+- **SSOT-парсер РП-тегов (`services/rpg_parser.py`, `ui/components/rpg_elements.py`):** `RPGContentParser` и `RPGBundle` вынесены из UI-компонента в общий сервисный модуль `services/rpg_parser.py` (десктоп импортирует его напрямую, а `mobile_server` использует `parse_for_mobile()` при отдаче истории и в SSE-событии `rpg_parsed`).
+
+---
+
 ## v1.0.0.0-beta (2026-12-10)
 
 > **Ключевое обновление:** первый крупный веховый релиз `1.0.0.0-beta` — полноценный Windows-инсталлятор `Setup.exe` (Inno Setup 6) с живым прогрессом и скоростью, адаптивная многопоточная загрузка моделей (`AIMD`) для каталогов HuggingFace GGUF и Civitai с паузой, докачкой и переработанными вкладками, устранение ложных сбоев проверки `SHA-256` на XetHub CDN, единый изолированный диалог подтверждения `ConfirmDialog` без зависаний поверх модальных окон и автоматическое восстановление векторной памяти `LanceDB` из SQLite.
