@@ -5,7 +5,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
@@ -59,12 +64,14 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
     val state by vm.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by remember { mutableStateOf(AppTab.CHAT) }
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
+    val imeVisible = WindowInsets.isImeVisible
 
     val ctx = LocalPlatformContext.current
     LaunchedEffect(vm.imageLoader) {
@@ -92,39 +99,43 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
         containerColor = NeonPalette.BgDeep,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            NavigationBar(containerColor = NeonPalette.SurfaceGraphite) {
-                NavigationBarItem(
-                    selected = currentTab == AppTab.CHAT,
-                    onClick = { currentTab = AppTab.CHAT },
-                    icon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null) },
-                    label = { Text(AppTab.CHAT.label) },
-                )
-                NavigationBarItem(
-                    selected = currentTab == AppTab.CHARACTERS,
-                    onClick = {
-                        currentTab = AppTab.CHARACTERS
-                        vm.refreshCharacters()
-                    },
-                    icon = { Icon(Icons.Rounded.Groups, contentDescription = null) },
-                    label = { Text(AppTab.CHARACTERS.label) },
-                )
-                NavigationBarItem(
-                    selected = currentTab == AppTab.GALLERY_SYSTEM,
-                    onClick = {
-                        currentTab = AppTab.GALLERY_SYSTEM
-                        vm.refreshSystemStatus()
-                        vm.refreshGallery()
-                    },
-                    icon = { Icon(Icons.Rounded.Collections, contentDescription = null) },
-                    label = { Text(AppTab.GALLERY_SYSTEM.label) },
-                )
+            if (!imeVisible) {
+                NavigationBar(containerColor = NeonPalette.SurfaceGraphite) {
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.CHAT,
+                        onClick = { currentTab = AppTab.CHAT },
+                        icon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null) },
+                        label = { Text(AppTab.CHAT.label) },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.CHARACTERS,
+                        onClick = {
+                            currentTab = AppTab.CHARACTERS
+                            vm.refreshCharacters()
+                        },
+                        icon = { Icon(Icons.Rounded.Groups, contentDescription = null) },
+                        label = { Text(AppTab.CHARACTERS.label) },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.GALLERY_SYSTEM,
+                        onClick = {
+                            currentTab = AppTab.GALLERY_SYSTEM
+                            vm.refreshSystemStatus()
+                            vm.refreshGallery()
+                        },
+                        icon = { Icon(Icons.Rounded.Collections, contentDescription = null) },
+                        label = { Text(AppTab.GALLERY_SYSTEM.label) },
+                    )
+                }
             }
         },
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .imePadding(),
         ) {
             when (currentTab) {
                 AppTab.CHAT -> ChatScreen(
@@ -138,6 +149,8 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                     onCreateAssistantSession = { vm.createNewSession(mode = "assistant") },
                     onGenerateSceneArt = vm::generateSceneArtForMessage,
                     onGenerateSceneBackground = vm::generateSceneBackground,
+                    onRefreshLlmModels = { vm.refreshLlmModels() },
+                    onSelectLlmModel = { vm.selectLlmModel(it, loadNow = true) },
                     onToggleRecord = vm::toggleVoiceRecording,
                     onPlayAudio = vm.voiceManager::playUrl,
                     onOpenImage = { previewImageUrl = it },

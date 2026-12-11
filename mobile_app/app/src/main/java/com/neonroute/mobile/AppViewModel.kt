@@ -3,7 +3,9 @@ package com.neonroute.mobile
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.neonroute.mobile.data.ApiHttpException
 import com.neonroute.mobile.data.ArtGalleryItemDto
+import com.neonroute.mobile.data.ArtProgressResponse
 import com.neonroute.mobile.data.CharacterSummaryDto
 import com.neonroute.mobile.data.ChatMessageDto
 import com.neonroute.mobile.data.ConnectionConfig
@@ -40,7 +42,15 @@ data class MainUiState(
     val isThinking: Boolean = false,
     val activeRequestId: String? = null,
     val artStatusBanner: String? = null,
+    val artProgress: ArtProgressResponse? = null,
+    val sceneBackgroundUrl: String? = null,
     val isRecording: Boolean = false,
+    val asrReady: Boolean = true,
+    val asrStatusText: String? = null,
+    val llmModels: List<String> = emptyList(),
+    val activeLlmModel: String? = null,
+    val loadedLlmModel: String? = null,
+    val isSwitchingLlmModel: Boolean = false,
     val characters: List<CharacterSummaryDto> = emptyList(),
     val galleryItems: List<ArtGalleryItemDto> = emptyList(),
     val systemStatus: SystemStatusResponse? = null,
@@ -65,6 +75,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private var streamJob: Job? = null
     private var eventsJob: Job? = null
+    private var artProgressJob: Job? = null
     private var lastEventId: String? = null
 
     init {
@@ -76,6 +87,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleUnauthorized() {
         streamJob?.cancel()
         eventsJob?.cancel()
+        artProgressJob?.cancel()
         connectionStore.clear()
         _uiState.update {
             MainUiState(
@@ -129,6 +141,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectToQr() {
         streamJob?.cancel()
         eventsJob?.cancel()
+        artProgressJob?.cancel()
         voiceManager.stopPlayback()
         connectionStore.clear()
         _uiState.value = MainUiState(isConnected = false)
@@ -141,6 +154,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun bootstrapConnectedSession() {
         viewModelScope.launch {
             refreshSystemStatus()
+            refreshVoiceStatus()
+            refreshLlmModels()
             refreshSessions(autoSelectFirst = true)
             refreshCharacters()
             refreshGallery()
@@ -171,12 +186,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val detail = api.getSession(sessionId)
+                stopArtProgressPolling()
+                val bgUrl = if (detail.mode == "roleplay") detail.sceneBackgroundUrl else null
                 _uiState.update {
                     it.copy(
                         activeSession = detail,
                         messages = detail.messages,
+                        sceneBackgroundUrl = bgUrl,
                         artStatusBanner = null,
+                        artProgress = null,
                     )
+                }
+                if (detail.mode != "roleplay") {
+                    refreshLlmModels(detail.mode)
                 }
                 subscribeToSessionEvents(sessionId)
             } catch (_: UnauthorizedException) {
@@ -212,30 +234,66 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             lastEventId = ev.id
                         }
                         when (ev.event) {
-                            "chat_completed", "art_completed" -> {
-                                if (ev.event == "art_completed") {
-                                    _uiState.update { it.copy(artStatusBanner = null) }
-                                }
+                            "chat_completed" -> {
                                 val refreshed = runCatching { api.getSession(sessionId) }.getOrNull()
                                 if (refreshed != null && _uiState.value.activeSession?.id == sessionId) {
                                     _uiState.update {
                                         it.copy(activeSession = refreshed, messages = refreshed.messages)
                                     }
                                 }
-                                if (ev.event == "art_completed") {
-                                    refreshGallery()
+                            }
+                            "art_completed" -> {
+                                stopArtProgressPolling()
+                                val payloadObj = runCatching {
+                                    api.json.parseToJsonElement(ev.data).jsonObject
+                                }.getOrNull()
+                                val msgId = payloadObj?.get("message_id")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                                val imgUrl = payloadObj?.get("image_url")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                                if (msgId != null && imgUrl != null && _uiState.value.activeSession?.id == sessionId) {
+                                    _uiState.update { state ->
+                                        state.copy(
+                                            messages = state.messages.map { m ->
+                                                if (m.id == msgId) m.copy(imageUrl = imgUrl) else m
+                                            }
+                                        )
+                                    }
+                                } else {
+                                    val refreshed = runCatching { api.getSession(sessionId) }.getOrNull()
+                                    if (refreshed != null && _uiState.value.activeSession?.id == sessionId) {
+                                        _uiState.update {
+                                            it.copy(activeSession = refreshed, messages = refreshed.messages)
+                                        }
+                                    }
                                 }
+                                refreshGallery()
+                            }
+                            "scene_background_updated" -> {
+                                stopArtProgressPolling()
+                                val bgUrl = runCatching {
+                                    api.json.parseToJsonElement(ev.data).jsonObject["image_url"]?.jsonPrimitive?.content
+                                }.getOrNull()?.takeIf { it.isNotBlank() }
+                                if (bgUrl != null && _uiState.value.activeSession?.id == sessionId) {
+                                    _uiState.update { state ->
+                                        val isRp = state.activeSession?.mode == "roleplay"
+                                        state.copy(
+                                            sceneBackgroundUrl = if (isRp) bgUrl else null,
+                                            activeSession = state.activeSession?.copy(sceneBackgroundUrl = bgUrl),
+                                        )
+                                    }
+                                }
+                                refreshGallery()
                             }
                             "art_failed", "chat_failed" -> {
+                                if (ev.event == "art_failed") {
+                                    stopArtProgressPolling()
+                                }
                                 val err = runCatching {
                                     api.json.parseToJsonElement(ev.data).jsonObject["error"]?.jsonPrimitive?.content
                                 }.getOrNull() ?: "Ошибка фоновой задачи"
-                                _uiState.update {
-                                    it.copy(artStatusBanner = null, snackbarMessage = err)
-                                }
+                                _uiState.update { it.copy(snackbarMessage = err) }
                             }
                             "art_interrupted" -> {
-                                _uiState.update { it.copy(artStatusBanner = null) }
+                                stopArtProgressPolling()
                             }
                             "tts_ready" -> {
                                 val audioUrl = runCatching {
@@ -373,13 +431,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             refreshSessions(autoSelectFirst = false)
                         }
                         is SseChatEvent.ArtStarted -> {
-                            _uiState.update { it.copy(artStatusBanner = "Генерация иллюстрации в SD Forge...") }
+                            startArtProgressPolling("Генерация иллюстрации в SD Forge...")
                         }
                         is SseChatEvent.ArtError -> {
+                            stopArtProgressPolling()
                             val msg = runCatching {
                                 api.json.parseToJsonElement(ev.rawJson).jsonObject["error"]?.jsonPrimitive?.content
                             }.getOrNull() ?: "SD Forge недоступен"
-                            _uiState.update { it.copy(artStatusBanner = null, snackbarMessage = msg) }
+                            _uiState.update { it.copy(snackbarMessage = msg) }
                         }
                         is SseChatEvent.TtsReady -> {
                             val audioUrl = runCatching {
@@ -442,10 +501,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun startArtProgressPolling(initialBanner: String) {
+        _uiState.update { it.copy(artStatusBanner = initialBanner) }
+        artProgressJob?.cancel()
+        artProgressJob = viewModelScope.launch {
+            while (_uiState.value.artStatusBanner != null) {
+                val snap = runCatching { api.getArtProgress() }.getOrNull()
+                if (snap != null) {
+                    _uiState.update { state ->
+                        if (state.artStatusBanner == null) state
+                        else state.copy(
+                            artProgress = snap,
+                            artStatusBanner = snap.stageName?.takeIf { it.isNotBlank() } ?: state.artStatusBanner,
+                        )
+                    }
+                }
+                delay(700)
+            }
+        }
+    }
+
+    private fun stopArtProgressPolling() {
+        artProgressJob?.cancel()
+        artProgressJob = null
+        _uiState.update { it.copy(artStatusBanner = null, artProgress = null) }
+    }
+
     fun generateSceneArtForMessage(message: ChatMessageDto) {
         val sess = _uiState.value.activeSession ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(artStatusBanner = "Постановка арта сцены в очередь...") }
+            startArtProgressPolling("Постановка арта сцены в очередь...")
             try {
                 val resp = api.generateArt(
                     GenerateArtRequest(
@@ -453,17 +538,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         text = message.content,
                         asyncMode = true,
                         requestId = UUID.randomUUID().toString(),
+                        messageId = message.id.takeIf { it.isNotBlank() },
                     )
                 )
                 if (!resp.success) {
+                    stopArtProgressPolling()
                     _uiState.update {
-                        it.copy(artStatusBanner = null, snackbarMessage = resp.error ?: "Ошибка запуска арта")
+                        it.copy(snackbarMessage = resp.error ?: "Ошибка запуска арта")
                     }
                 } else {
                     _uiState.update { it.copy(artStatusBanner = "Рендер сцены в SD Forge...") }
                 }
             } catch (e: Exception) {
-                _uiState.update { it.copy(artStatusBanner = null, snackbarMessage = "Ошибка арта: ${e.message}") }
+                stopArtProgressPolling()
+                _uiState.update { it.copy(snackbarMessage = "Ошибка арта: ${e.message}") }
             }
         }
     }
@@ -471,24 +559,98 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun generateSceneBackground() {
         val sess = _uiState.value.activeSession ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(artStatusBanner = "Генерация фона сцены...") }
+            startArtProgressPolling("Генерация фона сцены...")
             try {
                 val resp = api.generateSceneBackground(sess.id)
+                stopArtProgressPolling()
+                if (resp.success && !resp.imageUrl.isNullOrBlank()) {
+                    _uiState.update { state ->
+                        state.copy(
+                            sceneBackgroundUrl = resp.imageUrl,
+                            activeSession = state.activeSession?.copy(sceneBackgroundUrl = resp.imageUrl),
+                            snackbarMessage = "Фон сцены обновлён",
+                        )
+                    }
+                    refreshGallery()
+                } else {
+                    _uiState.update {
+                        it.copy(snackbarMessage = resp.error ?: "Ошибка генерации фона")
+                    }
+                }
+            } catch (e: Exception) {
+                stopArtProgressPolling()
+                _uiState.update { it.copy(snackbarMessage = "Ошибка фона: ${e.message}") }
+            }
+        }
+    }
+
+    fun refreshVoiceStatus() {
+        viewModelScope.launch {
+            try {
+                val status = api.getVoiceStatus()
                 _uiState.update {
                     it.copy(
-                        artStatusBanner = null,
-                        snackbarMessage = if (resp.success) "Фон сцены обновлён" else (resp.error ?: "Ошибка фона"),
+                        asrReady = status.asr.ready,
+                        asrStatusText = status.asr.status.takeIf { s -> s.isNotBlank() },
                     )
                 }
-                if (resp.success) refreshGallery()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun refreshLlmModels(mode: String? = null) {
+        val targetMode = mode ?: _uiState.value.activeSession?.mode ?: "assistant"
+        viewModelScope.launch {
+            try {
+                val res = api.getLlmModels(targetMode)
+                _uiState.update {
+                    it.copy(
+                        llmModels = res.models,
+                        activeLlmModel = res.activeModel,
+                        loadedLlmModel = res.loadedModel,
+                    )
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun selectLlmModel(modelId: String, loadNow: Boolean = true) {
+        val targetMode = _uiState.value.activeSession?.mode ?: "assistant"
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSwitchingLlmModel = true) }
+            try {
+                val res = api.setLlmModel(modelId = modelId, mode = targetMode, loadNow = loadNow)
+                _uiState.update {
+                    it.copy(
+                        activeLlmModel = res.activeModel,
+                        isSwitchingLlmModel = false,
+                        snackbarMessage = res.message.ifBlank { "Модель переключена: ${res.activeModel}" },
+                    )
+                }
+                refreshLlmModels(targetMode)
             } catch (e: Exception) {
-                _uiState.update { it.copy(artStatusBanner = null, snackbarMessage = "Ошибка фона: ${e.message}") }
+                _uiState.update {
+                    it.copy(
+                        isSwitchingLlmModel = false,
+                        snackbarMessage = e.message ?: "Не удалось переключить модель",
+                    )
+                }
             }
         }
     }
 
     fun toggleVoiceRecording(onTranscribed: (String) -> Unit) {
         if (!_uiState.value.isRecording) {
+            if (!_uiState.value.asrReady) {
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = it.asrStatusText ?: "Голосовой ввод недоступен на сервере",
+                    )
+                }
+                return
+            }
             val started = voiceManager.startRecording()
             if (started) {
                 _uiState.update { it.copy(isRecording = true) }
@@ -503,6 +665,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     val res = api.transcribeVoice(wav)
                     if (res.text.isNotBlank()) {
                         onTranscribed(res.text)
+                    }
+                } catch (e: ApiHttpException) {
+                    if (e.statusCode == 503) {
+                        _uiState.update {
+                            it.copy(
+                                asrReady = false,
+                                asrStatusText = e.message,
+                                snackbarMessage = e.message ?: "Распознавание речи недоступно (503)",
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(snackbarMessage = e.message ?: "Ошибка распознавания речи")
+                        }
                     }
                 } catch (e: Exception) {
                     _uiState.update { it.copy(snackbarMessage = "Ошибка распознавания речи: ${e.message}") }

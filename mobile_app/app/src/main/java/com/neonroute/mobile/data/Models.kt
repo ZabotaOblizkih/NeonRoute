@@ -78,6 +78,7 @@ data class SessionDetailResponse(
     val messages: List<ChatMessageDto> = emptyList(),
     @SerialName("sampling_params") val samplingParams: Map<String, JsonElement> = emptyMap(),
     @SerialName("character_data") val characterData: JsonObject? = null,
+    @SerialName("scene_background_url") val sceneBackgroundUrl: String? = null,
 )
 
 @Serializable
@@ -158,6 +159,7 @@ data class GenerateArtRequest(
     val text: String? = null,
     @SerialName("async_mode") val asyncMode: Boolean = true,
     @SerialName("request_id") val requestId: String? = null,
+    @SerialName("message_id") val messageId: String? = null,
 )
 
 @Serializable
@@ -227,6 +229,59 @@ data class VoiceTranscribeResponse(
 data class VoiceAbortRequest(
     @SerialName("session_id") val sessionId: String? = null,
     @SerialName("client_source") val clientSource: String = "mobile",
+)
+
+@Serializable
+data class VoiceSubStatusDto(
+    val ready: Boolean = false,
+    val status: String = "",
+)
+
+@Serializable
+data class VoiceStatusResponse(
+    val tts: VoiceSubStatusDto = VoiceSubStatusDto(),
+    val asr: VoiceSubStatusDto = VoiceSubStatusDto(),
+)
+
+@Serializable
+data class LLMModelsResponse(
+    val models: List<String> = emptyList(),
+    @SerialName("active_model") val activeModel: String? = null,
+    @SerialName("loaded_model") val loadedModel: String? = null,
+    val mode: String = "assistant",
+)
+
+@Serializable
+data class SetLLMModelRequest(
+    @SerialName("model_id") val modelId: String,
+    val mode: String? = null,
+    @SerialName("load_now") val loadNow: Boolean = false,
+)
+
+@Serializable
+data class SetLLMModelResponse(
+    val success: Boolean = false,
+    @SerialName("active_model") val activeModel: String = "",
+    val mode: String = "assistant",
+    val message: String = "",
+)
+
+@Serializable
+data class ArtModelItemDto(
+    val id: String,
+    val name: String,
+    @SerialName("is_default") val isDefault: Boolean = false,
+    val triggers: List<String> = emptyList(),
+    val description: String? = null,
+    val checkpoint: String? = null,
+    @SerialName("is_active") val isActive: Boolean = false,
+)
+
+@Serializable
+data class ArtModelsResponse(
+    val models: List<ArtModelItemDto> = emptyList(),
+    @SerialName("active_model_id") val activeModelId: String = "auto",
+    @SerialName("active_model") val activeModel: String? = null,
 )
 
 sealed interface SseChatEvent {

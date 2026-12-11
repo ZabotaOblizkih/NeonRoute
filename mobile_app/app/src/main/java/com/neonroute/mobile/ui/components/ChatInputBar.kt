@@ -33,6 +33,8 @@ fun ChatInputBar(
     onTextChange: (String) -> Unit,
     isStreaming: Boolean,
     isRecording: Boolean,
+    asrReady: Boolean = true,
+    asrStatusText: String? = null,
     onSend: () -> Unit,
     onAbort: () -> Unit,
     onToggleRecord: () -> Unit,
@@ -54,14 +56,22 @@ fun ChatInputBar(
                 onClick = onToggleRecord,
                 shape = CircleShape,
                 colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = if (isRecording) NeonPalette.DangerRed else NeonPalette.SurfaceElevated,
-                    contentColor = NeonPalette.TextPrimary,
+                    containerColor = when {
+                        isRecording -> NeonPalette.DangerRed
+                        !asrReady -> NeonPalette.BgDeep
+                        else -> NeonPalette.SurfaceElevated
+                    },
+                    contentColor = if (asrReady || isRecording) NeonPalette.TextPrimary else NeonPalette.TextSecondary,
                 ),
                 modifier = Modifier.size(44.dp),
             ) {
                 Icon(
                     imageVector = if (isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                    contentDescription = if (isRecording) "Остановить запись" else "Голосовой ввод",
+                    contentDescription = when {
+                        isRecording -> "Остановить запись"
+                        !asrReady -> asrStatusText ?: "Голосовой ввод недоступен"
+                        else -> "Голосовой ввод"
+                    },
                 )
             }
 

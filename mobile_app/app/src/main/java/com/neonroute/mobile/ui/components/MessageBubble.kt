@@ -16,11 +16,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -79,6 +80,7 @@ fun MessageBubble(
     message: ChatMessageDto,
     isRoleplayMode: Boolean,
     isLastMessage: Boolean,
+    isStreaming: Boolean = false,
     isThinking: Boolean = false,
     resolveMediaUrl: (String?) -> String?,
     onCopy: (String) -> Unit,
@@ -124,6 +126,25 @@ fun MessageBubble(
                             isThinking = isThinking,
                         )
                         Spacer(Modifier.height(8.dp))
+                    }
+
+                    if (!isUser && isLastMessage && isStreaming && message.content.isEmpty() && message.thought.isNullOrBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(vertical = 4.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = NeonPalette.AccentCyan,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "Подготовка контекста / генерация...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NeonPalette.TextSecondary,
+                            )
+                        }
                     }
 
                     val segments = remember(message.content) { splitMarkdownCodeBlocks(message.content) }
@@ -192,17 +213,36 @@ fun MessageBubble(
                     }
 
                     val fullAudioUrl = resolveMediaUrl(message.audioUrl)
-                    if (!fullAudioUrl.isNullOrBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        TextButton(onClick = { onPlayAudio(fullAudioUrl) }) {
-                            Icon(
-                                imageVector = Icons.Rounded.VolumeUp,
-                                contentDescription = null,
-                                tint = NeonPalette.AccentCyan,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Озвучить", color = NeonPalette.AccentCyan)
+                    if (!isUser && (!fullAudioUrl.isNullOrBlank() || isRoleplayMode)) {
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (!fullAudioUrl.isNullOrBlank()) {
+                                TextButton(onClick = { onPlayAudio(fullAudioUrl) }) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                        contentDescription = null,
+                                        tint = NeonPalette.AccentCyan,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Озвучить", color = NeonPalette.AccentCyan)
+                                }
+                            }
+                            if (isRoleplayMode && !isStreaming) {
+                                TextButton(onClick = { onGenerateSceneArt(message) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = NeonPalette.AccentRose,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Арт сцены", color = NeonPalette.AccentRose)
+                                }
+                            }
                         }
                     }
                 }

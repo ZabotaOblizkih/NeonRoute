@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -24,6 +26,8 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class UnauthorizedException(message: String = "Unauthorized (401)") : IOException(message)
+
+class ApiHttpException(val statusCode: Int, message: String) : IOException(message)
 
 class NeonRouteApi(
     private val connectionStore: ConnectionStore,
@@ -89,12 +93,21 @@ class NeonRouteApi(
             ?: throw IOException("Сервер не подключён")
     }
 
+    private fun extractErrorMessage(code: Int, bodyStr: String): String {
+        val detail = runCatching {
+            json.parseToJsonElement(bodyStr).jsonObject["detail"]?.jsonPrimitive?.content
+        }.getOrNull()?.trim()
+        if (!detail.isNullOrEmpty()) return detail
+        val trimmed = bodyStr.trim()
+        return if (trimmed.isNotEmpty()) "HTTP $code: ${trimmed.take(300)}" else "HTTP $code"
+    }
+
     private suspend inline fun <reified T> executeJson(request: Request): T = withContext(Dispatchers.IO) {
         httpClient.newCall(request).execute().use { resp ->
             if (resp.code == 401) throw UnauthorizedException()
             val bodyStr = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IOException("HTTP ${resp.code}: ${bodyStr.take(300)}")
+                throw ApiHttpException(resp.code, extractErrorMessage(resp.code, bodyStr))
             }
             json.decodeFromString<T>(bodyStr)
         }
@@ -199,6 +212,39 @@ class NeonRouteApi(
 
     suspend fun getArtTaskStatus(taskId: String): ArtTaskStatusResponse {
         val req = Request.Builder().url("${requireBaseUrl()}/api/art/status/$taskId").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun getArtProgress(): ArtProgressResponse {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/art/progress").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun getLlmModels(mode: String? = null): LLMModelsResponse {
+        val q = if (!mode.isNullOrBlank()) "?mode=${URLEncoder.encode(mode, "UTF-8")}" else ""
+        val req = Request.Builder().url("${requireBaseUrl()}/api/system/llm-models$q").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun setLlmModel(
+        modelId: String,
+        mode: String? = null,
+        loadNow: Boolean = false,
+    ): SetLLMModelResponse {
+        val body = json.encodeToString(SetLLMModelRequest(modelId = modelId, mode = mode, loadNow = loadNow))
+            .toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/system/llm-model").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun getArtModels(sessionId: String? = null): ArtModelsResponse {
+        val q = if (!sessionId.isNullOrBlank()) "?session_id=${URLEncoder.encode(sessionId, "UTF-8")}" else ""
+        val req = Request.Builder().url("${requireBaseUrl()}/api/art/models$q").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun getVoiceStatus(): VoiceStatusResponse {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/voice/status").get().build()
         return executeJson(req)
     }
 
