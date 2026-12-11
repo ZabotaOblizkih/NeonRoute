@@ -53,6 +53,7 @@ from mobile_server.dependencies import (
     get_vram_arbiter,
 )
 from mobile_server.services.art_service import (
+    attach_art_to_session_message,
     build_media_image_url,
     enqueue_forge_generation_async,
     get_art_task,
@@ -172,8 +173,25 @@ async def generate_scene_art(
     intent: Optional[VisualIntent] = None
     scene_text = raw_text
 
+    target_msg: Optional[Dict[str, Any]] = None
+    if req.message_id:
+        for m in reversed(session_data.get("messages", [])):
+            if isinstance(m, dict) and m.get("id") == req.message_id:
+                target_msg = m
+                break
+
+    if target_msg is not None:
+        vi_dict = target_msg.get("visual_intent")
+        if isinstance(vi_dict, dict) and vi_dict.get("prompt"):
+            intent = VisualIntent.from_dict(vi_dict)
+        elif target_msg.get("image_prompt") and not raw_text.strip():
+            raw_text = str(target_msg["image_prompt"])
+            extracted_tag = raw_text
+        elif target_msg.get("content") and not scene_text.strip():
+            scene_text = str(target_msg["content"])
+
     if mode == "roleplay":
-        if not raw_text.strip():
+        if intent is None and not raw_text.strip():
             for m in reversed(session_data.get("messages", [])):
                 if m.get("role") == "assistant":
                     vi_dict = m.get("visual_intent")
@@ -292,13 +310,23 @@ async def generate_scene_art(
                 plan, forge_kwargs, image_path, fallback_model=chosen_model
             )
             gen_params_dict = gen_params.model_dump()
-            image_url = save_art_message_to_session(
-                req.session_id,
-                image_path,
-                "Сгенерирована сцена",
-                gen_params_dict,
-                f"[Сгенерирована сцена: {gen_params.prompt[:80]}]",
-            )
+            if req.message_id:
+                image_url = attach_art_to_session_message(
+                    session_id=req.session_id,
+                    image_path=Path(image_path),
+                    target_msg_id=req.message_id,
+                    gen_params_dict=gen_params_dict,
+                    last_meta=res.get("last_meta"),
+                    fallback_label="Сгенерирована сцена",
+                )
+            else:
+                image_url = save_art_message_to_session(
+                    req.session_id,
+                    image_path,
+                    "Сгенерирована сцена",
+                    gen_params_dict,
+                    f"[Сгенерирована сцена: {gen_params.prompt[:80]}]",
+                )
             update_art_task(
                 task_id,
                 status="completed",
@@ -311,6 +339,7 @@ async def generate_scene_art(
                 "art_completed",
                 {
                     "session_id": req.session_id,
+                    "message_id": req.message_id,
                     "task_id": task_id,
                     "request_id": req.request_id,
                     "image_url": image_url,
@@ -602,6 +631,16 @@ async def generate_scene_background(
                 SessionManager.save_session(s_data)
 
     await asyncio.to_thread(_save_bg)
+    publish_session_event(
+        req.session_id,
+        "scene_background_updated",
+        {
+            "session_id": req.session_id,
+            "image_url": bg_url,
+            "image_path": str(bg_path),
+            "location": location,
+        },
+    )
 
     return SceneBackgroundResponse(
         success=True,

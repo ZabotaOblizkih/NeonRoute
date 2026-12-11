@@ -1246,3 +1246,91 @@ def test_dynamic_dependencies_and_patch_session_and_schemas(tmp_path, monkeypatc
         assert r_404.status_code == 404
     finally:
         SessionManager.delete_session(sid)
+
+
+def test_session_background_url_art_message_id_and_llm_models(tmp_path, monkeypatch):
+    import threading
+    from services.art_director.plan import GenerationPlan
+    from utils.config_manager import ConfigManager
+
+    monkeypatch.setattr("services.session_manager.HISTORY_DIR", tmp_path)
+    monkeypatch.setattr("services.session_manager.OUTPUTS_DIR", tmp_path / "outputs")
+    monkeypatch.setattr("mobile_server.services.art_service.OUTPUTS_DIR", tmp_path / "outputs")
+    SessionManager._sessions_cache.clear()
+
+    sess = SessionManager.create_session(mode="roleplay", title="BG & Art Msg", append_greeting=False)
+    sid = sess["id"]
+    bg_file = tmp_path / "outputs" / "sessions" / sid / "bg.png"
+    bg_file.parent.mkdir(parents=True, exist_ok=True)
+    bg_file.write_bytes(b"BG")
+    msg_id = "rp-msg-1"
+    sess["background_image"] = str(bg_file)
+    sess["messages"] = [{"id": msg_id, "role": "assistant", "content": "Неоновый переулок", "image_prompt": "neon alley"}]
+    sess["chat_history"] = [{"role": "assistant", "content": "Неоновый переулок"}]
+    SessionManager.save_session(sess)
+
+    art_out = tmp_path / "outputs" / "sessions" / sid / "inline_art.png"
+    art_out.write_bytes(b"ART")
+
+    mock_forge = MagicMock()
+    mock_forge.is_server_ready.return_value = True
+    mock_plan = GenerationPlan(positive_prompt="neon alley", negative_prompt="bad", model_title="SDXL")
+
+    mock_lm = MagicMock()
+    mock_lm.get_models.return_value = ["qwen2.5-7b-instruct", "gemma-3-12b"]
+    mock_lm._last_loaded_model_id = "qwen2.5-7b-instruct"
+
+    class SyncThreadQueue:
+        current_task = None
+
+        def enqueue(self, task):
+            t = threading.Thread(target=task.func, daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+
+    saved_settings = {}
+    monkeypatch.setattr(ConfigManager, "load_config", classmethod(lambda cls: {"assistant_model_name": "qwen2.5-7b-instruct"}))
+    monkeypatch.setattr(ConfigManager, "update_setting", classmethod(lambda cls, k, v: saved_settings.__setitem__(k, v)))
+
+    app.dependency_overrides[get_forge_client] = lambda: mock_forge
+    app.dependency_overrides[get_lm_studio_client] = lambda: mock_lm
+    app.dependency_overrides[get_task_queue_worker] = lambda: SyncThreadQueue()
+
+    try:
+        client = TestClient(app)
+
+        # 1. GET /api/sessions/{sid} falls back to background_image for scene_background_url
+        det = client.get(f"/api/sessions/{sid}")
+        assert det.status_code == 200
+        assert "/media/image?path=" in (det.json().get("scene_background_url") or "")
+
+        # 2. POST /api/art/generate with message_id attaches art inline to target_msg_id
+        with patch(
+            "mobile_server.routes.art.run_scene_art_pipeline",
+            return_value={"image_path": art_out, "forge_kwargs": {"steps": 20}, "plan": mock_plan},
+        ):
+            r_art = client.post(
+                "/api/art/generate",
+                json={"session_id": sid, "message_id": msg_id, "async_mode": False},
+            )
+            assert r_art.status_code == 200
+            assert r_art.json()["success"] is True
+
+        reloaded = SessionManager.load_session(sid)
+        assert len(reloaded["messages"]) == 1
+        assert reloaded["messages"][0]["image_url"]
+
+        # 3. GET /api/system/llm-models & POST /api/system/llm-model
+        r_models = client.get("/api/system/llm-models?mode=assistant")
+        assert r_models.status_code == 200
+        m_data = r_models.json()
+        assert "qwen2.5-7b-instruct" in m_data["models"]
+        assert m_data["active_model"] == "qwen2.5-7b-instruct"
+
+        r_set = client.post("/api/system/llm-model", json={"model_id": "gemma-3-12b", "mode": "assistant", "load_now": False})
+        assert r_set.status_code == 200
+        assert saved_settings["assistant_model_name"] == "gemma-3-12b"
+        assert saved_settings["active_model"] == "gemma-3-12b"
+    finally:
+        app.dependency_overrides.clear()
+        SessionManager.delete_session(sid)

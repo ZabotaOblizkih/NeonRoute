@@ -4,6 +4,7 @@ System routes for status checks, telemetry, and mode management.
 
 import asyncio
 import logging
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 
 from mobile_server.schemas import (
@@ -12,18 +13,26 @@ from mobile_server.schemas import (
     HardwareTelemetry,
     SetModeRequest,
     SetModeResponse,
+    LLMModelsResponse,
+    SetLLMModelRequest,
+    SetLLMModelResponse,
 )
 from mobile_server.dependencies import (
     get_health_checker,
     get_system_monitor,
     get_mode_coordinator,
     get_vram_arbiter,
+    get_lm_studio_client,
+    get_task_queue_worker,
     HealthChecker,
     SystemMonitor,
     HeadlessModeCoordinator,
 )
+from services.lm_studio import LMStudioClient
 from services.mode_coordinator import AppMode
+from services.task_queue import InferenceTask, PRIORITY_NORMAL, TaskQueueWorker
 from services.vram_arbiter import VRAMArbiter
+from utils.config_manager import ConfigManager
 
 logger = logging.getLogger("NeonRoute.MobileServer.System")
 router = APIRouter()
@@ -127,3 +136,103 @@ async def unload_vram(
         "message": "Память VRAM успешно очищена",
         "details": details,
     }
+
+
+_MODE_MODEL_KEY = {
+    "assistant": "assistant_model_name",
+    "roleplay": "rp_model_name",
+    "engineer": "engineer_model_name",
+}
+
+
+def _resolve_mode_str(mode: Optional[str], coordinator: HeadlessModeCoordinator) -> str:
+    raw = (mode or coordinator.current_mode.value or "assistant").strip().lower()
+    if raw == "engineering":
+        return "engineer"
+    return raw if raw in _MODE_MODEL_KEY else "assistant"
+
+
+@router.get("/llm-models", response_model=LLMModelsResponse)
+async def get_llm_models(
+    mode: Optional[str] = None,
+    lm_client: LMStudioClient = Depends(get_lm_studio_client),
+    coordinator: HeadlessModeCoordinator = Depends(get_mode_coordinator),
+) -> LLMModelsResponse:
+    """
+    Returns available LLM models from LMStudioClient and the active model from ConfigManager.
+    """
+    eff_mode = _resolve_mode_str(mode, coordinator)
+
+    def _fetch():
+        cfg = ConfigManager.load_config() or {}
+        raw_models = lm_client.get_models() or []
+        loaded_id = getattr(lm_client, "_last_loaded_model_id", None)
+        loaded_str = str(loaded_id).strip() if isinstance(loaded_id, str) and loaded_id.strip() else None
+
+        mode_key = _MODE_MODEL_KEY[eff_mode]
+        active_cfg = str(cfg.get(mode_key) or cfg.get("active_model") or "").strip() or loaded_str
+
+        models: List[str] = []
+        for cand in [*raw_models, active_cfg, loaded_str]:
+            if isinstance(cand, str) and cand.strip() and cand.strip() not in models:
+                models.append(cand.strip())
+        return models, active_cfg, loaded_str
+
+    models, active_cfg, loaded_str = await asyncio.to_thread(_fetch)
+    return LLMModelsResponse(
+        models=models,
+        active_model=active_cfg,
+        loaded_model=loaded_str,
+        mode=eff_mode,
+    )
+
+
+@router.post("/llm-model", response_model=SetLLMModelResponse)
+async def set_llm_model(
+    req: SetLLMModelRequest,
+    lm_client: LMStudioClient = Depends(get_lm_studio_client),
+    task_queue: TaskQueueWorker = Depends(get_task_queue_worker),
+    coordinator: HeadlessModeCoordinator = Depends(get_mode_coordinator),
+) -> SetLLMModelResponse:
+    """
+    Persists active LLM model in ConfigManager and optionally enqueues model load via TaskQueueWorker.
+    """
+    model_id = (req.model_id or "").strip()
+    if not model_id:
+        raise HTTPException(status_code=400, detail="model_id must not be empty")
+
+    eff_mode = _resolve_mode_str(req.mode, coordinator)
+    if req.load_now and getattr(task_queue, "current_task", None) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Очередь инференса занята; дождитесь завершения текущей задачи.",
+        )
+
+    def _persist_and_maybe_load():
+        mode_key = _MODE_MODEL_KEY[eff_mode]
+        ConfigManager.update_setting(mode_key, model_id)
+        ConfigManager.update_setting("active_model", model_id)
+        if req.load_now:
+            task_queue.enqueue(
+                InferenceTask(
+                    name=f"LoadLLM_{model_id}",
+                    task_type="llm",
+                    func=lm_client.ensure_model_loaded,
+                    kwargs={
+                        "preferred_model": model_id,
+                        "is_engineer": (eff_mode == "engineer"),
+                        "is_roleplay": (eff_mode == "roleplay"),
+                    },
+                    priority=PRIORITY_NORMAL,
+                    metadata={"source": "mobile", "mode": eff_mode},
+                )
+            )
+
+    await asyncio.to_thread(_persist_and_maybe_load)
+    logger.info(f"[MobileSystem] LLM model set -> {model_id!r} (mode={eff_mode}, load_now={req.load_now})")
+    return SetLLMModelResponse(
+        success=True,
+        active_model=model_id,
+        mode=eff_mode,
+        message=f"Активная LLM-модель установлена: {model_id}",
+    )
