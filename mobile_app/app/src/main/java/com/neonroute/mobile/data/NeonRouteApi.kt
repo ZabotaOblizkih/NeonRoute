@@ -243,6 +243,13 @@ class NeonRouteApi(
         return executeJson(req)
     }
 
+    suspend fun setActiveArtModel(modelId: String, sessionId: String? = null): SelectArtModelResponse {
+        val body = json.encodeToString(SelectArtModelRequest(sessionId = sessionId, modelId = modelId))
+            .toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/art/active-model").post(body).build()
+        return executeJson(req)
+    }
+
     suspend fun getVoiceStatus(): VoiceStatusResponse {
         val req = Request.Builder().url("${requireBaseUrl()}/api/voice/status").get().build()
         return executeJson(req)
@@ -320,7 +327,7 @@ class NeonRouteApi(
                 if (mapped != null) {
                     trySend(mapped)
                 }
-                if (type == "done" || type == "error") {
+                if (type == "error") {
                     close()
                 }
             }

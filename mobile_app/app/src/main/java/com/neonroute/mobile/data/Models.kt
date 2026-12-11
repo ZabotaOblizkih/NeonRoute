@@ -284,6 +284,19 @@ data class ArtModelsResponse(
     @SerialName("active_model") val activeModel: String? = null,
 )
 
+@Serializable
+data class SelectArtModelRequest(
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("model_id") val modelId: String,
+)
+
+@Serializable
+data class SelectArtModelResponse(
+    val success: Boolean = false,
+    @SerialName("active_model_id") val activeModelId: String = "auto",
+    @SerialName("active_model") val activeModel: String? = null,
+)
+
 sealed interface SseChatEvent {
     data class Thought(val chunk: String) : SseChatEvent
     data object ThoughtEnd : SseChatEvent

@@ -92,8 +92,8 @@ fun ChatScreen(
     onCreateAssistantSession: () -> Unit,
     onGenerateSceneArt: (ChatMessageDto) -> Unit,
     onGenerateSceneBackground: () -> Unit,
-    onRefreshLlmModels: () -> Unit,
-    onSelectLlmModel: (String) -> Unit,
+    onRefreshArtModels: () -> Unit,
+    onSelectArtModel: (String) -> Unit,
     onToggleRecord: ((String) -> Unit) -> Unit,
     onPlayAudio: (String) -> Unit,
     onOpenImage: (String) -> Unit,
@@ -167,11 +167,11 @@ fun ChatScreen(
                     } else {
                         IconButton(
                             onClick = {
-                                onRefreshLlmModels()
+                                onRefreshArtModels()
                                 scope.launch { drawerState.open() }
                             },
                         ) {
-                            Icon(Icons.Rounded.Memory, contentDescription = "Модель LLM", tint = NeonPalette.AccentCyan)
+                            Icon(Icons.Rounded.Memory, contentDescription = "Арт-модель", tint = NeonPalette.AccentCyan)
                         }
                     }
                     IconButton(onClick = { showSessionsSheet = true }) {
@@ -319,15 +319,15 @@ fun ChatScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "LLM-модель",
+                                        text = "Модель генерации арта",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = NeonPalette.TextPrimary,
                                     )
-                                    IconButton(onClick = onRefreshLlmModels) {
+                                    IconButton(onClick = onRefreshArtModels) {
                                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = NeonPalette.AccentCyan)
                                     }
                                 }
-                                if (state.isSwitchingLlmModel) {
+                                if (state.isSwitchingArtModel) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -338,28 +338,31 @@ fun ChatScreen(
                                             color = NeonPalette.AccentCyan,
                                             modifier = Modifier.size(16.dp),
                                         )
-                                        Text("Переключение модели...", style = MaterialTheme.typography.bodySmall, color = NeonPalette.TextSecondary)
+                                        Text("Сохранение выбора...", style = MaterialTheme.typography.bodySmall, color = NeonPalette.TextSecondary)
                                     }
                                 }
                                 Spacer(Modifier.height(8.dp))
-                                if (state.llmModels.isEmpty()) {
+                                if (state.artModels.isEmpty()) {
                                     Text(
-                                        text = "Список моделей пуст (проверьте LM Studio / llama-server).",
+                                        text = "Список арт-моделей пуст (проверьте /api/art/models).",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = NeonPalette.TextSecondary,
                                     )
                                 } else {
-                                    state.llmModels.forEach { modelId ->
-                                        val isActive = modelId == state.activeLlmModel
+                                    state.artModels.forEach { item ->
+                                        val isActive = item.isActive || item.id == state.activeArtModelId
                                         NavigationDrawerItem(
                                             label = {
                                                 Column {
-                                                    Text(modelId, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                                    if (modelId == state.loadedLlmModel) {
+                                                    Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                    val desc = item.description?.takeIf { it.isNotBlank() }
+                                                    if (desc != null) {
                                                         Text(
-                                                            "Загружена в VRAM",
+                                                            desc,
                                                             style = MaterialTheme.typography.bodySmall,
-                                                            color = NeonPalette.AccentEmerald,
+                                                            color = NeonPalette.TextSecondary,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis,
                                                         )
                                                     }
                                                 }
@@ -375,7 +378,7 @@ fun ChatScreen(
                                                 unselectedTextColor = NeonPalette.TextPrimary,
                                             ),
                                             onClick = {
-                                                onSelectLlmModel(modelId)
+                                                onSelectArtModel(item.id)
                                                 scope.launch { drawerState.close() }
                                             },
                                         )

@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.neonroute.mobile.data.ApiHttpException
 import com.neonroute.mobile.data.ArtGalleryItemDto
+import com.neonroute.mobile.data.ArtModelItemDto
 import com.neonroute.mobile.data.ArtProgressResponse
 import com.neonroute.mobile.data.CharacterSummaryDto
 import com.neonroute.mobile.data.ChatMessageDto
@@ -51,6 +52,9 @@ data class MainUiState(
     val activeLlmModel: String? = null,
     val loadedLlmModel: String? = null,
     val isSwitchingLlmModel: Boolean = false,
+    val artModels: List<ArtModelItemDto> = emptyList(),
+    val activeArtModelId: String = "auto",
+    val isSwitchingArtModel: Boolean = false,
     val characters: List<CharacterSummaryDto> = emptyList(),
     val galleryItems: List<ArtGalleryItemDto> = emptyList(),
     val systemStatus: SystemStatusResponse? = null,
@@ -156,6 +160,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             refreshSystemStatus()
             refreshVoiceStatus()
             refreshLlmModels()
+            refreshArtModels()
             refreshSessions(autoSelectFirst = true)
             refreshCharacters()
             refreshGallery()
@@ -199,6 +204,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (detail.mode != "roleplay") {
                     refreshLlmModels(detail.mode)
+                    refreshArtModels(detail.id)
                 }
                 subscribeToSessionEvents(sessionId)
             } catch (_: UnauthorizedException) {
@@ -595,6 +601,49 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun refreshArtModels(sessionId: String? = null) {
+        val sid = sessionId ?: _uiState.value.activeSession?.id
+        viewModelScope.launch {
+            try {
+                val res = api.getArtModels(sid)
+                _uiState.update {
+                    it.copy(
+                        artModels = res.models,
+                        activeArtModelId = res.activeModelId.ifBlank { "auto" },
+                    )
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun selectArtModel(modelId: String) {
+        val sid = _uiState.value.activeSession?.id
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSwitchingArtModel = true) }
+            try {
+                val res = api.setActiveArtModel(modelId = modelId, sessionId = sid)
+                val activeId = res.activeModelId.ifBlank { modelId }
+                val selectedName = _uiState.value.artModels.firstOrNull { it.id == activeId }?.name ?: activeId
+                _uiState.update { state ->
+                    state.copy(
+                        activeArtModelId = activeId,
+                        artModels = state.artModels.map { it.copy(isActive = it.id == activeId) },
+                        isSwitchingArtModel = false,
+                        snackbarMessage = "Арт-модель: $selectedName",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isSwitchingArtModel = false,
+                        snackbarMessage = e.message ?: "Не удалось выбрать арт-модель",
+                    )
+                }
             }
         }
     }
