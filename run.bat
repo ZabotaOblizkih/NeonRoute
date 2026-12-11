@@ -13,8 +13,14 @@ if exist "venv\Scripts\pythonw.exe" (
     exit /b 0
 )
 
-:: Priority 3: Fallback check for pythonw in system PATH
-pythonw.exe -c "import sys; sys.exit(0)" >nul 2>&1
+:: Priority 3: Fallback check for pythonw with PyQt6 (Python 3.10 / system PATH)
+pyw -3.10 -c "import PyQt6" >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    start "" pyw -3.10 main.py
+    exit /b 0
+)
+
+pythonw.exe -c "import PyQt6" >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
     start "" pythonw.exe main.py
     exit /b 0

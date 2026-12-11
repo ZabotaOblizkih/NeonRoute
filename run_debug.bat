@@ -21,8 +21,15 @@ if exist "venv\Scripts\python.exe" (
     goto :after_run
 )
 
-:: Priority 3: Fallback check for system Python
-python.exe -c "import sys; sys.exit(0)" >nul 2>&1
+:: Priority 3: Fallback check for system Python with PyQt6 (Python 3.10+ / PATH)
+py -3.10 -c "import PyQt6" >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    echo [INFO] Running with system Python 3.10...
+    py -3.10 main.py
+    goto :after_run
+)
+
+python.exe -c "import PyQt6" >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
     echo [INFO] Running with system Python...
     python.exe main.py
