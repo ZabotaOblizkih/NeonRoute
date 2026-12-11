@@ -82,57 +82,16 @@ class RoleplayControllerMixin:
         self.statusBar().showMessage("Фон сцены сброшен.", 3000)
 
     def _build_scene_background_prompt_with_llm(self, scene_context: str, fallback_prompt: str) -> str:
-        """Uses LLM (Invariant #5: enable_thinking=False, id_slot=None) to compose an English environment-only prompt without people."""
-        lm_client = getattr(self, "lm_client", None)
-        clean_context = (scene_context or "").strip()
-        if not lm_client or not clean_context:
-            return fallback_prompt
-
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are an expert Stable Diffusion environment prompt writer. "
-                    "Based on the provided roleplay scene context, write a concise comma-separated list of English "
-                    "Stable Diffusion tags describing ONLY the physical environment, setting, architecture, objects, "
-                    "weather, and atmospheric lighting of this scene. "
-                    "STRICT RULES: Output ONLY English comma-separated tags. "
-                    "NEVER mention any people, characters, humans, faces, hands, bodies, silhouettes, crowds, or clothing. "
-                    "Do NOT write sentences, explanations, or quotes."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Scene context:\n{clean_context[:1200]}",
-            },
-        ]
-
-        try:
-            from services.regex_filter import TextRegexFilter
-            raw = lm_client.chat_completion(
-                messages=messages,
-                temperature=0.2,
-                max_tokens=120,
-                stream=False,
-                emit_signal=False,
-                enable_thinking=False,
-                cache_prompt=False,
-                id_slot=None,
-            )
-            cleaned = TextRegexFilter.strip_thought_blocks(str(raw or "")).strip()
-            cleaned = re.sub(r'^(?:Tags|Prompt|Positive Prompt|Environment)[:\s]*', '', cleaned, flags=re.I)
-            cleaned = cleaned.replace("`", "").replace('"', "").strip(" ,")
-            if re.search(r'[\u0400-\u04ff]', cleaned):
-                cleaned = re.sub(r'[^a-zA-Z0-9_, -]', '', cleaned).strip(" ,")
-            if cleaned and len(cleaned) >= 6:
-                return cleaned
-        except Exception as e:
-            logger.warning(f"[RoleplayController] LLM scene background prompt generation failed, using fallback: {e}")
-
-        return fallback_prompt
+        """Uses SSOT build_scene_background_prompt_with_llm from services.roleplay_flow_controller."""
+        from services.roleplay_flow_controller import build_scene_background_prompt_with_llm
+        return build_scene_background_prompt_with_llm(
+            getattr(self, "lm_client", None),
+            scene_context,
+            fallback_prompt,
+        )
 
     def _on_generate_background_clicked(self):
-        """Generates scene environment background without people using SD WebUI Forge pipeline."""
+        """Generates scene environment background without people using SSOT run_scene_background_pipeline."""
         sender_name = self.active_character.name if (hasattr(self, "active_character") and self.active_character) else "Элария"
         if not self.pill_forge.is_online:
             logger.warning("[SD Forge] Отклонен запрос генерации фона сцены: сервер Forge офлайн.")
@@ -144,67 +103,35 @@ class RoleplayControllerMixin:
             self.statusBar().showMessage("Forge офлайн. Запустите сервер в нижней панели.", 6000)
             return
 
+        from services.roleplay_flow_controller import (
+            collect_scene_background_context,
+            run_scene_background_pipeline,
+        )
+
         checkpoint = getattr(self, "selected_forge_checkpoint", "✨ Арт-директор (Авто)")
         sess_id = self.current_session.get("id") if self.current_session else None
         sess_images_dir = SessionManager.get_session_images_dir(sess_id) if sess_id else None
-
-        loc_dna = ""
-        current_loc = ""
-        if sess_id:
-            from services.rp_cast_manager import RPCastManager
-            cast_data = RPCastManager.load_cast(sess_id)
-            loc_dna = (cast_data.get("environment") or {}).get("location_dna", "").strip()
-            current_loc = str(cast_data.get("current_location") or "").strip()
-
-        scene_desc = ""
-        if self.active_character:
-            scene_desc = (
-                getattr(self.active_character, "scenario", "")
-                or getattr(self.active_character, "description", "")
-                or getattr(self.active_character, "name", "")
-                or ""
-            ).strip()
-
-        context_parts = []
-        if current_loc:
-            context_parts.append(f"Current location: {current_loc}")
-        if loc_dna:
-            context_parts.append(f"Location visual details: {loc_dna}")
-        if scene_desc:
-            context_parts.append(f"Scenario description: {scene_desc[:600]}")
-        scene_context = "\n".join(context_parts)
-
-        if loc_dna:
-            fallback_seed = f"scenery, empty environment, {loc_dna}, masterpiece, detailed background, no humans"
-        elif scene_desc:
-            fallback_seed = f"scenery, empty environment, {scene_desc[:260]}, atmospheric lighting, no humans"
-        else:
-            fallback_seed = "scenery, empty environment, atmospheric lighting, detailed background, no humans"
+        scene_context, fallback_seed = collect_scene_background_context(
+            session_id=sess_id,
+            character_data=getattr(self, "active_character", None),
+        )
 
         def _bg_pipeline(context_text: str, raw_fallback: str, ckpt: Optional[str] = None) -> Dict[str, Any]:
             self._cancel_lms_reload()
-            english_loc_prompt = self._build_scene_background_prompt_with_llm(context_text, raw_fallback)
-            available_models = self.forge_client.get_models()
-            plan = self.art_director.build_scene_background_plan(
-                location_prompt=english_loc_prompt,
-                preferred_style=ckpt,
-                available_models=available_models,
-                session_id=sess_id,
+            result = run_scene_background_pipeline(
+                forge_client=self.forge_client,
+                art_director=self.art_director,
                 lm_client=self.lm_client,
-                use_visual_intent=False,
+                session_id=sess_id,
+                preferred_style=ckpt,
+                context_text=context_text,
+                raw_fallback=raw_fallback,
+                output_dir=sess_images_dir,
+                unload_after=False,
             )
-
-            from services.vram_arbiter import VRAMArbiter
-            VRAMArbiter.get_instance().release_llm_for_diffusion()
-
-            kwargs = plan.to_forge_kwargs(output_dir=sess_images_dir, session_id=sess_id)
-            img_path = self.forge_client.text_to_image(**kwargs)
-
-            # Быстрый тихий возврат активной модели режима в VRAM
             if hasattr(self, "_reload_active_lms_model_async"):
                 self._reload_active_lms_model_async(delay=1.2)
-
-            return {"image_path": img_path, "plan": plan, "checkpoint": plan.target_checkpoint, "is_scene_background": True}
+            return result
 
         task = InferenceTask(
             name="🖼️ Фон сцены",

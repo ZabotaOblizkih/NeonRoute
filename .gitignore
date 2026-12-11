@@ -75,3 +75,14 @@ knowledge_base/ARCHITECTURE.md
 knowledge_base/search_index.json
 
 data/update_rollback/
+
+# Android Mobile Client (mobile_app)
+mobile_app/.gradle/
+mobile_app/build/
+mobile_app/app/build/
+mobile_app/.idea/
+mobile_app/local.properties
+mobile_app/*.iml
+mobile_app/**/*.iml
+*.apk
+*.aab

@@ -4,15 +4,22 @@ Chat inference routes: streaming LLM generation via Server-Sent Events (SSE).
 
 import json
 import logging
+import os
+import tempfile
+import threading
 import uuid
 import asyncio
+from collections import OrderedDict
 from datetime import datetime
-from typing import Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
 from services.art_director.director import ArtDirector
+from services.assistant_prompt_builder import AssistantPromptBuilder
+from services.document_parser import DocumentParser
 from services.forge_client import ForgeClient
 from services.mode_coordinator import AppMode
 from services.session_manager import SessionManager
@@ -21,7 +28,12 @@ from services.task_queue import TaskQueueWorker
 from services.voice_session_coordinator import VoiceSessionCoordinator
 
 from mobile_server.config import settings
-from mobile_server.schemas import ChatAbortRequest, RegenerateRequest, SendMessageRequest
+from mobile_server.schemas import (
+    ChatAbortRequest,
+    DocumentUploadResponse,
+    RegenerateRequest,
+    SendMessageRequest,
+)
 from mobile_server.dependencies import (
     get_art_director,
     get_forge_client,
@@ -33,6 +45,120 @@ from mobile_server.services.chat_service import publish_session_event, stream_ch
 
 logger = logging.getLogger("NeonRoute.MobileServer.Chat")
 router = APIRouter()
+
+_MAX_UPLOADED_DOCS = 64
+_MAX_DOC_BYTES = 25 * 1024 * 1024  # 25 MB limit
+_uploaded_docs_lock = threading.Lock()
+_uploaded_docs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+
+
+def _store_uploaded_doc(doc_id: str, session_id: Optional[str], context_block: str, meta: Dict[str, Any]) -> None:
+    with _uploaded_docs_lock:
+        _uploaded_docs[doc_id] = {
+            "session_id": session_id,
+            "context_block": context_block,
+            "meta": meta,
+        }
+        while len(_uploaded_docs) > _MAX_UPLOADED_DOCS:
+            _uploaded_docs.popitem(last=False)
+
+
+def _pop_uploaded_docs(doc_ids: Optional[List[str]], session_id: str) -> tuple[List[str], List[Dict[str, Any]]]:
+    if not doc_ids:
+        return [], []
+    blocks: List[str] = []
+    metas: List[Dict[str, Any]] = []
+    with _uploaded_docs_lock:
+        for did in doc_ids:
+            entry = _uploaded_docs.get(did)
+            if not entry:
+                continue
+            entry_sid = entry.get("session_id")
+            if entry_sid and entry_sid != session_id:
+                continue
+            _uploaded_docs.pop(did, None)
+            if entry.get("context_block"):
+                blocks.append(entry["context_block"])
+            if entry.get("meta"):
+                metas.append(entry["meta"])
+    return blocks, metas
+
+
+@router.post("/document", response_model=DocumentUploadResponse)
+async def upload_chat_document(
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=255),
+    session_id: Optional[str] = Query(default=None),
+) -> DocumentUploadResponse:
+    """
+    Accepts raw document bytes from mobile client (zero python-multipart dependency),
+    validates format via DocumentParser.is_supported(), parses and truncates via
+    DocumentParser.parse_file(), and formats context via AssistantPromptBuilder.build_document_context().
+    """
+    safe_name = Path(filename.strip()).name
+    if not safe_name or not DocumentParser.is_supported(Path(safe_name)):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Неподдерживаемый формат документа: {safe_name or filename}",
+        )
+
+    raw_bytes = await request.body()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Пустой файл документа")
+    if len(raw_bytes) > _MAX_DOC_BYTES:
+        raise HTTPException(status_code=413, detail="Размер документа превышает 25 МБ")
+
+    suffix = Path(safe_name).suffix.lower()
+
+    def _parse_sync():
+        fd, tmp_path_str = tempfile.mkstemp(prefix="nr_mobile_doc_", suffix=suffix)
+        tmp_path = Path(tmp_path_str)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+            parsed = DocumentParser.parse_file(tmp_path)
+            if not parsed:
+                return None, None
+            # Restore original filename in metadata/context
+            parsed.filename = safe_name
+            parsed.summary_header = DocumentParser._format_summary_header(
+                safe_name, parsed.page_count, parsed.line_count, round(len(raw_bytes) / 1024.0, 2)
+            )
+            context_block = AssistantPromptBuilder.build_document_context(parsed)
+            meta = {
+                "filename": parsed.filename,
+                "extension": parsed.extension,
+                "summary": parsed.summary_header,
+                "is_truncated": parsed.is_truncated,
+                "size_kb": round(len(raw_bytes) / 1024.0, 2),
+                "page_count": parsed.page_count,
+            }
+            return context_block, meta
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    context_block, meta = await asyncio.to_thread(_parse_sync)
+    if not context_block or not meta:
+        raise HTTPException(status_code=422, detail=f"Не удалось извлечь текст из '{safe_name}'")
+
+    doc_id = str(uuid.uuid4())
+    _store_uploaded_doc(doc_id, session_id, context_block, meta)
+    logger.info(
+        f"[MobileChat] /document parsed id={doc_id} file={safe_name} "
+        f"truncated={meta['is_truncated']} session={session_id}"
+    )
+    return DocumentUploadResponse(
+        document_id=doc_id,
+        filename=meta["filename"],
+        extension=meta["extension"],
+        summary=meta["summary"],
+        is_truncated=bool(meta["is_truncated"]),
+        size_kb=float(meta["size_kb"]),
+        page_count=meta["page_count"],
+    )
 
 
 async def _replay_or_wait_request_sse(
@@ -106,6 +232,14 @@ async def chat_stream(
             )
         )
 
+    doc_blocks, docs_meta = _pop_uploaded_docs(req.document_ids, req.session_id)
+    clean_text = (req.text or "").strip()
+    if doc_blocks:
+        doc_context_str = "\n\n".join(doc_blocks)
+        effective_text = f"{clean_text}\n\n{doc_context_str}" if clean_text else doc_context_str
+    else:
+        effective_text = req.text or ""
+
     def _load_and_append_user():
         with coordinator.session_guard(req.session_id):
             sess = SessionManager.load_session(req.session_id)
@@ -116,18 +250,21 @@ async def chat_stream(
             u_msg = {
                 "id": str(uuid.uuid4()),
                 "role": "user",
-                "content": req.text,
+                "content": effective_text,
                 "timestamp": datetime.now().isoformat(),
             }
+            if docs_meta:
+                u_msg["attached_documents"] = docs_meta
             if req.request_id:
                 u_msg["request_id"] = req.request_id
             sess.setdefault("messages", []).append(u_msg)
-            sess.setdefault("chat_history", []).append({"role": "user", "content": req.text})
+            sess.setdefault("chat_history", []).append({"role": "user", "content": effective_text})
 
             if not sess.get("is_custom_titled") and sess.get("title") in ("Новый диалог", "Диалог", "", None):
                 char_name = (sess.get("character_data") or {}).get("name", "")
+                title_seed = clean_text or (docs_meta[0]["filename"] if docs_meta else effective_text)
                 sess["title"] = SessionManager.generate_smart_title(
-                    req.text,
+                    title_seed,
                     mode=t_mode.value,
                     character_name=char_name,
                 )
@@ -189,7 +326,7 @@ async def chat_stream(
         stream_chat_sse(
             session_id=req.session_id,
             session=session,
-            user_text=req.text,
+            user_text=effective_text,
             lm_client=lm_client,
             task_queue=task_queue,
             mode_override=req.mode,

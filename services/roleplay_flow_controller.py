@@ -668,6 +668,178 @@ def run_scene_art_pipeline(
     )
 
 
+def collect_scene_background_context(
+    session_id: Optional[str],
+    character_data: Optional[Any] = None,
+    explicit_prompt: str = "",
+) -> tuple[str, str]:
+    """
+    Collects scene environment context and fallback SD prompt from RPCastManager
+    and character card/session metadata (SSOT for both desktop and mobile_server).
+    """
+    loc_dna = ""
+    current_loc = ""
+    if session_id:
+        cast_data = RPCastManager.load_cast(session_id)
+        loc_dna = str((cast_data.get("environment") or {}).get("location_dna") or "").strip()
+        current_loc = str(cast_data.get("current_location") or "").strip()
+
+    scene_desc = ""
+    if isinstance(character_data, dict):
+        scene_desc = str(
+            character_data.get("scenario")
+            or character_data.get("description")
+            or character_data.get("name")
+            or ""
+        ).strip()
+    elif character_data is not None:
+        scene_desc = str(
+            getattr(character_data, "scenario", "")
+            or getattr(character_data, "description", "")
+            or getattr(character_data, "name", "")
+            or ""
+        ).strip()
+
+    clean_explicit = (explicit_prompt or "").strip()
+    context_parts: List[str] = []
+    if clean_explicit:
+        context_parts.append(f"Explicit location request: {clean_explicit}")
+    if current_loc:
+        context_parts.append(f"Current location: {current_loc}")
+    if loc_dna:
+        context_parts.append(f"Location visual details: {loc_dna}")
+    if scene_desc:
+        context_parts.append(f"Scenario description: {scene_desc[:600]}")
+    scene_context = "\n".join(context_parts)
+
+    if clean_explicit:
+        fallback_seed = f"scenery, empty environment, {clean_explicit}, masterpiece, detailed background, no humans"
+    elif loc_dna:
+        fallback_seed = f"scenery, empty environment, {loc_dna}, masterpiece, detailed background, no humans"
+    elif scene_desc:
+        fallback_seed = f"scenery, empty environment, {scene_desc[:260]}, atmospheric lighting, no humans"
+    else:
+        fallback_seed = "scenery, empty environment, atmospheric lighting, detailed background, no humans"
+
+    return scene_context, fallback_seed
+
+
+def build_scene_background_prompt_with_llm(
+    lm_client: Optional[Any],
+    scene_context: str,
+    fallback_prompt: str,
+) -> str:
+    """Uses LLM (Invariant #5: enable_thinking=False, id_slot=None) to compose an English environment-only prompt without people."""
+    clean_context = (scene_context or "").strip()
+    if not lm_client or not clean_context:
+        return fallback_prompt
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert Stable Diffusion environment prompt writer. "
+                "Based on the provided roleplay scene context, write a concise comma-separated list of English "
+                "Stable Diffusion tags describing ONLY the physical environment, setting, architecture, objects, "
+                "weather, and atmospheric lighting of this scene. "
+                "STRICT RULES: Output ONLY English comma-separated tags. "
+                "NEVER mention any people, characters, humans, faces, hands, bodies, silhouettes, crowds, or clothing. "
+                "Do NOT write sentences, explanations, or quotes."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Scene context:\n{clean_context[:1200]}",
+        },
+    ]
+
+    try:
+        raw = lm_client.chat_completion(
+            messages=messages,
+            temperature=0.2,
+            max_tokens=120,
+            stream=False,
+            emit_signal=False,
+            enable_thinking=False,
+            cache_prompt=False,
+            id_slot=None,
+        )
+        cleaned = TextRegexFilter.strip_thought_blocks(str(raw or "")).strip()
+        cleaned = re.sub(r'^(?:Tags|Prompt|Positive Prompt|Environment)[:\s]*', '', cleaned, flags=re.I)
+        cleaned = cleaned.replace("`", "").replace('"', "").strip(" ,")
+        if re.search(r'[\u0400-\u04ff]', cleaned):
+            cleaned = re.sub(r'[^a-zA-Z0-9_, -]', '', cleaned).strip(" ,")
+        if cleaned and len(cleaned) >= 6:
+            return cleaned
+    except Exception as e:
+        logger.warning(f"[RoleplayFlow] LLM scene background prompt generation failed, using fallback: {e}")
+
+    return fallback_prompt
+
+
+def run_scene_background_pipeline(
+    forge_client: Any,
+    art_director: Any,
+    lm_client: Optional[Any] = None,
+    session_id: Optional[str] = None,
+    preferred_style: Optional[str] = None,
+    context_text: str = "",
+    raw_fallback: str = "",
+    output_dir: Optional[Path] = None,
+    unload_after: bool = True,
+) -> Dict[str, Any]:
+    """
+    Unified SSOT pipeline for generating roleplay scene backgrounds without humans.
+    Shared by desktop RoleplayControllerMixin and mobile_server.
+    """
+    from services.model_router import normalize_model_choice
+    from services.vram_arbiter import VRAMArbiter
+
+    arbiter = VRAMArbiter.get_instance()
+    if hasattr(arbiter, "cancel_llm_reload"):
+        try:
+            arbiter.cancel_llm_reload()
+        except Exception:
+            pass
+
+    english_loc_prompt = build_scene_background_prompt_with_llm(lm_client, context_text, raw_fallback)
+    available_models = forge_client.get_models() if forge_client is not None else []
+    norm_style = normalize_model_choice(preferred_style) if preferred_style else None
+
+    plan = art_director.build_scene_background_plan(
+        location_prompt=english_loc_prompt,
+        preferred_style=norm_style,
+        available_models=available_models,
+        session_id=session_id,
+        lm_client=lm_client,
+        use_visual_intent=False,
+    )
+
+    arbiter.release_llm_for_diffusion()
+
+    kwargs = plan.to_forge_kwargs(output_dir=output_dir, session_id=session_id)
+    img_path = forge_client.text_to_image(**kwargs)
+
+    if unload_after:
+        try:
+            arbiter.release_diffusion_for_llm()
+        except Exception:
+            pass
+        if hasattr(arbiter, "schedule_llm_reload"):
+            try:
+                arbiter.schedule_llm_reload(delay=1.2)
+            except Exception:
+                pass
+
+    return {
+        "image_path": img_path,
+        "plan": plan,
+        "checkpoint": getattr(plan, "target_checkpoint", None),
+        "is_scene_background": True,
+        "location_prompt": english_loc_prompt,
+    }
+
+
 class RoleplayFlowControllerMixin:
     """Изолированный контроллер диалогового цикла и режиссуры ролевого режима (RP)."""
 
