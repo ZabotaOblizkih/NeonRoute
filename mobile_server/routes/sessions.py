@@ -151,6 +151,9 @@ async def get_session_detail(
     raw_msgs = data.get("messages") or data.get("chat_history") or []
     normalized_msgs = _normalize_messages(raw_msgs)
     sampling = data.get("sampling_params") or get_default_sampling_params(effective_mode)
+    scene_bg_url = data.get("scene_background_url")
+    if not scene_bg_url and data.get("background_image"):
+        scene_bg_url = build_media_image_url(Path(str(data["background_image"])))
 
     return SessionDetailResponse(
         id=str(data.get("id", session_id)),
@@ -159,6 +162,7 @@ async def get_session_detail(
         messages=normalized_msgs,
         sampling_params=sampling,
         character_data=data.get("character_data"),
+        scene_background_url=scene_bg_url,
     )
 
 

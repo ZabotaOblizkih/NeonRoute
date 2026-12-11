@@ -67,6 +67,7 @@ class SessionDetailResponse(BaseModel):
     messages: List[Dict[str, Any]]
     sampling_params: Dict[str, Any] = Field(default_factory=dict)
     character_data: Optional[Dict[str, Any]] = None
+    scene_background_url: Optional[str] = None
 
 
 class CreateSessionRequest(BaseModel):
@@ -200,6 +201,7 @@ class GenerateArtRequest(BaseModel):
     prompt_override: Optional[str] = None
     async_mode: bool = False
     request_id: Optional[str] = None
+    message_id: Optional[str] = None
 
 
 class ArtProgressResponse(BaseModel):
@@ -320,4 +322,30 @@ class SceneBackgroundResponse(BaseModel):
     image_path: Optional[str] = None
     location: Optional[str] = None
     error: Optional[str] = None
+
+
+class LLMModelsResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    models: List[str] = Field(default_factory=list)
+    active_model: Optional[str] = None
+    loaded_model: Optional[str] = None
+    mode: str = "assistant"
+
+
+class SetLLMModelRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    model_id: str
+    mode: Optional[str] = None
+    load_now: bool = False
+
+
+class SetLLMModelResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    success: bool
+    active_model: str
+    mode: str
+    message: str
 
