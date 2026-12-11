@@ -1,0 +1,336 @@
+package com.neonroute.mobile.data
+
+import android.content.Context
+import coil3.ImageLoader
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.sse.EventSource
+import okhttp3.sse.EventSourceListener
+import okhttp3.sse.EventSources
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+class UnauthorizedException(message: String = "Unauthorized (401)") : IOException(message)
+
+class NeonRouteApi(
+    private val connectionStore: ConnectionStore,
+    private val onUnauthorized: () -> Unit,
+) {
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private val authInterceptor = Interceptor { chain ->
+        val cfg = connectionStore.config.value
+        val reqBuilder = chain.request().newBuilder()
+        if (cfg != null && cfg.token.isNotEmpty()) {
+            reqBuilder.header("Authorization", "Bearer ${cfg.token}")
+        }
+        val response = chain.proceed(reqBuilder.build())
+        if (response.code == 401) {
+            onUnauthorized()
+        }
+        response
+    }
+
+    val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(authInterceptor)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val sseFactory = EventSources.createFactory(
+        httpClient.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    )
+
+    fun createImageLoader(context: Context): ImageLoader {
+        return ImageLoader.Builder(context)
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { httpClient }))
+            }
+            .build()
+    }
+
+    fun resolveMediaUrl(relativeOrAbsolute: String?): String? {
+        val raw = relativeOrAbsolute?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val cfg = connectionStore.config.value ?: return raw
+        val full = if (raw.startsWith("http://") || raw.startsWith("https://")) {
+            raw
+        } else {
+            val slash = if (raw.startsWith("/")) "" else "/"
+            "${cfg.baseUrl}$slash$raw"
+        }
+        if (cfg.token.isEmpty() || full.contains("token=")) return full
+        val sep = if (full.contains("?")) "&" else "?"
+        val encoded = URLEncoder.encode(cfg.token, "UTF-8")
+        return "$full${sep}token=$encoded"
+    }
+
+    private fun requireBaseUrl(): String {
+        return connectionStore.config.value?.baseUrl
+            ?: throw IOException("Сервер не подключён")
+    }
+
+    private suspend inline fun <reified T> executeJson(request: Request): T = withContext(Dispatchers.IO) {
+        httpClient.newCall(request).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedException()
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${bodyStr.take(300)}")
+            }
+            json.decodeFromString<T>(bodyStr)
+        }
+    }
+
+    suspend fun checkSystemStatusWithConfig(cfg: ConnectionConfig): SystemStatusResponse =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${cfg.baseUrl}/api/system/status")
+                .apply {
+                    if (cfg.token.isNotEmpty()) {
+                        header("Authorization", "Bearer ${cfg.token}")
+                    }
+                }
+                .get()
+                .build()
+            val plainClient = OkHttpClient.Builder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .build()
+            plainClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401) throw UnauthorizedException("Неверный или просроченный токен (401)")
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IOException("HTTP ${resp.code}: ${bodyStr.take(200)}")
+                }
+                json.decodeFromString<SystemStatusResponse>(bodyStr)
+            }
+        }
+
+    suspend fun getSystemStatus(): SystemStatusResponse {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/system/status").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun setMode(mode: String): SetModeResponse {
+        val body = json.encodeToString(SetModeRequest(mode)).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/system/mode").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun unloadVram(): UnloadVramResponse {
+        val body = "{}".toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/system/unload-vram").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun listSessions(): List<SessionSummaryDto> {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/sessions").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun getSession(sessionId: String): SessionDetailResponse {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/sessions/$sessionId").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun createSession(
+        mode: String = "assistant",
+        title: String? = null,
+        characterId: String? = null,
+    ): SessionMutationResponse {
+        val body = json.encodeToString(CreateSessionRequest(mode, title, characterId))
+            .toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/sessions").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun deleteSession(sessionId: String): SessionMutationResponse {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/sessions/$sessionId").delete().build()
+        return executeJson(req)
+    }
+
+    suspend fun deleteLastMessage(sessionId: String) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${requireBaseUrl()}/api/sessions/$sessionId/messages/last")
+            .delete()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedException()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+        }
+    }
+
+    suspend fun listCharacters(): List<CharacterSummaryDto> {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/characters").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun abortChat(sessionId: String?, requestId: String?): ChatAbortResponse {
+        val body = json.encodeToString(ChatAbortRequest(sessionId, requestId))
+            .toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/chat/abort").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun generateArt(requestPayload: GenerateArtRequest): GenerateArtResponse {
+        val body = json.encodeToString(requestPayload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/art/generate").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun getArtTaskStatus(taskId: String): ArtTaskStatusResponse {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/art/status/$taskId").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun generateSceneBackground(sessionId: String, prompt: String = ""): SceneBackgroundResponse {
+        val payload = GenerateArtRequest(
+            sessionId = sessionId,
+            prompt = prompt,
+            asyncMode = true,
+        )
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/art/scene-background").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun getArtGallery(sessionId: String? = null): ArtGalleryResponse {
+        val q = if (!sessionId.isNullOrBlank()) "?session_id=${URLEncoder.encode(sessionId, "UTF-8")}" else ""
+        val req = Request.Builder().url("${requireBaseUrl()}/api/art/gallery$q").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun transcribeVoice(wavBytes: ByteArray, sampleRate: Int = 16000): VoiceTranscribeResponse {
+        val body = wavBytes.toRequestBody("audio/wav".toMediaType())
+        val req = Request.Builder()
+            .url("${requireBaseUrl()}/api/voice/transcribe?sample_rate=$sampleRate&filename=voice.wav")
+            .post(body)
+            .build()
+        return executeJson(req)
+    }
+
+    suspend fun abortVoice(sessionId: String?) = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(VoiceAbortRequest(sessionId = sessionId)).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/voice/abort").post(body).build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedException()
+        }
+    }
+
+    fun streamChat(payload: SendMessageRequest): Flow<SseChatEvent> {
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder()
+            .url("${requireBaseUrl()}/api/chat/stream")
+            .header("Accept", "text/event-stream")
+            .post(body)
+            .build()
+        return openChatSse(req)
+    }
+
+    fun regenerateChat(payload: RegenerateRequest): Flow<SseChatEvent> {
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder()
+            .url("${requireBaseUrl()}/api/chat/regenerate")
+            .header("Accept", "text/event-stream")
+            .post(body)
+            .build()
+        return openChatSse(req)
+    }
+
+    private fun openChatSse(request: Request): Flow<SseChatEvent> = callbackFlow {
+        val listener = object : EventSourceListener() {
+            override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                val mapped = when (type) {
+                    "thought" -> SseChatEvent.Thought(data)
+                    "thought_end" -> SseChatEvent.ThoughtEnd
+                    "token" -> SseChatEvent.Token(data)
+                    "done" -> SseChatEvent.Done(data)
+                    "status" -> SseChatEvent.Status(data)
+                    "art_started" -> SseChatEvent.ArtStarted(data)
+                    "art_error" -> SseChatEvent.ArtError(data)
+                    "tts_ready" -> SseChatEvent.TtsReady(data)
+                    "error" -> SseChatEvent.Error(data)
+                    else -> null
+                }
+                if (mapped != null) {
+                    trySend(mapped)
+                }
+                if (type == "done" || type == "error") {
+                    close()
+                }
+            }
+
+            override fun onClosed(eventSource: EventSource) {
+                close()
+            }
+
+            override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                if (response?.code == 401) {
+                    onUnauthorized()
+                    close(UnauthorizedException())
+                } else {
+                    close(t ?: IOException("SSE connection failed (${response?.code})"))
+                }
+            }
+        }
+        val es = sseFactory.newEventSource(request, listener)
+        awaitClose { es.cancel() }
+    }
+
+    fun subscribeSessionEvents(sessionId: String, lastEventId: String? = null): Flow<SessionPushEvent> =
+        callbackFlow {
+            val reqBuilder = Request.Builder()
+                .url("${requireBaseUrl()}/api/sessions/$sessionId/events")
+                .header("Accept", "text/event-stream")
+                .get()
+            if (!lastEventId.isNullOrBlank()) {
+                reqBuilder.header("Last-Event-ID", lastEventId)
+            }
+            val listener = object : EventSourceListener() {
+                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                    val evName = type ?: "message"
+                    if (evName != "ping") {
+                        trySend(SessionPushEvent(id = id, event = evName, data = data))
+                    }
+                }
+
+                override fun onClosed(eventSource: EventSource) {
+                    close()
+                }
+
+                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                    if (response?.code == 401) {
+                        onUnauthorized()
+                        close(UnauthorizedException())
+                    } else {
+                        close(t ?: IOException("Session events disconnected"))
+                    }
+                }
+            }
+            val es = sseFactory.newEventSource(reqBuilder.build(), listener)
+            awaitClose { es.cancel() }
+        }
+
+    companion object {
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    }
+}
