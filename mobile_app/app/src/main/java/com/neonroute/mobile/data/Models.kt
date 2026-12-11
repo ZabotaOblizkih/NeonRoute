@@ -56,10 +56,38 @@ data class SessionSummaryDto(
 )
 
 @Serializable
+data class RpgMeterDto(
+    val pct: Int = 50,
+    val note: String = "",
+    val raw: String = "",
+)
+
+@Serializable
+data class RpgInlineBlockDto(
+    val type: String = "check",
+    val status: String = "neutral",
+    val content: String = "",
+)
+
+@Serializable
+data class RpgParsedPayload(
+    @SerialName("clean_content") val cleanContent: String = "",
+    val choices: List<String> = emptyList(),
+    val stats: Map<String, String> = emptyMap(),
+    val meters: Map<String, RpgMeterDto> = emptyMap(),
+    @SerialName("inline_blocks") val inlineBlocks: List<RpgInlineBlockDto> = emptyList(),
+)
+
+@Serializable
 data class ChatMessageDto(
     val id: String = "",
     val role: String = "user",
     val content: String = "",
+    @SerialName("clean_content") val cleanContent: String? = null,
+    val choices: List<String> = emptyList(),
+    val stats: Map<String, String> = emptyMap(),
+    val meters: Map<String, RpgMeterDto> = emptyMap(),
+    @SerialName("inline_blocks") val inlineBlocks: List<RpgInlineBlockDto> = emptyList(),
     val thought: String? = null,
     val timestamp: String? = null,
     @SerialName("request_id") val requestId: String? = null,
@@ -302,6 +330,7 @@ sealed interface SseChatEvent {
     data object ThoughtEnd : SseChatEvent
     data class Token(val chunk: String) : SseChatEvent
     data class Done(val text: String) : SseChatEvent
+    data class RpgParsed(val rawJson: String) : SseChatEvent
     data class Status(val rawJson: String) : SseChatEvent
     data class ArtStarted(val rawJson: String) : SseChatEvent
     data class ArtError(val rawJson: String) : SseChatEvent

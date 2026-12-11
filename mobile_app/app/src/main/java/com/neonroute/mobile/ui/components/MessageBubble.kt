@@ -20,12 +20,16 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,6 +45,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.mikepenz.markdown.m3.Markdown
+import com.mikepenz.markdown.m3.markdownColor
+import com.mikepenz.markdown.m3.markdownTypography
 import com.neonroute.mobile.data.ChatMessageDto
 import com.neonroute.mobile.ui.theme.NeonPalette
 
@@ -87,12 +94,23 @@ fun MessageBubble(
     onRegenerate: () -> Unit,
     onDeleteLast: () -> Unit,
     onGenerateSceneArt: (ChatMessageDto) -> Unit,
+    onSelectChoice: (String) -> Unit = {},
     onPlayAudio: (String) -> Unit,
     onImageClick: (String) -> Unit,
+    onDownloadImage: (String) -> Unit = {},
+    onShareImage: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val isUser = message.role == "user"
     var menuExpanded by remember { mutableStateOf(false) }
+    var imageMenuExpanded by remember { mutableStateOf(false) }
+    val displayText = remember(message.content, message.cleanContent, isRoleplayMode) {
+        if (isRoleplayMode && !message.cleanContent.isNullOrBlank()) {
+            message.cleanContent
+        } else {
+            message.content
+        }
+    }
 
     val bubbleBg = if (isUser) NeonPalette.SurfaceElevated else NeonPalette.SurfaceGraphite
     val bubbleBorder = if (isUser) NeonPalette.AccentCyanMuted else NeonPalette.BorderSubtle
@@ -147,14 +165,27 @@ fun MessageBubble(
                         }
                     }
 
-                    val segments = remember(message.content) { splitMarkdownCodeBlocks(message.content) }
+                    val segments = remember(displayText) { splitMarkdownCodeBlocks(displayText) }
                     segments.forEachIndexed { idx, seg ->
                         when (seg) {
                             is ContentSegment.Plain -> {
-                                Text(
-                                    text = seg.text,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = NeonPalette.TextPrimary,
+                                Markdown(
+                                    content = seg.text,
+                                    colors = markdownColor(
+                                        text = NeonPalette.TextPrimary,
+                                        codeText = NeonPalette.AccentCyan,
+                                        codeBackground = NeonPalette.SurfaceCode,
+                                        inlineCodeText = NeonPalette.AccentCyan,
+                                        inlineCodeBackground = NeonPalette.SurfaceCode,
+                                        dividerColor = NeonPalette.BorderSubtle,
+                                        linkText = NeonPalette.AccentCyan,
+                                    ),
+                                    typography = markdownTypography(
+                                        text = MaterialTheme.typography.bodyLarge,
+                                        paragraph = MaterialTheme.typography.bodyLarge,
+                                        code = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
                             is ContentSegment.Code -> {
@@ -194,22 +225,171 @@ fun MessageBubble(
                         if (idx < segments.lastIndex) Spacer(Modifier.height(6.dp))
                     }
 
+                    if (!isUser && isRoleplayMode && message.inlineBlocks.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        message.inlineBlocks.forEach { blk ->
+                            val accent = when (blk.type) {
+                                "check" -> when (blk.status) {
+                                    "success" -> NeonPalette.AccentEmerald
+                                    "fail" -> NeonPalette.DangerRed
+                                    else -> NeonPalette.AccentAmber
+                                }
+                                "terminal" -> NeonPalette.AccentEmerald
+                                else -> NeonPalette.AccentCyan
+                            }
+                            val header = when (blk.type) {
+                                "check" -> when (blk.status) {
+                                    "success" -> "ПРОВЕРКА: УСПЕХ"
+                                    "fail" -> "ПРОВЕРКА: ПРОВАЛ"
+                                    else -> "ПРОВЕРКА"
+                                }
+                                "terminal" -> "ТЕРМИНАЛ СВЯЗИ"
+                                else -> "ВХОДЯЩЕЕ СООБЩЕНИЕ"
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                color = NeonPalette.SurfaceCode,
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = header,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = accent,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = blk.content,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = NeonPalette.TextPrimary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isUser && isRoleplayMode && (message.stats.isNotEmpty() || message.meters.isNotEmpty())) {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = NeonPalette.BgDeep.copy(alpha = 0.85f),
+                            border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                message.stats.forEach { (k, v) ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = k,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = NeonPalette.AccentCyan,
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = v,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = NeonPalette.TextPrimary,
+                                        )
+                                    }
+                                }
+                                message.meters.forEach { (k, m) ->
+                                    Column {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = k,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = NeonPalette.AccentRose,
+                                            )
+                                            Text(
+                                                text = if (m.note.isNotBlank()) "${m.pct}% (${m.note})" else "${m.pct}%",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = NeonPalette.TextSecondary,
+                                            )
+                                        }
+                                        Spacer(Modifier.height(3.dp))
+                                        LinearProgressIndicator(
+                                            progress = { (m.pct / 100f).coerceIn(0f, 1f) },
+                                            color = NeonPalette.AccentRose,
+                                            trackColor = NeonPalette.SurfaceElevated,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isUser && isRoleplayMode && message.choices.isNotEmpty() && !isStreaming) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            message.choices.forEach { choice ->
+                                OutlinedButton(
+                                    onClick = { onSelectChoice(choice) },
+                                    border = BorderStroke(1.dp, NeonPalette.AccentRose.copy(alpha = 0.65f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = choice,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = NeonPalette.TextPrimary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     val fullImageUrl = resolveMediaUrl(message.imageUrl)
                     if (!fullImageUrl.isNullOrBlank()) {
                         Spacer(Modifier.height(8.dp))
-                        AsyncImage(
-                            model = fullImageUrl,
-                            contentDescription = "Иллюстрация сцены",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 160.dp, max = 320.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .combinedClickable(
-                                    onClick = { onImageClick(fullImageUrl) },
-                                    onLongClick = { menuExpanded = true },
-                                ),
-                        )
+                        Box {
+                            AsyncImage(
+                                model = fullImageUrl,
+                                contentDescription = "Иллюстрация сцены",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 160.dp, max = 320.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .combinedClickable(
+                                        onClick = { onImageClick(fullImageUrl) },
+                                        onLongClick = { imageMenuExpanded = true },
+                                    ),
+                            )
+                            DropdownMenu(
+                                expanded = imageMenuExpanded,
+                                onDismissRequest = { imageMenuExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Скачать") },
+                                    leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                                    onClick = {
+                                        imageMenuExpanded = false
+                                        onDownloadImage(fullImageUrl)
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Поделиться") },
+                                    leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                                    onClick = {
+                                        imageMenuExpanded = false
+                                        onShareImage(fullImageUrl)
+                                    },
+                                )
+                            }
+                        }
                     }
 
                     val fullAudioUrl = resolveMediaUrl(message.audioUrl)

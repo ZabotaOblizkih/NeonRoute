@@ -76,4 +76,7 @@ dependencies {
 
     // Audio Playback (Media3 ExoPlayer)
     implementation("androidx.media3:media3-exoplayer:1.4.1")
+
+    // Markdown (GFM tables, headings, lists, links)
+    implementation("com.mikepenz:multiplatform-markdown-renderer-m3:0.27.0")
 }

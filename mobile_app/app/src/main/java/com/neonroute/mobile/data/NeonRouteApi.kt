@@ -138,6 +138,54 @@ class NeonRouteApi(
             }
         }
 
+    suspend fun probeUrl(baseUrl: String, timeoutMs: Long = 1800L): Boolean = withContext(Dispatchers.IO) {
+        val clean = baseUrl.trim().trimEnd('/')
+        if (clean.isEmpty()) return@withContext false
+        val probeClient = httpClient.newBuilder()
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        val req = Request.Builder().url("$clean/api/system/health").get().build()
+        try {
+            probeClient.newCall(req).execute().use { resp ->
+                resp.isSuccessful
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun resolveAndVerifyActiveUrl(): String? {
+        val cfg = connectionStore.config.value ?: return null
+        return when (cfg.mode) {
+            ConnectionMode.MANUAL_LOCAL -> {
+                val target = cfg.localUrl.ifBlank { cfg.activeBaseUrl }
+                if (target.isBlank()) return null
+                connectionStore.updateActiveBaseUrl(target)
+                if (probeUrl(target)) target else null
+            }
+            ConnectionMode.MANUAL_VPN -> {
+                val target = cfg.vpnUrl.ifBlank { cfg.activeBaseUrl }
+                if (target.isBlank()) return null
+                connectionStore.updateActiveBaseUrl(target)
+                if (probeUrl(target)) target else null
+            }
+            ConnectionMode.AUTO -> {
+                val candidates = listOf(cfg.localUrl, cfg.vpnUrl, cfg.activeBaseUrl)
+                    .map { it.trim().trimEnd('/') }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                for (cand in candidates) {
+                    if (probeUrl(cand)) {
+                        connectionStore.updateActiveBaseUrl(cand)
+                        return cand
+                    }
+                }
+                null
+            }
+        }
+    }
+
     suspend fun getSystemStatus(): SystemStatusResponse {
         val req = Request.Builder().url("${requireBaseUrl()}/api/system/status").get().build()
         return executeJson(req)
@@ -317,6 +365,7 @@ class NeonRouteApi(
                     "thought_end" -> SseChatEvent.ThoughtEnd
                     "token" -> SseChatEvent.Token(data)
                     "done" -> SseChatEvent.Done(data)
+                    "rpg_parsed" -> SseChatEvent.RpgParsed(data)
                     "status" -> SseChatEvent.Status(data)
                     "art_started" -> SseChatEvent.ArtStarted(data)
                     "art_error" -> SseChatEvent.ArtError(data)

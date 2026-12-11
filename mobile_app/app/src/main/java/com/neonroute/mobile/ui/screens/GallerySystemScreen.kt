@@ -1,8 +1,10 @@
 package com.neonroute.mobile.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,21 +22,32 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,20 +55,26 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.neonroute.mobile.data.ArtGalleryItemDto
+import com.neonroute.mobile.data.ConnectionConfig
+import com.neonroute.mobile.data.ConnectionMode
 import com.neonroute.mobile.data.SystemStatusResponse
 import com.neonroute.mobile.ui.theme.NeonPalette
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun GallerySystemScreen(
     systemStatus: SystemStatusResponse?,
+    connectionConfig: ConnectionConfig?,
     galleryItems: List<ArtGalleryItemDto>,
     resolveMediaUrl: (String?) -> String?,
     onRefresh: () -> Unit,
     onUnloadVram: () -> Unit,
+    onSaveConnectionSettings: (ConnectionMode, String, String) -> Unit,
     onResetQr: () -> Unit,
     onOpenImage: (String) -> Unit,
+    onDownloadImage: (String) -> Unit,
+    onShareImage: (String) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
@@ -164,6 +183,92 @@ fun GallerySystemScreen(
             }
 
             item(span = { GridItemSpan(2) }) {
+                var selectedMode by remember(connectionConfig?.mode) {
+                    mutableStateOf(connectionConfig?.mode ?: ConnectionMode.AUTO)
+                }
+                var localInput by remember(connectionConfig?.localUrl) {
+                    mutableStateOf(connectionConfig?.localUrl.orEmpty())
+                }
+                var vpnInput by remember(connectionConfig?.vpnUrl) {
+                    mutableStateOf(connectionConfig?.vpnUrl.orEmpty())
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = NeonPalette.SurfaceGraphite,
+                    border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = "Подключение к серверу",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = NeonPalette.TextPrimary,
+                        )
+                        if (!connectionConfig?.activeBaseUrl.isNullOrBlank()) {
+                            Text(
+                                text = "Активный адрес: ${connectionConfig?.activeBaseUrl}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NeonPalette.AccentCyan,
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ConnectionMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = selectedMode == mode,
+                                    onClick = { selectedMode = mode },
+                                    label = { Text(mode.label) },
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = localInput,
+                            onValueChange = { localInput = it },
+                            label = { Text("Локальный URL (LAN)") },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = NeonPalette.AccentCyan,
+                                unfocusedBorderColor = NeonPalette.BorderSubtle,
+                                focusedTextColor = NeonPalette.TextPrimary,
+                                unfocusedTextColor = NeonPalette.TextPrimary,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = vpnInput,
+                            onValueChange = { vpnInput = it },
+                            label = { Text("VPN URL (Tailscale)") },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = NeonPalette.AccentRose,
+                                unfocusedBorderColor = NeonPalette.BorderSubtle,
+                                focusedTextColor = NeonPalette.TextPrimary,
+                                unfocusedTextColor = NeonPalette.TextPrimary,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = { onSaveConnectionSettings(selectedMode, localInput, vpnInput) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NeonPalette.AccentCyan,
+                                contentColor = NeonPalette.BgDeep,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Применить подключение")
+                        }
+                    }
+                }
+            }
+
+            item(span = { GridItemSpan(2) }) {
                 Text(
                     text = "Галерея артов (${galleryItems.size})",
                     style = MaterialTheme.typography.titleMedium,
@@ -174,25 +279,56 @@ fun GallerySystemScreen(
 
             items(galleryItems, key = { it.id + it.filename }) { item ->
                 val fullUrl = resolveMediaUrl(item.url)
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = NeonPalette.SurfaceGraphite,
-                    border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(0.75f)
-                        .clickable {
-                            if (!fullUrl.isNullOrBlank()) onOpenImage(fullUrl)
-                        },
-                ) {
-                    AsyncImage(
-                        model = fullUrl,
-                        contentDescription = item.filename,
-                        contentScale = ContentScale.Crop,
+                var imgMenuExpanded by remember { mutableStateOf(false) }
+                Box {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = NeonPalette.SurfaceGraphite,
+                        border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
                         modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(12.dp)),
-                    )
+                            .fillMaxWidth()
+                            .aspectRatio(0.75f)
+                            .combinedClickable(
+                                onClick = {
+                                    if (!fullUrl.isNullOrBlank()) onOpenImage(fullUrl)
+                                },
+                                onLongClick = {
+                                    if (!fullUrl.isNullOrBlank()) imgMenuExpanded = true
+                                },
+                            ),
+                    ) {
+                        AsyncImage(
+                            model = fullUrl,
+                            contentDescription = item.filename,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(12.dp)),
+                        )
+                    }
+                    if (!fullUrl.isNullOrBlank()) {
+                        DropdownMenu(
+                            expanded = imgMenuExpanded,
+                            onDismissRequest = { imgMenuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Скачать") },
+                                leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                                onClick = {
+                                    imgMenuExpanded = false
+                                    onDownloadImage(fullUrl)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Поделиться") },
+                                leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                                onClick = {
+                                    imgMenuExpanded = false
+                                    onShareImage(fullUrl)
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }

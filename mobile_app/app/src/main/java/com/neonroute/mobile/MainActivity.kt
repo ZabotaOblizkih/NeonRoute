@@ -4,21 +4,33 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -31,8 +43,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -73,7 +88,7 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
     val imeVisible = WindowInsets.isImeVisible
 
-    val ctx = LocalPlatformContext.current
+    val ctx = LocalContext.current
     LaunchedEffect(vm.imageLoader) {
         SingletonImageLoader.setSafe { vm.imageLoader }
     }
@@ -154,6 +169,8 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                     onToggleRecord = vm::toggleVoiceRecording,
                     onPlayAudio = vm.voiceManager::playUrl,
                     onOpenImage = { previewImageUrl = it },
+                    onDownloadImage = vm::downloadImage,
+                    onShareImage = { url -> vm.shareImage(ctx, url) },
                 )
                 AppTab.CHARACTERS -> CharactersScreen(
                     characters = state.characters,
@@ -166,6 +183,7 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                 )
                 AppTab.GALLERY_SYSTEM -> GallerySystemScreen(
                     systemStatus = state.systemStatus,
+                    connectionConfig = state.connectionConfig,
                     galleryItems = state.galleryItems,
                     resolveMediaUrl = vm.api::resolveMediaUrl,
                     onRefresh = {
@@ -173,8 +191,11 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                         vm.refreshGallery()
                     },
                     onUnloadVram = vm::unloadVram,
+                    onSaveConnectionSettings = vm::updateConnectionSettings,
                     onResetQr = vm::disconnectToQr,
                     onOpenImage = { previewImageUrl = it },
+                    onDownloadImage = vm::downloadImage,
+                    onShareImage = { url -> vm.shareImage(ctx, url) },
                 )
             }
         }
@@ -185,13 +206,55 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
             onDismissRequest = { previewImageUrl = null },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(NeonPalette.BgDeep.copy(alpha = 0.96f)),
+            ) {
                 AsyncImage(
                     model = url,
                     contentDescription = "Просмотр изображения",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
                 )
+                IconButton(
+                    onClick = { previewImageUrl = null },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть",
+                        tint = NeonPalette.TextPrimary,
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 20.dp, vertical = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = { vm.downloadImage(url) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NeonPalette.SurfaceElevated,
+                            contentColor = NeonPalette.AccentCyan,
+                        ),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Скачать")
+                    }
+                    OutlinedButton(
+                        onClick = { vm.shareImage(ctx, url) },
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, tint = NeonPalette.TextPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Поделиться", color = NeonPalette.TextPrimary)
+                    }
+                }
             }
         }
     }

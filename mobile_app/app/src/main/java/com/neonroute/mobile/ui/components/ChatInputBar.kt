@@ -12,10 +12,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -33,11 +35,13 @@ fun ChatInputBar(
     onTextChange: (String) -> Unit,
     isStreaming: Boolean,
     isRecording: Boolean,
+    isRoleplayMode: Boolean = false,
     asrReady: Boolean = true,
     asrStatusText: String? = null,
     onSend: () -> Unit,
     onAbort: () -> Unit,
     onToggleRecord: () -> Unit,
+    onOpenArtModels: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -96,6 +100,19 @@ fun ChatInputBar(
                 ),
                 modifier = Modifier.weight(1f),
             )
+
+            if (!isRoleplayMode) {
+                IconButton(
+                    onClick = onOpenArtModels,
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Memory,
+                        contentDescription = "Модель генерации арта",
+                        tint = NeonPalette.AccentCyan,
+                    )
+                }
+            }
 
             Spacer(Modifier.width(2.dp))
 

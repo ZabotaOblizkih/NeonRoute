@@ -30,7 +30,6 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Landscape
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
@@ -97,6 +96,8 @@ fun ChatScreen(
     onToggleRecord: ((String) -> Unit) -> Unit,
     onPlayAudio: (String) -> Unit,
     onOpenImage: (String) -> Unit,
+    onDownloadImage: (String) -> Unit,
+    onShareImage: (String) -> Unit,
 ) {
     val session = state.activeSession
     val isRoleplay = session?.mode == "roleplay"
@@ -163,15 +164,6 @@ fun ChatScreen(
                             )
                             Spacer(Modifier.width(4.dp))
                             Text("Фон сцены", color = NeonPalette.TextPrimary)
-                        }
-                    } else {
-                        IconButton(
-                            onClick = {
-                                onRefreshArtModels()
-                                scope.launch { drawerState.open() }
-                            },
-                        ) {
-                            Icon(Icons.Rounded.Memory, contentDescription = "Арт-модель", tint = NeonPalette.AccentCyan)
                         }
                     }
                     IconButton(onClick = { showSessionsSheet = true }) {
@@ -264,8 +256,11 @@ fun ChatScreen(
                             onRegenerate = onRegenerate,
                             onDeleteLast = onDeleteLast,
                             onGenerateSceneArt = onGenerateSceneArt,
+                            onSelectChoice = onSend,
                             onPlayAudio = onPlayAudio,
                             onImageClick = onOpenImage,
+                            onDownloadImage = onDownloadImage,
+                            onShareImage = onShareImage,
                         )
                     }
                 }
@@ -276,6 +271,7 @@ fun ChatScreen(
                 onTextChange = { inputText = it },
                 isStreaming = state.isStreaming,
                 isRecording = state.isRecording,
+                isRoleplayMode = isRoleplay,
                 asrReady = state.asrReady,
                 asrStatusText = state.asrStatusText,
                 onSend = {
@@ -284,6 +280,10 @@ fun ChatScreen(
                     onSend(toSend)
                 },
                 onAbort = onAbort,
+                onOpenArtModels = {
+                    onRefreshArtModels()
+                    scope.launch { drawerState.open() }
+                },
                 onToggleRecord = {
                     val granted = ContextCompat.checkSelfPermission(
                         context,

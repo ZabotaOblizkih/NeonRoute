@@ -7,13 +7,16 @@ import com.neonroute.mobile.data.ApiHttpException
 import com.neonroute.mobile.data.ArtGalleryItemDto
 import com.neonroute.mobile.data.ArtModelItemDto
 import com.neonroute.mobile.data.ArtProgressResponse
+import com.neonroute.mobile.data.ImageActions
 import com.neonroute.mobile.data.CharacterSummaryDto
 import com.neonroute.mobile.data.ChatMessageDto
 import com.neonroute.mobile.data.ConnectionConfig
+import com.neonroute.mobile.data.ConnectionMode
 import com.neonroute.mobile.data.ConnectionStore
 import com.neonroute.mobile.data.GenerateArtRequest
 import com.neonroute.mobile.data.NeonRouteApi
 import com.neonroute.mobile.data.RegenerateRequest
+import com.neonroute.mobile.data.RpgParsedPayload
 import com.neonroute.mobile.data.SendMessageRequest
 import com.neonroute.mobile.data.SessionDetailResponse
 import com.neonroute.mobile.data.SessionSummaryDto
@@ -34,6 +37,7 @@ import java.util.UUID
 
 data class MainUiState(
     val isConnected: Boolean = false,
+    val connectionConfig: ConnectionConfig? = null,
     val authError: String? = null,
     val isVerifyingQr: Boolean = false,
     val sessions: List<SessionSummaryDto> = emptyList(),
@@ -66,7 +70,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val voiceManager = VoiceAudioManager(application)
 
     private val _uiState = MutableStateFlow(
-        MainUiState(isConnected = connectionStore.config.value != null)
+        MainUiState(
+            isConnected = connectionStore.config.value != null,
+            connectionConfig = connectionStore.config.value,
+        )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
@@ -83,6 +90,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var lastEventId: String? = null
 
     init {
+        viewModelScope.launch {
+            connectionStore.config.collect { cfg ->
+                _uiState.update { it.copy(connectionConfig = cfg) }
+            }
+        }
         if (connectionStore.config.value != null) {
             bootstrapConnectedSession()
         }
@@ -157,6 +169,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun bootstrapConnectedSession() {
         viewModelScope.launch {
+            api.resolveAndVerifyActiveUrl()
             refreshSystemStatus()
             refreshVoiceStatus()
             refreshLlmModels()
@@ -165,6 +178,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             refreshCharacters()
             refreshGallery()
         }
+    }
+
+    fun updateConnectionSettings(mode: ConnectionMode, localUrl: String, vpnUrl: String) {
+        connectionStore.updateModeAndUrls(mode, localUrl, vpnUrl)
+        viewModelScope.launch {
+            val resolved = api.resolveAndVerifyActiveUrl()
+            if (resolved != null) {
+                refreshSystemStatus()
+                _uiState.value.activeSession?.id?.let { sid ->
+                    runCatching { api.getSession(sid) }.getOrNull()?.let { detail ->
+                        _uiState.update { it.copy(activeSession = detail, messages = detail.messages) }
+                    }
+                    subscribeToSessionEvents(sid)
+                }
+                _uiState.update { it.copy(snackbarMessage = "Подключено (${mode.label}): $resolved") }
+            } else {
+                _uiState.update { it.copy(snackbarMessage = "Сервер недоступен в режиме «${mode.label}»") }
+            }
+        }
+    }
+
+    private suspend fun tryFailoverAndSync(sessionId: String?): Boolean {
+        if (connectionStore.config.value?.mode != ConnectionMode.AUTO) return false
+        val newUrl = api.resolveAndVerifyActiveUrl() ?: return false
+        runCatching { api.getSystemStatus() }.getOrNull()?.let { st ->
+            _uiState.update { it.copy(systemStatus = st) }
+        }
+        if (!sessionId.isNullOrBlank()) {
+            runCatching { api.getSession(sessionId) }.getOrNull()?.let { detail ->
+                if (_uiState.value.activeSession?.id == sessionId) {
+                    _uiState.update { it.copy(activeSession = detail, messages = detail.messages) }
+                }
+            }
+        }
+        _uiState.update { it.copy(snackbarMessage = "Сеть переключена на $newUrl") }
+        return true
     }
 
     fun refreshSessions(autoSelectFirst: Boolean = false) {
@@ -315,6 +364,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (_: UnauthorizedException) {
                     break
                 } catch (_: Exception) {
+                    tryFailoverAndSync(sessionId)
                     delay(2000)
                 }
             }
@@ -436,6 +486,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             refreshSessions(autoSelectFirst = false)
                         }
+                        is SseChatEvent.RpgParsed -> {
+                            val parsed = runCatching {
+                                api.json.decodeFromString<RpgParsedPayload>(ev.rawJson)
+                            }.getOrNull()
+                            if (parsed != null) {
+                                _uiState.update { state ->
+                                    state.copy(
+                                        messages = state.messages.map { m ->
+                                            if (m.id == placeholderId) {
+                                                m.copy(
+                                                    cleanContent = parsed.cleanContent,
+                                                    choices = parsed.choices,
+                                                    stats = parsed.stats,
+                                                    meters = parsed.meters,
+                                                    inlineBlocks = parsed.inlineBlocks,
+                                                )
+                                            } else m
+                                        }
+                                    )
+                                }
+                            }
+                        }
                         is SseChatEvent.ArtStarted -> {
                             startArtProgressPolling("Генерация иллюстрации в SD Forge...")
                         }
@@ -466,14 +538,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } catch (_: UnauthorizedException) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
+                val recovered = tryFailoverAndSync(sessionId)
                 _uiState.update {
                     it.copy(
                         isStreaming = false,
                         isThinking = false,
                         activeRequestId = null,
-                        snackbarMessage = "Связь прервана: задача завершится на сервере (${e.message})",
+                        snackbarMessage = if (recovered) {
+                            "Соединение восстановлено; состояние сессии синхронизировано"
+                        } else {
+                            "Связь прервана: задача завершится на сервере (${e.message})"
+                        },
                     )
+                }
+                if (recovered) {
+                    subscribeToSessionEvents(sessionId)
                 }
             }
         }
@@ -774,6 +856,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 refreshSystemStatus()
             } catch (e: Exception) {
                 _uiState.update { it.copy(snackbarMessage = "Ошибка выгрузки VRAM: ${e.message}") }
+            }
+        }
+    }
+
+    fun downloadImage(url: String) {
+        viewModelScope.launch {
+            try {
+                val name = ImageActions.downloadToGallery(getApplication(), api.httpClient, url)
+                _uiState.update { it.copy(snackbarMessage = "Сохранено в Галерею: $name") }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(snackbarMessage = "Ошибка сохранения: ${e.message}") }
+            }
+        }
+    }
+
+    fun shareImage(context: android.content.Context, url: String) {
+        viewModelScope.launch {
+            try {
+                ImageActions.shareImage(context, api.httpClient, url)
+            } catch (e: Exception) {
+                _uiState.update { it.copy(snackbarMessage = "Не удалось поделиться: ${e.message}") }
             }
         }
     }
