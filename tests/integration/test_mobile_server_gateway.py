@@ -1334,3 +1334,43 @@ def test_session_background_url_art_message_id_and_llm_models(tmp_path, monkeypa
     finally:
         app.dependency_overrides.clear()
         SessionManager.delete_session(sid)
+
+
+def test_normalize_messages_role_fallback_and_rpg_tags(tmp_path, monkeypatch):
+    monkeypatch.setattr("services.session_manager.HISTORY_DIR", tmp_path)
+    SessionManager._sessions_cache.clear()
+
+    sess = SessionManager.create_session(mode="roleplay", title="RP Tags & Roles", append_greeting=False)
+    sid = sess["id"]
+    sess["messages"] = [
+        {"id": "u1", "is_user": True, "text": "Осмотреться"},
+        {
+            "id": "a1",
+            "is_user": False,
+            "text": (
+                "Неоновый дождь.\n"
+                "<check>Восприятие: Успех (18)</check>\n"
+                "<stats>HP: 100\nLocation: Бар</stats>\n"
+                "<meters>Доверие: 75% (дружелюбно)</meters>\n"
+                "<choices>Подойти к стойке\nВыйти наружу</choices>"
+            ),
+        },
+    ]
+    SessionManager.save_session(sess)
+
+    try:
+        client = TestClient(app)
+        res = client.get(f"/api/sessions/{sid}")
+        assert res.status_code == 200
+        msgs = res.json()["messages"]
+        assert len(msgs) == 2
+        assert msgs[0]["role"] == "user"
+        assert msgs[1]["role"] == "assistant"
+        assert msgs[1]["clean_content"] == "Неоновый дождь."
+        assert msgs[1]["choices"] == ["Подойти к стойке", "Выйти наружу"]
+        assert msgs[1]["stats"] == {"HP": "100", "Location": "Бар"}
+        assert msgs[1]["meters"]["Доверие"]["pct"] == 75
+        assert msgs[1]["inline_blocks"][0]["type"] == "check"
+        assert msgs[1]["inline_blocks"][0]["status"] == "success"
+    finally:
+        SessionManager.delete_session(sid)

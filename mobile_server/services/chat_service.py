@@ -42,6 +42,7 @@ from services.roleplay_flow_controller import (
 )
 from services.roleplay_state_manager import RoleplayStateManager
 from services.rp_cast_extractor import RPCastExtractor
+from services.rpg_parser import RPGContentParser
 from services.session_manager import SessionManager
 from services.skill_router import SkillRouter
 from services.task_queue import InferenceTask, PRIORITY_HIGH, PRIORITY_NORMAL, TaskQueueWorker
@@ -949,7 +950,8 @@ async def stream_chat_sse(
             if target_mode == AppMode.ROLEPLAY:
                 _trigger_rp_cast_extractor(session_id, session, card_obj)
 
-            _safe_put(("done", {"full_normal": full_normal, "art_events": art_events}))
+            rpg_parsed = RPGContentParser.parse_for_mobile(full_normal) if target_mode == AppMode.ROLEPLAY else None
+            _safe_put(("done", {"full_normal": full_normal, "art_events": art_events, "rpg_parsed": rpg_parsed}))
         except Exception as exc:
             logger.error(f"[{log_prefix}] Inference error: {exc}", exc_info=True)
             coordinator.mark_request_failed(request_id, str(exc))
@@ -1020,6 +1022,11 @@ async def stream_chat_sse(
                 done_info = payload if isinstance(payload, dict) else {}
                 full_normal = str(done_info.get("full_normal") if done_info.get("full_normal") is not None else parser.normal_text)
                 yield {"event": "done", "data": full_normal}
+                if done_info.get("rpg_parsed"):
+                    yield {
+                        "event": "rpg_parsed",
+                        "data": json.dumps(done_info["rpg_parsed"], ensure_ascii=False),
+                    }
                 for art_evt in done_info.get("art_events") or ():
                     yield art_evt
                 break
