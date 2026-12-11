@@ -1,0 +1,97 @@
+# NeonRoute Mobile (Android APK) — Architecture Guide
+
+> **Scope:** Данный документ описывает архитектуру Android-клиента `mobile_app/` (`com.neonroute.mobile`). Серверная часть и десктопное приложение описаны в корневом [ARCHITECTURE.md](../ARCHITECTURE.md).
+
+---
+
+## 0. Системные инварианты и ограничения тонкого клиента
+
+1. **Строгий Thin-Client (Zero Business-Logic Duplication):**
+   - APK является тонким клиентом поверх `mobile_server/` (REST + SSE + `/media/*`).
+   - В `mobile_app/` **запрещено** дублировать серверную логику: сборку промптов (`<TurnContext>`, `<PassiveMemory>`, `<RecalledLore>`), RAG/память, сэмплинг, `ArtDirector`, парсинг РП-тегов регулярными выражениями (`RPGContentParser` работает на сервере в `services/rpg_parser.py`) или управление очередями/VRAM.
+2. **Безопасность и авторизация:**
+   - Авторизация выполняется через `Authorization: Bearer <token>` (в `OkHttpClient` interceptor) и `?token=<encoded>` для медиа-URL (`resolveMediaUrl`).
+   - При получении `HTTP 401` (`UnauthorizedException`) клиент сбрасывает авторизованное состояние и возвращает пользователя на экран QR-сканера (`QrConnectScreen`).
+   - Секреты (токен) хранятся только в приватном `SharedPreferences` (`neonroute_connection`, `MODE_PRIVATE`) и никогда не хардкодятся.
+3. **Устойчивость к обрывам сети и переключению интерфейсов:**
+   - При обрыве SSE-потока чата клиент **не** пытается повторно отправлять запрос; финальные события (`chat_completed`, `chat_failed`, `art_started`, `art_completed`, `art_failed`, `scene_background_updated`, `rpg_parsed`) дочитываются через фоновый поток событий сессии `/api/sessions/{id}/events` (`Last-Event-ID`) или синхронизацию деталей сессии.
+   - В режиме подключения `ConnectionMode.AUTO` сетевые сбои/таймауты инициируют проверку и переключение между `localUrl` (LAN) и `vpnUrl` (Tailscale) через `resolveAndVerifyActiveUrl()`.
+4. **Изоляция сборки и периметра целостности:**
+   - Каталог `mobile_app/` полностью изолирован от Python-окружения и тестов `pytest`; сборочные артефакты Gradle (`.gradle/`, `build/`, `*.apk`) исключены из Git через `.gitignore`.
+
+---
+
+## 1. Технологический стек (`mobile_app/app/build.gradle.kts`)
+
+- **Язык и платформа:** Kotlin, Android `compileSdk = 35`, `targetSdk = 35`, `minSdk = 26`, JVM 17.
+- **UI:** Jetpack Compose (`compose-bom:2024.10.01`), Material 3, `material-icons-extended`, Navigation Compose (`2.8.4`), Lifecycle ViewModel/Runtime Compose (`2.8.7`).
+- **Сеть и сериализация:** OkHttp (`4.12.0`), OkHttp SSE (`okhttp-sse:4.12.0`), `kotlinx-serialization-json` (`1.7.3`), Kotlin Coroutines Android (`1.9.0`).
+- **Изображения и медиа:** Coil 3 (`coil-compose:3.0.4`, `coil-network-okhttp:3.0.4`), Media3 ExoPlayer (`media3-exoplayer:1.4.1`), `AudioRecord` (16 кГц PCM WAV для голосового ввода).
+- **QR-сканирование:** CameraX (`1.4.0`: `camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view`) + ML Kit Barcode Scanning (`17.3.0`).
+- **Markdown:** `com.mikepenz:multiplatform-markdown-renderer-m3:0.27.0` (таблицы GFM, заголовки, списки, ссылки).
+
+---
+
+## 2. Топология модулей (`mobile_app/`)
+
+```text
+mobile_app/
+├── ARCHITECTURE.md                                # Этот документ
+├── hotfix.md                                      # Патчлог изменений APK
+├── build.gradle.kts / settings.gradle.kts         # Корневая конфигурация Gradle
+└── app/
+    ├── build.gradle.kts                           # Зависимости и SDK Android-модуля
+    └── src/main/
+        ├── AndroidManifest.xml                    # Права (INTERNET, CAMERA, RECORD_AUDIO), adjustResize, FileProvider
+        ├── res/
+        │   ├── mipmap-anydpi-v26/                 # Адаптивная иконка лаунчера (ic_launcher, ic_launcher_round)
+        │   ├── mipmap-{mdpi..xxxhdpi}/            # Растровые иконки лаунчера и foreground-слои
+        │   ├── values/{colors,strings,themes}.xml # Цвета, строки и тёмная тема окна
+        │   └── xml/file_paths.xml                 # Пути FileProvider для cacheDir (image share)
+        └── java/com/neonroute/mobile/
+            ├── MainActivity.kt                    # Edge-to-edge хост, навигация вкладок, полноэкранный просмотрщик изображений, IME insets
+            ├── AppViewModel.kt                    # Единое реактивное состояние MainUiState и оркестрация API/SSE/поллинга
+            ├── data/
+            │   ├── ConnectionStore.kt             # Хранилище (SharedPreferences), ConnectionMode (AUTO/MANUAL_LOCAL/MANUAL_VPN), parseQrUri
+            │   ├── Models.kt                      # @Serializable DTO под контракты mobile_server/schemas.py и роутеров
+            │   ├── NeonRouteApi.kt                # HTTP/SSE клиент, authInterceptor, probeUrl/resolveAndVerifyActiveUrl, error detail parser
+            │   ├── ImageActions.kt                # Скачивание в MediaStore Pictures/NeonRoute и шаринг через FileProvider
+            │   └── VoiceAudioManager.kt           # Запись 16kHz PCM -> WAV для STT и воспроизведение TTS через ExoPlayer
+            └── ui/
+                ├── theme/Theme.kt                 # Палитра NeonPalette (графитово-синие поверхности и неоновые акценты)
+                ├── components/
+                │   ├── ChatInputBar.kt            # Поле ввода, кнопка выбора арт-модели, микрофон, кнопка «Стоп»
+                │   ├── MessageBubble.kt           # Рендер баблов, GFM Markdown, RP-элементы, кнопка «Арт сцены», меню действий
+                │   └── ThoughtSpoiler.kt          # Раскрывающийся спойлер рассуждений <think>
+                └── screens/
+                    ├── QrConnectScreen.kt         # Камера CameraX + ML Kit для сопряжения по QR
+                    ├── ChatScreen.kt              # Чат, фон сцены, прогресс-бар арта, правая шторка арт-моделей, автопрокрутка IME
+                    ├── CharactersScreen.kt        # Каталог карточек персонажей и создание РП-сессий
+                    └── GallerySystemScreen.kt     # Галерея, статус VRAM/сервисов, настройки подключения (Авто/Локальный/VPN)
+```
+
+---
+
+## 3. Ключевые архитектурные подсистемы
+
+### 3.1. Подключение, режимы сети и автовосстановление (`ConnectionStore.kt`, `NeonRouteApi.kt`)
+- **Режимы подключения (`ConnectionMode`):**
+  - `AUTO`: хранит `localUrl` и `vpnUrl`. При старте и сетевых ошибках `resolveAndVerifyActiveUrl()` опрашивает `/api/system/health` через `probeUrl(timeoutMs = 1800L)` сначала по `localUrl`, затем при неудаче по `vpnUrl`, обновляя `activeBaseUrl` в `ConnectionStore`.
+  - `MANUAL_LOCAL`: принудительно использует `localUrl`.
+  - `MANUAL_VPN`: принудительно использует `vpnUrl`.
+- **QR-сопряжение (`ConnectionStore.parseQrUri`):** разбирает URI вида `http(s)://<host>:<port>?token=...` (опционально с `alt` / `vpn_url` для автозаполнения `vpnUrl`) и проверяет доступность через `checkSystemStatusWithConfig()`.
+- **Обработка ошибок HTTP:** `extractErrorMessage()` извлекает поле `"detail"` из JSON-ответов `4xx`/`5xx`, формируя `ApiHttpException` или `UnauthorizedException` (при `401`).
+
+### 3.2. Потоковый чат, события сессии и РП/Ассистент (`AppViewModel.kt`, `ChatScreen.kt`, `MessageBubble.kt`)
+- **Двухканальный SSE:**
+  - `openChatSse()` (`POST /api/chat/stream` / `POST /api/chat/regenerate`) принимает токены (`token`), рассуждения (`thought`), `rpg_parsed`, `art_started`, `art_error`, `done` и `error`. Поток **не** закрывается принудительно на `done`, чтобы дочитать последующие `art_started`/`art_error` (закрытие выполняется сервером или при `error`).
+  - `openSessionEventsSse()` (`GET /api/sessions/{id}/events`) слушает асинхронные события сессии (`chat_completed`, `chat_failed`, `chat_aborted`, `art_completed`, `art_failed`, `scene_background_updated`, `rpg_parsed`) с поддержкой `Last-Event-ID`.
+- **Разделение режимов в чате:**
+  - **РП (`isRoleplay`):** фон сцены (`sceneBackgroundUrl`) за `LazyColumn` с тёмным scrim-слоем, кнопка «Фон сцены» в шапке, кнопка «Арт сцены» на баблах ассистента (`messageId` привязка), рендер структурированных РП-элементов (`choices`, `stats`, `meters`, `inline_blocks`) без локальных regex.
+  - **Ассистент (`!isRoleplay`):** в нижней панели ввода (`ChatInputBar`) доступна кнопка выбора модели генерации изображений (`Icons.Rounded.Memory`), открывающая правую выдвижную шторку `ModalNavigationDrawer` поверх `GET /api/art/models` и `POST /api/art/active-model`.
+- **Прогресс генерации арта:** при получении `art_started` `AppViewModel` запускает периодический опрос `GET /api/art/progress` (~700 мс), обновляя `artProgress` (`progress`, `step`, `totalSteps`, `etaRelative`, `stageName`) и отображая детерминированный индикатор в `ChatScreen`.
+
+### 3.3. Медиа, голос и клавиатура (`MainActivity.kt`, `ImageActions.kt`, `VoiceAudioManager.kt`)
+- **Просмотр, сохранение и шаринг изображений:** в `MainActivity.kt` полноэкранный просмотрщик и контекстные действия в `MessageBubble.kt` / `GallerySystemScreen.kt` используют единый helper `ImageActions`: `downloadToGallery()` пишет изображение в `MediaStore.Images.Media` (`Pictures/NeonRoute`), `shareImage()` сохраняет временный файл в `cacheDir` и открывает `Intent.ACTION_SEND` через `FileProvider`.
+- **Голосовой ввод и озвучка:** `VoiceAudioManager` записывает моно PCM 16 кГц и упаковывает в WAV для `POST /api/voice/transcribe`, а ответы `/media/audio/{cache_key}` проигрываются через `ExoPlayer`. При загрузке чата и ошибке `503` статус ASR обновляется через `GET /api/voice/status`.
+- **Клавиатура (`IME`):** `AndroidManifest.xml` задаёт `windowSoftInputMode="adjustResize"`; `MainActivity` использует `enableEdgeToEdge()`, `consumeWindowInsets(innerPadding)`, `imePadding()` и скрывает нижнюю `NavigationBar` при `WindowInsets.isImeVisible`, а `ChatScreen` автоматически прокручивает `LazyColumn` к последнему сообщению при появлении клавиатуры.
