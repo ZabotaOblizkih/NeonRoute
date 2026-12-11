@@ -27,13 +27,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.InputChipDefaults
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.neonroute.mobile.data.DocumentUploadResponse
@@ -59,66 +60,71 @@ fun ChatInputBar(
 ) {
     val hapticTap = rememberHapticTap()
 
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = NeonPalette.SurfaceGraphite,
-        border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            if (attachedDocuments.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(start = 10.dp, end = 10.dp, top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    attachedDocuments.forEach { doc ->
-                        InputChip(
-                            selected = true,
-                            onClick = {
-                                hapticTap()
-                                onRemoveDocument(doc.documentId)
-                            },
-                            label = {
-                                Text(
-                                    text = doc.filename,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.Description,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            trailingIcon = {
-                                Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = "Убрать",
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            colors = InputChipDefaults.inputChipColors(
-                                selectedContainerColor = NeonPalette.SurfaceElevated,
-                                selectedLabelColor = NeonPalette.TextPrimary,
-                                selectedLeadingIconColor = NeonPalette.AccentCyan,
-                                selectedTrailingIconColor = NeonPalette.TextSecondary,
-                            ),
-                        )
-                    }
-                }
-            }
-
+        if (attachedDocuments.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                attachedDocuments.forEach { doc ->
+                    InputChip(
+                        selected = true,
+                        onClick = {
+                            hapticTap()
+                            onRemoveDocument(doc.documentId)
+                        },
+                        label = {
+                            Text(
+                                text = doc.filename,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.Description,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        trailingIcon = {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Убрать",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        colors = InputChipDefaults.inputChipColors(
+                            selectedContainerColor = NeonPalette.SurfaceElevated,
+                            selectedLabelColor = NeonPalette.TextPrimary,
+                            selectedLeadingIconColor = NeonPalette.AccentCyan,
+                            selectedTrailingIconColor = NeonPalette.TextSecondary,
+                        ),
+                    )
+                }
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(26.dp),
+            color = NeonPalette.SurfaceGraphite,
+            border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 FilledIconButton(
                     onClick = {
@@ -134,7 +140,7 @@ fun ChatInputBar(
                         },
                         contentColor = if (asrReady || isRecording) NeonPalette.TextPrimary else NeonPalette.TextSecondary,
                     ),
-                    modifier = Modifier.size(44.dp),
+                    modifier = Modifier.size(38.dp),
                 ) {
                     Icon(
                         imageVector = if (isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
@@ -143,8 +149,35 @@ fun ChatInputBar(
                             !asrReady -> asrStatusText ?: "Голосовой ввод недоступен"
                             else -> "Голосовой ввод"
                         },
+                        modifier = Modifier.size(20.dp),
                     )
                 }
+
+                TextField(
+                    value = text,
+                    onValueChange = onTextChange,
+                    placeholder = {
+                        Text(
+                            text = if (isRecording) "Идёт запись голоса..." else "Сообщение...",
+                            color = NeonPalette.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    maxLines = 5,
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent,
+                        focusedTextColor = NeonPalette.TextPrimary,
+                        unfocusedTextColor = NeonPalette.TextPrimary,
+                        cursorColor = NeonPalette.AccentCyan,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
 
                 IconButton(
                     onClick = {
@@ -152,7 +185,7 @@ fun ChatInputBar(
                         onAttachDocument()
                     },
                     enabled = !isUploadingDocument && !isStreaming,
-                    modifier = Modifier.size(40.dp),
+                    modifier = Modifier.size(36.dp),
                 ) {
                     if (isUploadingDocument) {
                         CircularProgressIndicator(
@@ -165,31 +198,10 @@ fun ChatInputBar(
                             imageVector = Icons.Rounded.AttachFile,
                             contentDescription = "Прикрепить документ",
                             tint = NeonPalette.TextSecondary,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
-
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = onTextChange,
-                    placeholder = {
-                        Text(
-                            text = if (isRecording) "Идёт запись голоса..." else "Сообщение...",
-                            color = NeonPalette.TextSecondary,
-                        )
-                    },
-                    maxLines = 5,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = NeonPalette.BgDeep,
-                        unfocusedContainerColor = NeonPalette.BgDeep,
-                        focusedBorderColor = NeonPalette.AccentCyan,
-                        unfocusedBorderColor = NeonPalette.BorderSubtle,
-                        focusedTextColor = NeonPalette.TextPrimary,
-                        unfocusedTextColor = NeonPalette.TextPrimary,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
 
                 Spacer(Modifier.width(2.dp))
 
@@ -204,9 +216,13 @@ fun ChatInputBar(
                             containerColor = NeonPalette.DangerRed,
                             contentColor = NeonPalette.TextPrimary,
                         ),
-                        modifier = Modifier.size(44.dp),
+                        modifier = Modifier.size(38.dp),
                     ) {
-                        Icon(Icons.Rounded.Stop, contentDescription = "Стоп")
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = "Стоп",
+                            modifier = Modifier.size(20.dp),
+                        )
                     }
                 } else {
                     val canSend = text.isNotBlank() || attachedDocuments.isNotEmpty()
@@ -223,9 +239,13 @@ fun ChatInputBar(
                             disabledContainerColor = NeonPalette.SurfaceElevated,
                             disabledContentColor = NeonPalette.TextSecondary,
                         ),
-                        modifier = Modifier.size(44.dp),
+                        modifier = Modifier.size(38.dp),
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Отправить")
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "Отправить",
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }

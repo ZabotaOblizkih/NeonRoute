@@ -1,15 +1,11 @@
 package com.neonroute.mobile.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,20 +15,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -53,11 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
-import com.neonroute.mobile.data.ArtGalleryItemDto
 import com.neonroute.mobile.data.ArtModelItemDto
 import com.neonroute.mobile.data.ConnectionConfig
 import com.neonroute.mobile.data.ConnectionMode
@@ -66,7 +53,7 @@ import com.neonroute.mobile.ui.theme.NeonPalette
 import com.neonroute.mobile.ui.theme.rememberHapticTap
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GallerySystemScreen(
     systemStatus: SystemStatusResponse?,
@@ -74,22 +61,17 @@ fun GallerySystemScreen(
     artModels: List<ArtModelItemDto>,
     activeArtModelId: String,
     isSwitchingArtModel: Boolean,
-    galleryItems: List<ArtGalleryItemDto>,
-    resolveMediaUrl: (String?) -> String?,
     onRefresh: () -> Unit,
     onRefreshArtModels: () -> Unit,
     onSelectArtModel: (String) -> Unit,
     onUnloadVram: () -> Unit,
     onSaveConnectionSettings: (ConnectionMode, String, String) -> Unit,
     onResetQr: () -> Unit,
-    onOpenImage: (String) -> Unit,
-    onDownloadImage: (String) -> Unit,
-    onShareImage: (String) -> Unit,
 ) {
     val hapticTap = rememberHapticTap()
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text("Галерея и Система", color = NeonPalette.TextPrimary) },
+            title = { Text("Система", color = NeonPalette.TextPrimary) },
             actions = {
                 IconButton(onClick = {
                     hapticTap()
@@ -389,72 +371,6 @@ fun GallerySystemScreen(
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            item(span = { GridItemSpan(2) }) {
-                Text(
-                    text = "Галерея артов (${galleryItems.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = NeonPalette.TextPrimary,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
-            }
-
-            items(galleryItems, key = { it.id + it.filename }) { item ->
-                val fullUrl = resolveMediaUrl(item.url)
-                var imgMenuExpanded by remember { mutableStateOf(false) }
-                Box {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = NeonPalette.SurfaceGraphite,
-                        border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(0.75f)
-                            .combinedClickable(
-                                onClick = {
-                                    hapticTap()
-                                    if (!fullUrl.isNullOrBlank()) onOpenImage(fullUrl)
-                                },
-                                onLongClick = {
-                                    hapticTap()
-                                    if (!fullUrl.isNullOrBlank()) imgMenuExpanded = true
-                                },
-                            ),
-                    ) {
-                        AsyncImage(
-                            model = fullUrl,
-                            contentDescription = item.filename,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(12.dp)),
-                        )
-                    }
-                    if (!fullUrl.isNullOrBlank()) {
-                        DropdownMenu(
-                            expanded = imgMenuExpanded,
-                            onDismissRequest = { imgMenuExpanded = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Скачать") },
-                                leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
-                                onClick = {
-                                    imgMenuExpanded = false
-                                    onDownloadImage(fullUrl)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Поделиться") },
-                                leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
-                                onClick = {
-                                    imgMenuExpanded = false
-                                    onShareImage(fullUrl)
-                                },
-                            )
                         }
                     }
                 }

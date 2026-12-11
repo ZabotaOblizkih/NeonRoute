@@ -3,6 +3,7 @@ package com.neonroute.mobile.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -25,11 +26,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Landscape
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -48,8 +50,6 @@ import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -75,6 +75,9 @@ import com.neonroute.mobile.MainUiState
 import com.neonroute.mobile.data.ChatMessageDto
 import com.neonroute.mobile.ui.components.ChatInputBar
 import com.neonroute.mobile.ui.components.MessageBubble
+import com.neonroute.mobile.ui.components.SessionAvatar
+import com.neonroute.mobile.ui.components.sessionModeColor
+import com.neonroute.mobile.ui.components.sessionModeLabel
 import com.neonroute.mobile.ui.theme.NeonPalette
 import com.neonroute.mobile.ui.theme.rememberHapticTap
 import kotlinx.coroutines.launch
@@ -85,6 +88,7 @@ import kotlin.math.roundToInt
 fun ChatScreen(
     state: MainUiState,
     resolveMediaUrl: (String?) -> String?,
+    onBack: () -> Unit,
     onSend: (String) -> Unit,
     onAbort: () -> Unit,
     onRegenerate: () -> Unit,
@@ -138,106 +142,10 @@ fun ChatScreen(
         }
     }
 
+    BackHandler(onBack = onBack)
+
     val chatContent: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxSize()) {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = session?.title ?: "NeonRoute",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = NeonPalette.TextPrimary,
-                        )
-                        Text(
-                            text = when (session?.mode) {
-                                "roleplay" -> "Ролевая игра"
-                                "engineer" -> "Инженер"
-                                else -> "Ассистент"
-                            },
-                            color = if (isRoleplay) NeonPalette.AccentRose else NeonPalette.AccentCyan,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                },
-                actions = {
-                    if (isRoleplay) {
-                        OutlinedButton(
-                            onClick = {
-                                hapticTap()
-                                onGenerateSceneBackground()
-                            },
-                            border = BorderStroke(1.dp, NeonPalette.AccentRose),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.padding(end = 4.dp),
-                        ) {
-                            Icon(
-                                Icons.Rounded.Landscape,
-                                contentDescription = "Фон сцены",
-                                tint = NeonPalette.AccentRose,
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Фон сцены", color = NeonPalette.TextPrimary)
-                        }
-                    }
-                    IconButton(onClick = {
-                        hapticTap()
-                        showSessionsSheet = true
-                    }) {
-                        Icon(Icons.Rounded.Forum, contentDescription = "Сессии", tint = NeonPalette.TextPrimary)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = NeonPalette.SurfaceGraphite),
-            )
-
-            if (!state.artStatusBanner.isNullOrBlank()) {
-                val prog = state.artProgress
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = NeonPalette.SurfaceElevated,
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = prog?.stageName?.takeIf { it.isNotBlank() } ?: state.artStatusBanner,
-                                color = NeonPalette.AccentCyan,
-                                style = MaterialTheme.typography.labelMedium,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (prog != null && prog.totalSteps > 0) {
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "${(prog.progress * 100f).roundToInt()}% (${prog.step}/${prog.totalSteps})",
-                                    color = NeonPalette.TextSecondary,
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        if (prog != null && prog.progress > 0f) {
-                            LinearProgressIndicator(
-                                progress = { prog.progress.coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = NeonPalette.AccentCyan,
-                                trackColor = NeonPalette.BgDeep,
-                            )
-                        } else {
-                            LinearProgressIndicator(
-                                modifier = Modifier.fillMaxWidth(),
-                                color = NeonPalette.AccentCyan,
-                                trackColor = NeonPalette.BgDeep,
-                            )
-                        }
-                    }
-                }
-            }
-
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 val bgUrl = if (isRoleplay) resolveMediaUrl(state.sceneBackgroundUrl) else null
                 if (!bgUrl.isNullOrBlank()) {
@@ -257,7 +165,7 @@ fun ChatScreen(
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(12.dp),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 66.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     itemsIndexed(state.messages, key = { idx, m -> m.id.ifBlank { "msg_$idx" } }) { idx, msg ->
@@ -279,6 +187,144 @@ fun ChatScreen(
                             onDownloadImage = onDownloadImage,
                             onShareImage = onShareImage,
                         )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(
+                            onClick = {
+                                hapticTap()
+                                onBack()
+                            },
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                contentDescription = "Назад",
+                                tint = NeonPalette.TextPrimary,
+                                modifier = Modifier.size(28.dp),
+                            )
+                        }
+
+                        Spacer(Modifier.width(2.dp))
+
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = NeonPalette.SurfaceGraphite.copy(alpha = 0.84f),
+                            border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
+                            modifier = Modifier.weight(1f, fill = false),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 6.dp, end = 12.dp, top = 5.dp, bottom = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                SessionAvatar(
+                                    sessionId = session?.id,
+                                    title = session?.title ?: "NeonRoute",
+                                    mode = session?.mode,
+                                    resolveMediaUrl = resolveMediaUrl,
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(32.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = session?.title ?: "NeonRoute",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = NeonPalette.TextPrimary,
+                                    )
+                                    Text(
+                                        text = sessionModeLabel(session?.mode),
+                                        color = sessionModeColor(session?.mode),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.weight(1f))
+
+                        if (isRoleplay) {
+                            OutlinedButton(
+                                onClick = {
+                                    hapticTap()
+                                    onGenerateSceneBackground()
+                                },
+                                border = BorderStroke(1.dp, NeonPalette.AccentRose),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(end = 4.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Landscape,
+                                    contentDescription = "Фон сцены",
+                                    tint = NeonPalette.AccentRose,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Фон", color = NeonPalette.TextPrimary)
+                            }
+                        }
+                    }
+
+                    if (!state.artStatusBanner.isNullOrBlank()) {
+                        val prog = state.artProgress
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = NeonPalette.SurfaceElevated.copy(alpha = 0.92f),
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = prog?.stageName?.takeIf { it.isNotBlank() } ?: state.artStatusBanner,
+                                        color = NeonPalette.AccentCyan,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (prog != null && prog.totalSteps > 0) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "${(prog.progress * 100f).roundToInt()}% (${prog.step}/${prog.totalSteps})",
+                                            color = NeonPalette.TextSecondary,
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                if (prog != null && prog.progress > 0f) {
+                                    LinearProgressIndicator(
+                                        progress = { prog.progress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = NeonPalette.AccentCyan,
+                                        trackColor = NeonPalette.BgDeep,
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = NeonPalette.AccentCyan,
+                                        trackColor = NeonPalette.BgDeep,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -465,6 +511,15 @@ fun ChatScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                SessionAvatar(
+                                    sessionId = item.id,
+                                    title = item.title,
+                                    mode = item.mode,
+                                    resolveMediaUrl = resolveMediaUrl,
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(38.dp),
+                                )
+                                Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = item.title,
@@ -473,7 +528,7 @@ fun ChatScreen(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = "${item.mode} • ${item.messageCount} сообщ.",
+                                        text = "${sessionModeLabel(item.mode)} • ${item.messageCount} сообщ.",
                                         style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                                         color = NeonPalette.TextSecondary,
                                     )

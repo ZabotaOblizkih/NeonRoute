@@ -182,7 +182,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             refreshVoiceStatus()
             refreshLlmModels()
             refreshArtModels()
-            refreshSessions(autoSelectFirst = true)
+            refreshSessions(autoSelectFirst = false)
             refreshCharacters()
             refreshGallery()
         }

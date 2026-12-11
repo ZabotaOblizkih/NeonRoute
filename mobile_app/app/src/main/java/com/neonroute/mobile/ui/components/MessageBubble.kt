@@ -54,6 +54,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
@@ -69,17 +70,20 @@ private sealed interface ContentSegment {
     data class Table(val headers: List<String>, val rows: List<List<String>>) : ContentSegment
 }
 
-private val TABLE_SEP_REGEX = Regex("^\\|?\\s*:?-{2,}:?\\s*(?:\\|\\s*:?-{2,}:?\\s*)+\\|?$")
+private val TABLE_SEP_REGEX = Regex(
+    "^\\|?\\s*:?-{1,}:?\\s*(?:\\|\\s*:?-{1,}:?\\s*)+\\|?$|^\\|\\s*:?-{1,}:?\\s*\\|?$"
+)
 
 private fun isTableRowLine(line: String): Boolean {
-    val clean = line.trim().replace("\\|", "")
-    return clean.startsWith("|") && clean.count { it == '|' } >= 2
+    val trimmed = line.trim()
+    val clean = trimmed.replace("\\|", "")
+    return trimmed.isNotEmpty() && clean.contains("|")
 }
 
 private fun splitRowCells(line: String): List<String> {
     var s = line.trim()
     if (s.startsWith("|")) s = s.substring(1)
-    if (s.endsWith("|")) s = s.dropLast(1)
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.dropLast(1)
     val token = "\u0000PIPE\u0000"
     return s.replace("\\|", token).split("|").map { it.replace(token, "|").trim() }
 }
@@ -127,28 +131,29 @@ private fun splitPlainAndTables(raw: String): List<ContentSegment> {
 }
 
 private fun splitMarkdownCodeBlocks(raw: String): List<ContentSegment> {
-    if (!raw.contains("```")) return splitPlainAndTables(raw)
+    val normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if (!normalized.contains("```")) return splitPlainAndTables(normalized)
     val result = mutableListOf<ContentSegment>()
-    val regex = Regex("```([a-zA-Z0-9_+-]*)\\n([\\s\\S]*?)```")
+    val regex = Regex("```([^\\n`]*)\\n([\\s\\S]*?)(?:```|$)")
     var lastIdx = 0
-    for (match in regex.findAll(raw)) {
+    for (match in regex.findAll(normalized)) {
         if (match.range.first > lastIdx) {
-            val plain = raw.substring(lastIdx, match.range.first).trim()
+            val plain = normalized.substring(lastIdx, match.range.first).trim()
             if (plain.isNotEmpty()) result.addAll(splitPlainAndTables(plain))
         }
         result.add(
             ContentSegment.Code(
-                lang = match.groupValues[1].ifBlank { "code" },
-                code = match.groupValues[2].trimEnd(),
+                lang = match.groupValues[1].trim().ifBlank { "code" },
+                code = match.groupValues[2].trimEnd('\n'),
             )
         )
         lastIdx = match.range.last + 1
     }
-    if (lastIdx < raw.length) {
-        val tail = raw.substring(lastIdx).trim()
+    if (lastIdx < normalized.length) {
+        val tail = normalized.substring(lastIdx).trim()
         if (tail.isNotEmpty()) result.addAll(splitPlainAndTables(tail))
     }
-    return if (result.isEmpty()) splitPlainAndTables(raw) else result
+    return if (result.isEmpty()) splitPlainAndTables(normalized) else result
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -262,7 +267,11 @@ fun MessageBubble(
                                     typography = markdownTypography(
                                         text = MaterialTheme.typography.bodyLarge,
                                         paragraph = MaterialTheme.typography.bodyLarge,
-                                        code = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        code = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 13.sp,
+                                            lineHeight = 19.sp,
+                                        ),
                                     ),
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -315,7 +324,12 @@ fun MessageBubble(
                                             Text(
                                                 text = seg.code,
                                                 fontFamily = FontFamily.Monospace,
-                                                style = MaterialTheme.typography.bodySmall,
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 13.sp,
+                                                    lineHeight = 19.sp,
+                                                ),
+                                                softWrap = false,
                                                 color = NeonPalette.TextPrimary,
                                             )
                                         }
