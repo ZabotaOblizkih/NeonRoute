@@ -177,6 +177,9 @@ def test_install_forge_pipeline_success(tmp_path, monkeypatch, isolate_server_co
         def _on_prog(stage, cur, tot):
             progress_events.append((stage, cur, tot))
 
+        isolated_models_json = tmp_path / "art_director_models.json"
+        monkeypatch.setattr("services.art_director_config.ART_DIRECTOR_MODELS_PATH", isolated_models_json)
+
         target_dir = tmp_path / "forge_target"
         ok, res_root, msg = install_forge_pipeline(
             target_dir=target_dir,
@@ -198,9 +201,12 @@ def test_install_forge_pipeline_success(tmp_path, monkeypatch, isolate_server_co
         sd_dir = Path(res_root) / "webui" / "models" / "Stable-diffusion"
         assert (sd_dir / "dreamshaper_8.safetensors").is_file()
 
-        # Проверка обновления art_director_models.json: DreamShaper 8 должен быть is_default: True
+        # ???????? ?????????? art_director_models.json ? ????????????? ???? ?????
         models = load_art_director_models()
-        ds_model = next((m for m in models if "dreamshaper" in m.get("checkpoint", "").lower()), None)
+        ds_model = next(
+            (m for m in models if m.get("checkpoint", "").lower() == "dreamshaper_8.safetensors"),
+            None,
+        )
         assert ds_model is not None
         assert ds_model.get("is_default") is True
 

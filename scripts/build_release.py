@@ -565,6 +565,50 @@ def build_inno_setup_installer(
     return setup_exe
 
 
+def build_android_apk(
+    repo_root: Path,
+    dist_dir: Path,
+    version: str,
+    skip_apk: bool = False,
+) -> Optional[Path]:
+    """
+    Builds Android debug APK via mobile_app/gradlew.bat with release versionName
+    and copies it to dist/NeonRoute_v{version}_Android.apk.
+    """
+    if skip_apk:
+        print("\n[INFO] Android APK build skipped (--skip-apk).")
+        return None
+
+    mobile_dir = repo_root / "mobile_app"
+    gradlew = mobile_dir / "gradlew.bat"
+    if not gradlew.is_file():
+        print(f"\n[INFO] Gradle wrapper not found ({gradlew}); skipping Android APK build.")
+        return None
+
+    raw_apk = mobile_dir / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+    out_apk = dist_dir / f"NeonRoute_v{version}_Android.apk"
+
+    print(f"\n[Stage D2] Building Android APK (versionName={version}) via Gradle...")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    cmd = [
+        str(gradlew),
+        "assembleDebug",
+        "--no-daemon",
+        f"-PappVersionName={version}",
+    ]
+    res = subprocess.run(cmd, cwd=str(mobile_dir), creationflags=creationflags)
+    if res.returncode != 0:
+        raise RuntimeError(f"Gradle assembleDebug failed with exit code {res.returncode}")
+
+    if not raw_apk.is_file():
+        raise RuntimeError(f"Gradle finished with 0, but APK was not found at {raw_apk}")
+
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(raw_apk, out_apk)
+    print(f"  [OK] Android APK created: {out_apk.name}")
+    return out_apk
+
+
 def _copy_clean_tree(src: Path, dst: Path):
     """Copies directory recursively, omitting cache files and temp directories."""
     dst.mkdir(parents=True, exist_ok=True)
@@ -1091,6 +1135,7 @@ def publish_github_release(
     target_branch: str = TARGET_BRANCH,
     token: Optional[str] = None,
     setup_exe_path: Optional[Path] = None,
+    apk_path: Optional[Path] = None,
 ) -> bool:
     """
     Публикует релиз v<version> на GitHub Releases:
@@ -1157,6 +1202,10 @@ def publish_github_release(
     resolved_setup = setup_exe_path or (zip_path.parent / f"NeonRoute_v{version}_Setup.exe")
     if resolved_setup.is_file():
         assets_to_upload.append((resolved_setup, "application/vnd.microsoft.portable-executable"))
+
+    resolved_apk = apk_path or (zip_path.parent / f"NeonRoute_v{version}_Android.apk")
+    if resolved_apk.is_file():
+        assets_to_upload.append((resolved_apk, "application/vnd.android.package-archive"))
 
     def _upload_release_asset_with_progress(
         requests_mod,
@@ -1263,6 +1312,7 @@ def main():
     parser.add_argument("--skip-tests", action="store_true", help="Skip pytest quality gate")
     parser.add_argument("--fast", action="store_true", help="Run fast test suite subset for quick build verification")
     parser.add_argument("--with-tests", action="store_true", help="Include tests/ folder in the release package (default: excluded)")
+    parser.add_argument("--skip-apk", action="store_true", help="Skip building Android APK in mobile_app/")
     parser.add_argument("--bundle-wheels", action="store_true", help="Download offline wheels package into release/wheels/")
     parser.add_argument("--no-embedded-python", action="store_true", help="Exclude bundled portable Python runtime from release package")
     parser.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts (for CI/CD)")
@@ -1275,7 +1325,14 @@ def main():
         dist_dir = REPO_ROOT / "dist"
         zip_path = dist_dir / f"NeonRoute_v{ver}.zip"
         manifest_path = dist_dir / MANIFEST_FILENAME
-        ok = publish_github_release(REPO_ROOT, ver, zip_path, manifest_path)
+        apk_path = dist_dir / f"NeonRoute_v{ver}_Android.apk"
+        ok = publish_github_release(
+            REPO_ROOT,
+            ver,
+            zip_path,
+            manifest_path,
+            apk_path=apk_path if apk_path.is_file() else None,
+        )
         sys.exit(0 if ok else 1)
 
     # Interactive Versioning Step (Before Stage A)
@@ -1337,6 +1394,13 @@ def main():
         version=version,
     )
 
+    apk_path = build_android_apk(
+        repo_root=REPO_ROOT,
+        dist_dir=release_dir.parent,
+        version=version,
+        skip_apk=args.skip_apk,
+    )
+
     dir_size_mb = sum(f.stat().st_size for f in release_dir.rglob("*") if f.is_file()) / (1024 * 1024)
     zip_size_mb = zip_path.stat().st_size / (1024 * 1024)
     file_count = sum(1 for f in release_dir.rglob("*") if f.is_file())
@@ -1349,6 +1413,9 @@ def main():
     if setup_exe_path and setup_exe_path.is_file():
         setup_size_mb = setup_exe_path.stat().st_size / (1024 * 1024)
         print(f"  Installer: {setup_exe_path.resolve()} ({setup_size_mb:.2f} MB)")
+    if apk_path and apk_path.is_file():
+        apk_size_mb = apk_path.stat().st_size / (1024 * 1024)
+        print(f"  APK:       {apk_path.resolve()} ({apk_size_mb:.2f} MB)")
     print("=" * 65)
 
     # Stage D: Automatic Git Release Commit
