@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-09T23:18:38Z",
+  "generated_at": "2026-12-11T18:22:25Z",
   "models": [
     {
       "match": {
@@ -685,7 +685,9 @@
       "match": {
         "aliases": [
           "NovaAnimeILV190",
-          "auto_novaanimeilv190"
+          "auto_novaanimeilv190",
+          "NovaAnimeILV190_fp8e4",
+          "NovaAnimeILV"
         ],
         "canonical_key": "sdxl::novaanimeilv190",
         "civitai_model_id": null,
@@ -777,7 +779,8 @@
         "aliases": [
           "WAI-Nsfw-Illustrious-17_fp8e4",
           "WAI-Nsfw-Illustrious-17",
-          "auto_wai_nsfw_illustrious_17"
+          "auto_wai_nsfw_illustrious_17",
+          "auto_wai_nsfw_illustrious_17_fp8e4"
         ],
         "canonical_key": "sdxl::wai_nsfw_illustrious_17",
         "civitai_model_id": null,
@@ -786,8 +789,8 @@
       },
       "pipeline": {
         "adetailer_face_confidence": 0.44,
-        "adetailer_face_denoise": 0.32,
-        "adetailer_face_inpaint_size": 768,
+        "adetailer_face_denoise": 0.37,
+        "adetailer_face_inpaint_size": 512,
         "adetailer_face_model": "face_yolov8m.pt",
         "adetailer_hands_confidence": 0.38,
         "adetailer_hands_denoise": 0.4,
@@ -797,7 +800,7 @@
         "adetailer_hands_model": "hand_yolov9c.pt",
         "adetailer_hands_negative_prompt": "",
         "adetailer_hands_prompt": "",
-        "adetailer_inpaint_size": 768,
+        "adetailer_inpaint_size": 512,
         "architecture": "sdxl",
         "cfg_scale": 7.0,
         "clip_skip": 2,
