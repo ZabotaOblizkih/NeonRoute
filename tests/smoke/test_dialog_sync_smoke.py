@@ -114,6 +114,8 @@ def test_save_all_non_blocking_and_async(qapp, clean_router, monkeypatch):
     assert len(sync_called) == 0, "Синхронный update_embeddings() НЕ должен вызываться в _save_all()"
 
     dialog.reject()
+    dialog.deleteLater()
+    qapp.processEvents()
 
 
 def test_model_router_coalescing_and_deduplication(clean_router, monkeypatch):
