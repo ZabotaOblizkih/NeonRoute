@@ -140,7 +140,7 @@ class ChatAbortRequest(BaseModel):
 class StreamTokenChunk(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    event: Literal["token", "thought", "thought_end", "done", "art_started", "art_error", "tts_ready", "status", "error"]
+    event: Literal["token", "thought", "thought_end", "done", "rpg_parsed", "art_started", "art_error", "tts_ready", "status", "error"]
     data: str
 
 

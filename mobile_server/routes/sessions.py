@@ -13,6 +13,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from config import HISTORY_DIR
 from services.mode_coordinator import AppMode
+from services.rpg_parser import RPGContentParser
 from services.session_manager import SessionManager, get_default_sampling_params
 from services.tavern_parser import CharacterCard, TavernParser
 from services.voice_session_coordinator import VoiceSessionCoordinator
@@ -55,7 +56,7 @@ def _get_sessions_sync() -> List[SessionSummary]:
     return summaries
 
 
-def _normalize_messages(raw_messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _normalize_messages(raw_messages: List[Dict[str, Any]], is_roleplay: bool = False) -> List[Dict[str, Any]]:
     """Normalizes message objects and cleans system artifacts."""
     normalized: List[Dict[str, Any]] = []
 
@@ -63,7 +64,10 @@ def _normalize_messages(raw_messages: List[Dict[str, Any]]) -> List[Dict[str, An
         if not isinstance(m, dict):
             continue
 
-        role = m.get("role", "user")
+        raw_role = m.get("role")
+        role = str(raw_role).strip() if isinstance(raw_role, str) and raw_role.strip() else (
+            "user" if m.get("is_user") else "assistant"
+        )
         raw_content = m.get("content") if m.get("content") is not None else m.get("text", "")
 
         if isinstance(raw_content, list):
@@ -120,6 +124,19 @@ def _normalize_messages(raw_messages: List[Dict[str, Any]]) -> List[Dict[str, An
         if gen_params:
             normalized_msg["generation_params"] = gen_params
 
+        if is_roleplay and role != "user" and content_str:
+            rpg_parsed = RPGContentParser.parse_for_mobile(content_str)
+            if rpg_parsed:
+                normalized_msg["clean_content"] = rpg_parsed["clean_content"]
+                if rpg_parsed["choices"]:
+                    normalized_msg["choices"] = rpg_parsed["choices"]
+                if rpg_parsed["stats"]:
+                    normalized_msg["stats"] = rpg_parsed["stats"]
+                if rpg_parsed["meters"]:
+                    normalized_msg["meters"] = rpg_parsed["meters"]
+                if rpg_parsed["inline_blocks"]:
+                    normalized_msg["inline_blocks"] = rpg_parsed["inline_blocks"]
+
         normalized.append(normalized_msg)
 
     return normalized
@@ -149,7 +166,7 @@ async def get_session_detail(
 
     effective_mode = AppMode.from_session(data).value
     raw_msgs = data.get("messages") or data.get("chat_history") or []
-    normalized_msgs = _normalize_messages(raw_msgs)
+    normalized_msgs = _normalize_messages(raw_msgs, is_roleplay=(effective_mode == "roleplay"))
     sampling = data.get("sampling_params") or get_default_sampling_params(effective_mode)
     scene_bg_url = data.get("scene_background_url")
     if not scene_bg_url and data.get("background_image"):
