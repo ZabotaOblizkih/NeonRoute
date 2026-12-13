@@ -492,7 +492,8 @@ def test_parse_openrouter_free_models_and_worker(isolated_config):
     # Курируемые бесплатные модели (Gemini AI Studio / Groq) также присутствуют
     assert "gemini-3.5-flash-lite" in free_ids
     assert "gemini-flash-latest" in free_ids
-    assert "llama-3.3-70b-versatile" in free_ids
+    assert "openai/gpt-oss-120b" in free_ids
+    assert "qwen/qwen3.8-27b" in free_ids
 
 
 def test_cloud_key_provider_mismatch_and_models_prefix_strip(qapp):
@@ -828,3 +829,180 @@ def test_memory_consolidator_runs_in_cloud_mode_and_90s_idle_delay(isolated_conf
         MemoryConsolidator._instance = prev_consolidator
         _reset_lm_client_singleton()
         _reset_vram_arbiter_singleton()
+
+
+def test_per_preset_keys_chat_filtering_and_context_inference(isolated_config):
+    from utils.config_manager import (
+        get_cloud_key_for_preset,
+        infer_cloud_model_context,
+        is_likely_chat_cloud_model,
+        make_cloud_model_ref,
+        resolve_cloud_config_for_ref,
+        set_cloud_key_for_preset,
+    )
+
+    assert is_likely_chat_cloud_model("gemini-3.5-flash-lite") is True
+    assert is_likely_chat_cloud_model("gemma-4-26b-a4b-it") is True
+    assert is_likely_chat_cloud_model("openai/gpt-oss-120b") is True
+    assert is_likely_chat_cloud_model("qwen/qwen3.8-27b") is True
+    assert is_likely_chat_cloud_model("gemini-2.5-flash-preview-tts") is False
+    assert is_likely_chat_cloud_model("gemini-embedding-001") is False
+    assert is_likely_chat_cloud_model("nano-banana-pro-preview") is False
+    assert is_likely_chat_cloud_model("lyria-3.5") is False
+    assert is_likely_chat_cloud_model("canopylabs/orpheus-arabic-saudi") is False
+    assert is_likely_chat_cloud_model("meta-llama/llama-prompt-guard-2-86m") is False
+    assert is_likely_chat_cloud_model("openai/gpt-oss-safeguard-20b") is False
+
+    assert infer_cloud_model_context("gemini-3.5-flash-lite") == 1048576
+    assert infer_cloud_model_context("gemma-4-26b-a4b-it") == 262144
+    assert infer_cloud_model_context("gpt-4o-mini") == 131072
+
+    cloud_cfg = dict(ConfigManager.load_config()["cloud_api"])
+    set_cloud_key_for_preset(cloud_cfg, "gemini", "AQ.GeminiPerPresetSecret1234567890")
+    set_cloud_key_for_preset(cloud_cfg, "groq", "gsk_GroqPerPresetSecret1234567890")
+    cloud_cfg["models_by_preset"] = {
+        "groq": [
+            {
+                "model_id": "llama-3.3-70b-versatile",
+                "display_name": "Llama 3.3 70B Versatile",
+                "context_length": 131072,
+                "preset": "groq",
+                "base_url": "https://api.groq.com/openai/v1",
+            }
+        ]
+    }
+    ConfigManager.update_setting("cloud_api", cloud_cfg)
+
+    loaded = ConfigManager.load_config()["cloud_api"]
+    assert get_cloud_key_for_preset(loaded, "gemini") == "AQ.GeminiPerPresetSecret1234567890"
+    assert get_cloud_key_for_preset(loaded, "groq") == "gsk_GroqPerPresetSecret1234567890"
+    assert get_cloud_key_for_preset(loaded, "cerebras") == ""
+
+    groq_ref = make_cloud_model_ref("groq", "llama-3.3-70b-versatile")
+    resolved = resolve_cloud_config_for_ref(groq_ref)
+    assert resolved is not None
+    assert resolved["api_key"] == "gsk_GroqPerPresetSecret1234567890"
+    assert resolved["base_url"] == "https://api.groq.com/openai/v1"
+    assert resolved["context_length"] == 131072
+    assert resolved["model_display_name"] == "Llama 3.3 70B Versatile"
+
+
+def test_settings_dialog_auto_context_chat_filter_quick_key_and_mode_propagation(isolated_config, qapp):
+    from PyQt6.QtWidgets import QMainWindow
+    from ui.dialogs.engineer_settings_dialog import ModeModelSettingsDialog
+    from ui.dialogs.model_sampling_dialog import ModelSamplingDialog
+    from ui.dialogs.settings_dialog import SettingsDialog
+
+    win = QMainWindow()
+    win.app_config = {}
+    win.active_lms_model = ""
+    win.current_session = {"mode": "assistant", "model_id": ""}
+    win._save_current_session = MagicMock()
+    win.lm_client = MagicMock()
+    win.lm_client.get_models.return_value = []
+    win.statusBar = MagicMock(return_value=MagicMock())
+
+    dialog = SettingsDialog(win)
+    try:
+        # 1. Быстрая вставка ключа во вкладке «Бесплатные модели» (без карты)
+        groq_edit = dialog._quick_key_rows["groq"]["edit"]
+        groq_edit.setText("gsk_QuickFreeGroqKey1234567890")
+        dialog._on_quick_free_key_apply("groq", groq_edit)
+        assert dialog._quick_key_rows["groq"]["label_state"].text() == "✅ Ключ сохранён"
+
+        # 2. Переключение на Gemini AI Studio, загрузка /models с фильтрацией TTS/Embedding и автоконтекстом
+        gem_idx = dialog.combo_cloud_preset.findData("gemini")
+        dialog.combo_cloud_preset.setCurrentIndex(gem_idx)
+        assert dialog.btn_cloud_get_key.isHidden() is False
+        assert dialog._current_cloud_key_url == "https://aistudio.google.com/api-keys"
+        dialog.edit_cloud_api_key.setText("AQ.GeminiKeyForFetchTest1234567890")
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "data": [
+                {"id": "models/gemini-2.5-flash-preview-tts", "display_name": "Gemini 2.5 Flash TTS"},
+                {"id": "models/gemini-embedding-001", "display_name": "Gemini Embedding 001"},
+                {"id": "models/gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash Lite"},
+                {"id": "models/gemma-4-26b-a4b-it", "display_name": "Gemma 4 26B A4B IT"},
+            ]
+        }
+        with patch("requests.get", return_value=mock_resp):
+            dialog._on_cloud_test_clicked()
+            dialog._cloud_fetch_worker.wait(3000)
+            qapp.processEvents()
+
+        items = [dialog.combo_cloud_model.itemText(i) for i in range(dialog.combo_cloud_model.count())]
+        assert items == ["gemini-3.5-flash-lite", "gemma-4-26b-a4b-it"]
+        # Контекст для gemini-3.5-flash-lite выставлен автоматически на 1M
+        assert dialog.combo_cloud_ctx.currentData() == 1048576
+
+        dialog.switch_cloud_enabled.setChecked(True)
+        dialog._on_cloud_save_clicked()
+
+        # 3. Загруженные по ключу модели автоматически доступны в ModeModelSettingsDialog
+        mode_dlg = ModeModelSettingsDialog(parent=win)
+        try:
+            avail = mode_dlg._get_available_models()
+            assert "cloud::gemini::gemini-3.5-flash-lite" in avail
+            assert "cloud::gemini::gemma-4-26b-a4b-it" in avail
+        finally:
+            mode_dlg.reject()
+
+        # 4. ModelSamplingDialog блокирует локальные llama.cpp-сэмплеры в облачном режиме и расширяет контекст
+        sampling_dlg = ModelSamplingDialog(
+            parent=win,
+            mode="assistant",
+            model_name="cloud::gemini::gemini-3.5-flash-lite",
+            current_params={"temperature": 0.7},
+        )
+        try:
+            assert sampling_dlg._max_ctx_limit == 1048576
+            assert sampling_dlg.spin_min_p.isEnabled() is False
+            assert sampling_dlg.spin_dry.isEnabled() is False
+            assert sampling_dlg.spin_xtc_prob.isEnabled() is False
+            assert sampling_dlg.spin_temp.isEnabled() is True
+            assert sampling_dlg.spin_top_p.isEnabled() is True
+        finally:
+            sampling_dlg.reject()
+    finally:
+        dialog.reject()
+        win.close()
+
+
+def test_legacy_cloud_key_preserved_when_switching_to_another_provider(isolated_config, qapp):
+    from PyQt6.QtWidgets import QMainWindow
+    from ui.dialogs.settings_dialog import SettingsDialog
+    from utils.config_manager import get_cloud_key_for_preset
+
+    # Имитируем старый config.json до появления api_keys_by_preset (ключ был только в cloud_api.api_key)
+    raw_legacy = {
+        "cloud_api": {
+            "enabled": True,
+            "preset": "gemini",
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "api_key": dpapi_encrypt("AQ.LegacyGeminiKey1234567890123456"),
+            "model_id": "gemini-3.5-flash-lite",
+            "context_length": 1048576,
+        }
+    }
+    ConfigManager.save_config(raw_legacy)
+
+    win = QMainWindow()
+    win.app_config = {}
+    win.statusBar = MagicMock(return_value=MagicMock())
+
+    dlg = SettingsDialog(win)
+    try:
+        groq_idx = dlg.combo_cloud_preset.findData("groq")
+        dlg.combo_cloud_preset.setCurrentIndex(groq_idx)
+        dlg.edit_cloud_api_key.setText("gsk_NewGroqKey1234567890123456")
+        dlg.combo_cloud_model.setText("openai/gpt-oss-120b")
+        dlg._on_cloud_save_clicked()
+
+        loaded = ConfigManager.load_config()["cloud_api"]
+        assert get_cloud_key_for_preset(loaded, "groq") == "gsk_NewGroqKey1234567890123456"
+        assert get_cloud_key_for_preset(loaded, "gemini") == "AQ.LegacyGeminiKey1234567890123456"
+    finally:
+        dlg.reject()
+        win.close()

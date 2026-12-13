@@ -15,8 +15,8 @@ Refactored from legacy cascade popup menu into a unified Windows 11 Fluent Desig
 import os
 from typing import TYPE_CHECKING, Optional, Dict, Any
 
-from PyQt6.QtCore import Qt, QPoint, QSize, QThread, pyqtSignal
-from PyQt6.QtGui import QFont, QCursor, QColor, QPixmap, QImage
+from PyQt6.QtCore import Qt, QPoint, QSize, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QFont, QCursor, QColor, QPixmap, QImage, QDesktopServices
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -61,15 +61,27 @@ if TYPE_CHECKING:
     from ui.main_window import MainWindow
 
 
-CLOUD_PROVIDER_PRESETS = [
-    ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
-    ("openai", "OpenAI", "https://api.openai.com/v1"),
-    ("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
-    ("groq", "Groq", "https://api.groq.com/openai/v1"),
-    ("gemini", "Google Gemini AI Studio", "https://generativelanguage.googleapis.com/v1beta/openai"),
-    ("mistral", "Mistral AI", "https://api.mistral.ai/v1"),
-    ("custom", "Custom (OpenAI-compatible)", ""),
-]
+def _build_cloud_provider_presets() -> list:
+    from utils.config_manager import CLOUD_PROVIDER_METADATA
+    order = (
+        "openrouter",
+        "gemini",
+        "groq",
+        "cerebras",
+        "mistral",
+        "huggingface",
+        "deepseek",
+        "openai",
+        "custom",
+    )
+    out = []
+    for pid in order:
+        meta = CLOUD_PROVIDER_METADATA.get(pid, {})
+        out.append((pid, str(meta.get("label") or pid), str(meta.get("base_url") or "")))
+    return out
+
+
+CLOUD_PROVIDER_PRESETS = _build_cloud_provider_presets()
 
 CLOUD_CONTEXT_PRESETS = [
     ("16K (16 384)", 16384),
@@ -77,6 +89,7 @@ CLOUD_CONTEXT_PRESETS = [
     ("64K (65 536)", 65536),
     ("128K (131 072)", 131072),
     ("200K (200 000)", 200000),
+    ("256K (262 144)", 262144),
     ("1M (1 048 576)", 1048576),
 ]
 
@@ -88,6 +101,7 @@ CURATED_FREE_CLOUD_MODELS = [
         "provider_label": "Google Gemini AI Studio",
         "preset": "gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "key_url": "https://aistudio.google.com/api-keys",
         "requires_key": True,
         "is_free": True,
     },
@@ -98,6 +112,7 @@ CURATED_FREE_CLOUD_MODELS = [
         "provider_label": "Google Gemini AI Studio",
         "preset": "gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "key_url": "https://aistudio.google.com/api-keys",
         "requires_key": True,
         "is_free": True,
     },
@@ -108,6 +123,7 @@ CURATED_FREE_CLOUD_MODELS = [
         "provider_label": "Google Gemini AI Studio",
         "preset": "gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "key_url": "https://aistudio.google.com/api-keys",
         "requires_key": True,
         "is_free": True,
     },
@@ -118,26 +134,73 @@ CURATED_FREE_CLOUD_MODELS = [
         "provider_label": "Google Gemini AI Studio",
         "preset": "gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "key_url": "https://aistudio.google.com/api-keys",
         "requires_key": True,
         "is_free": True,
     },
     {
-        "model_id": "llama-3.3-70b-versatile",
-        "display_name": "Meta: Llama 3.3 70B Versatile (Groq Free Tier)",
+        "model_id": "openai/gpt-oss-120b",
+        "display_name": "OpenAI: GPT OSS 120B (Groq Free Tier)",
         "context_length": 131072,
         "provider_label": "Groq",
         "preset": "groq",
         "base_url": "https://api.groq.com/openai/v1",
+        "key_url": "https://console.groq.com/keys",
         "requires_key": True,
         "is_free": True,
     },
     {
-        "model_id": "qwen/qwen3-32b",
-        "display_name": "Qwen: Qwen3 32B (Groq Free Tier)",
+        "model_id": "qwen/qwen3.8-27b",
+        "display_name": "Qwen: Qwen 3.8 27B (Groq Free Tier)",
         "context_length": 131072,
         "provider_label": "Groq",
         "preset": "groq",
         "base_url": "https://api.groq.com/openai/v1",
+        "key_url": "https://console.groq.com/keys",
+        "requires_key": True,
+        "is_free": True,
+    },
+    {
+        "model_id": "openai/gpt-oss-20b",
+        "display_name": "OpenAI: GPT OSS 20B (Groq Free Tier)",
+        "context_length": 131072,
+        "provider_label": "Groq",
+        "preset": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "key_url": "https://console.groq.com/keys",
+        "requires_key": True,
+        "is_free": True,
+    },
+    {
+        "model_id": "qwen-3-32b",
+        "display_name": "Qwen: Qwen3 32B (Cerebras Free Tier)",
+        "context_length": 131072,
+        "provider_label": "Cerebras",
+        "preset": "cerebras",
+        "base_url": "https://api.cerebras.ai/v1",
+        "key_url": "https://cloud.cerebras.ai",
+        "requires_key": True,
+        "is_free": True,
+    },
+    {
+        "model_id": "llama3.1-8b",
+        "display_name": "Meta: Llama 3.1 8B (Cerebras Free Tier)",
+        "context_length": 131072,
+        "provider_label": "Cerebras",
+        "preset": "cerebras",
+        "base_url": "https://api.cerebras.ai/v1",
+        "key_url": "https://cloud.cerebras.ai",
+        "requires_key": True,
+        "is_free": True,
+    },
+    {
+        "model_id": "Qwen/Qwen2.5-72B-Instruct",
+        "display_name": "Qwen: Qwen 2.5 72B Instruct (Hugging Face Free Tier)",
+        "context_length": 131072,
+        "provider_label": "Hugging Face Inference",
+        "preset": "huggingface",
+        "base_url": "https://router.huggingface.co/v1",
+        "key_url": "https://huggingface.co/settings/tokens",
         "requires_key": True,
         "is_free": True,
     },
@@ -148,10 +211,13 @@ CURATED_FREE_CLOUD_MODELS = [
         "provider_label": "Mistral AI",
         "preset": "mistral",
         "base_url": "https://api.mistral.ai/v1",
+        "key_url": "https://console.mistral.ai/api-keys",
         "requires_key": True,
         "is_free": True,
     },
 ]
+
+_FREE_KEY_GUIDE_PRESETS = ("gemini", "openrouter", "groq", "cerebras", "huggingface")
 
 
 def _detect_cloud_key_provider_mismatch(base_url: str, api_key: str) -> Optional[str]:
@@ -174,6 +240,16 @@ def _detect_cloud_key_provider_mismatch(base_url: str, api_key: str) -> Optional
         return (
             "Введён ключ Groq (gsk_...), но выбран другой провайдер/URL "
             f"({base_url}). Переключите провайдера на «Groq» или введите ключ выбранного сервиса."
+        )
+    if key.startswith("csk-") and "cerebras.ai" not in url:
+        return (
+            "Введён ключ Cerebras (csk-...), но выбран другой провайдер/URL "
+            f"({base_url}). Переключите провайдера на «Cerebras» или введите ключ выбранного сервиса."
+        )
+    if key.startswith("hf_") and "huggingface.co" not in url:
+        return (
+            "Введён токен Hugging Face (hf_...), но выбран другой провайдер/URL "
+            f"({base_url}). Переключите провайдера на «Hugging Face Inference» или введите ключ выбранного сервиса."
         )
     return None
 
@@ -225,6 +301,7 @@ def parse_openrouter_free_models(payload: Any) -> list:
             "provider_label": "OpenRouter",
             "preset": "openrouter",
             "base_url": "https://openrouter.ai/api/v1",
+            "key_url": "https://openrouter.ai/settings/keys",
             "requires_key": True,
             "is_free": True,
         })
@@ -242,18 +319,26 @@ class FreeCloudModelsWorker(QThread):
         base_url: str = "",
         api_key: str = "",
         timeout: float = 10.0,
+        extra_providers: Optional[list] = None,
     ):
         super().__init__(parent=None)
         self._preset = (preset or "openrouter").strip().lower()
         self._base_url = (base_url or "").strip().rstrip("/")
         self._api_key = (api_key or "").strip()
         self._timeout = float(timeout)
+        self._extra_providers = list(extra_providers or [])
 
     def run(self):
         if self.isInterruptionRequested():
             return
 
         import requests
+        from utils.config_manager import (
+            CLOUD_PROVIDER_METADATA,
+            infer_cloud_model_context,
+            is_likely_chat_cloud_model,
+        )
+
         collected = []
         seen_keys = set()
         notes = []
@@ -293,12 +378,29 @@ class FreeCloudModelsWorker(QThread):
 
         curated_by_id = {m["model_id"]: m for m in CURATED_FREE_CLOUD_MODELS}
 
-        # 2. Доп. опрос активного free-tier провайдера при наличии ключа
-        if self._preset in ("groq", "gemini", "mistral", "custom") and self._api_key and self._base_url:
+        # 2. Доп. опрос активного и сохранённых free-tier провайдеров, где уже есть ключ
+        probe_list = []
+        seen_probes = set()
+        for p_id, p_url, p_key in [(self._preset, self._base_url, self._api_key)] + list(self._extra_providers):
+            pid_c = str(p_id or "").strip().lower()
+            purl_c = str(p_url or "").strip().rstrip("/")
+            pkey_c = str(p_key or "").strip()
+            if (
+                pid_c in ("groq", "gemini", "mistral", "cerebras", "huggingface", "custom")
+                and purl_c
+                and pkey_c
+                and (pid_c, purl_c) not in seen_probes
+            ):
+                seen_probes.add((pid_c, purl_c))
+                probe_list.append((pid_c, purl_c, pkey_c))
+
+        for pid_c, purl_c, pkey_c in probe_list:
+            if self.isInterruptionRequested():
+                return
             try:
                 prov_resp = requests.get(
-                    f"{self._base_url}/models",
-                    headers={"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"},
+                    f"{purl_c}/models",
+                    headers={"Authorization": f"Bearer {pkey_c}", "Accept": "application/json"},
                     timeout=self._timeout,
                 )
                 if self.isInterruptionRequested():
@@ -307,14 +409,17 @@ class FreeCloudModelsWorker(QThread):
                     pdata = prov_resp.json()
                     raw_items = pdata.get("data", []) if isinstance(pdata, dict) else []
                     added_prov = 0
+                    p_meta = CLOUD_PROVIDER_METADATA.get(pid_c, {})
                     for item in raw_items:
                         if not isinstance(item, dict) or not item.get("id"):
                             continue
                         raw_id = str(item["id"]).strip()
-                        clean_id = raw_id.removeprefix("models/")
+                        clean_id = raw_id[7:] if raw_id.startswith("models/") else raw_id
+                        if not is_likely_chat_cloud_model(clean_id):
+                            continue
                         cur_meta = curated_by_id.get(clean_id) or curated_by_id.get(raw_id)
                         disp = (
-                            str(item.get("displayName") or item.get("name") or "").strip()
+                            str(item.get("displayName") or item.get("display_name") or item.get("name") or "").strip()
                             or (cur_meta["display_name"] if cur_meta else clean_id)
                         )
                         try:
@@ -322,34 +427,33 @@ class FreeCloudModelsWorker(QThread):
                                 item.get("context_window")
                                 or item.get("inputTokenLimit")
                                 or item.get("context_length")
-                                or (cur_meta["context_length"] if cur_meta else 65536)
+                                or (cur_meta["context_length"] if cur_meta else 0)
+                                or infer_cloud_model_context(clean_id, fallback=65536)
                             )
                         except (ValueError, TypeError):
-                            ctx_val = 65536
+                            ctx_val = infer_cloud_model_context(clean_id, fallback=65536)
                         prov_lbl = (
                             cur_meta["provider_label"]
                             if cur_meta
-                            else next(
-                                (lbl for pid, lbl, _ in CLOUD_PROVIDER_PRESETS if pid == self._preset),
-                                self._preset.upper(),
-                            )
+                            else str(p_meta.get("label") or pid_c.upper())
                         )
                         _append_entry({
                             "model_id": clean_id,
                             "display_name": disp,
                             "context_length": max(4096, ctx_val),
                             "provider_label": prov_lbl,
-                            "preset": self._preset,
-                            "base_url": self._base_url,
-                            "requires_key": True,
+                            "preset": pid_c,
+                            "base_url": purl_c,
+                            "key_url": str(p_meta.get("key_url") or ""),
+                            "requires_key": bool(p_meta.get("requires_key", True)),
                             "is_free": True,
                         })
                         added_prov += 1
-                    notes.append(f"{self._preset}: {added_prov}")
+                    notes.append(f"{pid_c}: {added_prov}")
             except Exception:
                 pass
 
-        # 3. Курируемый справочник бесплатных эндпоинтов (Gemini AI Studio, Groq, Mistral)
+        # 3. Курируемый справочник бесплатных эндпоинтов (Gemini AI Studio, Groq, Cerebras, HF, Mistral)
         for cur in CURATED_FREE_CLOUD_MODELS:
             _append_entry(cur)
 
@@ -362,11 +466,12 @@ class _CloudModelsFetchWorker(QThread):
 
     finished_sig = pyqtSignal(bool, list, str)
 
-    def __init__(self, base_url: str, api_key: str, timeout: float = 10.0):
+    def __init__(self, base_url: str, api_key: str, timeout: float = 10.0, preset: str = ""):
         super().__init__(parent=None)
         self._base_url = (base_url or "").strip().rstrip("/")
         self._api_key = (api_key or "").strip()
         self._timeout = float(timeout)
+        self._preset = (preset or "").strip().lower()
         self.fetched_meta: Dict[str, Dict[str, Any]] = {}
 
     def run(self):
@@ -382,6 +487,8 @@ class _CloudModelsFetchWorker(QThread):
             return
 
         import requests
+        from utils.config_manager import infer_cloud_model_context, is_likely_chat_cloud_model
+
         endpoint = f"{self._base_url}/models"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -411,19 +518,44 @@ class _CloudModelsFetchWorker(QThread):
 
             payload = resp.json()
             raw_list = payload.get("data", []) if isinstance(payload, dict) else []
-            models = []
+            all_models = []
+            chat_models = []
             for item in raw_list:
                 if isinstance(item, dict) and item.get("id"):
                     raw_mid = str(item["id"]).strip()
                     mid = raw_mid[7:] if raw_mid.startswith("models/") else raw_mid
-                    if mid and mid not in models:
-                        models.append(mid)
-                        disp = str(item.get("name") or item.get("displayName") or mid).strip() or mid
+                    if mid and mid not in all_models:
+                        all_models.append(mid)
+                        if is_likely_chat_cloud_model(mid):
+                            chat_models.append(mid)
+                        disp = (
+                            str(item.get("display_name") or item.get("displayName") or item.get("name") or "").strip()
+                            or mid
+                        )
                         try:
-                            ctx_v = int(item.get("context_length") or item.get("context_window") or 0)
+                            ctx_v = int(
+                                item.get("context_length")
+                                or item.get("context_window")
+                                or item.get("inputTokenLimit")
+                                or 0
+                            )
                         except (ValueError, TypeError):
                             ctx_v = 0
-                        self.fetched_meta[mid] = {"display_name": disp, "context_length": ctx_v}
+                        if ctx_v <= 0:
+                            ctx_v = infer_cloud_model_context(mid, fallback=0)
+                        self.fetched_meta[mid] = {
+                            "display_name": disp,
+                            "context_length": ctx_v,
+                            "preset": self._preset,
+                            "base_url": self._base_url,
+                        }
+            if chat_models:
+                chat_models.sort(
+                    key=lambda m: 1
+                    if 0 < int(self.fetched_meta.get(m, {}).get("context_length") or 0) < 16384
+                    else 0
+                )
+            models = chat_models if chat_models else all_models
             if not models:
                 self.finished_sig.emit(
                     True,
@@ -744,6 +876,14 @@ class SettingsDialog(FramelessDialog):
             ]
             if index < len(keys):
                 self.nav_panel.setCurrentItem(keys[index])
+            if (
+                index == 4
+                and not getattr(self, "_cloud_tab_auto_fetched", False)
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+            ):
+                self._cloud_tab_auto_fetched = True
+                if hasattr(self, "_resolve_effective_cloud_key") and self._resolve_effective_cloud_key():
+                    QTimer.singleShot(120, lambda: self._on_cloud_test_clicked(auto=True))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -780,6 +920,12 @@ class SettingsDialog(FramelessDialog):
                     self.move(geo.topLeft())
 
     def _stop_cloud_worker(self):
+        deb_timer = getattr(self, "_cloud_key_debounce_timer", None)
+        if deb_timer is not None:
+            try:
+                deb_timer.stop()
+            except RuntimeError:
+                pass
         for attr in ("_cloud_fetch_worker", "_free_models_worker"):
             worker = getattr(self, attr, None)
             if worker is not None:
@@ -1293,8 +1439,9 @@ class SettingsDialog(FramelessDialog):
     # =========================================================================
     def _build_cloud_page(self):
         from utils.config_manager import (
+            CLOUD_PROVIDER_METADATA,
             ConfigManager,
-            dpapi_decrypt,
+            get_cloud_key_for_preset,
             get_cloud_model_display_name,
             make_cloud_model_ref,
         )
@@ -1311,7 +1458,7 @@ class SettingsDialog(FramelessDialog):
         layout.addWidget(hdr)
 
         desc = CaptionLabel(
-            "Подключение внешних OpenAI-compatible API (OpenRouter, OpenAI, DeepSeek, Groq, Gemini, Mistral) и каталог бесплатных моделей",
+            "Подключение OpenAI-compatible API (OpenRouter, Gemini AI Studio, Groq, Cerebras, Mistral, Hugging Face, DeepSeek, OpenAI) и бесплатные модели",
             container,
         )
         desc.setStyleSheet("color: #94A3B8; font-size: 13px; margin-bottom: 2px;")
@@ -1320,12 +1467,23 @@ class SettingsDialog(FramelessDialog):
 
         cfg = ConfigManager.load_config()
         cloud_cfg = dict(cfg.get("cloud_api") or {})
-        self._cloud_saved_enc_key = str(cloud_cfg.get("api_key") or "").strip()
+        cur_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
+        cur_plain_key = get_cloud_key_for_preset(cloud_cfg, cur_preset)
+        keys_map = cloud_cfg.get("api_keys_by_preset") if isinstance(cloud_cfg.get("api_keys_by_preset"), dict) else {}
+        self._cloud_saved_enc_key = str(keys_map.get(cur_preset) or cloud_cfg.get("api_key") or "").strip()
         self._cloud_model_meta: Dict[str, Dict[str, Any]] = {}
         self._free_models_catalog: list = list(CURATED_FREE_CLOUD_MODELS)
         self._free_model_cards: list = []
         self._free_tab_auto_fetched: bool = False
-        has_saved_key = bool(dpapi_decrypt(self._cloud_saved_enc_key))
+        self._cloud_tab_auto_fetched: bool = False
+        self._cloud_test_silent: bool = False
+        self._quick_key_rows: Dict[str, Dict[str, Any]] = {}
+        has_saved_key = bool(cur_plain_key)
+
+        self._cloud_key_debounce_timer = QTimer(self)
+        self._cloud_key_debounce_timer.setSingleShot(True)
+        self._cloud_key_debounce_timer.setInterval(750)
+        self._cloud_key_debounce_timer.timeout.connect(lambda: self._on_cloud_test_clicked(auto=True))
 
         # Индикатор текущей активной облачной модели
         self.lbl_active_cloud_model = QLabel(container)
@@ -1341,7 +1499,7 @@ class SettingsDialog(FramelessDialog):
         init_disp = str(cloud_cfg.get("model_display_name") or "").strip()
         if init_mid and not init_disp:
             init_disp = get_cloud_model_display_name(
-                make_cloud_model_ref(str(cloud_cfg.get("preset") or "openrouter"), init_mid),
+                make_cloud_model_ref(cur_preset or "openrouter", init_mid),
                 cfg,
             )
         self._update_active_cloud_model_label(init_disp or init_mid, init_mid)
@@ -1398,7 +1556,6 @@ class SettingsDialog(FramelessDialog):
         self.combo_cloud_preset = ComboBox(conn_widget)
         for _pid, label, _url in CLOUD_PROVIDER_PRESETS:
             self.combo_cloud_preset.addItem(label, userData=_pid)
-        cur_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
         preset_idx = next(
             (i for i, (pid, _, _) in enumerate(CLOUD_PROVIDER_PRESETS) if pid == cur_preset),
             0,
@@ -1411,7 +1568,7 @@ class SettingsDialog(FramelessDialog):
             _make_field_card(
                 FIF.GLOBE,
                 "Провайдер",
-                "Выберите готовый пресет или Custom для произвольного OpenAI-compatible сервера",
+                "Выберите готовый пресет или Custom; ключи каждого провайдера сохраняются отдельно",
                 self.combo_cloud_preset,
             )
         )
@@ -1423,55 +1580,52 @@ class SettingsDialog(FramelessDialog):
             _make_field_card(
                 FIF.LINK if hasattr(FIF, "LINK") else FIF.GLOBE,
                 "Base URL",
-                "Базовый URL OpenAI-compatible API (без /chat/completions)",
+                "Базовый URL OpenAI-compatible API (подставляется автоматически при смене провайдера)",
                 self.edit_cloud_url,
             )
         )
 
-        self.edit_cloud_api_key = PasswordLineEdit(conn_widget)
+        key_row_widget = QWidget(conn_widget)
+        key_row_layout = QHBoxLayout(key_row_widget)
+        key_row_layout.setContentsMargins(0, 0, 0, 0)
+        key_row_layout.setSpacing(6)
+
+        self.edit_cloud_api_key = PasswordLineEdit(key_row_widget)
+        cur_p_label = str(CLOUD_PROVIDER_METADATA.get(cur_preset, {}).get("label") or cur_preset)
         self.edit_cloud_api_key.setPlaceholderText(
-            "Ключ сохранён в DPAPI (введите новый для замены)" if has_saved_key else "sk-..."
+            f"Ключ {cur_p_label} сохранён в DPAPI (введите новый для замены)"
+            if has_saved_key
+            else f"Вставьте API-ключ {cur_p_label}..."
         )
-        group_conn.addSettingCard(
-            _make_field_card(
-                FIF.CERTIFICATE if hasattr(FIF, "CERTIFICATE") else FIF.VPN,
-                "API Key",
-                "Шифруется через Windows DPAPI и не записывается в логи или баг-репорты",
-                self.edit_cloud_api_key,
-            )
+        self.edit_cloud_api_key.textChanged.connect(self._on_cloud_api_key_text_changed)
+        key_row_layout.addWidget(self.edit_cloud_api_key, 1)
+
+        self.btn_cloud_get_key = PushButton("Получить ключ ↗", key_row_widget)
+        self.btn_cloud_get_key.setFixedWidth(132)
+        self.btn_cloud_get_key.clicked.connect(self._on_cloud_open_key_page)
+        key_row_layout.addWidget(self.btn_cloud_get_key)
+        self._update_cloud_get_key_button(cur_preset)
+
+        key_card = SettingCard(
+            icon=FIF.CERTIFICATE if hasattr(FIF, "CERTIFICATE") else FIF.VPN,
+            title="API Key",
+            content="Шифруется через Windows DPAPI; при вводе ключа список моделей подтягивается автоматически",
+            parent=group_conn,
         )
+        key_row_widget.setMinimumWidth(340)
+        key_card.hBoxLayout.addWidget(key_row_widget)
+        key_card.hBoxLayout.addSpacing(16)
+        group_conn.addSettingCard(key_card)
 
         self.combo_cloud_model = EditableComboBox(conn_widget)
-        self.combo_cloud_model.setPlaceholderText("Например: anthropic/claude-3.5-sonnet")
-        cached_models = cloud_cfg.get("cached_models") or []
-        saved_models = cloud_cfg.get("saved_models") or []
-        saved_model_id = str(cloud_cfg.get("model_id") or "").strip()
-        seen_models = []
-        if saved_model_id:
-            seen_models.append(saved_model_id)
-        for item in saved_models:
-            if isinstance(item, dict) and item.get("model_id"):
-                sm_id = str(item["model_id"]).strip()
-                if sm_id:
-                    self._cloud_model_meta[sm_id] = {
-                        "display_name": str(item.get("display_name") or sm_id).strip(),
-                        "context_length": int(item.get("context_length") or 65536),
-                    }
-                    if sm_id not in seen_models:
-                        seen_models.append(sm_id)
-        for m in cached_models:
-            ms = str(m or "").strip()
-            if ms and ms not in seen_models:
-                seen_models.append(ms)
-        if seen_models:
-            self.combo_cloud_model.addItems(seen_models)
-        if saved_model_id:
-            self.combo_cloud_model.setText(saved_model_id)
+        self.combo_cloud_model.setPlaceholderText("Например: gemini-3.5-flash-lite")
+        self._populate_cloud_model_combo_for_preset(cur_preset, cloud_cfg)
+        self.combo_cloud_model.currentTextChanged.connect(self._on_cloud_model_text_changed)
         group_conn.addSettingCard(
             _make_field_card(
                 FIF.ROBOT,
                 "Model ID",
-                "Выберите модель из загруженного списка /models или введите идентификатор вручную",
+                "Доступные по ключу чат-модели подгружаются из /models (можно ввести вручную)",
                 self.combo_cloud_model,
             )
         )
@@ -1488,7 +1642,7 @@ class SettingsDialog(FramelessDialog):
             _make_field_card(
                 FIF.ALIGNMENT if hasattr(FIF, "ALIGNMENT") else FIF.SETTING,
                 "Лимит контекста",
-                "Бюджет контекстного окна для облачной модели (не ограничивается 8 ГБ VRAM)",
+                "Автоматически подбирается под выбранную модель (можно изменить вручную)",
                 self.combo_cloud_ctx,
             )
         )
@@ -1500,7 +1654,7 @@ class SettingsDialog(FramelessDialog):
         action_row.setSpacing(10)
 
         self.btn_cloud_test = PushButton(FIF.SYNC, "Проверить и загрузить модели", conn_widget)
-        self.btn_cloud_test.clicked.connect(self._on_cloud_test_clicked)
+        self.btn_cloud_test.clicked.connect(lambda _=False: self._on_cloud_test_clicked(auto=False))
         action_row.addWidget(self.btn_cloud_test)
 
         self.lbl_cloud_status = CaptionLabel("", conn_widget)
@@ -1522,6 +1676,75 @@ class SettingsDialog(FramelessDialog):
         free_layout.setContentsMargins(0, 4, 0, 0)
         free_layout.setSpacing(10)
 
+        free_notice = CaptionLabel(
+            "Крупным облачным API (Google AI Studio, OpenRouter, Groq, Cerebras, Hugging Face) требуется бесплатный "
+            "API-ключ без привязки карты (~30 сек по ссылкам ниже). Официальных стабильных API совсем без регистрации "
+            "сейчас нет (для локального/анонимного прокси выберите пресет Custom).",
+            free_widget,
+        )
+        free_notice.setWordWrap(True)
+        free_notice.setStyleSheet(
+            "background-color: rgba(56, 189, 248, 0.08); "
+            "border: 1px solid rgba(56, 189, 248, 0.24); "
+            "border-radius: 8px; padding: 8px 12px; color: #CBD5E1; font-size: 12px;"
+        )
+        free_layout.addWidget(free_notice)
+
+        # Блок быстрого получения и ввода бесплатных ключей (без карты)
+        quick_box = QFrame(free_widget)
+        quick_box.setProperty("class", "FreeModelCard")
+        quick_lay = QVBoxLayout(quick_box)
+        quick_lay.setContentsMargins(12, 10, 12, 10)
+        quick_lay.setSpacing(6)
+
+        quick_hdr = BodyLabel("🔑 Бесплатные провайдеры без карты — ссылка на ключ и быстрая активация", quick_box)
+        quick_hdr.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 12px;")
+        quick_lay.addWidget(quick_hdr)
+
+        for q_pid in _FREE_KEY_GUIDE_PRESETS:
+            pmeta = CLOUD_PROVIDER_METADATA.get(q_pid, {})
+            q_label = str(pmeta.get("label") or q_pid)
+            q_url = str(pmeta.get("key_url") or "")
+            q_note = str(pmeta.get("free_tier_note") or "")
+            has_q_key = bool(get_cloud_key_for_preset(cloud_cfg, q_pid))
+
+            q_row = QHBoxLayout()
+            q_row.setSpacing(8)
+
+            lbl_prov = CaptionLabel(f"{q_label}", quick_box)
+            lbl_prov.setFixedWidth(155)
+            lbl_prov.setStyleSheet("color: #E2E8F0; font-weight: 600; font-size: 12px;")
+            lbl_prov.setToolTip(q_note)
+            q_row.addWidget(lbl_prov)
+
+            lbl_state = CaptionLabel("✅ Ключ сохранён" if has_q_key else "Нужен ключ", quick_box)
+            lbl_state.setFixedWidth(98)
+            lbl_state.setStyleSheet(
+                f"color: {'#10B981' if has_q_key else '#F59E0B'}; font-size: 11px; font-weight: 600;"
+            )
+            lbl_state.setToolTip(q_note)
+            q_row.addWidget(lbl_state)
+
+            btn_link = PushButton("Получить ключ ↗", quick_box)
+            btn_link.setFixedWidth(122)
+            btn_link.clicked.connect(lambda _=False, u=q_url: self._open_external_url(u))
+            q_row.addWidget(btn_link)
+
+            edit_qkey = PasswordLineEdit(quick_box)
+            edit_qkey.setMinimumWidth(145)
+            edit_qkey.setPlaceholderText("Ключ сохранён (заменить...)" if has_q_key else "Вставьте ключ...")
+            q_row.addWidget(edit_qkey, 1)
+
+            btn_apply = PushButton("Применить", quick_box)
+            btn_apply.setFixedWidth(88)
+            btn_apply.clicked.connect(lambda _=False, pid=q_pid, ed=edit_qkey: self._on_quick_free_key_apply(pid, ed))
+            q_row.addWidget(btn_apply)
+
+            self._quick_key_rows[q_pid] = {"label_state": lbl_state, "edit": edit_qkey}
+            quick_lay.addLayout(q_row)
+
+        free_layout.addWidget(quick_box)
+
         free_toolbar = QHBoxLayout()
         free_toolbar.setSpacing(8)
 
@@ -1530,13 +1753,21 @@ class SettingsDialog(FramelessDialog):
         self.edit_free_search.textChanged.connect(self._filter_free_models_list)
         free_toolbar.addWidget(self.edit_free_search, 1)
 
+        self.combo_free_filter = ComboBox(free_widget)
+        self.combo_free_filter.addItem("Все бесплатные", userData="all")
+        self.combo_free_filter.addItem("Где уже есть ключ", userData="ready")
+        self.combo_free_filter.currentIndexChanged.connect(
+            lambda _i=0: self._filter_free_models_list(self.edit_free_search.text())
+        )
+        free_toolbar.addWidget(self.combo_free_filter)
+
         self.btn_refresh_free_models = PushButton(FIF.SYNC, "Обновить список бесплатных моделей", free_widget)
         self.btn_refresh_free_models.clicked.connect(self._on_refresh_free_models_clicked)
         free_toolbar.addWidget(self.btn_refresh_free_models)
         free_layout.addLayout(free_toolbar)
 
         self.lbl_free_status = CaptionLabel(
-            "Каталог бесплатных моделей OpenRouter (:free / $0) и провайдеров с бесплатным API-тиром",
+            "Каталог бесплатных моделей OpenRouter (:free) и провайдеров с бесплатным тиром без карты",
             free_widget,
         )
         self.lbl_free_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
@@ -1555,6 +1786,163 @@ class SettingsDialog(FramelessDialog):
 
         page.setWidget(container)
         self.stacked_widget.addWidget(page)
+
+    @staticmethod
+    def _open_external_url(url: str):
+        clean = str(url or "").strip()
+        if clean.startswith(("https://", "http://")):
+            QDesktopServices.openUrl(QUrl(clean))
+
+    def _update_cloud_get_key_button(self, preset: str):
+        if not hasattr(self, "btn_cloud_get_key"):
+            return
+        from utils.config_manager import CLOUD_PROVIDER_METADATA
+        meta = CLOUD_PROVIDER_METADATA.get((preset or "").strip().lower(), {})
+        url = str(meta.get("key_url") or "").strip()
+        self._current_cloud_key_url = url
+        self.btn_cloud_get_key.setVisible(bool(url))
+        if url:
+            self.btn_cloud_get_key.setToolTip(f"Открыть страницу создания API-ключа: {url}")
+
+    def _on_cloud_open_key_page(self):
+        self._open_external_url(getattr(self, "_current_cloud_key_url", ""))
+
+    def _populate_cloud_model_combo_for_preset(self, preset: str, cloud_cfg: Dict[str, Any]):
+        from utils.config_manager import infer_cloud_model_context, is_likely_chat_cloud_model
+
+        pid = (preset or "openrouter").strip().lower()
+        active_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
+        saved_model_id = str(cloud_cfg.get("model_id") or "").strip() if pid == active_preset else ""
+        seen_models = []
+        if saved_model_id:
+            seen_models.append(saved_model_id)
+
+        models_by_preset = cloud_cfg.get("models_by_preset") if isinstance(cloud_cfg.get("models_by_preset"), dict) else {}
+        preset_entries = models_by_preset.get(pid) or []
+        for entry in preset_entries:
+            if isinstance(entry, dict) and entry.get("model_id"):
+                mid = str(entry["model_id"]).strip()
+                if mid:
+                    ctx_v = int(entry.get("context_length") or 0) or infer_cloud_model_context(mid, fallback=65536)
+                    self._cloud_model_meta[mid] = {
+                        "display_name": str(entry.get("display_name") or mid).strip(),
+                        "context_length": ctx_v,
+                        "preset": pid,
+                    }
+                    if mid not in seen_models:
+                        seen_models.append(mid)
+            elif isinstance(entry, str) and entry.strip():
+                mid = entry.strip()
+                if mid not in seen_models:
+                    seen_models.append(mid)
+
+        for item in (cloud_cfg.get("saved_models") or []):
+            if not isinstance(item, dict) or not item.get("model_id"):
+                continue
+            item_p = str(item.get("preset") or "").strip().lower()
+            if item_p and item_p != pid:
+                continue
+            sm_id = str(item["model_id"]).strip()
+            if sm_id:
+                self._cloud_model_meta[sm_id] = {
+                    "display_name": str(item.get("display_name") or sm_id).strip(),
+                    "context_length": int(item.get("context_length") or 65536),
+                    "preset": pid,
+                }
+                if sm_id not in seen_models:
+                    seen_models.append(sm_id)
+
+        if pid == active_preset:
+            for m in (cloud_cfg.get("cached_models") or []):
+                ms = str(m or "").strip()
+                if ms and is_likely_chat_cloud_model(ms) and ms not in seen_models:
+                    seen_models.append(ms)
+
+        self.combo_cloud_model.blockSignals(True)
+        self.combo_cloud_model.clear()
+        if seen_models:
+            self.combo_cloud_model.addItems(seen_models)
+        if saved_model_id:
+            self.combo_cloud_model.setText(saved_model_id)
+        elif seen_models:
+            self.combo_cloud_model.setText(seen_models[0])
+        else:
+            self.combo_cloud_model.clearEditText() if hasattr(self.combo_cloud_model, "clearEditText") else self.combo_cloud_model.setText("")
+        self.combo_cloud_model.blockSignals(False)
+
+    def _on_cloud_api_key_text_changed(self, text: str):
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        clean = (text or "").strip()
+        if len(clean) >= 16 and self.edit_cloud_url.text().strip().startswith(("http://", "https://")):
+            self._cloud_key_debounce_timer.start()
+        else:
+            self._cloud_key_debounce_timer.stop()
+
+    def _on_cloud_model_text_changed(self, text: str):
+        from utils.config_manager import infer_cloud_model_context
+        mid = (text or "").strip()
+        if not mid:
+            return
+        meta = self._cloud_model_meta.get(mid, {})
+        ctx = int(meta.get("context_length") or 0)
+        if ctx <= 0:
+            ctx = infer_cloud_model_context(mid, fallback=0)
+        if ctx > 0 and hasattr(self, "combo_cloud_ctx"):
+            self._set_cloud_context_value(ctx)
+
+    def _refresh_quick_key_row_statuses(self, cloud_cfg: Dict[str, Any]):
+        from utils.config_manager import get_cloud_key_for_preset
+        for q_pid, widgets in getattr(self, "_quick_key_rows", {}).items():
+            has_k = bool(get_cloud_key_for_preset(cloud_cfg, q_pid))
+            lbl = widgets.get("label_state")
+            if lbl is not None:
+                lbl.setText("✅ Ключ сохранён" if has_k else "Нужен ключ")
+                lbl.setStyleSheet(
+                    f"color: {'#10B981' if has_q_key else '#F59E0B'}; font-size: 11px; font-weight: 600;"
+                    if False else
+                    f"color: {'#10B981' if has_k else '#F59E0B'}; font-size: 11px; font-weight: 600;"
+                )
+            ed = widgets.get("edit")
+            if ed is not None:
+                ed.setPlaceholderText("Ключ сохранён (заменить...)" if has_k else "Вставьте бесплатный ключ...")
+
+    def _on_quick_free_key_apply(self, preset_id: str, key_edit: PasswordLineEdit):
+        from utils.config_manager import (
+            CLOUD_PROVIDER_METADATA,
+            ConfigManager,
+            set_cloud_key_for_preset,
+        )
+        raw_key = key_edit.text().strip()
+        if not raw_key:
+            show_toast(self, "Пустой ключ", "Вставьте API-ключ выбранного сервиса.", kind="warning")
+            return
+        cfg = ConfigManager.load_config()
+        cloud_cfg = dict(cfg.get("cloud_api") or {})
+        try:
+            enc = set_cloud_key_for_preset(cloud_cfg, preset_id, raw_key, allow_plaintext_fallback=False)
+        except Exception as exc:
+            show_toast(self, "Ошибка шифрования", str(exc), kind="error")
+            return
+
+        cur_preset = str(cloud_cfg.get("preset") or "").strip().lower()
+        if cur_preset == preset_id:
+            cloud_cfg["api_key"] = enc
+            self._cloud_saved_enc_key = enc
+            p_lbl = str(CLOUD_PROVIDER_METADATA.get(preset_id, {}).get("label") or preset_id)
+            self.edit_cloud_api_key.setPlaceholderText(
+                f"Ключ {p_lbl} сохранён в DPAPI (введите новый для замены)"
+            )
+
+        ConfigManager.update_setting("cloud_api", cloud_cfg)
+        self._sync_cloud_config_to_window(cloud_cfg)
+        key_edit.clear()
+        self._refresh_quick_key_row_statuses(cloud_cfg)
+        self._render_free_models_list(self._free_models_catalog)
+        p_label = str(CLOUD_PROVIDER_METADATA.get(preset_id, {}).get("label") or preset_id)
+        show_toast(self, "Ключ сохранён", f"API-ключ для {p_label} зашифрован в DPAPI.", kind="success")
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._on_refresh_free_models_clicked()
 
     def _update_active_cloud_model_label(self, display_name: str, model_id: str = ""):
         if not hasattr(self, "lbl_active_cloud_model"):
@@ -1594,6 +1982,8 @@ class SettingsDialog(FramelessDialog):
     def _on_refresh_free_models_clicked(self):
         if getattr(self, "_free_models_worker", None) and self._free_models_worker.isRunning():
             return
+        from utils.config_manager import CLOUD_PRESET_BASE_URLS, ConfigManager, get_cloud_key_for_preset
+
         idx_preset = self.combo_cloud_preset.currentIndex()
         preset_id = (
             CLOUD_PROVIDER_PRESETS[idx_preset][0]
@@ -1602,6 +1992,15 @@ class SettingsDialog(FramelessDialog):
         )
         base_url = self.edit_cloud_url.text().strip()
         api_key = self._resolve_effective_cloud_key()
+
+        cfg = ConfigManager.load_config()
+        cloud_cfg = dict(cfg.get("cloud_api") or {})
+        extra_providers = []
+        for pid in ("gemini", "groq", "cerebras", "mistral", "huggingface"):
+            p_key = get_cloud_key_for_preset(cloud_cfg, pid)
+            p_url = CLOUD_PRESET_BASE_URLS.get(pid, "")
+            if p_key and p_url:
+                extra_providers.append((pid, p_url, p_key))
 
         self.btn_refresh_free_models.setEnabled(False)
         self.lbl_free_status.setText("⏳ Загрузка каталога бесплатных моделей OpenRouter и free-tier API...")
@@ -1612,6 +2011,7 @@ class SettingsDialog(FramelessDialog):
             base_url=base_url,
             api_key=api_key,
             timeout=10.0,
+            extra_providers=extra_providers,
         )
         self._free_models_worker = worker
         worker.finished_sig.connect(self._on_free_models_fetched)
@@ -1637,6 +2037,11 @@ class SettingsDialog(FramelessDialog):
             self.lbl_free_status.setStyleSheet("color: #F59E0B; font-size: 12px;")
 
     def _render_free_models_list(self, entries: list):
+        from utils.config_manager import CLOUD_PROVIDER_METADATA, ConfigManager, get_cloud_key_for_preset
+
+        cfg = ConfigManager.load_config()
+        cloud_cfg = dict(cfg.get("cloud_api") or {})
+
         layout = self.free_models_list_layout
         while layout.count() > 0:
             item = layout.takeAt(0)
@@ -1651,9 +2056,17 @@ class SettingsDialog(FramelessDialog):
                 continue
             model_id = str(entry.get("model_id") or "").strip()
             display_name = str(entry.get("display_name") or model_id).strip()
-            provider_label = str(entry.get("provider_label") or entry.get("preset") or "API").strip()
+            preset = str(entry.get("preset") or "openrouter").strip().lower()
+            provider_label = str(entry.get("provider_label") or preset or "API").strip()
             ctx_len = int(entry.get("context_length") or 32768)
             ctx_k = f"{ctx_len // 1024}K" if ctx_len >= 1024 else str(ctx_len)
+            key_url = str(
+                entry.get("key_url")
+                or CLOUD_PROVIDER_METADATA.get(preset, {}).get("key_url")
+                or ""
+            ).strip()
+            requires_key = bool(entry.get("requires_key", True))
+            has_prov_key = (not requires_key) or bool(get_cloud_key_for_preset(cloud_cfg, preset))
 
             card = QFrame(self.free_models_container)
             card.setProperty("class", "FreeModelCard")
@@ -1678,10 +2091,28 @@ class SettingsDialog(FramelessDialog):
                 "padding: 1px 6px; font-weight: 700; font-size: 10px;"
             )
             title_row.addWidget(badge)
+
+            key_badge = CaptionLabel("✅ Ключ готов" if has_prov_key else "🔑 Нужен ключ", card)
+            key_badge.setStyleSheet(
+                (
+                    "background-color: rgba(16, 185, 129, 0.12); color: #34D399; "
+                    "border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 4px; padding: 1px 6px; font-size: 10px;"
+                )
+                if has_prov_key
+                else (
+                    "background-color: rgba(245, 158, 11, 0.14); color: #FBBF24; "
+                    "border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 4px; padding: 1px 6px; font-size: 10px;"
+                )
+            )
+            title_row.addWidget(key_badge)
             title_row.addStretch(1)
             info_col.addLayout(title_row)
 
-            key_hint = "бесплатный API-ключ" if entry.get("requires_key", True) else "без ключа"
+            key_hint = (
+                "бесплатный API-ключ сохранён"
+                if (requires_key and has_prov_key)
+                else ("бесплатный API-ключ без карты" if requires_key else "без ключа")
+            )
             lbl_meta = CaptionLabel(f"{provider_label} • {ctx_k} ctx • {model_id} ({key_hint})", card)
             lbl_meta.setStyleSheet("color: #94A3B8; font-size: 11px;")
             lbl_meta.setWordWrap(True)
@@ -1689,11 +2120,17 @@ class SettingsDialog(FramelessDialog):
 
             row.addLayout(info_col, 1)
 
+            if key_url and not has_prov_key:
+                btn_get_key = PushButton("Получить ключ ↗", card)
+                btn_get_key.clicked.connect(lambda _=False, u=key_url: self._open_external_url(u))
+                row.addWidget(btn_get_key)
+
             btn_pick = PushButton("Выбрать и сделать активной", card)
             btn_pick.clicked.connect(lambda _=False, e=dict(entry): self._select_free_cloud_model(e))
             row.addWidget(btn_pick)
 
             card._search_blob = f"{display_name} {model_id} {provider_label}".lower()
+            card._has_prov_key = has_prov_key
             card._model_entry = dict(entry)
             self._free_model_cards.append(card)
             layout.addWidget(card)
@@ -1703,14 +2140,23 @@ class SettingsDialog(FramelessDialog):
 
     def _filter_free_models_list(self, query: str):
         q = (query or "").strip().lower()
+        only_ready = bool(
+            hasattr(self, "combo_free_filter")
+            and self.combo_free_filter.currentData() == "ready"
+        )
         for card in getattr(self, "_free_model_cards", []):
             blob = getattr(card, "_search_blob", "")
-            card.setVisible(not q or q in blob)
+            has_k = getattr(card, "_has_prov_key", True)
+            visible = (not q or q in blob) and (not only_ready or has_k)
+            card.setVisible(visible)
 
     def _select_free_cloud_model(self, entry: Dict[str, Any]):
         from utils.config_manager import (
             CLOUD_PRESET_BASE_URLS,
+            CLOUD_PROVIDER_METADATA,
             ConfigManager,
+            dpapi_encrypt,
+            get_cloud_key_for_preset,
             make_cloud_model_ref,
             upsert_saved_cloud_model,
         )
@@ -1726,6 +2172,14 @@ class SettingsDialog(FramelessDialog):
         except (ValueError, TypeError):
             ctx_len = 65536
 
+        cfg = ConfigManager.load_config()
+        cloud_cfg = dict(cfg.get("cloud_api") or {})
+        preset_plain_key = get_cloud_key_for_preset(cloud_cfg, preset)
+        keys_map = cloud_cfg.get("api_keys_by_preset") if isinstance(cloud_cfg.get("api_keys_by_preset"), dict) else {}
+        preset_enc_key = str(keys_map.get(preset) or "").strip()
+        if not preset_enc_key and preset_plain_key:
+            preset_enc_key = dpapi_encrypt(preset_plain_key)
+
         # Подставляем значения в контролы вкладки «Подключение и модель»
         preset_idx = next(
             (i for i, (pid, _, _) in enumerate(CLOUD_PROVIDER_PRESETS) if pid == preset),
@@ -1735,24 +2189,36 @@ class SettingsDialog(FramelessDialog):
             self.combo_cloud_preset.blockSignals(True)
             self.combo_cloud_preset.setCurrentIndex(preset_idx)
             self.combo_cloud_preset.blockSignals(False)
+        self._update_cloud_get_key_button(preset)
         if base_url:
             self.edit_cloud_url.setText(base_url)
+
+        self._cloud_saved_enc_key = preset_enc_key
+        p_label = str(CLOUD_PROVIDER_METADATA.get(preset, {}).get("label") or preset)
+        self.edit_cloud_api_key.setPlaceholderText(
+            f"Ключ {p_label} сохранён в DPAPI (введите новый для замены)"
+            if preset_plain_key
+            else f"Вставьте API-ключ {p_label}..."
+        )
 
         self._cloud_model_meta[model_id] = {
             "display_name": display_name,
             "context_length": ctx_len,
+            "preset": preset,
         }
         existing_items = [self.combo_cloud_model.itemText(i).strip() for i in range(self.combo_cloud_model.count())]
+        self.combo_cloud_model.blockSignals(True)
         if model_id not in existing_items:
             self.combo_cloud_model.addItem(model_id)
         self.combo_cloud_model.setText(model_id)
+        self.combo_cloud_model.blockSignals(False)
         self._set_cloud_context_value(ctx_len)
 
-        cfg = ConfigManager.load_config()
-        cloud_cfg = dict(cfg.get("cloud_api") or {})
         cloud_cfg["preset"] = preset
         if base_url:
             cloud_cfg["base_url"] = base_url
+        if preset_enc_key or keys_map:
+            cloud_cfg["api_key"] = preset_enc_key
         cloud_cfg["model_id"] = model_id
         cloud_cfg["model_display_name"] = display_name
         cloud_cfg["context_length"] = ctx_len
@@ -1778,16 +2244,31 @@ class SettingsDialog(FramelessDialog):
         ConfigManager.update_setting("cloud_api", cloud_cfg)
         self._sync_cloud_config_to_window(cloud_cfg)
         self._update_active_cloud_model_label(display_name, model_id)
+        self._refresh_quick_key_row_statuses(cloud_cfg)
 
+        eff_key = self._resolve_effective_cloud_key()
         mismatch = _detect_cloud_key_provider_mismatch(
             str(cloud_cfg.get("base_url") or ""),
-            self._resolve_effective_cloud_key(),
+            eff_key,
         )
         if mismatch:
             show_toast(
                 self,
                 "Проверьте API-ключ",
                 f"Выбрана модель {display_name}, но ключ не совпадает с провайдером: {mismatch}",
+                kind="warning",
+            )
+            return
+
+        if entry.get("requires_key", True) and not eff_key:
+            key_url = str(
+                entry.get("key_url") or CLOUD_PROVIDER_METADATA.get(preset, {}).get("key_url") or ""
+            ).strip()
+            hint = f" (ссылка: {key_url})" if key_url else ""
+            show_toast(
+                self,
+                "Нужен бесплатный API-ключ",
+                f"Модель {display_name} выбрана. Получите и вставьте ключ {p_label}{hint}.",
                 kind="warning",
             )
             return
@@ -1800,10 +2281,33 @@ class SettingsDialog(FramelessDialog):
         )
 
     def _on_cloud_preset_changed(self, index: int):
-        if 0 <= index < len(CLOUD_PROVIDER_PRESETS):
-            pid, _label, default_url = CLOUD_PROVIDER_PRESETS[index]
-            if pid != "custom" and default_url:
-                self.edit_cloud_url.setText(default_url)
+        if not (0 <= index < len(CLOUD_PROVIDER_PRESETS)):
+            return
+        from utils.config_manager import CLOUD_PROVIDER_METADATA, ConfigManager, get_cloud_key_for_preset
+
+        pid, label, default_url = CLOUD_PROVIDER_PRESETS[index]
+        if pid != "custom" and default_url:
+            self.edit_cloud_url.setText(default_url)
+        self._update_cloud_get_key_button(pid)
+
+        cfg = ConfigManager.load_config()
+        cloud_cfg = dict(cfg.get("cloud_api") or {})
+        keys_map = cloud_cfg.get("api_keys_by_preset") if isinstance(cloud_cfg.get("api_keys_by_preset"), dict) else {}
+        plain_k = get_cloud_key_for_preset(cloud_cfg, pid)
+        self._cloud_saved_enc_key = str(keys_map.get(pid) or (cloud_cfg.get("api_key") if pid == cloud_cfg.get("preset") else "") or "").strip()
+        if not self.edit_cloud_api_key.text().strip():
+            self.edit_cloud_api_key.setPlaceholderText(
+                f"Ключ {label} сохранён в DPAPI (введите новый для замены)"
+                if plain_k
+                else f"Вставьте API-ключ {label}..."
+            )
+        self._populate_cloud_model_combo_for_preset(pid, cloud_cfg)
+        cur_mid = self.combo_cloud_model.currentText().strip()
+        if cur_mid:
+            self._on_cloud_model_text_changed(cur_mid)
+
+        if plain_k and not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._on_cloud_test_clicked(auto=True)
 
     def _resolve_effective_cloud_key(self) -> str:
         from utils.config_manager import dpapi_decrypt
@@ -1812,24 +2316,40 @@ class SettingsDialog(FramelessDialog):
             return entered
         return dpapi_decrypt(getattr(self, "_cloud_saved_enc_key", ""))
 
-    def _on_cloud_test_clicked(self):
+    def _on_cloud_test_clicked(self, auto: bool = False):
         if getattr(self, "_cloud_fetch_worker", None) and self._cloud_fetch_worker.isRunning():
             return
         base_url = self.edit_cloud_url.text().strip()
         api_key = self._resolve_effective_cloud_key()
+        if auto and (not api_key or not base_url.startswith(("http://", "https://"))):
+            return
+        idx_preset = self.combo_cloud_preset.currentIndex()
+        preset_id = (
+            CLOUD_PROVIDER_PRESETS[idx_preset][0]
+            if 0 <= idx_preset < len(CLOUD_PROVIDER_PRESETS)
+            else ""
+        )
+        self._cloud_test_silent = bool(auto)
         self.btn_cloud_test.setEnabled(False)
-        self.lbl_cloud_status.setText("⏳ Проверка подключения и загрузка /models...")
+        self.lbl_cloud_status.setText("⏳ Проверка подключения и загрузка доступных моделей (/models)...")
         self.lbl_cloud_status.setStyleSheet("color: #38BDF8; font-size: 12px;")
 
-        worker = _CloudModelsFetchWorker(base_url=base_url, api_key=api_key, timeout=10.0)
+        worker = _CloudModelsFetchWorker(base_url=base_url, api_key=api_key, timeout=10.0, preset=preset_id)
         self._cloud_fetch_worker = worker
         worker.finished_sig.connect(self._on_cloud_fetch_finished)
         worker.start()
 
     def _on_cloud_fetch_finished(self, ok: bool, models: list, message: str):
+        from utils.config_manager import ConfigManager, infer_cloud_model_context
+
         self.btn_cloud_test.setEnabled(True)
+        silent = bool(getattr(self, "_cloud_test_silent", False))
+        self._cloud_test_silent = False
+
         worker = getattr(self, "_cloud_fetch_worker", None)
+        worker_preset = ""
         if worker is not None:
+            worker_preset = str(getattr(worker, "_preset", "") or "").strip().lower()
             fetched_meta = getattr(worker, "fetched_meta", None)
             if isinstance(fetched_meta, dict):
                 self._cloud_model_meta.update(fetched_meta)
@@ -1854,11 +2374,46 @@ class SettingsDialog(FramelessDialog):
                 else:
                     self.combo_cloud_model.setText(models[0])
                 self.combo_cloud_model.blockSignals(False)
-            show_toast(self, "Облачные модели", message, kind="success")
+
+                chosen = self.combo_cloud_model.currentText().strip()
+                if chosen:
+                    self._on_cloud_model_text_changed(chosen)
+
+                # Сохраняем доступные по ключу модели для «Выбора моделей по режимам» и главного селектора
+                idx_preset = self.combo_cloud_preset.currentIndex()
+                preset_id = (
+                    worker_preset
+                    or (CLOUD_PROVIDER_PRESETS[idx_preset][0] if 0 <= idx_preset < len(CLOUD_PROVIDER_PRESETS) else "custom")
+                )
+                try:
+                    cfg = ConfigManager.load_config()
+                    cloud_cfg = dict(cfg.get("cloud_api") or {})
+                    models_by_preset = dict(cloud_cfg.get("models_by_preset") or {})
+                    preset_list = []
+                    for mid in models[:150]:
+                        meta = self._cloud_model_meta.get(mid, {})
+                        ctx_v = int(meta.get("context_length") or 0) or infer_cloud_model_context(mid, fallback=65536)
+                        preset_list.append({
+                            "model_id": mid,
+                            "display_name": str(meta.get("display_name") or mid).strip() or mid,
+                            "context_length": ctx_v,
+                            "preset": preset_id,
+                            "base_url": str(meta.get("base_url") or self.edit_cloud_url.text().strip().rstrip("/")),
+                        })
+                    models_by_preset[preset_id] = preset_list
+                    cloud_cfg["models_by_preset"] = models_by_preset
+                    cloud_cfg["cached_models"] = list(models[:200])
+                    ConfigManager.update_setting("cloud_api", cloud_cfg)
+                    self._sync_cloud_config_to_window(cloud_cfg)
+                except Exception:
+                    pass
+            if not silent:
+                show_toast(self, "Облачные модели", message, kind="success")
         else:
             self.lbl_cloud_status.setText(f"⚠️ {message}")
             self.lbl_cloud_status.setStyleSheet("color: #F59E0B; font-size: 12px;")
-            show_toast(self, "Ошибка подключения", message, kind="error")
+            if not silent:
+                show_toast(self, "Ошибка подключения", message, kind="error")
 
     def _sync_cloud_config_to_window(self, new_cloud_cfg: Dict[str, Any]):
         if self.window is not None:
@@ -1897,11 +2452,12 @@ class SettingsDialog(FramelessDialog):
 
     def _on_cloud_save_clicked(self):
         from utils.config_manager import (
+            CLOUD_PROVIDER_METADATA,
             ConfigManager,
             dpapi_decrypt,
-            dpapi_encrypt,
             get_cloud_model_display_name,
             make_cloud_model_ref,
+            set_cloud_key_for_preset,
             upsert_saved_cloud_model,
         )
 
@@ -1915,17 +2471,30 @@ class SettingsDialog(FramelessDialog):
         model_id = self.combo_cloud_model.currentText().strip()
         raw_new_key = self.edit_cloud_api_key.text().strip()
 
+        existing_cfg = ConfigManager.load_config()
+        existing_cloud = dict(existing_cfg.get("cloud_api") or {})
+        keys_map = dict(existing_cloud.get("api_keys_by_preset") or {})
+
         if raw_new_key:
+            temp_cfg = {"preset": preset_id, "api_keys_by_preset": dict(keys_map)}
             try:
-                stored_enc_key = dpapi_encrypt(raw_new_key, allow_plaintext_fallback=False)
+                stored_enc_key = set_cloud_key_for_preset(
+                    temp_cfg, preset_id, raw_new_key, allow_plaintext_fallback=False
+                )
             except Exception as exc:
                 show_toast(self, "Ошибка шифрования", str(exc), kind="error")
                 return
+            keys_map = temp_cfg["api_keys_by_preset"]
             self._cloud_saved_enc_key = stored_enc_key
             self.edit_cloud_api_key.clear()
-            self.edit_cloud_api_key.setPlaceholderText("Ключ сохранён в DPAPI (введите новый для замены)")
+            p_label = str(CLOUD_PROVIDER_METADATA.get(preset_id, {}).get("label") or preset_id)
+            self.edit_cloud_api_key.setPlaceholderText(
+                f"Ключ {p_label} сохранён в DPAPI (введите новый для замены)"
+            )
         else:
-            stored_enc_key = getattr(self, "_cloud_saved_enc_key", "")
+            stored_enc_key = getattr(self, "_cloud_saved_enc_key", "") or str(keys_map.get(preset_id) or "")
+            if stored_enc_key and preset_id not in keys_map:
+                keys_map[preset_id] = stored_enc_key
 
         ctx_idx = self.combo_cloud_ctx.currentIndex()
         ctx_val = (
@@ -1942,9 +2511,6 @@ class SettingsDialog(FramelessDialog):
         if model_id and model_id not in cached_models:
             cached_models.insert(0, model_id)
 
-        existing_cfg = ConfigManager.load_config()
-        existing_cloud = dict(existing_cfg.get("cloud_api") or {})
-
         meta_entry = self._cloud_model_meta.get(model_id, {})
         ref = make_cloud_model_ref(preset_id, model_id) if model_id else ""
         resolved_disp = (
@@ -1953,16 +2519,31 @@ class SettingsDialog(FramelessDialog):
             or model_id
         )
 
+        models_by_preset = dict(existing_cloud.get("models_by_preset") or {})
+        if cached_models:
+            models_by_preset[preset_id] = [
+                {
+                    "model_id": mid,
+                    "display_name": str(self._cloud_model_meta.get(mid, {}).get("display_name") or mid).strip() or mid,
+                    "context_length": int(self._cloud_model_meta.get(mid, {}).get("context_length") or ctx_val or 65536),
+                    "preset": preset_id,
+                    "base_url": base_url,
+                }
+                for mid in cached_models[:150]
+            ]
+
         enabled = bool(self.switch_cloud_enabled.isChecked())
         new_cloud_cfg = {
             "enabled": enabled,
             "preset": preset_id,
             "base_url": base_url,
             "api_key": stored_enc_key,
+            "api_keys_by_preset": keys_map,
             "model_id": model_id,
             "model_display_name": resolved_disp,
             "context_length": int(ctx_val),
             "cached_models": cached_models[:200],
+            "models_by_preset": models_by_preset,
             "saved_models": list(existing_cloud.get("saved_models") or []),
         }
         if model_id:
@@ -1982,6 +2563,7 @@ class SettingsDialog(FramelessDialog):
         ConfigManager.update_setting("cloud_api", new_cloud_cfg)
         self._sync_cloud_config_to_window(new_cloud_cfg)
         self._update_active_cloud_model_label(resolved_disp, model_id)
+        self._refresh_quick_key_row_statuses(new_cloud_cfg)
 
         plain_key = dpapi_decrypt(stored_enc_key)
         has_plain_key = bool(plain_key)

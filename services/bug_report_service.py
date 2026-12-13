@@ -45,6 +45,7 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|\bsk-[A-Za-z0-9_\-]{12,}\b"
     r"|\bAIza[A-Za-z0-9_\-]{20,}\b"
     r"|\bAQ\.[A-Za-z0-9_\-.]{20,}"
+    r"|\bcsk-[A-Za-z0-9_\-]{12,}\b"
     r"|\bgsk_[A-Za-z0-9_\-]{16,}\b"
     r"|\bxai-[A-Za-z0-9_\-]{16,}\b"
     r"|\bnvapi-[A-Za-z0-9_\-]{16,}\b"

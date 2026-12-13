@@ -375,6 +375,7 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
     def _get_available_models(self) -> List[str]:
         """Получает список доступных .gguf моделей и сохранённых облачных моделей."""
         from utils.config_manager import (
+            get_cloud_key_for_preset,
             is_cloud_api_enabled,
             make_cloud_model_ref,
         )
@@ -405,7 +406,8 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
             combo = parent_win.lm_combo
             if hasattr(combo, "count"):
                 for i in range(combo.count()):
-                    txt = combo.itemText(i).strip()
+                    data_i = combo.itemData(i) if hasattr(combo, "itemData") else None
+                    txt = str(data_i).strip() if isinstance(data_i, str) and data_i.strip() else combo.itemText(i).strip()
                     if txt and not txt.startswith("default") and txt not in models:
                         models.append(txt)
 
@@ -426,6 +428,35 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
                 ref = str(item.get("ref") or (make_cloud_model_ref(preset, mid) if mid else "")).strip()
                 if ref and ref not in models:
                     models.append(ref)
+
+            # Подтягиваем все модели, загруженные по API-ключам провайдеров (/models)
+            models_by_preset = cloud_cfg.get("models_by_preset")
+            if isinstance(models_by_preset, dict):
+                for p_id, entries in models_by_preset.items():
+                    pid = str(p_id or "").strip().lower()
+                    if not pid:
+                        continue
+                    has_key = bool(get_cloud_key_for_preset(cloud_cfg, pid))
+                    if not has_key and pid != active_preset:
+                        continue
+                    for item in (entries or []):
+                        mid = (
+                            str(item.get("model_id") or "").strip()
+                            if isinstance(item, dict)
+                            else str(item or "").strip()
+                        )
+                        if mid:
+                            ref = make_cloud_model_ref(pid, mid)
+                            if ref and ref not in models:
+                                models.append(ref)
+
+            if active_preset and get_cloud_key_for_preset(cloud_cfg, active_preset):
+                for cached_mid in (cloud_cfg.get("cached_models") or []):
+                    cm = str(cached_mid or "").strip()
+                    if cm:
+                        ref = make_cloud_model_ref(active_preset, cm)
+                        if ref and ref not in models:
+                            models.append(ref)
 
         return models
 
@@ -581,11 +612,27 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
             if chosen_cloud_ref:
                 parsed = parse_cloud_model_ref(chosen_cloud_ref)
                 if parsed:
+                    from utils.config_manager import (
+                        dpapi_encrypt,
+                        get_cloud_key_for_preset,
+                        infer_cloud_model_context,
+                        upsert_saved_cloud_model,
+                    )
                     c_preset, c_mid = parsed
                     if c_preset:
                         cloud_cfg["preset"] = c_preset
                     cloud_cfg["model_id"] = c_mid
                     cloud_cfg["model_display_name"] = get_cloud_model_display_name(chosen_cloud_ref, cfg)
+
+                    # Автосинхронизация ключа, Base URL и контекста для выбранного провайдера/модели
+                    preset_plain = get_cloud_key_for_preset(cloud_cfg, c_preset)
+                    keys_map = cloud_cfg.get("api_keys_by_preset") if isinstance(cloud_cfg.get("api_keys_by_preset"), dict) else {}
+                    if keys_map.get(c_preset):
+                        cloud_cfg["api_key"] = str(keys_map[c_preset])
+                    elif preset_plain:
+                        cloud_cfg["api_key"] = dpapi_encrypt(preset_plain)
+
+                    matched = False
                     for item in (cloud_cfg.get("saved_models") or []):
                         if isinstance(item, dict) and (
                             item.get("ref") == chosen_cloud_ref
@@ -597,7 +644,38 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
                                 cloud_cfg["base_url"] = CLOUD_PRESET_BASE_URLS[c_preset]
                             if item.get("context_length"):
                                 cloud_cfg["context_length"] = int(item["context_length"])
+                            matched = True
                             break
+
+                    if not matched:
+                        models_by_preset = cloud_cfg.get("models_by_preset") if isinstance(cloud_cfg.get("models_by_preset"), dict) else {}
+                        for item in (models_by_preset.get(c_preset) or []):
+                            if isinstance(item, dict) and str(item.get("model_id") or "").strip() == c_mid:
+                                if item.get("base_url"):
+                                    cloud_cfg["base_url"] = str(item["base_url"]).strip().rstrip("/")
+                                elif c_preset and CLOUD_PRESET_BASE_URLS.get(c_preset):
+                                    cloud_cfg["base_url"] = CLOUD_PRESET_BASE_URLS[c_preset]
+                                ctx_v = int(item.get("context_length") or 0) or infer_cloud_model_context(c_mid, fallback=65536)
+                                cloud_cfg["context_length"] = ctx_v
+                                upsert_saved_cloud_model(
+                                    cloud_cfg,
+                                    {
+                                        "ref": chosen_cloud_ref,
+                                        "model_id": c_mid,
+                                        "display_name": cloud_cfg["model_display_name"],
+                                        "preset": c_preset,
+                                        "base_url": cloud_cfg.get("base_url", ""),
+                                        "context_length": ctx_v,
+                                    },
+                                )
+                                matched = True
+                                break
+                        if not matched:
+                            if c_preset and CLOUD_PRESET_BASE_URLS.get(c_preset):
+                                cloud_cfg["base_url"] = CLOUD_PRESET_BASE_URLS[c_preset]
+                            cloud_cfg["context_length"] = infer_cloud_model_context(
+                                c_mid, fallback=int(cloud_cfg.get("context_length") or 65536)
+                            )
                     cfg["cloud_api"] = cloud_cfg
             elif target_model and not is_cloud_model_ref(target_model):
                 try:

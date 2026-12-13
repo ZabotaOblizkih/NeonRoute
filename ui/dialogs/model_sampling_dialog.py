@@ -185,13 +185,40 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
     def _init_context_hardware_info(self) -> None:
         """Кэширует метаданные модели и аппаратный профиль для мгновенного прогноза при движении ползунка."""
         from config import HARDWARE_MAX_CONTEXT_LENGTH
+        from utils.config_manager import (
+            ConfigManager,
+            get_active_cloud_config,
+            is_cloud_api_enabled,
+            is_cloud_model_ref,
+            resolve_cloud_config_for_ref,
+        )
+
         self._max_ctx_limit = int(HARDWARE_MAX_CONTEXT_LENGTH)
         self._recommended_ctx = 14336
+        self._is_cloud_model = False
+
+        try:
+            cfg = ConfigManager.load_config()
+            if is_cloud_api_enabled(cfg) or is_cloud_model_ref(self.model_name):
+                self._is_cloud_model = True
+                self._resolved_model_path = None
+                resolved_cloud = (
+                    resolve_cloud_config_for_ref(self.model_name, cfg)
+                    if is_cloud_model_ref(self.model_name)
+                    else get_active_cloud_config(cfg)
+                )
+                cloud_ctx = int((resolved_cloud or {}).get("context_length") or (cfg.get("cloud_api") or {}).get("context_length") or 65536)
+                cloud_ctx = max(4096, cloud_ctx)
+                self._max_ctx_limit = cloud_ctx
+                self._recommended_ctx = cloud_ctx
+                return
+        except Exception:
+            pass
+
         if not self.model_name:
             return
         try:
             from services.layer_budgeter import LayerBudgeter
-            from utils.config_manager import ConfigManager
             p = LayerBudgeter._resolve_model_path_safe(self.model_name)
             self._resolved_model_path = p if (p is not None and p.is_file()) else None
             cfg = ConfigManager.load_config()
@@ -791,6 +818,26 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.spin_max_tokens.setValue(init_max_tokens)
         self._on_max_tokens_spin_changed(init_max_tokens)
 
+        if getattr(self, "_is_cloud_model", False):
+            cloud_tip = "Параметр специфичен для локального llama-server и игнорируется при отправке в облачный OpenAI API."
+            for spin_w, slider_w, lbl_w, base_lbl in (
+                (self.spin_min_p, self.slider_min_p, self.lbl_min_p, "Min-P Sampling:"),
+                (self.spin_rep_pen, self.slider_rep_pen, self.lbl_rep_pen, "Штраф повторов (Repetition Penalty):"),
+                (self.spin_dry, self.slider_dry, self.lbl_dry, "Штраф шаблонов DRY:"),
+                (self.spin_xtc_prob, self.slider_xtc_prob, self.lbl_xtc_prob, "Срез клише XTC (Вероятность):"),
+                (self.spin_xtc_thresh, self.slider_xtc_thresh, self.lbl_xtc_thresh, "Порог среза XTC (Threshold):"),
+            ):
+                spin_w.setEnabled(False)
+                slider_w.setEnabled(False)
+                lbl_w.setText(f"{base_lbl} ☁️ только для локального llama-server")
+                lbl_w.setStyleSheet("color: #64748B;")
+                spin_w.setToolTip(cloud_tip)
+                slider_w.setToolTip(cloud_tip)
+                lbl_w.setToolTip(cloud_tip)
+            if hasattr(self, "btn_autofill"):
+                self.btn_autofill.setEnabled(False)
+                self.btn_autofill.setToolTip("Автонастройка VRAM недоступна для облачной модели API")
+
         # Инициализация контекста: для сессии — из current_params["context_length"], для глобальных — из model_context_overrides
         init_override = None
         if not self.is_global_defaults and self.current_params.get("context_length"):
@@ -1035,6 +1082,12 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
 
     def _update_ctx_forecast(self, ctx_val: int) -> None:
         mode_tag = f"Авто ({self._recommended_ctx})" if self.is_context_auto else "Ручной"
+        if getattr(self, "_is_cloud_model", False):
+            self.lbl_ctx_forecast.setText(
+                f"☁️ Cloud API: лимит {int(ctx_val)} из {self._max_ctx_limit} токенов (локальная VRAM не расходуется)"
+            )
+            self.lbl_ctx_forecast.setStyleSheet("font-size: 11px; color: #38BDF8;")
+            return
         if self._resolved_model_path is None:
             self.lbl_ctx_forecast.setText(f"Режим: {mode_tag} • Прогноз VRAM недоступен (GGUF-файл не выбран)")
             self.lbl_ctx_forecast.setStyleSheet("font-size: 11px; color: #94A3B8;")

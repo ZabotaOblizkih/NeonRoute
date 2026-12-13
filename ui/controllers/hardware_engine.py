@@ -536,19 +536,88 @@ class HardwareEngineMixin:
         self._is_refreshing_models = True
         try:
             if hasattr(self, "lm_combo") and self.lm_combo:
-                current_choice = self.lm_combo.currentText().strip()
+                from utils.config_manager import (
+                    get_cloud_key_for_preset,
+                    get_cloud_model_display_name,
+                    is_cloud_api_enabled,
+                    is_cloud_model_ref,
+                    make_cloud_model_ref,
+                )
+
+                current_data = self.lm_combo.currentData() if hasattr(self.lm_combo, "currentData") else None
+                current_choice = (
+                    str(current_data).strip()
+                    if isinstance(current_data, str) and current_data.strip()
+                    else self.lm_combo.currentText().strip()
+                )
+                cfg_snap = getattr(self, "app_config", None)
+                if not isinstance(cfg_snap, dict) or not cfg_snap:
+                    cfg_snap = ConfigManager.load_config()
+                cloud_cfg = cfg_snap.get("cloud_api") if isinstance(cfg_snap.get("cloud_api"), dict) else {}
+                cloud_enabled = is_cloud_api_enabled(cfg_snap)
+
+                cloud_refs = []
+                active_mid = str(cloud_cfg.get("model_id") or "").strip()
+                active_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
+                if active_mid:
+                    cloud_refs.append(make_cloud_model_ref(active_preset, active_mid))
+                for item in (cloud_cfg.get("saved_models") or []):
+                    if isinstance(item, dict) and item.get("model_id"):
+                        ref = str(item.get("ref") or make_cloud_model_ref(str(item.get("preset") or active_preset), str(item["model_id"]))).strip()
+                        if ref and ref not in cloud_refs:
+                            cloud_refs.append(ref)
+                models_by_preset = cloud_cfg.get("models_by_preset")
+                if isinstance(models_by_preset, dict):
+                    for pid, entries in models_by_preset.items():
+                        pid_c = str(pid or "").strip().lower()
+                        if pid_c and (get_cloud_key_for_preset(cloud_cfg, pid_c) or pid_c == active_preset):
+                            for entry in (entries or []):
+                                mid = str(entry.get("model_id") if isinstance(entry, dict) else entry or "").strip()
+                                if mid:
+                                    ref = make_cloud_model_ref(pid_c, mid)
+                                    if ref not in cloud_refs:
+                                        cloud_refs.append(ref)
+
                 self.lm_combo.blockSignals(True)
                 self.lm_combo.clear()
+
+                has_any = False
+                if cloud_enabled:
+                    for cref in cloud_refs:
+                        disp = get_cloud_model_display_name(cref, cfg_snap)
+                        self.lm_combo.addItem(f"☁️ [Cloud] {disp}", userData=cref)
+                        has_any = True
                 if all_models:
-                    self.lm_combo.addItems(all_models)
-                    target = current_choice or getattr(self, "active_lms_model", "") or self.app_config.get("active_model", "") or all_models[0]
-                    idx = self.lm_combo.findText(target)
-                    if idx >= 0:
+                    for m in all_models:
+                        self.lm_combo.addItem(m, userData=m)
+                    has_any = True
+                if not cloud_enabled and cloud_refs:
+                    for cref in cloud_refs:
+                        disp = get_cloud_model_display_name(cref, cfg_snap)
+                        self.lm_combo.addItem(f"☁️ [Cloud] {disp}", userData=cref)
+                        has_any = True
+
+                if has_any:
+                    target = (
+                        (cloud_refs[0] if cloud_enabled and cloud_refs else "")
+                        or current_choice
+                        or getattr(self, "active_lms_model", "")
+                        or self.app_config.get("active_model", "")
+                    )
+                    idx = self.lm_combo.findData(target) if target and hasattr(self.lm_combo, "findData") else -1
+                    if not isinstance(idx, int) or idx < 0:
+                        idx = self.lm_combo.findText(target) if target else -1
+                    if isinstance(idx, int) and idx >= 0:
                         self.lm_combo.setCurrentIndex(idx)
                     else:
                         self.lm_combo.setCurrentIndex(0)
-                    chosen_model = self.lm_combo.currentText().strip()
-                    if chosen_model and not chosen_model.startswith("default"):
+                    chosen_data = self.lm_combo.currentData() if hasattr(self.lm_combo, "currentData") else None
+                    chosen_model = (
+                        str(chosen_data).strip()
+                        if isinstance(chosen_data, str) and chosen_data.strip()
+                        else self.lm_combo.currentText().strip()
+                    )
+                    if chosen_model and not chosen_model.startswith("default") and not is_cloud_model_ref(chosen_model):
                         self.active_lms_model = chosen_model
                         self.app_config["active_model"] = chosen_model
                         ConfigManager.update_setting("active_model", chosen_model)
@@ -567,8 +636,53 @@ class HardwareEngineMixin:
             return
         if not (hasattr(self, "lm_combo") and self.lm_combo):
             return
-        model_name = self.lm_combo.currentText().strip()
+        raw_data = self.lm_combo.currentData() if hasattr(self.lm_combo, "currentData") else None
+        model_name = (
+            str(raw_data).strip()
+            if isinstance(raw_data, str) and raw_data.strip()
+            else self.lm_combo.currentText().strip()
+        )
         if not model_name or model_name.startswith("default"):
+            return
+
+        from utils.config_manager import (
+            is_cloud_api_enabled,
+            is_cloud_model_ref,
+            parse_cloud_model_ref,
+            resolve_cloud_config_for_ref,
+        )
+
+        if is_cloud_model_ref(model_name):
+            parsed = parse_cloud_model_ref(model_name)
+            resolved = resolve_cloud_config_for_ref(model_name, getattr(self, "app_config", None))
+            if is_cloud_api_enabled(getattr(self, "app_config", None)) and parsed:
+                c_preset, c_mid = parsed
+                cfg_now = ConfigManager.load_config()
+                cloud_cfg = dict(cfg_now.get("cloud_api") or {})
+                if c_preset:
+                    cloud_cfg["preset"] = c_preset
+                cloud_cfg["model_id"] = c_mid
+                if resolved:
+                    cloud_cfg["base_url"] = resolved["base_url"]
+                    cloud_cfg["model_display_name"] = resolved["model_display_name"]
+                    cloud_cfg["context_length"] = resolved["context_length"]
+                    from utils.config_manager import get_cloud_key_for_preset, dpapi_encrypt
+                    keys_map = cloud_cfg.get("api_keys_by_preset") if isinstance(cloud_cfg.get("api_keys_by_preset"), dict) else {}
+                    if keys_map.get(c_preset):
+                        cloud_cfg["api_key"] = str(keys_map[c_preset])
+                    elif get_cloud_key_for_preset(cloud_cfg, c_preset):
+                        cloud_cfg["api_key"] = dpapi_encrypt(get_cloud_key_for_preset(cloud_cfg, c_preset))
+                ConfigManager.update_setting("cloud_api", cloud_cfg)
+                if isinstance(getattr(self, "app_config", None), dict):
+                    self.app_config["cloud_api"] = dict(cloud_cfg)
+                if hasattr(self, "statusBar") and self.statusBar() and hasattr(self.statusBar(), "refresh_llm_cloud_status"):
+                    self.statusBar().refresh_llm_cloud_status(self.app_config)
+
+            self.active_lms_model = model_name
+            if self.current_session and not self.current_session.get("is_model_locked", False):
+                self.current_session["model_id"] = model_name
+                self._save_current_session()
+            self.btn_send.setEnabled(True)
             return
 
         self.active_lms_model = model_name
@@ -579,8 +693,7 @@ class HardwareEngineMixin:
             self.current_session["model_id"] = model_name
             self._save_current_session()
 
-        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
-        if is_cloud_api_enabled(getattr(self, "app_config", None)) or is_cloud_model_ref(model_name):
+        if is_cloud_api_enabled(getattr(self, "app_config", None)):
             self.btn_send.setEnabled(True)
             return
 

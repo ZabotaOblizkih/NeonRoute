@@ -109,15 +109,213 @@ def dpapi_decrypt(stored: str) -> str:
     return raw
 
 
-CLOUD_PRESET_BASE_URLS: Dict[str, str] = {
-    "openrouter": "https://openrouter.ai/api/v1",
-    "openai": "https://api.openai.com/v1",
-    "deepseek": "https://api.deepseek.com/v1",
-    "groq": "https://api.groq.com/openai/v1",
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
-    "mistral": "https://api.mistral.ai/v1",
-    "custom": "",
+CLOUD_PROVIDER_METADATA: Dict[str, Dict[str, Any]] = {
+    "openrouter": {
+        "label": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "key_url": "https://openrouter.ai/settings/keys",
+        "free_tier_note": "Бесплатные :free модели без привязки карты",
+        "requires_key": True,
+    },
+    "gemini": {
+        "label": "Google Gemini AI Studio",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "key_url": "https://aistudio.google.com/api-keys",
+        "free_tier_note": "Бесплатный лимит запросов в AI Studio без карты",
+        "requires_key": True,
+    },
+    "groq": {
+        "label": "Groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "key_url": "https://console.groq.com/keys",
+        "free_tier_note": "Бесплатный тир без карты (быстрый инференс Llama/Qwen)",
+        "requires_key": True,
+    },
+    "cerebras": {
+        "label": "Cerebras",
+        "base_url": "https://api.cerebras.ai/v1",
+        "key_url": "https://cloud.cerebras.ai",
+        "free_tier_note": "Бесплатный тир без карты (высокая скорость)",
+        "requires_key": True,
+    },
+    "mistral": {
+        "label": "Mistral AI",
+        "base_url": "https://api.mistral.ai/v1",
+        "key_url": "https://console.mistral.ai/api-keys",
+        "free_tier_note": "Бесплатный Experiment-план (с подтверждением телефона)",
+        "requires_key": True,
+    },
+    "huggingface": {
+        "label": "Hugging Face Inference",
+        "base_url": "https://router.huggingface.co/v1",
+        "key_url": "https://huggingface.co/settings/tokens",
+        "free_tier_note": "Бесплатные стартовые кредиты HF Inference без карты",
+        "requires_key": True,
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "key_url": "https://platform.deepseek.com/api_keys",
+        "free_tier_note": "Платное API (без постоянного free-тира)",
+        "requires_key": True,
+    },
+    "openai": {
+        "label": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "key_url": "https://platform.openai.com/api-keys",
+        "free_tier_note": "Платное API",
+        "requires_key": True,
+    },
+    "custom": {
+        "label": "Custom (OpenAI-compatible)",
+        "base_url": "",
+        "key_url": "",
+        "free_tier_note": "Произвольный сервер (OpenAI-compatible / прокси)",
+        "requires_key": False,
+    },
 }
+
+CLOUD_PRESET_BASE_URLS: Dict[str, str] = {
+    pid: str(meta.get("base_url") or "")
+    for pid, meta in CLOUD_PROVIDER_METADATA.items()
+}
+
+_NON_CHAT_CLOUD_MODEL_MARKERS = (
+    "-tts",
+    "-image",
+    "nano-banana",
+    "imagen",
+    "embedding",
+    "whisper",
+    "moderation",
+    "dall-e",
+    "lyria",
+    "transcribe",
+    "-live",
+    "live-translate",
+    "realtime",
+    "robotics-er",
+    "computer-use",
+    "deep-research",
+    "sora",
+    "veo",
+    "audio-preview",
+    "native-audio",
+    "decision-1",
+    "genie-4",
+    "orpheus",
+    "prompt-guard",
+    "safeguard",
+    "llama-guard",
+)
+
+
+def is_likely_chat_cloud_model(model_id: Optional[str]) -> bool:
+    """Отфильтровывает не-чатовые модели (TTS, Image, Embedding, Realtime, Audio) из списков /models."""
+    mid = str(model_id or "").strip().lower()
+    if not mid:
+        return False
+    if mid in ("aqa",):
+        return False
+    return not any(marker in mid for marker in _NON_CHAT_CLOUD_MODEL_MARKERS)
+
+
+def infer_cloud_model_context(model_id: Optional[str], fallback: int = 65536) -> int:
+    """Подбирает реальный размер контекстного окна по ID облачной модели, если /models не вернул его."""
+    mid = str(model_id or "").strip().lower()
+    if not mid:
+        return fallback
+    if any(k in mid for k in ("gemini-", "gpt-4.1", "llama-4")):
+        return 1048576
+    if "gemma-4" in mid or "grok-3" in mid or "grok-4" in mid:
+        return 262144
+    if any(k in mid for k in ("claude-", "200k")):
+        return 200000
+    if any(
+        k in mid
+        for k in (
+            "gpt-4o",
+            "gpt-5",
+            "o1",
+            "o3",
+            "o4",
+            "llama-3.3",
+            "llama-3.1",
+            "llama3",
+            "qwen3",
+            "qwen-3",
+            "mistral",
+            "codestral",
+            "command-a",
+            "gpt-oss",
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-r1",
+            "deepseek-v3",
+        )
+    ):
+        return 131072
+    if "gemma-3" in mid:
+        return 131072
+    if "deepseek" in mid:
+        return 65536
+    return fallback
+
+
+def get_cloud_key_for_preset(cloud_cfg: Optional[Dict[str, Any]], preset: Optional[str]) -> str:
+    """Возвращает расшифрованный API-ключ для конкретного пресета (строго без подмешивания ключей другого сервиса)."""
+    if not isinstance(cloud_cfg, dict):
+        return ""
+    pid = str(preset or cloud_cfg.get("preset") or "openrouter").strip().lower() or "openrouter"
+    keys_map = cloud_cfg.get("api_keys_by_preset")
+    if isinstance(keys_map, dict):
+        enc = str(keys_map.get(pid) or "").strip()
+        if enc:
+            return dpapi_decrypt(enc)
+    cur_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower() or "openrouter"
+    if pid == cur_preset:
+        return dpapi_decrypt(str(cloud_cfg.get("api_key") or ""))
+    return ""
+
+
+def preserve_legacy_cloud_key(cloud_cfg: Any) -> Any:
+    """Мигрирует legacy cloud_api['api_key'] в api_keys_by_preset[preset], чтобы смена провайдера не затирала старый ключ."""
+    if not isinstance(cloud_cfg, dict):
+        return cloud_cfg
+    cur_preset = str(cloud_cfg.get("preset") or "").strip().lower()
+    legacy_enc = str(cloud_cfg.get("api_key") or "").strip()
+    if cur_preset and legacy_enc:
+        keys_map = cloud_cfg.get("api_keys_by_preset")
+        if not isinstance(keys_map, dict):
+            keys_map = {}
+        if not str(keys_map.get(cur_preset) or "").strip():
+            keys_map = dict(keys_map)
+            keys_map[cur_preset] = legacy_enc
+            cloud_cfg["api_keys_by_preset"] = keys_map
+    return cloud_cfg
+
+
+def set_cloud_key_for_preset(
+    cloud_cfg: Dict[str, Any],
+    preset: str,
+    plain_key: str,
+    allow_plaintext_fallback: bool = False,
+) -> str:
+    """Шифрует и сохраняет API-ключ для указанного пресета в api_keys_by_preset и при совпадении в api_key."""
+    preserve_legacy_cloud_key(cloud_cfg)
+    pid = str(preset or "custom").strip().lower() or "custom"
+    clean_key = str(plain_key or "").strip()
+    enc = dpapi_encrypt(clean_key, allow_plaintext_fallback=allow_plaintext_fallback) if clean_key else ""
+    keys_map = dict(cloud_cfg.get("api_keys_by_preset") or {})
+    if enc:
+        keys_map[pid] = enc
+    else:
+        keys_map.pop(pid, None)
+    cloud_cfg["api_keys_by_preset"] = keys_map
+    cur_preset = str(cloud_cfg.get("preset") or pid).strip().lower() or pid
+    if pid == cur_preset:
+        cloud_cfg["api_key"] = enc
+    return enc
 
 
 def make_cloud_model_ref(preset: str, model_id: str) -> str:
@@ -200,6 +398,14 @@ def get_cloud_model_display_name(model_ref: Optional[str], cfg: Optional[Dict[st
         if active_disp:
             return active_disp
 
+    models_by_preset = cloud_cfg.get("models_by_preset") if isinstance(cloud_cfg.get("models_by_preset"), dict) else {}
+    for p_key in ([target_preset] if target_preset else list(models_by_preset.keys())):
+        for item in (models_by_preset.get(p_key) or []):
+            if isinstance(item, dict) and str(item.get("model_id") or "").strip() == target_id:
+                disp = str(item.get("display_name") or "").strip()
+                if disp:
+                    return disp
+
     return target_id or raw
 
 
@@ -270,6 +476,16 @@ def resolve_cloud_config_for_ref(
             saved_entry = item
             break
 
+    if not saved_entry:
+        models_by_preset = cloud_cfg.get("models_by_preset") if isinstance(cloud_cfg.get("models_by_preset"), dict) else {}
+        for p_key in ([req_preset] if req_preset else list(models_by_preset.keys())):
+            for item in (models_by_preset.get(p_key) or []):
+                if isinstance(item, dict) and str(item.get("model_id") or "").strip() == req_model_id:
+                    saved_entry = item
+                    break
+            if saved_entry:
+                break
+
     preset = req_preset or str(saved_entry.get("preset") or cloud_cfg.get("preset") or "openrouter").strip().lower()
     base_url = str(
         saved_entry.get("base_url")
@@ -277,15 +493,18 @@ def resolve_cloud_config_for_ref(
         or cloud_cfg.get("base_url")
         or ""
     ).strip().rstrip("/")
-    api_key = dpapi_decrypt(str(cloud_cfg.get("api_key") or ""))
+    api_key = get_cloud_key_for_preset(cloud_cfg, preset) or dpapi_decrypt(str(cloud_cfg.get("api_key") or ""))
     if not base_url or not api_key or not req_model_id:
         return None
 
     try:
-        ctx_len = max(
-            4096,
-            int(saved_entry.get("context_length") or cloud_cfg.get("context_length") or 65536),
-        )
+        raw_ctx = saved_entry.get("context_length")
+        if not raw_ctx:
+            raw_ctx = infer_cloud_model_context(
+                req_model_id,
+                fallback=int(cloud_cfg.get("context_length") or 65536),
+            )
+        ctx_len = max(4096, int(raw_ctx))
     except (ValueError, TypeError):
         ctx_len = 65536
 
@@ -312,7 +531,8 @@ def get_active_cloud_config(cfg: Optional[Dict[str, Any]] = None) -> Optional[Di
         return None
 
     base_url = str(cloud_cfg.get("base_url") or "").strip().rstrip("/")
-    api_key = dpapi_decrypt(str(cloud_cfg.get("api_key") or ""))
+    preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower() or "openrouter"
+    api_key = get_cloud_key_for_preset(cloud_cfg, preset) or dpapi_decrypt(str(cloud_cfg.get("api_key") or ""))
     model_id = str(cloud_cfg.get("model_id") or "").strip()
     if not base_url or not api_key or not model_id:
         return None
@@ -323,7 +543,6 @@ def get_active_cloud_config(cfg: Optional[Dict[str, Any]] = None) -> Optional[Di
         ctx_len = 65536
     ctx_len = max(4096, ctx_len)
 
-    preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower() or "openrouter"
     display_name = (
         str(cloud_cfg.get("model_display_name") or "").strip()
         or get_cloud_model_display_name(make_cloud_model_ref(preset, model_id), data)
@@ -463,10 +682,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "preset": "openrouter",
         "base_url": "https://openrouter.ai/api/v1",
         "api_key": "",
+        "api_keys_by_preset": {},
         "model_id": "",
         "model_display_name": "",
         "context_length": 65536,
         "cached_models": [],
+        "models_by_preset": {},
         "saved_models": [],
     },
 }
@@ -511,6 +732,7 @@ class ConfigManager:
                         config = _deep_merge_dicts(config, data)
                 except Exception as e:
                     logger.warning(f"Could not load {target_path.name}: {e}")
+            preserve_legacy_cloud_key(config.get("cloud_api"))
             return config
 
     @classmethod
