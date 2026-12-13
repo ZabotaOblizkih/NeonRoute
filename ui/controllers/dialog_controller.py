@@ -307,12 +307,17 @@ class DialogControllerMixin:
             except Exception:
                 cfg = {}
 
+        from utils.config_manager import resolve_global_cloud_active_model_ref
+        global_cloud_ref = resolve_global_cloud_active_model_ref(cfg)
+        if global_cloud_ref:
+            return global_cloud_ref
+
         sess = getattr(self, "current_session", None)
         if active_mode == "engineer":
             m = cfg.get("engineer_model_name") or cfg.get("engineer_model")
         elif active_mode == "roleplay":
             char_data = (sess.get("character_data") or {}) if isinstance(sess, dict) else {}
-            m = char_data.get("character_model") or cfg.get("rp_model_name") or (sess.get("model_id") if isinstance(sess, dict) else None) or cfg.get("active_model")
+            m = char_data.get("character_model") or cfg.get("rp_model_name") or cfg.get("roleplay_model_name") or (sess.get("model_id") if isinstance(sess, dict) else None) or cfg.get("active_model")
         else:
             m = cfg.get("assistant_model_name") or (sess.get("model_id") if isinstance(sess, dict) else None) or cfg.get("active_model")
 

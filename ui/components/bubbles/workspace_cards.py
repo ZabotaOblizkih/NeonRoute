@@ -330,26 +330,54 @@ class GenerationInfoAccordionWidget(QWidget):
 
         ckpt = self.params.get("checkpoint", "SD Forge")
         seed = self.params.get("seed", -1)
-        sampler = self.params.get("sampler_name", "DPM++ 2M")
-        steps = self.params.get("steps", 28)
-        denoise = self.params.get("denoising_strength", 0.35)
-        prompt = self.params.get("positive_prompt", "").strip()
+        is_cloud = bool(self.params.get("is_cloud")) or str(ckpt or "").startswith("cloud::")
+        if is_cloud:
+            sampler = self.params.get("sampler_name") or ""
+            steps = self.params.get("steps")
+            denoise = self.params.get("denoising_strength")
+            cfg = self.params.get("cfg_scale")
+        else:
+            sampler = self.params.get("sampler_name", "DPM++ 2M")
+            steps = self.params.get("steps", 28)
+            denoise = self.params.get("denoising_strength", 0.35)
+            cfg = None
+        prompt = (self.params.get("positive_prompt") or "").strip()
 
         lbl_ckpt = QLabel(f"<span style='color:#94A3B8;'>Модель:</span> <b style='color:#38BDF8;'>{ckpt}</b>", self.content_frame)
         lbl_ckpt.setWordWrap(True)
         cf_layout.addWidget(lbl_ckpt)
 
-        lbl_seed = QLabel(f"<span style='color:#94A3B8;'>Сид:</span> <span style='color:#E2E8F0;'>{seed}</span>", self.content_frame)
-        lbl_seed.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        cf_layout.addWidget(lbl_seed)
+        if not is_cloud or (seed is not None and str(seed) != "-1"):
+            lbl_seed = QLabel(f"<span style='color:#94A3B8;'>Сид:</span> <span style='color:#E2E8F0;'>{seed}</span>", self.content_frame)
+            lbl_seed.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            cf_layout.addWidget(lbl_seed)
 
-        lbl_settings = QLabel(
-            f"<span style='color:#94A3B8;'>Сэмплер:</span> "
-            f"<span style='color:#E2E8F0;'>{sampler} • {steps} steps • Denoise {denoise}</span>",
-            self.content_frame
-        )
-        lbl_settings.setWordWrap(True)
-        cf_layout.addWidget(lbl_settings)
+        if is_cloud:
+            cloud_parts = []
+            if sampler:
+                cloud_parts.append(str(sampler))
+            if steps is not None and int(steps) > 0:
+                cloud_parts.append(f"{int(steps)} steps")
+            if cfg is not None and float(cfg) > 0:
+                cloud_parts.append(f"CFG {cfg}")
+            if denoise is not None and float(denoise) > 0:
+                cloud_parts.append(f"Denoise {denoise}")
+            if cloud_parts:
+                lbl_settings = QLabel(
+                    f"<span style='color:#94A3B8;'>Параметры:</span> "
+                    f"<span style='color:#E2E8F0;'>{' • '.join(cloud_parts)}</span>",
+                    self.content_frame
+                )
+                lbl_settings.setWordWrap(True)
+                cf_layout.addWidget(lbl_settings)
+        else:
+            lbl_settings = QLabel(
+                f"<span style='color:#94A3B8;'>Сэмплер:</span> "
+                f"<span style='color:#E2E8F0;'>{sampler} • {steps} steps • Denoise {denoise}</span>",
+                self.content_frame
+            )
+            lbl_settings.setWordWrap(True)
+            cf_layout.addWidget(lbl_settings)
 
         if prompt:
             self.prompt_card = CodeBlockWidget(
@@ -363,7 +391,7 @@ class GenerationInfoAccordionWidget(QWidget):
             self.prompt_browser = self.prompt_card.code_browser
             cf_layout.addWidget(self.prompt_card)
 
-        neg_prompt = self.params.get("negative_prompt", "").strip()
+        neg_prompt = (self.params.get("negative_prompt") or "").strip()
         if neg_prompt:
             self.neg_card = CodeBlockWidget(
                 code=neg_prompt,

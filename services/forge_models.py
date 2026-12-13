@@ -314,13 +314,28 @@ def find_checkpoint_for_style(style_key: str, available_models: List[Dict[str, A
     if not available_models:
         return None
 
+    from utils.config_manager import is_cloud_image_enabled, is_cloud_model_ref
+    cloud_enabled = is_cloud_image_enabled()
+    filtered_models = [
+        m for m in available_models
+        if isinstance(m, dict) and (
+            cloud_enabled
+            or not any(
+                is_cloud_model_ref(m.get(k))
+                for k in ("title", "model_name", "filename", "name")
+            )
+        )
+    ]
+    if not filtered_models:
+        return None
+
     target_profile = MODEL_REGISTRY.get(style_key.lower())
     if not target_profile:
         return None
 
     canon_file = target_profile.canonical_filename.lower()
     # 1. Приоритетный поиск по точному имени файла чекпоинта
-    for m in available_models:
+    for m in filtered_models:
         title = str(m.get("title", "")).lower()
         name = str(m.get("model_name", "")).lower()
         filename = str(m.get("filename", "")).lower()
@@ -328,7 +343,7 @@ def find_checkpoint_for_style(style_key: str, available_models: List[Dict[str, A
             return m.get("title") or m.get("model_name")
 
     # 2. Поиск по строгим алиасам с исключением перекрестных совпадений
-    for m in available_models:
+    for m in filtered_models:
         title = str(m.get("title", "")).lower()
         name = str(m.get("model_name", "")).lower()
         filename = str(m.get("filename", "")).lower()

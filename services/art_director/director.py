@@ -32,6 +32,7 @@ from .geometry import (
     detect_scene_archetype,
     get_archetype_config,
     is_xl_model,
+    resolve_aspect_ratio_geometry,
 )
 from .prompting import (
     ELARIA_VISUAL_DNA,
@@ -634,6 +635,93 @@ class ArtDirector:
                 )
         return ad_face_info, ad_hands_info
 
+    @staticmethod
+    def _strip_lora_tags(text: str) -> str:
+        """Удаляет локальные Forge-теги <lora:...> и [lora:...]/(lora:...) для облачной генерации."""
+        val = str(text or "")
+        val = re.sub(r"<lora:[^>]+>", "", val, flags=re.IGNORECASE)
+        val = re.sub(r"(?<!<)\b(?:\(?\[?)lora:[a-zA-Z0-9_\-.]+(?::[0-9.]+)?(?:\)?\]?)(?!>)", "", val, flags=re.IGNORECASE)
+        val = re.sub(r"[\(\[]\s*lora:[a-zA-Z0-9_\-.]+(?::[0-9.]+)?\s*[\)\]]", "", val, flags=re.IGNORECASE)
+        val = re.sub(r"\s*,\s*(?:,\s*)+", ", ", val)
+        return val.strip(" ,")
+
+    @staticmethod
+    def _build_cloud_negative_prompt(
+        user_neg: str = "",
+        *,
+        scene_type: Optional[str] = None,
+        extra_neg: str = "",
+        has_minor: bool = False,
+    ) -> str:
+        """Собирает негативный промпт для облачной генерации без локальных SD-эмбеддингов и канонов."""
+        chunks: List[str] = []
+        if has_minor:
+            from services.minor_safety import MinorSafetyDetector
+            chunks.append(MinorSafetyDetector.HARD_NEGATIVE_STACK)
+        if scene_type == "intimate":
+            chunks.append("clothes, dress, armor, skirt, gloves, boots, fabric")
+        if extra_neg and str(extra_neg).strip():
+            chunks.append(str(extra_neg).strip())
+        if user_neg and str(user_neg).strip():
+            cleaned_user = sanitize_prompt(ArtDirector._strip_lora_tags(str(user_neg)))
+            if cleaned_user:
+                chunks.append(cleaned_user)
+        if not chunks:
+            return ""
+        raw_combined = ", ".join(chunks)
+        seen = set()
+        deduped: List[str] = []
+        for part in raw_combined.split(","):
+            tok = part.strip()
+            if tok and tok.lower() not in seen:
+                seen.add(tok.lower())
+                deduped.append(tok)
+        return ", ".join(deduped)
+
+    @staticmethod
+    def _resolve_cloud_image_runtime() -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+        """Возвращает (cloud_enabled, cloud_cfg, cloud_ckpt_ref) для активной конфигурации Cloud Image API."""
+        from utils.config_manager import (
+            CLOUDFLARE_VERIFIED_IMAGE_MODELS,
+            ConfigManager,
+            get_active_cloud_image_config,
+            is_cloud_image_enabled,
+            make_cloud_model_ref,
+        )
+        cfg = ConfigManager.load_config()
+        if not is_cloud_image_enabled(cfg):
+            return False, None, None
+        active_cfg = get_active_cloud_image_config(cfg)
+        raw_img = cfg.get("cloud_image_api") if isinstance(cfg.get("cloud_image_api"), dict) else {}
+        eff_cfg = active_cfg or raw_img
+        preset = str(eff_cfg.get("preset") or "").strip().lower()
+        model_id = str(eff_cfg.get("model_id") or "").strip()
+        if preset == "cloudflare" and not model_id:
+            model_id = str(CLOUDFLARE_VERIFIED_IMAGE_MODELS[0]["model_id"])
+        cloud_ref = make_cloud_model_ref(preset, model_id) if model_id else None
+        return True, eff_cfg, cloud_ref
+
+    @staticmethod
+    def _filter_available_models_for_mode(
+        available_models: Optional[List[Any]],
+        cloud_enabled: bool,
+    ) -> List[Any]:
+        """Исключает cloud:: ссылки из доступных моделей Forge при выключенном облачном режиме."""
+        if not available_models:
+            return []
+        if cloud_enabled:
+            return list(available_models)
+        from utils.config_manager import is_cloud_model_ref
+        filtered = []
+        for m in available_models:
+            if isinstance(m, dict):
+                if any(is_cloud_model_ref(m.get(k)) for k in ("title", "model_name", "filename", "name")):
+                    continue
+            elif is_cloud_model_ref(m):
+                continue
+            filtered.append(m)
+        return filtered
+
     def _log_vram_planner_passport(
         self,
         plan: GenerationPlan,
@@ -874,6 +962,12 @@ class ArtDirector:
         """
         intent = VisualIntent.from_dict(visual_intent) if not isinstance(visual_intent, VisualIntent) else visual_intent
 
+        from utils.config_manager import is_cloud_model_ref
+        cloud_img_enabled, cloud_img_cfg, cloud_ckpt_ref = self._resolve_cloud_image_runtime()
+        available_models = self._filter_available_models_for_mode(available_models, cloud_img_enabled)
+        if not cloud_img_enabled and is_cloud_model_ref(preferred_style):
+            preferred_style = None
+
         effective_seed = seed if (seed is not None and seed != -1) else intent.seed
         if effective_seed == -1:
             effective_seed = self.next_seed
@@ -923,7 +1017,7 @@ class ArtDirector:
         canon = selected_profile.canon
         target_ckpt = actual_model_ckpt or (preferred_style if preferred_style and preferred_style.endswith(".safetensors") else selected_profile.canonical_filename)
 
-        if available_models and target_ckpt:
+        if available_models and target_ckpt and not cloud_img_enabled:
             def _ckpt_exists_in_available(ckpt_name: Optional[str]) -> bool:
                 if not ckpt_name:
                     return False
@@ -988,7 +1082,12 @@ class ArtDirector:
                     style_id = detect_style_from_checkpoint(target_ckpt)
                     selected_profile = MODEL_REGISTRY.get(style_id) or selected_profile
                     canon = selected_profile.canon
-        if not router_profile and target_ckpt:
+        if cloud_img_enabled and cloud_ckpt_ref:
+            target_ckpt = cloud_ckpt_ref
+        elif not cloud_img_enabled and is_cloud_model_ref(target_ckpt):
+            target_ckpt = selected_profile.canonical_filename
+        is_cloud_target = bool(cloud_img_enabled or is_cloud_model_ref(target_ckpt))
+        if not router_profile and target_ckpt and not is_cloud_target:
             router_profile = self.router.get_profile(target_ckpt) if hasattr(self.router, "get_profile") else None
             if not isinstance(router_profile, dict):
                 router_profile = None
@@ -1122,12 +1221,15 @@ class ArtDirector:
 
         lora_char_arg = ", ".join(char_names_for_lora) if char_names_for_lora else None
 
-        lora_tags, act_tags = LoraManager.resolve_loras(
-            prompt=full_positive,
-            character_name=lora_char_arg,
-            style_id=selected_profile.id,
-            target_model_name=target_ckpt
-        )
+        if is_cloud_target:
+            lora_tags, act_tags = [], []
+        else:
+            lora_tags, act_tags = LoraManager.resolve_loras(
+                prompt=full_positive,
+                character_name=lora_char_arg,
+                style_id=selected_profile.id,
+                target_model_name=target_ckpt
+            )
         tokens = [full_positive]
         if act_tags:
             new_acts = [a for a in act_tags if a.lower() not in full_positive.lower()]
@@ -1156,8 +1258,11 @@ class ArtDirector:
         assembled_body = sanitize_prompt(assembled_body)
         clean_prompt = assembled_body
 
-        # LoRA гарантированно на 1-й позиции
-        if all_loras_in_prompt:
+        # LoRA гарантированно на 1-й позиции (в облачном режиме <lora:...> очищаются полностью)
+        if is_cloud_target:
+            unique_loras = []
+            final_positive = self._strip_lora_tags(assembled_body)
+        elif all_loras_in_prompt:
             seen_loras = set()
             unique_loras = []
             for l_tag in all_loras_in_prompt:
@@ -1170,58 +1275,45 @@ class ArtDirector:
             unique_loras = []
             final_positive = assembled_body
 
-        # 3. СТРОГОЕ применение настроек из art_director_models.json
+        # 3. СТРОГОЕ применение настроек из art_director_models.json (для облака не берём локальные SD-сэмплеры)
         model_pipeline = router_profile.get("pipeline", {}) if router_profile else {}
-        raw_sampler = model_pipeline.get("sampler", canon.sampler_name if canon else "DPM++ 2M")
-        custom_scheduler = model_pipeline.get("scheduler")
-        if isinstance(raw_sampler, str) and raw_sampler.endswith(" Karras"):
-            sampler_name = raw_sampler[:-7].strip()
-            scheduler = "Karras"
-        elif custom_scheduler:
-            sampler_name = raw_sampler
-            scheduler = custom_scheduler
-        elif any(k in str(raw_sampler) for k in ("Euler a", "Euler", "DDIM")):
-            sampler_name = raw_sampler
-            scheduler = "Automatic"
+        if is_cloud_target:
+            sampler_name = ""
+            scheduler = ""
+            steps = 0
+            cfg_scale = 0.0
+            clip_skip = 1
         else:
-            sampler_name = raw_sampler
-            scheduler = canon.scheduler if canon else "Karras"
+            raw_sampler = model_pipeline.get("sampler", canon.sampler_name if canon else "DPM++ 2M")
+            custom_scheduler = model_pipeline.get("scheduler")
+            if isinstance(raw_sampler, str) and raw_sampler.endswith(" Karras"):
+                sampler_name = raw_sampler[:-7].strip()
+                scheduler = "Karras"
+            elif custom_scheduler:
+                sampler_name = raw_sampler
+                scheduler = custom_scheduler
+            elif any(k in str(raw_sampler) for k in ("Euler a", "Euler", "DDIM")):
+                sampler_name = raw_sampler
+                scheduler = "Automatic"
+            else:
+                sampler_name = raw_sampler
+                scheduler = canon.scheduler if canon else "Karras"
 
-        steps = int(model_pipeline.get("steps", canon.recommended_steps))
-        cfg_scale = float(model_pipeline.get("cfg_scale", canon.default_cfg))
-        clip_skip = int(model_pipeline.get("clip_skip", canon.clip_skip))
+            steps = int(model_pipeline.get("steps", canon.recommended_steps))
+            cfg_scale = float(model_pipeline.get("cfg_scale", canon.default_cfg))
+            clip_skip = int(model_pipeline.get("clip_skip", canon.clip_skip))
 
-        # Разрешение пропорций и архетипа: прямое подчинение флагу --ar
+        # Разрешение пропорций и архетипа: прямое подчинение флагу --ar и облачному переопределению
         ar_override = intent.aspect_ratio or extracted_ar_flag
+        if is_cloud_target and cloud_img_cfg:
+            cloud_default_ar = str(cloud_img_cfg.get("default_aspect_ratio") or "auto").strip().lower()
+            if cloud_default_ar and cloud_default_ar != "auto":
+                ar_override = cloud_default_ar
         ar_clean = str(ar_override).strip().lower() if ar_override else None
 
-        if ar_clean in ("portrait", "vertical", "tall", "2:3"):
-            archetype = "solo"
-        elif ar_clean in ("wide", "landscape", "horizontal", "3:2"):
-            archetype = "pair"
-        elif ar_clean in ("square", "sq", "1:1", "closeup"):
-            archetype = "closeup"
-        elif ar_clean in ("fullbody", "9:16"):
-            archetype = "fullbody"
-        elif ar_clean in ("cinematic", "pano", "16:9"):
-            archetype = "cinematic"
-        elif ar_clean in ("ultrawide", "wide21:9", "21:9", "anamorphic"):
-            archetype = "ultrawide"
-        elif ar_clean == "scenery":
-            archetype = "scenery"
-        elif ar_clean in ASPECT_RATIO_BUCKETS:
-            archetype = ar_clean
-        else:
-            fp_low = final_positive.lower()
-            is_pair_candidate = bool(has_secondary or "2girls" in fp_low)
-            pair_layout_markers = ("side by side", "duo", " break ", "together", "couple")
-            if is_pair_candidate and any(m in fp_low for m in pair_layout_markers):
-                archetype = "pair"
-            else:
-                detected = detect_scene_archetype(final_positive)
-                archetype = archetype if archetype != "solo" else (detected or "solo")
-
-        if router_profile and isinstance(router_profile, dict):
+        if is_cloud_target:
+            model_target: Any = {"architecture": "sdxl", "checkpoint": target_ckpt}
+        elif router_profile and isinstance(router_profile, dict):
             model_target = dict(router_profile)
             if target_ckpt:
                 if not model_target.get("checkpoint") or target_ckpt != model_target.get("checkpoint"):
@@ -1235,7 +1327,21 @@ class ArtDirector:
                         model_target["checkpoint"] = target_ckpt
         else:
             model_target = router_profile or f"{target_ckpt} {selected_profile.id} {selected_profile.title}"
-        arch_cfg = get_archetype_config(model_target, archetype)
+
+        ar_geo = resolve_aspect_ratio_geometry(ar_clean, model_key=model_target, fallback_archetype=None) if ar_clean else {"matched": False}
+        if ar_geo.get("matched"):
+            archetype = str(ar_geo["archetype"])
+            arch_cfg = ar_geo
+        else:
+            fp_low = final_positive.lower()
+            is_pair_candidate = bool(has_secondary or "2girls" in fp_low)
+            pair_layout_markers = ("side by side", "duo", " break ", "together", "couple")
+            if is_pair_candidate and any(m in fp_low for m in pair_layout_markers):
+                archetype = "pair"
+            else:
+                detected = detect_scene_archetype(final_positive)
+                archetype = archetype if archetype != "solo" else (detected or "solo")
+            arch_cfg = get_archetype_config(model_target, archetype)
         width = arch_cfg["width"]
         height = arch_cfg["height"]
 
@@ -1279,101 +1385,98 @@ class ArtDirector:
             except Exception as _e_dim:
                 logger.debug(f"[ArtDirector] Не удалось прочитать размеры init_image '{init_img_path}': {_e_dim}")
 
-        # Настройка Hi-Res Fix и единый резолвинг ADetailer (SSOT)
+        # Настройка Hi-Res Fix и единый резолвинг ADetailer (SSOT; в облачном режиме пропускается)
         is_bg = bool(intent.is_scene_background)
         _is_xl_v = bool(arch_cfg.get("is_xl") or "xl" in str(arch_cfg.get("architecture", "")).lower() or is_sdxl_checkpoint(target_ckpt))
-        ad_cfg = self._resolve_adetailer_pipeline(
-            model_pipeline=model_pipeline,
-            canon=canon,
-            is_bg=is_bg,
-            is_xl=_is_xl_v,
-            wants_hands=(eff_edit_mode == "fix_hands"),
-        )
-        enable_ad = ad_cfg["enable_adetailer"]
-        hands_enabled = ad_cfg["hands_enabled"]
-
-        if is_img2img_mode:
-            req_enable_hr = False
-            req_hr_scale = 1.0
-        elif "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
-            req_enable_hr = bool(model_pipeline["enable_hr"])
-            req_hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if req_enable_hr else 1.0
-        else:
-            if arch_cfg.get("is_xl"):
-                req_hr_scale = 1.0
-                req_enable_hr = False
-            else:
-                req_hr_scale = float(model_pipeline.get("hr_scale", 1.5))
-                req_enable_hr = True
-
         default_upscaler = "R-ESRGAN 4x+"
         hr_upscaler = model_pipeline.get("hires_upscaler") or model_pipeline.get("hr_upscaler") or default_upscaler
-        if is_img2img_mode:
-            if eff_edit_mode == "fix_hands":
-                denoising_strength = float(intent.denoising_strength) if intent.denoising_strength is not None else 0.02
-            else:
-                if intent.denoising_strength is not None:
-                    denoising_strength = float(intent.denoising_strength)
-                else:
-                    denoising_strength = 0.48 if steps <= 12 else 0.35
-        else:
-            denoising_strength = float(model_pipeline.get("hires_denoise", 0.35))
-        configured_hr_steps = model_pipeline.get("hr_second_pass_steps")
-        hr_second_pass_steps = resolve_hires_second_pass_steps(
-            base_steps=steps,
-            denoising_strength=denoising_strength,
-            configured_steps=configured_hr_steps if (configured_hr_steps is not None and int(configured_hr_steps) > 0) else None,
-        )
-
-        # Адаптивный резолвер Hires.fix под реальный бюджет VRAM с диагностическим паспортом
-        if is_img2img_mode:
+        if is_cloud_target:
+            ad_cfg = {
+                "enable_adetailer": False,
+                "hands_enabled": False,
+                "face_model": "None",
+                "face_confidence": 0.0,
+                "face_denoise": 0.35,
+                "face_inpaint_size": 512,
+                "hands_model": "None",
+                "hands_confidence": 0.0,
+                "hands_denoise": 0.35,
+                "hands_inpaint_size": 512,
+                "hands_mask_blur": 8,
+            }
+            enable_ad = False
+            hands_enabled = False
+            denoising_strength = float(intent.denoising_strength) if (is_img2img_mode and intent.denoising_strength is not None) else 0.0
+            hr_second_pass_steps = steps
             enable_hr = False
             hr_scale = 1.0
         else:
-            hires_res = self._resolve_hires_policy_for_plan(
-                width=width,
-                height=height,
-                architecture=arch_cfg.get("architecture") or ("sdxl" if arch_cfg.get("is_xl") else "sd15"),
-                checkpoint=target_ckpt,
-                enable_adetailer=enable_ad,
-                enable_hand_adetailer=hands_enabled,
-                requested_enable_hr=req_enable_hr,
-                requested_hr_scale=req_hr_scale,
-                hr_upscaler=hr_upscaler,
-                ad_inpaint_size=ad_cfg.get("face_inpaint_size", 512),
-                active_lora_count=len(all_loras_in_prompt) if "all_loras_in_prompt" in locals() else 0,
+            ad_cfg = self._resolve_adetailer_pipeline(
+                model_pipeline=model_pipeline,
+                canon=canon,
+                is_bg=is_bg,
+                is_xl=_is_xl_v,
+                wants_hands=(eff_edit_mode == "fix_hands"),
+            )
+            enable_ad = ad_cfg["enable_adetailer"]
+            hands_enabled = ad_cfg["hands_enabled"]
+
+            if is_img2img_mode:
+                req_enable_hr = False
+                req_hr_scale = 1.0
+            elif "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
+                req_enable_hr = bool(model_pipeline["enable_hr"])
+                req_hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if req_enable_hr else 1.0
+            else:
+                if arch_cfg.get("is_xl"):
+                    req_hr_scale = 1.0
+                    req_enable_hr = False
+                else:
+                    req_hr_scale = float(model_pipeline.get("hr_scale", 1.5))
+                    req_enable_hr = True
+
+            if is_img2img_mode:
+                if eff_edit_mode == "fix_hands":
+                    denoising_strength = float(intent.denoising_strength) if intent.denoising_strength is not None else 0.02
+                else:
+                    if intent.denoising_strength is not None:
+                        denoising_strength = float(intent.denoising_strength)
+                    else:
+                        denoising_strength = 0.48 if steps <= 12 else 0.35
+            else:
+                denoising_strength = float(model_pipeline.get("hires_denoise", 0.35))
+            configured_hr_steps = model_pipeline.get("hr_second_pass_steps")
+            hr_second_pass_steps = resolve_hires_second_pass_steps(
+                base_steps=steps,
+                denoising_strength=denoising_strength,
+                configured_steps=configured_hr_steps if (configured_hr_steps is not None and int(configured_hr_steps) > 0) else None,
             )
 
-            enable_hr = bool(hires_res.get("allowed", False))
-            hr_scale = float(hires_res.get("effective_scale", 1.0)) if enable_hr else 1.0
+            # Адаптивный резолвер Hires.fix под реальный бюджет VRAM с диагностическим паспортом
+            if is_img2img_mode:
+                enable_hr = False
+                hr_scale = 1.0
+            else:
+                hires_res = self._resolve_hires_policy_for_plan(
+                    width=width,
+                    height=height,
+                    architecture=arch_cfg.get("architecture") or ("sdxl" if arch_cfg.get("is_xl") else "sd15"),
+                    checkpoint=target_ckpt,
+                    enable_adetailer=enable_ad,
+                    enable_hand_adetailer=hands_enabled,
+                    requested_enable_hr=req_enable_hr,
+                    requested_hr_scale=req_hr_scale,
+                    hr_upscaler=hr_upscaler,
+                    ad_inpaint_size=ad_cfg.get("face_inpaint_size", 512),
+                    active_lora_count=len(all_loras_in_prompt) if "all_loras_in_prompt" in locals() else 0,
+                )
 
-        custom_base_neg = (
-            (model_pipeline.get("negative_prompt") if isinstance(model_pipeline, dict) else "")
-            or (router_profile.get("negative_prompt") if isinstance(router_profile, dict) else "")
-            or ""
-        )
-        custom_base_neg = str(custom_base_neg).strip() if (isinstance(custom_base_neg, str)) else ""
+                enable_hr = bool(hires_res.get("allowed", False))
+                hr_scale = float(hires_res.get("effective_scale", 1.0)) if enable_hr else 1.0
 
-        arch_extra = arch_cfg.get("extra_negative", "")
-        combined_user_neg = f"{arch_extra}, {user_neg_from_intent}".strip(" ,") if arch_extra else user_neg_from_intent
-
-        final_negative = build_negative_prompt(
-            final_positive,
-            selected_profile.id,
-            canon.base_negative,
-            user_neg=combined_user_neg,
-            archetype=archetype,
-            custom_base_neg=custom_base_neg
-        )
-        final_negative = sanitize_prompt(final_negative)
-
-        plan_negative = final_negative
         scene_type = getattr(intent, "scene_type", None)
         if not scene_type and isinstance(cast_data, dict):
             scene_type = cast_data.get("scene_type")
-        if scene_type == "intimate":
-            plan_negative = f"clothes, dress, armor, skirt, gloves, boots, fabric, {plan_negative}".strip(" ,")
-        final_negative = plan_negative
 
         # Minor Safety Gate (Защита несовершеннолетних персонажей)
         from services.minor_safety import MinorSafetyDetector
@@ -1391,10 +1494,45 @@ class ArtDirector:
                         scene_has_minor = True
                         break
 
-        if scene_has_minor:
-            location_dna = loc_dna_active or ""
-            final_positive = MinorSafetyDetector.sanitize_positive_prompt(final_positive, context_hint=location_dna)
-            final_negative = f"{MinorSafetyDetector.HARD_NEGATIVE_STACK}, {final_negative}".strip(", ")
+        if is_cloud_target:
+            if scene_has_minor:
+                location_dna = loc_dna_active or ""
+                final_positive = MinorSafetyDetector.sanitize_positive_prompt(final_positive, context_hint=location_dna)
+            final_negative = self._build_cloud_negative_prompt(
+                user_neg_from_intent,
+                scene_type=scene_type,
+                has_minor=scene_has_minor,
+            )
+        else:
+            custom_base_neg = (
+                (model_pipeline.get("negative_prompt") if isinstance(model_pipeline, dict) else "")
+                or (router_profile.get("negative_prompt") if isinstance(router_profile, dict) else "")
+                or ""
+            )
+            custom_base_neg = str(custom_base_neg).strip() if (isinstance(custom_base_neg, str)) else ""
+
+            arch_extra = arch_cfg.get("extra_negative", "")
+            combined_user_neg = f"{arch_extra}, {user_neg_from_intent}".strip(" ,") if arch_extra else user_neg_from_intent
+
+            final_negative = build_negative_prompt(
+                final_positive,
+                selected_profile.id,
+                canon.base_negative,
+                user_neg=combined_user_neg,
+                archetype=archetype,
+                custom_base_neg=custom_base_neg
+            )
+            final_negative = sanitize_prompt(final_negative)
+
+            plan_negative = final_negative
+            if scene_type == "intimate":
+                plan_negative = f"clothes, dress, armor, skirt, gloves, boots, fabric, {plan_negative}".strip(" ,")
+            final_negative = plan_negative
+
+            if scene_has_minor:
+                location_dna = loc_dna_active or ""
+                final_positive = MinorSafetyDetector.sanitize_positive_prompt(final_positive, context_hint=location_dna)
+                final_negative = f"{MinorSafetyDetector.HARD_NEGATIVE_STACK}, {final_negative}".strip(", ")
 
         # Разрешение раздельных слотов ADetailer (Face и Hands)
         # 1. Слот лица
@@ -1581,11 +1719,12 @@ class ArtDirector:
             f"[ADETAILER HANDS] : {ad_hands_info}\n"
             f"========================================================================="
         )
-        self._log_vram_planner_passport(
-            plan=plan,
-            architecture=arch_cfg.get("architecture") or ("sdxl" if _is_xl_v else "sd15"),
-            lora_count=len(all_loras_in_prompt),
-        )
+        if not is_cloud_target:
+            self._log_vram_planner_passport(
+                plan=plan,
+                architecture=arch_cfg.get("architecture") or ("sdxl" if _is_xl_v else "sd15"),
+                lora_count=len(all_loras_in_prompt),
+            )
         return plan
 
     def plan_generation(
@@ -1612,6 +1751,12 @@ class ArtDirector:
         - Устанавливает Hires.fix с защитой SDXL от OOM (SD 1.5: 1.5x, SDXL: отключен).
         - Возвращает полностью готовый объект GenerationPlan.
         """
+        from utils.config_manager import is_cloud_model_ref
+        cloud_img_enabled, cloud_img_cfg, cloud_ckpt_ref = self._resolve_cloud_image_runtime()
+        available_models = self._filter_available_models_for_mode(available_models, cloud_img_enabled)
+        if not cloud_img_enabled and is_cloud_model_ref(preferred_style):
+            preferred_style = None
+
         effective_seed = seed if (seed is not None and seed != -1) else self.next_seed
         self.next_seed = -1  # Сброс после использования
 
@@ -1723,13 +1868,18 @@ class ArtDirector:
             target_ckpt = preferred_style
         else:
             target_ckpt = selected_profile.canonical_filename
-            if available_models:
+            if available_models and not cloud_img_enabled:
                 matched = find_checkpoint_for_style(selected_profile.id, available_models)
                 if matched:
                     target_ckpt = matched
 
-        router_profile = self.router.get_profile(preferred_style or best_model_id or actual_model_ckpt or selected_profile.id) if hasattr(self, "router") and self.router else None
-        if not router_profile and target_ckpt and hasattr(self, "router") and self.router:
+        router_profile = self.router.get_profile(preferred_style or best_model_id or actual_model_ckpt or selected_profile.id) if (hasattr(self, "router") and self.router and not cloud_img_enabled) else None
+        if cloud_img_enabled and cloud_ckpt_ref:
+            target_ckpt = cloud_ckpt_ref
+        elif not cloud_img_enabled and is_cloud_model_ref(target_ckpt):
+            target_ckpt = selected_profile.canonical_filename
+        is_cloud_target = bool(cloud_img_enabled or is_cloud_model_ref(target_ckpt))
+        if not router_profile and target_ckpt and not is_cloud_target and hasattr(self, "router") and self.router:
             router_profile = self.router.get_profile(target_ckpt)
         if not router_profile and hasattr(self, "router") and self.router and hasattr(self.router, "profiles"):
             target_ids = {selected_profile.id, preferred_style, best_model_id}
@@ -1825,12 +1975,15 @@ class ArtDirector:
 
         lora_char_arg = ", ".join(char_names_for_lora) if char_names_for_lora else None
 
-        lora_tags, act_tags = LoraManager.resolve_loras(
-            prompt=clean_prompt,
-            character_name=lora_char_arg,
-            style_id=selected_profile.id,
-            target_model_name=target_ckpt
-        )
+        if is_cloud_target:
+            lora_tags, act_tags = [], []
+        else:
+            lora_tags, act_tags = LoraManager.resolve_loras(
+                prompt=clean_prompt,
+                character_name=lora_char_arg,
+                style_id=selected_profile.id,
+                target_model_name=target_ckpt
+            )
 
         final_tokens = [clean_prompt]
         if act_tags:
@@ -1857,8 +2010,11 @@ class ArtDirector:
         assembled_body = sanitize_prompt(assembled_body)
         clean_prompt = assembled_body
 
-        # LoRA гарантированно на 1-й позиции
-        if all_loras_in_prompt:
+        # LoRA гарантированно на 1-й позиции (в облачном режиме <lora:...> очищаются полностью)
+        if is_cloud_target:
+            unique_loras = []
+            final_positive = self._strip_lora_tags(assembled_body)
+        elif all_loras_in_prompt:
             seen_loras = set()
             unique_loras = []
             for l_tag in all_loras_in_prompt:
@@ -1871,39 +2027,17 @@ class ArtDirector:
             unique_loras = []
             final_positive = assembled_body
 
-        # 5. Разрешение геометрии: прямое подчинение флагу --ar
-        ar_clean = str(ar_override).strip().lower() if ar_override else None
-        if ar_clean in ("portrait", "vertical", "tall", "2:3"):
-            archetype = "solo"
-        elif ar_clean in ("wide", "landscape", "horizontal", "3:2"):
-            archetype = "pair"
-        elif ar_clean in ("square", "sq", "1:1", "closeup"):
-            archetype = "closeup"
-        elif ar_clean in ("fullbody", "9:16"):
-            archetype = "fullbody"
-        elif ar_clean in ("cinematic", "pano", "16:9"):
-            archetype = "cinematic"
-        elif ar_clean in ("ultrawide", "wide21:9", "21:9", "anamorphic"):
-            archetype = "ultrawide"
-        elif ar_clean == "scenery":
-            archetype = "scenery"
-        elif ar_clean in ASPECT_RATIO_BUCKETS:
-            archetype = ar_clean
-        else:
-            # Если явного ar_override нет:
-            # При наличии secondary_dna или 2girls и маркеров бокового расположения (side by side, duo, BREAK) -> archetype = "pair".
-            fp_low = final_positive.lower()
-            is_pair_candidate = bool(has_secondary or "2girls" in fp_low)
-            pair_layout_markers = ("side by side", "duo", " break ", "together", "couple")
-            if is_pair_candidate and any(m in fp_low for m in pair_layout_markers):
-                archetype = "pair"
-            else:
-                detected = detect_scene_archetype(final_positive)
-                archetype = archetype if archetype != "solo" else (detected or "solo")
+        # 5. Разрешение геометрии: прямое подчинение флагу --ar и облачному переопределению
+        eff_ar_override = ar_override
+        if is_cloud_target and cloud_img_cfg:
+            cloud_default_ar = str(cloud_img_cfg.get("default_aspect_ratio") or "auto").strip().lower()
+            if cloud_default_ar and cloud_default_ar != "auto":
+                eff_ar_override = cloud_default_ar
+        ar_clean = str(eff_ar_override).strip().lower() if eff_ar_override else None
 
         # 6. Конфигурация пайплайна модели
-        model_pipeline = router_profile.get("pipeline", {}) if router_profile else {}
-        if not model_pipeline and hasattr(self, "router") and self.router and hasattr(self.router, "profiles"):
+        model_pipeline = router_profile.get("pipeline", {}) if (router_profile and not is_cloud_target) else {}
+        if not model_pipeline and not is_cloud_target and hasattr(self, "router") and self.router and hasattr(self.router, "profiles"):
             target_model_id = selected_profile.id
             target_checkpoint = target_ckpt
             for m in self.router.profiles:
@@ -1911,7 +2045,9 @@ class ArtDirector:
                     model_pipeline = m.get("pipeline", {})
                     break
 
-        if router_profile and isinstance(router_profile, dict):
+        if is_cloud_target:
+            model_target: Any = {"architecture": "sdxl", "checkpoint": target_ckpt}
+        elif router_profile and isinstance(router_profile, dict):
             model_target = dict(router_profile)
             if target_ckpt:
                 if not model_target.get("checkpoint") or target_ckpt != model_target.get("checkpoint"):
@@ -1925,38 +2061,57 @@ class ArtDirector:
                         model_target["checkpoint"] = target_ckpt
         else:
             model_target = router_profile or f"{target_ckpt} {selected_profile.id} {selected_profile.title}"
-        arch_cfg = get_archetype_config(model_target, archetype)
+
+        ar_geo = resolve_aspect_ratio_geometry(ar_clean, model_key=model_target, fallback_archetype=None) if ar_clean else {"matched": False}
+        if ar_geo.get("matched"):
+            archetype = str(ar_geo["archetype"])
+            arch_cfg = ar_geo
+        else:
+            # Если явного ar_override нет:
+            # При наличии secondary_dna или 2girls и маркеров бокового расположения (side by side, duo, BREAK) -> archetype = "pair".
+            fp_low = final_positive.lower()
+            is_pair_candidate = bool(has_secondary or "2girls" in fp_low)
+            pair_layout_markers = ("side by side", "duo", " break ", "together", "couple")
+            if is_pair_candidate and any(m in fp_low for m in pair_layout_markers):
+                archetype = "pair"
+            else:
+                detected = detect_scene_archetype(final_positive)
+                archetype = archetype if archetype != "solo" else (detected or "solo")
+            arch_cfg = get_archetype_config(model_target, archetype)
         width = arch_cfg["width"]
         height = arch_cfg["height"]
 
         # 7. Сборка негатива
-        custom_neg_from_profile = ""
-        if router_profile:
-            custom_neg_from_profile = (
-                (router_profile.get("pipeline", {}) or {}).get("negative_prompt")
-                or router_profile.get("negative_prompt")
-                or ""
-            ).strip()
-
-        arch_extra = arch_cfg.get("extra_negative", "")
-        if arch_extra and arch_extra not in clean_neg:
-            clean_neg = f"{arch_extra}, {clean_neg}" if clean_neg else arch_extra
-
-        final_negative = build_negative_prompt(
-            final_positive,
-            selected_profile.id,
-            canon.base_negative,
-            user_neg=clean_neg,
-            archetype=archetype,
-            custom_base_neg=custom_neg_from_profile
-        )
-        final_negative = sanitize_prompt(final_negative)
-
-        plan_negative = final_negative
         scene_type = cast_data.get("scene_type") if isinstance(cast_data, dict) else None
-        if scene_type == "intimate":
-            plan_negative = f"clothes, dress, armor, skirt, gloves, boots, fabric, {plan_negative}".strip(" ,")
-        final_negative = plan_negative
+        if is_cloud_target:
+            final_negative = self._build_cloud_negative_prompt(clean_neg, scene_type=scene_type)
+        else:
+            custom_neg_from_profile = ""
+            if router_profile:
+                custom_neg_from_profile = (
+                    (router_profile.get("pipeline", {}) or {}).get("negative_prompt")
+                    or router_profile.get("negative_prompt")
+                    or ""
+                ).strip()
+
+            arch_extra = arch_cfg.get("extra_negative", "")
+            if arch_extra and arch_extra not in clean_neg:
+                clean_neg = f"{arch_extra}, {clean_neg}" if clean_neg else arch_extra
+
+            final_negative = build_negative_prompt(
+                final_positive,
+                selected_profile.id,
+                canon.base_negative,
+                user_neg=clean_neg,
+                archetype=archetype,
+                custom_base_neg=custom_neg_from_profile
+            )
+            final_negative = sanitize_prompt(final_negative)
+
+            plan_negative = final_negative
+            if scene_type == "intimate":
+                plan_negative = f"clothes, dress, armor, skirt, gloves, boots, fabric, {plan_negative}".strip(" ,")
+            final_negative = plan_negative
 
         is_bg = bool(is_scene_background)
         plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
@@ -1964,70 +2119,102 @@ class ArtDirector:
         _is_xl_p = ("xl" in str(plan_model_id).lower() or "xl" in str(target_ckpt).lower() or is_sdxl_checkpoint(target_ckpt))
         _is_xl_v = _is_xl_p
 
-        # Единый резолвинг ADetailer (SSOT до расчёта Hires.fix и сборки плана)
-        ad_cfg = self._resolve_adetailer_pipeline(
-            model_pipeline=model_pipeline,
-            canon=canon,
-            is_bg=is_bg,
-            is_xl=_is_xl_p,
-            wants_hands=bool(wants_hands),
-        )
-        enable_ad = ad_cfg["enable_adetailer"]
-        hands_enabled = ad_cfg["hands_enabled"]
-
-        if "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
-            req_enable_hr = bool(model_pipeline["enable_hr"])
-            req_hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if req_enable_hr else 1.0
-        else:
-            if arch_cfg.get("is_xl"):
-                req_hr_scale = 1.0
-                req_enable_hr = False
-            else:
-                req_hr_scale = float(model_pipeline.get("hr_scale", 1.5))
-                req_enable_hr = True
-
+        # Единый резолвинг ADetailer и Hires.fix (в облачном режиме пропускается)
         default_upscaler = "R-ESRGAN 4x+"
         hr_upscaler = model_pipeline.get("hires_upscaler") or model_pipeline.get("hr_upscaler") or default_upscaler
         hr_denoise = float(model_pipeline.get("hires_denoise", 0.35))
-        configured_hr_steps = model_pipeline.get("hr_second_pass_steps")
-        hr_second_pass_steps = resolve_hires_second_pass_steps(
-            base_steps=int(model_pipeline.get("steps", canon.recommended_steps)),
-            denoising_strength=hr_denoise,
-            configured_steps=configured_hr_steps if (configured_hr_steps is not None and int(configured_hr_steps) > 0) else None,
-        )
-
-        # Адаптивный резолвер Hires.fix под реальный бюджет VRAM с диагностическим паспортом
-        hires_res = self._resolve_hires_policy_for_plan(
-            width=width,
-            height=height,
-            architecture=arch_cfg.get("architecture") or ("sdxl" if arch_cfg.get("is_xl") else "sd15"),
-            checkpoint=target_ckpt,
-            enable_adetailer=enable_ad,
-            enable_hand_adetailer=hands_enabled,
-            requested_enable_hr=req_enable_hr,
-            requested_hr_scale=req_hr_scale,
-            hr_upscaler=hr_upscaler,
-            ad_inpaint_size=ad_cfg.get("face_inpaint_size", 512),
-            active_lora_count=len(all_loras_in_prompt) if "all_loras_in_prompt" in locals() else 0,
-        )
-
-        enable_hr = bool(hires_res.get("allowed", False))
-        hr_scale = float(hires_res.get("effective_scale", 1.0)) if enable_hr else 1.0
-
-        raw_sampler = model_pipeline.get("sampler", canon.sampler_name if canon else "DPM++ 2M")
-        custom_scheduler = model_pipeline.get("scheduler")
-        if isinstance(raw_sampler, str) and raw_sampler.endswith(" Karras"):
-            sampler_name = raw_sampler[:-7].strip()
-            scheduler = "Karras"
-        elif custom_scheduler:
-            sampler_name = raw_sampler
-            scheduler = custom_scheduler
-        elif any(k in str(raw_sampler) for k in ("Euler a", "Euler", "DDIM")):
-            sampler_name = raw_sampler
-            scheduler = "Automatic"
+        base_steps_val = int(model_pipeline.get("steps", canon.recommended_steps))
+        if is_cloud_target:
+            ad_cfg = {
+                "enable_adetailer": False,
+                "hands_enabled": False,
+                "face_model": "None",
+                "face_confidence": 0.0,
+                "face_denoise": 0.35,
+                "face_inpaint_size": 512,
+                "hands_model": "None",
+                "hands_confidence": 0.0,
+                "hands_denoise": 0.35,
+                "hands_inpaint_size": 512,
+                "hands_mask_blur": 8,
+            }
+            enable_ad = False
+            hands_enabled = False
+            hr_second_pass_steps = base_steps_val
+            enable_hr = False
+            hr_scale = 1.0
         else:
-            sampler_name = raw_sampler
-            scheduler = canon.scheduler if canon else "Karras"
+            ad_cfg = self._resolve_adetailer_pipeline(
+                model_pipeline=model_pipeline,
+                canon=canon,
+                is_bg=is_bg,
+                is_xl=_is_xl_p,
+                wants_hands=bool(wants_hands),
+            )
+            enable_ad = ad_cfg["enable_adetailer"]
+            hands_enabled = ad_cfg["hands_enabled"]
+
+            if "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
+                req_enable_hr = bool(model_pipeline["enable_hr"])
+                req_hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if req_enable_hr else 1.0
+            else:
+                if arch_cfg.get("is_xl"):
+                    req_hr_scale = 1.0
+                    req_enable_hr = False
+                else:
+                    req_hr_scale = float(model_pipeline.get("hr_scale", 1.5))
+                    req_enable_hr = True
+
+            configured_hr_steps = model_pipeline.get("hr_second_pass_steps")
+            hr_second_pass_steps = resolve_hires_second_pass_steps(
+                base_steps=base_steps_val,
+                denoising_strength=hr_denoise,
+                configured_steps=configured_hr_steps if (configured_hr_steps is not None and int(configured_hr_steps) > 0) else None,
+            )
+
+            # Адаптивный резолвер Hires.fix под реальный бюджет VRAM с диагностическим паспортом
+            hires_res = self._resolve_hires_policy_for_plan(
+                width=width,
+                height=height,
+                architecture=arch_cfg.get("architecture") or ("sdxl" if arch_cfg.get("is_xl") else "sd15"),
+                checkpoint=target_ckpt,
+                enable_adetailer=enable_ad,
+                enable_hand_adetailer=hands_enabled,
+                requested_enable_hr=req_enable_hr,
+                requested_hr_scale=req_hr_scale,
+                hr_upscaler=hr_upscaler,
+                ad_inpaint_size=ad_cfg.get("face_inpaint_size", 512),
+                active_lora_count=len(all_loras_in_prompt) if "all_loras_in_prompt" in locals() else 0,
+            )
+
+            enable_hr = bool(hires_res.get("allowed", False))
+            hr_scale = float(hires_res.get("effective_scale", 1.0)) if enable_hr else 1.0
+
+        if is_cloud_target:
+            sampler_name = ""
+            scheduler = ""
+            plan_steps = 0
+            plan_cfg_scale = 0.0
+            plan_clip_skip = 1
+            hr_denoise = 0.0
+        else:
+            raw_sampler = model_pipeline.get("sampler", canon.sampler_name if canon else "DPM++ 2M")
+            custom_scheduler = model_pipeline.get("scheduler")
+            if isinstance(raw_sampler, str) and raw_sampler.endswith(" Karras"):
+                sampler_name = raw_sampler[:-7].strip()
+                scheduler = "Karras"
+            elif custom_scheduler:
+                sampler_name = raw_sampler
+                scheduler = custom_scheduler
+            elif any(k in str(raw_sampler) for k in ("Euler a", "Euler", "DDIM")):
+                sampler_name = raw_sampler
+                scheduler = "Automatic"
+            else:
+                sampler_name = raw_sampler
+                scheduler = canon.scheduler if canon else "Karras"
+            plan_steps = int(model_pipeline.get("steps", canon.recommended_steps))
+            plan_cfg_scale = float(model_pipeline.get("cfg_scale", canon.default_cfg))
+            plan_clip_skip = int(model_pipeline.get("clip_skip", canon.clip_skip))
 
         # 8. Сборка GenerationPlan (единый источник параметров ADetailer из ad_cfg)
         plan = GenerationPlan(
@@ -2039,8 +2226,8 @@ class ArtDirector:
             negative_prompt=final_negative,
             width=width,
             height=height,
-            steps=int(model_pipeline.get("steps", canon.recommended_steps)),
-            cfg_scale=float(model_pipeline.get("cfg_scale", canon.default_cfg)),
+            steps=plan_steps,
+            cfg_scale=plan_cfg_scale,
             sampler_name=sampler_name,
             scheduler=scheduler,
             enable_hr=enable_hr,
@@ -2048,7 +2235,7 @@ class ArtDirector:
             hr_upscaler=hr_upscaler,
             denoising_strength=hr_denoise,
             hr_second_pass_steps=hr_second_pass_steps,
-            clip_skip=int(model_pipeline.get("clip_skip", canon.clip_skip)),
+            clip_skip=plan_clip_skip,
             enable_adetailer=enable_ad,
             enable_hand_adetailer=hands_enabled,
             ad_denoising_strength=ad_cfg["face_denoise"],
@@ -2123,11 +2310,12 @@ class ArtDirector:
             f"[ADETAILER HANDS] : {ad_hands_info}\n"
             f"================================================================================"
         )
-        self._log_vram_planner_passport(
-            plan=plan,
-            architecture=arch_cfg.get("architecture") or ("sdxl" if _is_xl_p else "sd15"),
-            lora_count=len(all_loras_in_prompt) if "all_loras_in_prompt" in locals() else 0,
-        )
+        if not is_cloud_target:
+            self._log_vram_planner_passport(
+                plan=plan,
+                architecture=arch_cfg.get("architecture") or ("sdxl" if _is_xl_p else "sd15"),
+                lora_count=len(all_loras_in_prompt) if "all_loras_in_prompt" in locals() else 0,
+            )
 
         return plan
 
@@ -2146,6 +2334,12 @@ class ArtDirector:
         Полностью минует LLM и авто-инжекты, берет параметры pipeline и архитектуру
         из профиля модели в art_director_models.json с приоритетом ручных CLI-флагов.
         """
+        from utils.config_manager import is_cloud_model_ref
+        cloud_img_enabled, cloud_img_cfg, cloud_ckpt_ref = self._resolve_cloud_image_runtime()
+        available_models = self._filter_available_models_for_mode(available_models, cloud_img_enabled)
+        if not cloud_img_enabled and is_cloud_model_ref(preferred_style):
+            preferred_style = None
+
         clean_raw = re.sub(r'^(?:!art|!арт|!img|!картинка)\s*', '', raw_prompt, flags=re.IGNORECASE).strip()
         clean_raw = tagify_prompt_with_lm(clean_raw, lm_client=lm_client)
         pos_raw, neg_raw, user_params = parse_direct_command_params(clean_raw)
@@ -2210,20 +2404,30 @@ class ArtDirector:
             target_ckpt = str(chosen_style)
         else:
             target_ckpt = selected_profile.canonical_filename
-            if available_models:
+            if available_models and not cloud_img_enabled:
                 matched = find_checkpoint_for_style(selected_profile.id, available_models)
                 if matched:
                     target_ckpt = matched
 
-        if not router_profile and has_router and target_ckpt:
+        if cloud_img_enabled and cloud_ckpt_ref:
+            target_ckpt = cloud_ckpt_ref
+        elif not cloud_img_enabled and is_cloud_model_ref(target_ckpt):
+            target_ckpt = selected_profile.canonical_filename
+        is_cloud_target = bool(cloud_img_enabled or is_cloud_model_ref(target_ckpt))
+        if is_cloud_target:
+            final_positive = self._strip_lora_tags(final_positive)
+
+        if not router_profile and not is_cloud_target and has_router and target_ckpt:
             router_profile = self.router.get_profile(target_ckpt)
 
         model_pipeline = (router_profile.get("pipeline") or {}) if isinstance(router_profile, dict) else {}
         plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
         plan_model_title = router_profile.get("name", selected_profile.title) if router_profile else selected_profile.title
 
-        # Негативный промпт (из профиля JSON или CLI --neg)
-        if neg_raw:
+        # Негативный промпт (для облака только явный --neg, для Forge из профиля JSON/CLI)
+        if is_cloud_target:
+            final_negative = self._build_cloud_negative_prompt(neg_raw or "")
+        elif neg_raw:
             final_negative = sanitize_prompt(neg_raw)
         else:
             custom_neg_from_profile = ""
@@ -2266,61 +2470,103 @@ class ArtDirector:
 
         is_xl = is_xl_model(model_target) or is_sdxl_checkpoint(target_ckpt)
 
-        # Параметры инференса: CLI-флаги в приоритете -> затем pipeline из JSON -> затем canon
+        # Параметры инференса: для облака не тянем SD-сэмплер/шаги/денoиз из локального профиля
         effective_seed = user_params.get("seed", seed if (seed is not None and seed != -1) else -1)
-        steps = int(user_params.get("steps", model_pipeline.get("steps", canon.recommended_steps)))
-        cfg_scale = float(user_params.get("cfg_scale", model_pipeline.get("cfg_scale", canon.default_cfg)))
-        clip_skip = int(user_params.get("clip_skip", model_pipeline.get("clip_skip", canon.clip_skip)))
-
-        raw_sampler = model_pipeline.get("sampler", canon.sampler_name if canon else "DPM++ 2M")
-        custom_scheduler = model_pipeline.get("scheduler")
-        if isinstance(raw_sampler, str) and raw_sampler.endswith(" Karras"):
-            sampler_name = raw_sampler[:-7].strip()
-            scheduler = "Karras"
-        elif custom_scheduler:
-            sampler_name = raw_sampler
-            scheduler = custom_scheduler
-        elif any(k in str(raw_sampler) for k in ("Euler a", "Euler", "DDIM")):
-            sampler_name = raw_sampler
-            scheduler = "Automatic"
+        if is_cloud_target:
+            steps = int(user_params["steps"]) if "steps" in user_params else 0
+            cfg_scale = float(user_params["cfg_scale"]) if "cfg_scale" in user_params else 0.0
+            clip_skip = 1
+            sampler_name = ""
+            scheduler = ""
+            hr_denoise = float(user_params["denoising_strength"]) if "denoising_strength" in user_params else 0.0
+            hr_upscaler = "None"
+            hr_second_pass_steps = 0
         else:
-            sampler_name = raw_sampler
-            scheduler = canon.scheduler if canon else "Karras"
+            steps = int(user_params.get("steps", model_pipeline.get("steps", canon.recommended_steps)))
+            cfg_scale = float(user_params.get("cfg_scale", model_pipeline.get("cfg_scale", canon.default_cfg)))
+            clip_skip = int(user_params.get("clip_skip", model_pipeline.get("clip_skip", canon.clip_skip)))
 
-        if "enable_hr" in user_params:
-            enable_hr = bool(user_params["enable_hr"])
-            hr_scale = float(user_params.get("hr_scale", model_pipeline.get("hr_scale", 1.5))) if enable_hr else 1.0
-        elif "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
-            enable_hr = bool(model_pipeline["enable_hr"])
-            hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if enable_hr else 1.0
-        elif is_xl:
+            raw_sampler = model_pipeline.get("sampler", canon.sampler_name if canon else "DPM++ 2M")
+            custom_scheduler = model_pipeline.get("scheduler")
+            if isinstance(raw_sampler, str) and raw_sampler.endswith(" Karras"):
+                sampler_name = raw_sampler[:-7].strip()
+                scheduler = "Karras"
+            elif custom_scheduler:
+                sampler_name = raw_sampler
+                scheduler = custom_scheduler
+            elif any(k in str(raw_sampler) for k in ("Euler a", "Euler", "DDIM")):
+                sampler_name = raw_sampler
+                scheduler = "Automatic"
+            else:
+                sampler_name = raw_sampler
+                scheduler = canon.scheduler if canon else "Karras"
+
+            hr_denoise = float(user_params.get("denoising_strength", model_pipeline.get("hires_denoise", 0.35)))
+            hr_upscaler = user_params.get("hr_upscaler", model_pipeline.get("hires_upscaler", canon.hr_upscaler or "R-ESRGAN 4x+"))
+            hr_second_pass_steps = int(user_params.get("hr_second_pass_steps", model_pipeline.get("hr_second_pass_steps", canon.hr_second_pass_steps or 14)))
+
+        if is_cloud_target:
             enable_hr = False
             hr_scale = 1.0
+            enable_ad = False
+            hands_enabled = False
+            ad_cfg = {
+                "face_model": "None",
+                "face_confidence": 0.0,
+                "face_denoise": 0.35,
+                "face_inpaint_size": 512,
+                "hands_model": "None",
+                "hands_confidence": 0.0,
+                "hands_denoise": 0.35,
+                "hands_inpaint_size": 512,
+                "hands_mask_blur": 8,
+            }
+            cloud_default_ar = str((cloud_img_cfg or {}).get("default_aspect_ratio") or "auto").strip().lower()
+            has_explicit_dim = bool(re.search(r"--(?:size|w|h)\s+\d+", clean_raw, re.IGNORECASE))
+            if cloud_default_ar and cloud_default_ar != "auto" and not has_explicit_dim:
+                geo = resolve_aspect_ratio_geometry(cloud_default_ar, model_key="sdxl")
+                width, height = geo["width"], geo["height"]
+            elif not has_explicit_dim:
+                m_direct_ar = re.search(r"--ar\s+([a-zA-Z0-9:]+)", clean_raw, re.IGNORECASE)
+                if m_direct_ar:
+                    geo = resolve_aspect_ratio_geometry(m_direct_ar.group(1), model_key="sdxl")
+                    width, height = geo["width"], geo["height"]
+                else:
+                    width, height = 1024, 1024
+            else:
+                width = int(user_params.get("width", 1024))
+                height = int(user_params.get("height", 1024))
         else:
-            enable_hr = True
-            hr_scale = float(user_params.get("hr_scale", model_pipeline.get("hr_scale", 1.5)))
+            if "enable_hr" in user_params:
+                enable_hr = bool(user_params["enable_hr"])
+                hr_scale = float(user_params.get("hr_scale", model_pipeline.get("hr_scale", 1.5))) if enable_hr else 1.0
+            elif "enable_hr" in model_pipeline and model_pipeline["enable_hr"] is not None:
+                enable_hr = bool(model_pipeline["enable_hr"])
+                hr_scale = float(model_pipeline.get("hr_scale", 1.5)) if enable_hr else 1.0
+            elif is_xl:
+                enable_hr = False
+                hr_scale = 1.0
+            else:
+                enable_hr = True
+                hr_scale = float(user_params.get("hr_scale", model_pipeline.get("hr_scale", 1.5)))
 
-        hr_denoise = float(user_params.get("denoising_strength", model_pipeline.get("hires_denoise", 0.35)))
-        hr_upscaler = user_params.get("hr_upscaler", model_pipeline.get("hires_upscaler", canon.hr_upscaler or "R-ESRGAN 4x+"))
-        hr_second_pass_steps = int(user_params.get("hr_second_pass_steps", model_pipeline.get("hr_second_pass_steps", canon.hr_second_pass_steps or 14)))
+            ad_cfg = self._resolve_adetailer_pipeline(
+                model_pipeline=model_pipeline,
+                canon=canon,
+                is_bg=False,
+                is_xl=is_xl,
+                wants_hands=False,
+            )
+            if "enable_adetailer" in user_params:
+                enable_ad = bool(user_params["enable_adetailer"])
+                hands_enabled = bool(ad_cfg["hands_enabled"]) if enable_ad else False
+            else:
+                enable_ad = bool(ad_cfg["enable_adetailer"])
+                hands_enabled = bool(ad_cfg["hands_enabled"])
 
-        ad_cfg = self._resolve_adetailer_pipeline(
-            model_pipeline=model_pipeline,
-            canon=canon,
-            is_bg=False,
-            is_xl=is_xl,
-            wants_hands=False,
-        )
-        if "enable_adetailer" in user_params:
-            enable_ad = bool(user_params["enable_adetailer"])
-            hands_enabled = bool(ad_cfg["hands_enabled"]) if enable_ad else False
-        else:
-            enable_ad = bool(ad_cfg["enable_adetailer"])
-            hands_enabled = bool(ad_cfg["hands_enabled"])
-
-        default_w, default_h = (1024, 1024) if is_xl else (512, 768)
-        width = int(user_params.get("width", default_w))
-        height = int(user_params.get("height", default_h))
+            default_w, default_h = (1024, 1024) if is_xl else (512, 768)
+            width = int(user_params.get("width", default_w))
+            height = int(user_params.get("height", default_h))
 
         logger.info(
             f"\n"

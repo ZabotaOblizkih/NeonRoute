@@ -1551,3 +1551,825 @@ def test_huggingface_live_image_fetch_replaces_deprecated_hardcodes(isolated_con
         assert "black-forest-labs/FLUX.1-schnell" not in models
         assert "hf-inference" in msg
 
+
+# =============================================================================
+# 8. Cloudflare Workers AI: размеры из ArtDirector, транспорты, UX входа, фоллбэки
+# =============================================================================
+
+def test_cloudflare_workers_ai_art_director_dimensions_and_transports(isolated_config, tmp_path):
+    import base64
+    from services.art_director.director import ArtDirector
+    from services.forge_client import ForgeClient
+
+    _reset_forge_client_singleton()
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_bytes = _make_valid_png_bytes((40, 120, 210))
+    b64_png = base64.b64encode(png_bytes).decode("ascii")
+    acc_id = "c3ec61974ee61d0882377dcf9c0f8cef"
+    base_url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/ai/run"
+
+    director = ArtDirector()
+    client = ForgeClient()
+    client.output_dir = out_dir
+
+    try:
+        # 1) @cf/leonardo/lucid-origin: штатные width/height от ArtDirector (--ar portrait/cinematic/ultrawide/square/4:3)
+        cfg = ConfigManager.load_config()
+        cfg["cloud_image_api"] = {
+            "enabled": True,
+            "preset": "cloudflare",
+            "protocol": "cloudflare_workers_ai",
+            "base_url": base_url,
+            "api_key": dpapi_encrypt("cf_test_token_1234567890"),
+            "model_id": "@cf/leonardo/lucid-origin",
+            "default_aspect_ratio": "auto",
+        }
+        ConfigManager.save_config(cfg)
+
+        expected_ar_dims = [
+            ("portrait", (896, 1152)),
+            ("cinematic", (1344, 768)),
+            ("ultrawide", (1536, 640)),
+            ("square", (1024, 1024)),
+            ("4:3", (1152, 896)),
+        ]
+        leonardo_calls = []
+
+        def _fake_cf_json_post(url, headers=None, json=None, files=None, timeout=None, **kwargs):
+            leonardo_calls.append({"url": url, "headers": headers or {}, "json": json, "files": files})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {"Content-Type": "application/json"}
+            resp.content = b'{"success": true}'
+            resp.json.return_value = {"success": True, "result": {"image": b64_png}}
+            return resp
+
+        with patch("services.forge_client.requests.post", side_effect=_fake_cf_json_post):
+            for ar_flag, (exp_w, exp_h) in expected_ar_dims:
+                plan = director.plan_generation(
+                    raw_prompt=f"cyberpunk street neon rain --ar {ar_flag}",
+                    available_models=client.get_models(),
+                )
+                assert (plan.width, plan.height) == (exp_w, exp_h)
+                fk = plan.to_forge_kwargs(output_dir=out_dir)
+                out_path = client.text_to_image(**fk)
+                assert out_path.exists()
+
+        assert len(leonardo_calls) == len(expected_ar_dims)
+        for call, (_ar, (exp_w, exp_h)) in zip(leonardo_calls, expected_ar_dims):
+            assert call["url"] == f"{base_url}/@cf/leonardo/lucid-origin"
+            assert call["files"] is None
+            assert call["json"] is not None
+            assert call["json"]["width"] == exp_w
+            assert call["json"]["height"] == exp_h
+            assert "negative_prompt" in call["json"]
+            assert "num_steps" not in call["json"]
+            assert "guidance" not in call["json"]
+
+        # 2) @cf/black-forest-labs/flux-2-klein-4b: multipart/form-data (files=...) + binary PNG fallback
+        cfg["cloud_image_api"]["model_id"] = "@cf/black-forest-labs/flux-2-klein-4b"
+        ConfigManager.save_config(cfg)
+
+        flux2_calls = []
+
+        def _fake_flux2_post(url, headers=None, json=None, files=None, timeout=None, **kwargs):
+            flux2_calls.append({"url": url, "headers": headers or {}, "json": json, "files": files})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {"Content-Type": "image/png"}
+            resp.content = png_bytes
+            return resp
+
+        with patch("services.forge_client.requests.post", side_effect=_fake_flux2_post):
+            plan_cine = director.plan_generation(
+                raw_prompt="futuristic skyline --ar cinematic",
+                available_models=client.get_models(),
+            )
+            assert (plan_cine.width, plan_cine.height) == (1344, 768)
+            out_f2 = client.text_to_image(**plan_cine.to_forge_kwargs(output_dir=out_dir))
+            assert out_f2.exists()
+
+        assert len(flux2_calls) == 1
+        f2_call = flux2_calls[0]
+        assert f2_call["url"] == f"{base_url}/@cf/black-forest-labs/flux-2-klein-4b"
+        assert f2_call["json"] is None
+        assert "Content-Type" not in f2_call["headers"]
+        assert f2_call["files"] is not None
+        assert f2_call["files"]["width"][1] == "1344"
+        assert f2_call["files"]["height"][1] == "768"
+        assert "prompt" in f2_call["files"]
+        assert "steps" in f2_call["files"]
+
+        # 3) @cf/black-forest-labs/flux-1-schnell: строго {"prompt": clean_prompt} (без num_steps/steps/width/height/negative_prompt)
+        cfg["cloud_image_api"]["model_id"] = "@cf/black-forest-labs/flux-1-schnell"
+        ConfigManager.save_config(cfg)
+
+        schnell_calls = []
+
+        def _fake_schnell_post(url, headers=None, json=None, files=None, timeout=None, **kwargs):
+            schnell_calls.append({"url": url, "headers": headers or {}, "json": json, "files": files})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {"Content-Type": "application/json"}
+            resp.content = b'{"success": true}'
+            resp.json.return_value = {"success": True, "result": {"image": b64_png}}
+            return resp
+
+        with patch("services.forge_client.requests.post", side_effect=_fake_schnell_post):
+            out_s = client.text_to_image("neon samurai", negative_prompt="blurry", width=1344, height=768, steps=25)
+            assert out_s.exists()
+
+        assert len(schnell_calls) == 1
+        s_payload = schnell_calls[0]["json"]
+        assert s_payload == {"prompt": "neon samurai"}
+        assert "num_steps" not in s_payload
+        assert "steps" not in s_payload
+        assert "width" not in s_payload
+        assert "height" not in s_payload
+        assert "negative_prompt" not in s_payload
+    finally:
+        _reset_forge_client_singleton()
+
+
+def test_cloud_image_default_aspect_ratio_overrides_art_director_and_placeholder(isolated_config):
+    from services.art_director.director import ArtDirector
+    from ui.components.assistant_chat_bubble import CyberpunkArtPlaceholderWidget
+
+    cfg = ConfigManager.load_config()
+    cfg["cloud_image_api"] = {
+        "enabled": True,
+        "preset": "cloudflare",
+        "protocol": "cloudflare_workers_ai",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
+        "api_key": dpapi_encrypt("cf_test_token_1234567890"),
+        "model_id": "@cf/leonardo/lucid-origin",
+        "default_aspect_ratio": "16:9",
+    }
+    ConfigManager.save_config(cfg)
+
+    director = ArtDirector()
+    plan = director.plan_generation(raw_prompt="1girl, portrait close-up --ar portrait")
+    assert (plan.width, plan.height) == (1344, 768)
+
+    ph_w, ph_h = CyberpunkArtPlaceholderWidget.calculate_target_size(
+        aspect_ratio="portrait",
+        prompt="1girl --ar portrait",
+    )
+    assert (ph_w, ph_h) == (480, 274)
+
+
+def test_settings_dialog_cloudflare_account_extraction_spoiler_and_bearer_strip(isolated_config, qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QMainWindow
+    from ui.dialogs.settings_dialog import SettingsDialog, fetch_cloudflare_live_image_models
+
+    # Для новой конфигурации по умолчанию выбраны Cloudflare и @cf/leonardo/lucid-origin
+    fresh_cfg = ConfigManager.load_config()["cloud_image_api"]
+    assert fresh_cfg["preset"] == "cloudflare"
+    assert fresh_cfg["model_id"] == "@cf/leonardo/lucid-origin"
+
+    win = QMainWindow()
+    win.app_config = {}
+    win.statusBar = MagicMock(return_value=MagicMock())
+
+    dlg = SettingsDialog(win)
+    try:
+        cf_idx = dlg.combo_cloud_image_preset.findData("cloudflare")
+        assert cf_idx >= 0
+        dlg.combo_cloud_image_preset.setCurrentIndex(cf_idx)
+
+        # Base URL скрыт под спойлер, а поля Cloudflare видны
+        assert dlg.cf_image_guide_box.isHidden() is False
+        assert dlg.card_cloud_image_cf_account.isHidden() is False
+        assert dlg.chk_show_cloud_image_url.isHidden() is False
+        assert dlg.chk_show_cloud_image_url.isChecked() is False
+        assert dlg.card_cloud_image_url.isHidden() is True
+        assert dlg.btn_cf_image_open_portal.text() == "1. Открыть Cloudflare Workers AI и создать токен ↗"
+        assert dlg.combo_cloud_image_model.currentText() == "@cf/leonardo/lucid-origin"
+        assert dlg.combo_cloud_image_model.itemText(0) == "@cf/leonardo/lucid-origin"
+        schnell_idx = dlg.combo_cloud_image_model.findText("@cf/black-forest-labs/flux-1-schnell")
+        assert schnell_idx >= 0
+        assert "1:1" in str(dlg.combo_cloud_image_model.itemData(schnell_idx) or "")
+        assert "1:1" in dlg.card_cloud_image_model.contentLabel.text()
+
+        # Раскрытие спойлера показывает Base URL
+        dlg.chk_show_cloud_image_url.setChecked(True)
+        assert dlg.card_cloud_image_url.isHidden() is False
+
+        # Вставка полной ссылки из браузера Cloudflare извлекает 32-символьный Account ID
+        dlg.edit_cloud_image_cf_account.setText(
+            "https://dash.cloudflare.com/c3ec61974ee61d0882377dcf9c0f8cef/ai/workers-ai/api-quick-start"
+        )
+        assert dlg.edit_cloud_image_cf_account.text() == "c3ec61974ee61d0882377dcf9c0f8cef"
+        assert (
+            dlg.edit_cloud_image_url.text()
+            == "https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run"
+        )
+
+        # Очистка случайного "Bearer " и пробелов/переносов во всех полях API Key
+        dlg.edit_cloud_image_api_key.setText("  Bearer cf_MyWorkersToken_12345 \n ")
+        assert dlg.edit_cloud_image_api_key.text() == "cf_MyWorkersToken_12345"
+        dlg.edit_cloud_api_key.setText("Bearer sk-or-v1-cleanme\r\n")
+        assert dlg.edit_cloud_api_key.text() == "sk-or-v1-cleanme"
+
+        with patch("ui.dialogs.settings_dialog.show_toast"):
+            dlg._on_cloud_image_save_clicked()
+
+        # Повторное открытие диалога обратно парсит Account ID из base_url
+        dlg2 = SettingsDialog(win)
+        try:
+            assert dlg2.edit_cloud_image_cf_account.text() == "c3ec61974ee61d0882377dcf9c0f8cef"
+            assert dlg2.card_cloud_image_url.isHidden() is True
+            custom_idx = dlg2.combo_cloud_image_preset.findData("custom")
+            dlg2.combo_cloud_image_preset.setCurrentIndex(custom_idx)
+            assert dlg2.card_cloud_image_url.isHidden() is False
+            assert dlg2.chk_show_cloud_image_url.isHidden() is True
+        finally:
+            dlg2._stop_cloud_worker()
+            dlg2.reject()
+
+        # Даже если в старом конфиге была flux-1-schnell и устаревшие модели, UI ставит lucid-origin первой
+        legacy_cfg = ConfigManager.load_config()
+        legacy_cfg["cloud_image_api"] = {
+            "enabled": False,
+            "preset": "cloudflare",
+            "base_url": "https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
+            "model_id": "@cf/black-forest-labs/flux-1-schnell",
+            "models_by_preset": {
+                "cloudflare": [
+                    {"model_id": "@cf/black-forest-labs/flux-1-schnell"},
+                    {"model_id": "@cf/bytedance/stable-diffusion-xl-lightning"},
+                ]
+            },
+        }
+        ConfigManager.save_config(legacy_cfg)
+        dlg3 = SettingsDialog(win)
+        try:
+            items3 = [dlg3.combo_cloud_image_model.itemText(i) for i in range(dlg3.combo_cloud_image_model.count())]
+            assert items3[0] == "@cf/leonardo/lucid-origin"
+            assert "@cf/bytedance/stable-diffusion-xl-lightning" not in items3
+            assert dlg3.combo_cloud_image_model.currentText() == "@cf/leonardo/lucid-origin"
+        finally:
+            dlg3._stop_cloud_worker()
+            dlg3.reject()
+    finally:
+        dlg._stop_cloud_worker()
+        dlg.reject()
+        win.close()
+
+    # Проверка фильтрации deprecated и фоллбэка на /tokens/verify при ограниченных правах токена
+    def _fake_cf_search_deprecated(url, headers=None, timeout=None, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "success": True,
+            "result": [
+                {
+                    "name": "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+                    "properties": [{"property_id": "deprecated", "value": "true"}],
+                },
+                {
+                    "name": "@cf/leonardo/lucid-origin",
+                    "properties": [{"property_id": "deprecated", "value": "false"}],
+                },
+            ],
+        }
+        return resp
+
+    with patch("requests.get", side_effect=_fake_cf_search_deprecated):
+        entries, _res_url, err = fetch_cloudflare_live_image_models(
+            base_url="https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
+            api_key="Bearer cf_Token123456",
+        )
+    assert err is None
+    assert [e["model_id"] for e in entries] == ["@cf/leonardo/lucid-origin"]
+
+    def _fake_cf_verify_fallback(url, headers=None, timeout=None, **kwargs):
+        resp = MagicMock()
+        if "/ai/models/search" in url:
+            resp.status_code = 403
+            return resp
+        if "/tokens/verify" in url:
+            resp.status_code = 200
+            resp.json.return_value = {"success": True, "result": {"status": "active"}}
+            return resp
+        resp.status_code = 404
+        return resp
+
+    with patch("requests.get", side_effect=_fake_cf_verify_fallback):
+        fb_entries, _fb_url, fb_err = fetch_cloudflare_live_image_models(
+            base_url="https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
+            api_key="cf_RunOnlyToken123",
+        )
+    assert fb_err is None
+    fb_ids = [e["model_id"] for e in fb_entries]
+    assert fb_ids[0] == "@cf/leonardo/lucid-origin"
+    assert "@cf/black-forest-labs/flux-2-klein-4b" in fb_ids
+    assert "@cf/black-forest-labs/flux-1-schnell" in fb_ids
+
+
+def test_art_director_no_cloud_fallback_when_disabled_and_strips_lora_when_enabled(isolated_config):
+    from services.art_director.contracts import VisualIntent
+    from services.art_director.director import ArtDirector
+    from services.art_director.lora_manager import LoraManager
+
+    director = ArtDirector()
+
+    # 1) При выключенном Cloud Image API ArtDirector НЕ подменяет чекпоинт на cloud::...
+    cfg = ConfigManager.load_config()
+    cfg["cloud_image_api"] = {"enabled": False, "preset": "cloudflare", "model_id": "@cf/leonardo/lucid-origin"}
+    ConfigManager.save_config(cfg)
+
+    stale_cloud_models = [
+        {"title": "cloud::cloudflare::@cf/leonardo/lucid-origin", "model_name": "@cf/leonardo/lucid-origin"}
+    ]
+    plan_vi_off = director.plan_from_visual_intent(
+        VisualIntent(prompt="1girl in cyber jacket --ar portrait"),
+        available_models=stale_cloud_models,
+    )
+    assert not plan_vi_off.target_checkpoint.startswith("cloud::")
+
+    plan_gen_off = director.plan_generation(
+        raw_prompt="1girl in cyber jacket --ar portrait",
+        available_models=stale_cloud_models,
+    )
+    assert not plan_gen_off.target_checkpoint.startswith("cloud::")
+
+    plan_direct_off = director.build_direct_plan(
+        raw_prompt="!art 1girl in cyber jacket",
+        available_models=stale_cloud_models,
+    )
+    assert not plan_direct_off.target_checkpoint.startswith("cloud::")
+
+    # 2) При включённом Cloud Image API очищает <lora:...>, сохраняет width/height и пропускает VRAM Policy / Hires.fix
+    cfg["cloud_image_api"] = {
+        "enabled": True,
+        "preset": "cloudflare",
+        "protocol": "cloudflare_workers_ai",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
+        "api_key": dpapi_encrypt("cf_test_token_1234567890"),
+        "model_id": "@cf/leonardo/lucid-origin",
+        "default_aspect_ratio": "auto",
+    }
+    ConfigManager.save_config(cfg)
+
+    with patch.object(LoraManager, "resolve_loras", return_value=(["<lora:add_detail:0.7>"], ["detailed skin"])), \
+         patch.object(director, "_resolve_hires_policy_for_plan", side_effect=AssertionError("Must skip VRAM policy in cloud")), \
+         patch.object(director, "_log_vram_planner_passport", side_effect=AssertionError("Must skip VRAM passport in cloud")):
+        plan_cloud = director.plan_generation(
+            raw_prompt="<lora:custom_char:0.9>, (lora:style_mix:0.5), cyberpunk detective in neon alley --ar cinematic",
+            available_models=stale_cloud_models,
+        )
+        assert plan_cloud.target_checkpoint == "cloud::cloudflare::@cf/leonardo/lucid-origin"
+        assert (plan_cloud.width, plan_cloud.height) == (1344, 768)
+        assert "<lora:" not in plan_cloud.positive_prompt.lower()
+        assert "lora:" not in plan_cloud.positive_prompt.lower()
+        assert plan_cloud.enable_hr is False
+        assert plan_cloud.enable_adetailer is False
+
+        plan_vi_cloud = director.plan_from_visual_intent(
+            VisualIntent(
+                prompt="<lora:elaria_v2:0.8>, neon cafe window",
+                aspect_ratio="ultrawide",
+            ),
+            available_models=stale_cloud_models,
+        )
+        assert (plan_vi_cloud.width, plan_vi_cloud.height) == (1536, 640)
+        assert "<lora:" not in plan_vi_cloud.positive_prompt.lower()
+        assert plan_vi_cloud.enable_hr is False
+
+
+def test_session_manager_and_dialogs_sync_global_cloud_active_model_on_new_chat(isolated_config, qapp):
+    from PyQt6.QtWidgets import QMainWindow
+    from services.lm_studio import LMStudioClient
+    from services.session_manager import SessionManager
+    from ui.dialogs.engineer_settings_dialog import ModeModelSettingsDialog
+    from ui.dialogs.settings_dialog import SettingsDialog
+
+    _reset_lm_client_singleton()
+    try:
+        # 1) Имитируем устаревшие дефолты режимов (старый OpenRouter без ключа),
+        #    когда в cloud_api включён Groq (qwen/qwen3.8-27b).
+        cfg = ConfigManager.load_config()
+        cfg["assistant_model_name"] = "cloud::openrouter::google/gemma-4-26b-a4b-it:free"
+        cfg["rp_model_name"] = "cloud::openrouter::google/gemma-4-26b-a4b-it:free"
+        cfg["roleplay_model_name"] = "cloud::openrouter::google/gemma-4-26b-a4b-it:free"
+        cfg["engineer_model_name"] = "cloud::openrouter::google/gemma-4-26b-a4b-it:free"
+        cfg["active_model"] = "cloud::openrouter::google/gemma-4-26b-a4b-it:free"
+        cfg["cloud_api"] = {
+            "enabled": True,
+            "preset": "groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": dpapi_encrypt("gsk_ActiveGroqKey123456789012345"),
+            "api_keys_by_preset": {"groq": dpapi_encrypt("gsk_ActiveGroqKey123456789012345")},
+            "model_id": "qwen/qwen3.8-27b",
+            "active_model": "cloud::groq::qwen/qwen3.8-27b",
+            "context_length": 131072,
+            "saved_models": [
+                {
+                    "ref": "cloud::groq::qwen/qwen3.8-27b",
+                    "model_id": "qwen/qwen3.8-27b",
+                    "display_name": "Qwen 3.8 27B (Groq)",
+                    "preset": "groq",
+                    "base_url": "https://api.groq.com/openai/v1",
+                    "context_length": 131072,
+                },
+                {
+                    "ref": "cloud::groq::openai/gpt-oss-120b",
+                    "model_id": "openai/gpt-oss-120b",
+                    "display_name": "GPT-OSS 120B (Groq)",
+                    "preset": "groq",
+                    "base_url": "https://api.groq.com/openai/v1",
+                    "context_length": 131072,
+                },
+            ],
+        }
+        ConfigManager.save_config(cfg)
+
+        # SessionManager.create_session не должен подставлять устаревшую cloud::openrouter::...
+        sess_asst = SessionManager.create_session(
+            mode="assistant",
+            model_id="cloud::openrouter::google/gemma-4-26b-a4b-it:free",
+        )
+        assert sess_asst["model_id"] == "cloud::groq::qwen/qwen3.8-27b"
+
+        sess_rp = SessionManager.create_session(mode="roleplay", model_id="")
+        assert sess_rp["model_id"] == "cloud::groq::qwen/qwen3.8-27b"
+
+        sess_eng = SessionManager.create_session(mode="engineer")
+        assert sess_eng["model_id"] == "cloud::groq::qwen/qwen3.8-27b"
+
+        # LMStudioClient при передаче устаревшей ссылки чужого провайдера без ключа не смешивает ключ Groq с URL OpenRouter
+        lm = LMStudioClient()
+        resolved = lm._resolve_cloud_target("cloud::openrouter::google/gemma-4-26b-a4b-it:free")
+        assert resolved is not None
+        assert resolved["preset"] == "groq"
+        assert resolved["base_url"] == "https://api.groq.com/openai/v1"
+        assert resolved["model_id"] == "qwen/qwen3.8-27b"
+        assert resolved["api_key"] == "gsk_ActiveGroqKey123456789012345"
+
+        # 2) Сохранение в ModeModelSettingsDialog синхронизирует cloud_api.active_model и дефолты всех режимов
+        win = QMainWindow()
+        win.app_config = ConfigManager.load_config()
+        win.active_lms_model = ""
+        win.current_session = {"mode": "assistant", "model_id": "cloud::groq::qwen/qwen3.8-27b"}
+        win._save_current_session = MagicMock()
+        win.lm_client = MagicMock()
+        win.lm_client.get_models.return_value = []
+        win.lm_client._last_loaded_model_id = None
+        win.statusBar = MagicMock(return_value=MagicMock())
+
+        mode_dlg = ModeModelSettingsDialog(parent=win)
+        try:
+            oss_idx = mode_dlg.combo_assistant.findData("cloud::groq::openai/gpt-oss-120b")
+            assert oss_idx >= 0
+            mode_dlg.combo_assistant.setCurrentIndex(oss_idx)
+            mode_dlg._on_save_clicked()
+        finally:
+            mode_dlg.reject()
+
+        cfg_after_mode = ConfigManager.load_config()
+        assert cfg_after_mode["cloud_api"]["active_model"] == "cloud::groq::openai/gpt-oss-120b"
+        assert cfg_after_mode["assistant_model_name"] == "cloud::groq::openai/gpt-oss-120b"
+        assert cfg_after_mode["rp_model_name"] == "cloud::groq::openai/gpt-oss-120b"
+        assert cfg_after_mode["roleplay_model_name"] == "cloud::groq::openai/gpt-oss-120b"
+        assert cfg_after_mode["engineer_model_name"] == "cloud::groq::openai/gpt-oss-120b"
+
+        # 3) Сохранение в SettingsDialog тоже обновляет cloud_api.active_model и дефолты режимов
+        settings_dlg = SettingsDialog(win)
+        try:
+            groq_idx = settings_dlg.combo_cloud_preset.findData("groq")
+            settings_dlg.combo_cloud_preset.setCurrentIndex(groq_idx)
+            settings_dlg.combo_cloud_model.setText("qwen/qwen3.8-27b")
+            settings_dlg.switch_cloud_enabled.setChecked(True)
+            with patch("ui.dialogs.settings_dialog.show_toast"):
+                settings_dlg._on_cloud_save_clicked()
+        finally:
+            settings_dlg._stop_cloud_worker()
+            settings_dlg.reject()
+            win.close()
+
+        cfg_after_settings = ConfigManager.load_config()
+        assert cfg_after_settings["cloud_api"]["active_model"] == "cloud::groq::qwen/qwen3.8-27b"
+        assert cfg_after_settings["assistant_model_name"] == "cloud::groq::qwen/qwen3.8-27b"
+        assert cfg_after_settings["rp_model_name"] == "cloud::groq::qwen/qwen3.8-27b"
+        assert cfg_after_settings["roleplay_model_name"] == "cloud::groq::qwen/qwen3.8-27b"
+        assert cfg_after_settings["engineer_model_name"] == "cloud::groq::qwen/qwen3.8-27b"
+    finally:
+        _reset_lm_client_singleton()
+
+
+def test_art_director_selects_active_cloud_image_model_over_available_list(isolated_config):
+    from services.art_director.contracts import VisualIntent
+    from services.art_director.director import ArtDirector
+
+    director = ArtDirector()
+    cfg = ConfigManager.load_config()
+    cfg["cloud_image_api"] = {
+        "enabled": True,
+        "preset": "cloudflare",
+        "protocol": "cloudflare_workers_ai",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
+        "api_key": dpapi_encrypt("cf_test_token_1234567890"),
+        "model_id": "@cf/leonardo/lucid-origin",
+        "default_aspect_ratio": "auto",
+    }
+    ConfigManager.save_config(cfg)
+
+    # Даже если в available_models первым идёт flux-1-schnell, ArtDirector берёт активную модель из cloud_image_api
+    mixed_models = [
+        {"title": "cloud::cloudflare::@cf/black-forest-labs/flux-1-schnell", "model_name": "@cf/black-forest-labs/flux-1-schnell"},
+        {"title": "cloud::cloudflare::@cf/leonardo/lucid-origin", "model_name": "@cf/leonardo/lucid-origin"},
+    ]
+
+    p_vi = director.plan_from_visual_intent(
+        VisualIntent(prompt="1girl, neon cyberpunk alley", aspect_ratio="portrait"),
+        available_models=mixed_models,
+    )
+    assert p_vi.target_checkpoint == "cloud::cloudflare::@cf/leonardo/lucid-origin"
+    assert (p_vi.width, p_vi.height) == (896, 1152)
+
+    p_gen = director.plan_generation(
+        raw_prompt="1girl, neon cyberpunk alley --ar cinematic",
+        available_models=mixed_models,
+    )
+    assert p_gen.target_checkpoint == "cloud::cloudflare::@cf/leonardo/lucid-origin"
+    assert (p_gen.width, p_gen.height) == (1344, 768)
+
+    p_dir = director.build_direct_plan(
+        raw_prompt="!art neon cyberpunk alley --ar square",
+        available_models=mixed_models,
+    )
+    assert p_dir.target_checkpoint == "cloud::cloudflare::@cf/leonardo/lucid-origin"
+    assert (p_dir.width, p_dir.height) == (1024, 1024)
+
+
+def test_cloud_generation_info_excludes_fake_forge_negative_and_sampler_while_preserving_local(
+    isolated_config, tmp_path, qapp
+):
+    from PyQt6.QtWidgets import QLabel
+    from services.art_director.contracts import VisualIntent
+    from services.art_director.director import ArtDirector
+    from services.forge_client import ForgeClient
+    from ui.components.bubbles.workspace_cards import GenerationInfoAccordionWidget
+    from ui.controllers.chat_flow_controller import ChatFlowControllerMixin
+
+    _reset_forge_client_singleton()
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_bytes = _make_valid_png_bytes((20, 40, 80))
+
+    director = ArtDirector()
+    client = ForgeClient()
+    client.output_dir = out_dir
+
+    try:
+        # 1) Локальный Forge: negative_prompt, sampler_name, steps, denoising_strength сохраняются
+        cfg = ConfigManager.load_config()
+        cfg["cloud_image_api"] = {"enabled": False}
+        ConfigManager.save_config(cfg)
+
+        local_plan = director.plan_from_visual_intent(
+            VisualIntent(prompt="1girl, neon alley"),
+            preferred_style="anime",
+        )
+        assert bool(local_plan.negative_prompt.strip())
+        assert "easynegative" in local_plan.negative_prompt.lower() or "worst quality" in local_plan.negative_prompt.lower()
+        assert local_plan.sampler_name
+        assert local_plan.steps > 0
+        assert local_plan.denoising_strength > 0
+
+        acc_local = GenerationInfoAccordionWidget(
+            {
+                "checkpoint": local_plan.target_checkpoint or "realcartoon3d_v18.safetensors",
+                "seed": 12345,
+                "positive_prompt": local_plan.positive_prompt,
+                "negative_prompt": local_plan.negative_prompt,
+                "steps": local_plan.steps,
+                "sampler_name": local_plan.sampler_name,
+                "denoising_strength": local_plan.denoising_strength,
+            }
+        )
+        local_labels = " | ".join(lbl.text() for lbl in acc_local.content_frame.findChildren(QLabel))
+        assert "Сэмплер:" in local_labels
+        assert f"{local_plan.steps} steps" in local_labels
+        assert "Denoise" in local_labels
+        assert hasattr(acc_local, "neg_card")
+        acc_local.deleteLater()
+
+        # 2) Облачный режим: ArtDirector не тащит SD1.5 negative_prompt и фейковые Euler a / 40 steps / Denoise 0.35
+        cfg["cloud_image_api"] = {
+            "enabled": True,
+            "preset": "cloudflare",
+            "protocol": "cloudflare_workers_ai",
+            "base_url": "https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
+            "api_key": dpapi_encrypt("cf_test_token_1234567890"),
+            "model_id": "@cf/black-forest-labs/flux-1-schnell",
+            "default_aspect_ratio": "auto",
+        }
+        ConfigManager.save_config(cfg)
+
+        cloud_vi = director.plan_from_visual_intent(
+            VisualIntent(prompt="woman in park"),
+            preferred_style="realcartoon3d_v18",
+        )
+        assert cloud_vi.negative_prompt == ""
+        assert cloud_vi.steps == 0
+        assert cloud_vi.sampler_name == ""
+        assert cloud_vi.denoising_strength == 0.0
+
+        cloud_gen = director.plan_generation(
+            raw_prompt="woman in park",
+            preferred_style="realcartoon3d_v18",
+        )
+        assert cloud_gen.negative_prompt == ""
+        assert cloud_gen.steps == 0
+        assert cloud_gen.sampler_name == ""
+        assert cloud_gen.denoising_strength == 0.0
+
+        cloud_dir = director.build_direct_plan(raw_prompt="!art woman in park")
+        assert cloud_dir.negative_prompt == ""
+        assert cloud_dir.steps == 0
+        assert cloud_dir.sampler_name == ""
+
+        # Явный --neg попадает в план
+        cloud_neg_plan = director.plan_from_visual_intent(
+            VisualIntent(prompt="woman in park", user_neg="blurry shadow"),
+            preferred_style="realcartoon3d_v18",
+        )
+        assert cloud_neg_plan.negative_prompt == "blurry shadow"
+
+        # Для flux-1-schnell ForgeClient не отправляет negative_prompt и обнуляет его в last_generation_info
+        def _fake_cf_png_post(url, headers=None, json=None, files=None, timeout=None, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {"Content-Type": "image/png"}
+            resp.content = png_bytes
+            return resp
+
+        with patch("services.forge_client.requests.post", side_effect=_fake_cf_png_post):
+            img_schnell = client.text_to_image(**cloud_neg_plan.to_forge_kwargs(output_dir=out_dir))
+            assert img_schnell.exists()
+        assert client.last_generation_info["is_cloud"] is True
+        assert client.last_generation_info["negative_prompt"] == ""
+        assert client.last_generation_info["steps"] is None
+        assert client.last_generation_info["sampler_name"] is None
+        assert client.last_generation_info["denoising_strength"] is None
+
+        class _DummyFlow(ChatFlowControllerMixin):
+            def __init__(self, fc):
+                self.forge_client = fc
+
+        dummy_flow = _DummyFlow(client)
+        extracted = dummy_flow._extract_generation_params(
+            {"image_path": str(img_schnell), "plan": cloud_neg_plan, "checkpoint": cloud_neg_plan.target_checkpoint}
+        )
+        assert extracted["is_cloud"] is True
+        assert extracted["negative_prompt"] == ""
+        assert extracted["steps"] is None
+        assert extracted["sampler_name"] is None
+        assert extracted["denoising_strength"] is None
+
+        acc_cloud = GenerationInfoAccordionWidget(extracted)
+        cloud_labels = " | ".join(lbl.text() for lbl in acc_cloud.content_frame.findChildren(QLabel))
+        assert "Euler a" not in cloud_labels
+        assert "40 steps" not in cloud_labels
+        assert "Denoise" not in cloud_labels
+        assert not hasattr(acc_cloud, "neg_card")
+        acc_cloud.deleteLater()
+
+        # Для @cf/leonardo/lucid-origin явный --neg реально уходит в payload и сохраняется в инфо
+        cfg["cloud_image_api"]["model_id"] = "@cf/leonardo/lucid-origin"
+        ConfigManager.save_config(cfg)
+        leo_plan = director.plan_from_visual_intent(
+            VisualIntent(prompt="woman in park", user_neg="harsh shadow"),
+        )
+        with patch("services.forge_client.requests.post", side_effect=_fake_cf_png_post):
+            img_leo = client.text_to_image(**leo_plan.to_forge_kwargs(output_dir=out_dir))
+            assert img_leo.exists()
+        assert client.last_generation_info["negative_prompt"] == "harsh shadow"
+
+        # Для @cf/black-forest-labs/flux-2-klein-4b при plan.steps == 0 используются нативные 4 шага вместо 40
+        cfg["cloud_image_api"]["model_id"] = "@cf/black-forest-labs/flux-2-klein-4b"
+        ConfigManager.save_config(cfg)
+        f2_plan = director.plan_from_visual_intent(VisualIntent(prompt="woman in park"))
+        with patch("services.forge_client.requests.post", side_effect=_fake_cf_png_post):
+            img_f2 = client.text_to_image(**f2_plan.to_forge_kwargs(output_dir=out_dir))
+            assert img_f2.exists()
+        assert client.last_generation_info["steps"] == 4
+        assert client.last_generation_info["negative_prompt"] == ""
+    finally:
+        _reset_forge_client_singleton()
+
+
+def test_disabling_cloud_toggle_restores_current_session_to_local_mode_model(isolated_config, qapp):
+    from PyQt6.QtWidgets import QMainWindow
+    from ui.dialogs.settings_dialog import SettingsDialog
+
+    cfg = ConfigManager.load_config()
+    cfg["cloud_api"] = {
+        "enabled": True,
+        "preset": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key": dpapi_encrypt("gsk_test_1234567890"),
+        "model_id": "qwen/qwen3.8-27b",
+        "active_model": "cloud::groq::qwen/qwen3.8-27b",
+    }
+    cfg["assistant_model_name"] = "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+    cfg["rp_model_name"] = "cloud::openrouter::google/gemma-3-27b-it:free"
+    cfg["roleplay_model_name"] = "cloud::openrouter::google/gemma-3-27b-it:free"
+    ConfigManager.save_config(cfg)
+
+    win = QMainWindow()
+    win.app_config = dict(cfg)
+    win.statusBar = MagicMock(return_value=MagicMock())
+    win.active_lms_model = "cloud::groq::qwen/qwen3.8-27b"
+    win.current_mode = "assistant"
+    win.current_session = {
+        "id": "sess-cloud-1",
+        "mode": "assistant",
+        "model_id": "cloud::groq::qwen/qwen3.8-27b",
+        "is_model_locked": True,
+    }
+    win._save_current_session = MagicMock()
+
+    dialog = SettingsDialog(win)
+    try:
+        # 1) Выключаем тумблер в режиме assistant (где в конфиге уже локальная модель) -> сессия переходит на локальную
+        dialog.switch_cloud_enabled.setChecked(False)
+        qapp.processEvents()
+
+        assert ConfigManager.load_config()["cloud_api"]["enabled"] is False
+        assert win.current_session["model_id"] == "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+        assert win.active_lms_model == "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+        assert win._save_current_session.call_count == 1
+
+        # 2) Если в конфиге для режима roleplay всё ещё явно задана cloud:: модель — НЕ сбрасываем
+        cfg2 = ConfigManager.load_config()
+        cfg2["cloud_api"]["enabled"] = True
+        ConfigManager.save_config(cfg2)
+        win.current_mode = "roleplay"
+        win.current_session = {
+            "id": "sess-cloud-rp",
+            "mode": "roleplay",
+            "model_id": "cloud::openrouter::google/gemma-3-27b-it:free",
+            "is_model_locked": True,
+        }
+        win.active_lms_model = "cloud::openrouter::google/gemma-3-27b-it:free"
+
+        dialog2 = SettingsDialog(win)
+        try:
+            dialog2.switch_cloud_enabled.setChecked(False)
+            qapp.processEvents()
+            assert win.current_session["model_id"] == "cloud::openrouter::google/gemma-3-27b-it:free"
+        finally:
+            dialog2.close()
+            dialog2.deleteLater()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_settings_dialog_cloud_pages_wrap_text_without_horizontal_overflow(isolated_config, qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QMainWindow
+    from ui.dialogs.settings_dialog import SettingsDialog
+
+    win = QMainWindow()
+    win.app_config = {}
+    win.statusBar = MagicMock(return_value=MagicMock())
+
+    dlg = SettingsDialog(win)
+    dlg.show()
+    try:
+        for page_idx in (4, 5):
+            dlg.switch_to_page(page_idx)
+            qapp.processEvents()
+            scroll_page = dlg.stacked_widget.widget(page_idx)
+            container = scroll_page.widget()
+            vp_w = scroll_page.viewport().width()
+            assert scroll_page.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            assert container.width() <= vp_w
+            assert container.minimumSizeHint().width() <= vp_w
+
+        for card in (
+            dlg.switch_cloud_enabled,
+            dlg.switch_cloud_image_enabled,
+            dlg.card_cloud_image_cf_account,
+            dlg.card_cloud_image_api_key,
+            dlg.card_cloud_image_model,
+            dlg.card_cloud_image_url,
+        ):
+            assert card.titleLabel.wordWrap() is True
+            assert card.contentLabel.wordWrap() is True
+            assert card.maximumHeight() > 70
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+
+
+
+
+
+

@@ -24,7 +24,11 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import ToolTipFilter, ToolTipPosition
 
 from ui.components.chat_bubble import ChatMessageWidget
-from services.art_director.geometry import detect_scene_archetype, ASPECT_RATIO_BUCKETS_SDXL
+from services.art_director.geometry import (
+    ASPECT_RATIO_BUCKETS_SDXL,
+    detect_scene_archetype,
+    resolve_aspect_ratio_geometry,
+)
 from services.art_director.prompting import parse_image_prompt_flags
 
 logger = logging.getLogger("NeonRoute.AssistantChatBubble")
@@ -69,49 +73,22 @@ class CyberpunkArtPlaceholderWidget(QWidget):
             except Exception as e:
                 logger.debug(f"Failed to parse prompt flags: {e}")
 
-        archetype = None
-        custom_ratio = None
+        try:
+            from utils.config_manager import ConfigManager, is_cloud_image_enabled
+            cfg = ConfigManager.load_config()
+            if is_cloud_image_enabled(cfg):
+                cloud_img = cfg.get("cloud_image_api") or {}
+                cfg_ar = str(cloud_img.get("default_aspect_ratio") or "auto").strip().lower()
+                if cfg_ar and cfg_ar != "auto":
+                    clean_ar = cfg_ar
+        except Exception:
+            pass
 
-        if clean_ar:
-            if clean_ar in ("portrait", "vertical", "tall", "2:3"):
-                archetype = "solo"
-            elif clean_ar in ("wide", "landscape", "horizontal", "3:2"):
-                archetype = "pair"
-            elif clean_ar in ("square", "sq", "1:1", "closeup"):
-                archetype = "closeup"
-            elif clean_ar in ("fullbody", "9:16"):
-                archetype = "fullbody"
-            elif clean_ar in ("cinematic", "pano", "16:9"):
-                archetype = "cinematic"
-            elif clean_ar in ("ultrawide", "wide21:9", "21:9", "anamorphic"):
-                archetype = "ultrawide"
-            elif clean_ar == "scenery":
-                archetype = "scenery"
-            elif clean_ar in ASPECT_RATIO_BUCKETS_SDXL:
-                archetype = clean_ar
-            elif ":" in clean_ar:
-                parts = clean_ar.split(":")
-                if len(parts) == 2:
-                    try:
-                        num = float(parts[0])
-                        den = float(parts[1])
-                        if den > 0:
-                            custom_ratio = num / den
-                    except ValueError:
-                        pass
-
-        if archetype is None and custom_ratio is None:
-            if clean_prompt:
-                try:
-                    archetype = detect_scene_archetype(clean_prompt)
-                except Exception:
-                    archetype = "cinematic"
-            else:
-                archetype = "cinematic"
-
-        if custom_ratio is not None:
-            ratio = custom_ratio
+        geo = resolve_aspect_ratio_geometry(clean_ar, model_key="sdxl", fallback_archetype="cinematic") if clean_ar else {"matched": False}
+        if geo.get("matched"):
+            ratio = geo["width"] / geo["height"]
         else:
+            archetype = detect_scene_archetype(clean_prompt) if clean_prompt else "cinematic"
             bucket = ASPECT_RATIO_BUCKETS_SDXL.get(archetype, ASPECT_RATIO_BUCKETS_SDXL.get("cinematic", {"width": 1344, "height": 768}))
             ratio = bucket["width"] / bucket["height"]
 

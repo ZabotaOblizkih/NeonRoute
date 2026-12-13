@@ -391,7 +391,7 @@ def assemble_release(
             (dst / ".gitkeep").touch()
 
     # 3. Clean runtime folders (empty with .gitkeep)
-    for rd in ["history", "outputs", "logs", "workspace", "backgrounds", "knowledge_base", "bin", "models"]:
+    for rd in ["history", "outputs", "logs", "workspace", "backgrounds", "knowledge_base", "bin", "models", "exports"]:
         target_dir = release_dir / rd
         target_dir.mkdir(parents=True, exist_ok=True)
         # Ensure sterile empty directory with only .gitkeep (no *.exe, *.dll, *.gguf, *.bin, *.safetensors)

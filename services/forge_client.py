@@ -1042,8 +1042,11 @@ class ForgeClient(QObject):
             return self._run_cloud_image_pipeline(
                 tab="txt2img",
                 prompt=prompt,
+                negative_prompt=negative_prompt,
+                steps=steps,
                 width=width,
                 height=height,
+                cfg_scale=cfg_scale,
                 seed=seed,
                 output_dir=output_dir,
                 session_id=session_id,
@@ -1143,8 +1146,11 @@ class ForgeClient(QObject):
             return self._run_cloud_image_pipeline(
                 tab="img2img",
                 prompt=prompt,
+                negative_prompt=negative_prompt,
+                steps=steps,
                 width=width,
                 height=height,
+                cfg_scale=cfg_scale,
                 seed=seed,
                 init_image_path=src_path,
                 output_dir=output_dir,
@@ -1935,37 +1941,53 @@ class ForgeClient(QObject):
     def _clean_prompt_for_cloud_image(prompt: str, cloud_prompt: Optional[str] = None) -> str:
         """Очищает локальные Pony/SDXL теги (<lora:...>, score_9, absurdres), сохраняя естественное описание."""
         raw = str(cloud_prompt or "").strip()
-        if raw:
-            return re.sub(r"<lora:[^>]+>", "", raw, flags=re.IGNORECASE).strip(" ,")
-        txt = str(prompt or "").strip()
+        txt = raw if raw else str(prompt or "").strip()
         txt = re.sub(r"<lora:[^>]+>", "", txt, flags=re.IGNORECASE)
-        noise_tokens = (
-            r"\bscore_9\b",
-            r"\bscore_8_up\b",
-            r"\bscore_7_up\b",
-            r"\bscore_6_up\b",
-            r"\bscore_5_up\b",
-            r"\bscore_4_up\b",
-            r"\bmasterpiece\b",
-            r"\bbest quality\b",
-            r"\babsurdres\b",
-            r"\bvery aesthetic\b",
-            r"\bsource_anime\b",
-        )
-        for pat in noise_tokens:
-            txt = re.sub(pat, "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"[\(\[]\s*lora:[a-zA-Z0-9_\-.]+(?::[0-9.]+)?\s*[\)\]]", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"(?<!<)\b(?:\(?\[?)lora:[a-zA-Z0-9_\-.]+(?::[0-9.]+)?(?:\)?\]?)(?!>)", "", txt, flags=re.IGNORECASE)
+        if not raw:
+            noise_tokens = (
+                r"\bscore_9\b",
+                r"\bscore_8_up\b",
+                r"\bscore_7_up\b",
+                r"\bscore_6_up\b",
+                r"\bscore_5_up\b",
+                r"\bscore_4_up\b",
+                r"\bmasterpiece\b",
+                r"\bbest quality\b",
+                r"\babsurdres\b",
+                r"\bvery aesthetic\b",
+                r"\bsource_anime\b",
+            )
+            for pat in noise_tokens:
+                txt = re.sub(pat, "", txt, flags=re.IGNORECASE)
         txt = re.sub(r"\s*,\s*(?:,\s*)+", ", ", txt)
         return txt.strip(" ,")
 
     @staticmethod
+    def _snap_cloud_dimension(val: Optional[int], default: int = 1024) -> int:
+        """Приводит размер кадра к ближайшему кратному 64 в диапазоне 256..2048."""
+        try:
+            num = int(val) if val is not None else 0
+        except (ValueError, TypeError):
+            num = 0
+        if num <= 0:
+            return default
+        snapped = int(round(num / 64.0)) * 64
+        return max(256, min(2048, snapped))
+
+    @classmethod
     def _resolve_cloud_aspect_and_size(
+        cls,
         width: Optional[int],
         height: Optional[int],
         configured_ar: str = "auto",
         model_id: str = "",
     ) -> Tuple[str, str, int, int]:
-        """Преобразует габариты кадра в стандартный aspect_ratio и (size, w, h) для облачных Image API."""
-        ar_cfg = str(configured_ar or "auto").strip()
+        """Преобразует габариты кадра в aspect_ratio, OpenAI size и точные (w, h) для облачных Image API."""
+        from services.art_director.geometry import resolve_aspect_ratio_geometry
+
+        ar_cfg = str(configured_ar or "auto").strip().lower()
         allowed_ratios = {
             "1:1": 1.0,
             "16:9": 16 / 9,
@@ -1975,12 +1997,20 @@ class ForgeClient(QObject):
             "3:2": 1.5,
             "2:3": 2 / 3,
         }
+        if ar_cfg and ar_cfg != "auto":
+            geo = resolve_aspect_ratio_geometry(ar_cfg, model_key="sdxl")
+            out_w = cls._snap_cloud_dimension(geo.get("width"), 1024)
+            out_h = cls._snap_cloud_dimension(geo.get("height"), 1024)
+        else:
+            out_w = cls._snap_cloud_dimension(width, 1024)
+            out_h = cls._snap_cloud_dimension(height, 1024)
+
         if ar_cfg in allowed_ratios:
             ar = ar_cfg
         else:
             try:
-                w_num = float(width or 1024)
-                h_num = float(height or 1024)
+                w_num = float(out_w)
+                h_num = float(out_h)
                 ratio = (w_num / h_num) if h_num > 0 else 1.0
             except (ValueError, TypeError):
                 ratio = 1.0
@@ -1990,13 +2020,10 @@ class ForgeClient(QObject):
         is_dalle3 = "dall-e-3" in mid_low
         if ar in ("16:9", "4:3", "3:2"):
             size = "1792x1024" if is_dalle3 else "1536x1024"
-            out_w, out_h = (1792, 1024) if is_dalle3 else (1344, 768)
         elif ar in ("9:16", "3:4", "2:3"):
             size = "1024x1792" if is_dalle3 else "1024x1536"
-            out_w, out_h = (1024, 1792) if is_dalle3 else (768, 1344)
         else:
             size = "1024x1024"
-            out_w, out_h = 1024, 1024
         return ar, size, out_w, out_h
 
     @staticmethod
@@ -2065,8 +2092,11 @@ class ForgeClient(QObject):
         *,
         tab: str,
         prompt: str,
+        negative_prompt: Optional[str] = None,
+        steps: Optional[int] = None,
         width: Optional[int] = None,
         height: Optional[int] = None,
+        cfg_scale: Optional[float] = None,
         seed: int = -1,
         init_image_path: Optional[Path] = None,
         output_dir: Optional[Path | str] = None,
@@ -2122,6 +2152,10 @@ class ForgeClient(QObject):
             raise InterruptedError("Генерация изображения была отменена пользователем.")
 
         image_bytes: Optional[bytes] = None
+        sent_negative_prompt = ""
+        sent_steps: Optional[int] = None
+        sent_cfg_scale: Optional[float] = None
+        sent_denoise: Optional[float] = None
 
         if protocol == "openrouter_chat":
             endpoint = f"{base_url}/chat/completions"
@@ -2201,51 +2235,123 @@ class ForgeClient(QObject):
             acc_id, cf_run_base, _cf_acc_base = parse_cloudflare_ai_base_url(base_url)
             if not acc_id:
                 raise CloudImageAPIError(
-                    "Не указан Cloudflare Account ID в Base URL. Замените <ACCOUNT_ID> на ваш 32-символьный Account ID "
-                    "или нажмите «Проверить и загрузить модели» для автоподстановки."
+                    "Не указан Cloudflare Account ID. Вставьте Account ID (или ссылку из браузера Cloudflare) "
+                    "в настройках облачного Image API."
                 )
             clean_mid = model_id.lstrip("/")
             endpoint = f"{cf_run_base.rstrip('/')}/{clean_mid}"
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            }
             low_mid = clean_mid.lower()
             is_flux1_schnell = "flux-1-schnell" in low_mid
+            is_flux2 = "flux-2-" in low_mid
+            is_leonardo = low_mid.startswith("@cf/leonardo/") or "lucid-origin" in low_mid or "phoenix-1.0" in low_mid
+            cf_w, cf_h = req_w, req_h
+            neg_prompt = re.sub(r"<lora:[^>]+>", "", str(negative_prompt or ""), flags=re.IGNORECASE).strip(" ,")
+
             if init_b64 is not None:
                 if is_flux1_schnell:
                     raise CloudImageAPIError(
                         "Модель '@cf/black-forest-labs/flux-1-schnell' в Cloudflare Workers AI поддерживает только txt2img."
                     )
-                payload: Dict[str, Any] = {
-                    "prompt": clean_prompt,
-                    "image_b64": init_b64,
-                    "strength": 0.65,
-                }
+                if is_flux2:
+                    eff_steps = int(steps) if (steps is not None and int(steps) > 0) else (20 if "flux-2-dev" in low_mid else 4)
+                    eff_steps = min(max(eff_steps, 1), 50)
+                    sent_steps = eff_steps
+                    multipart_files: Dict[str, Any] = {
+                        "prompt": (None, clean_prompt),
+                        "width": (None, str(cf_w)),
+                        "height": (None, str(cf_h)),
+                        "steps": (None, str(eff_steps)),
+                        "input_image_0": (Path(init_image_path).name, raw_src, init_mime),
+                    }
+                    if isinstance(seed, int) and seed >= 0:
+                        multipart_files["seed"] = (None, str(seed))
+                    resp = requests.post(
+                        endpoint,
+                        files=multipart_files,
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        timeout=(15.0, 180.0),
+                    )
+                else:
+                    sent_denoise = 0.65
+                    payload = {
+                        "prompt": clean_prompt,
+                        "image_b64": init_b64,
+                        "strength": 0.65,
+                    }
+                    resp = requests.post(
+                        endpoint,
+                        json=payload,
+                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                        timeout=(15.0, 180.0),
+                    )
             elif is_flux1_schnell:
-                payload = {"prompt": clean_prompt, "steps": 4}
-                if isinstance(seed, int) and seed >= 0:
-                    payload["seed"] = seed
-            else:
-                payload = {
-                    "prompt": clean_prompt,
-                    "width": req_w,
-                    "height": req_h,
-                }
-                if isinstance(seed, int) and seed >= 0:
-                    payload["seed"] = seed
-
-            resp = requests.post(endpoint, json=payload, headers=headers, timeout=(15.0, 180.0))
-            if resp.status_code in (400, 422) and init_b64 is None and (
-                "width" in payload or "height" in payload or "seed" in payload
-            ):
-                # Некоторые модели Workers AI принимают только {"prompt": ...} без width/height/seed
+                payload = {"prompt": clean_prompt}
+                req_w, req_h = 1024, 1024
                 resp = requests.post(
                     endpoint,
-                    json={"prompt": clean_prompt},
-                    headers=headers,
+                    json=payload,
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                     timeout=(15.0, 180.0),
                 )
+            elif is_flux2:
+                eff_steps = int(steps) if (steps is not None and int(steps) > 0) else (20 if "flux-2-dev" in low_mid else 4)
+                eff_steps = min(max(eff_steps, 1), 50)
+                sent_steps = eff_steps
+                multipart_files = {
+                    "prompt": (None, clean_prompt),
+                    "width": (None, str(cf_w)),
+                    "height": (None, str(cf_h)),
+                    "steps": (None, str(eff_steps)),
+                }
+                if isinstance(seed, int) and seed >= 0:
+                    multipart_files["seed"] = (None, str(seed))
+                resp = requests.post(
+                    endpoint,
+                    files=multipart_files,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    timeout=(15.0, 180.0),
+                )
+            else:
+                sent_negative_prompt = neg_prompt
+                payload = {
+                    "prompt": clean_prompt,
+                    "negative_prompt": neg_prompt,
+                    "width": cf_w,
+                    "height": cf_h,
+                }
+                if kwargs.get("num_steps") is not None and int(kwargs["num_steps"]) > 0:
+                    sent_steps = int(kwargs["num_steps"])
+                    payload["num_steps"] = sent_steps
+                if kwargs.get("guidance") is not None:
+                    sent_cfg_scale = float(kwargs["guidance"])
+                    payload["guidance"] = sent_cfg_scale
+                if isinstance(seed, int) and seed >= 0:
+                    payload["seed"] = seed
+                json_headers = {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                }
+                resp = requests.post(endpoint, json=payload, headers=json_headers, timeout=(15.0, 180.0))
+                if is_leonardo and resp.status_code in (400, 422):
+                    sent_negative_prompt = ""
+                    sent_steps = None
+                    sent_cfg_scale = None
+                    resp = requests.post(
+                        endpoint,
+                        json={"prompt": clean_prompt, "width": cf_w, "height": cf_h},
+                        headers=json_headers,
+                        timeout=(15.0, 180.0),
+                    )
+                if not is_leonardo and resp.status_code in (400, 422):
+                    sent_negative_prompt = ""
+                    sent_steps = None
+                    sent_cfg_scale = None
+                    resp = requests.post(
+                        endpoint,
+                        json={"prompt": clean_prompt},
+                        headers=json_headers,
+                        timeout=(15.0, 180.0),
+                    )
             if resp.status_code != 200:
                 self._raise_cloud_image_http_error(resp, model_id)
 
@@ -2370,10 +2476,16 @@ class ForgeClient(QObject):
             f.write(image_bytes)
 
         self.last_generation_info = {
-            "seed": seed if seed != -1 else -1,
+            "is_cloud": True,
+            "seed": seed if isinstance(seed, int) and seed >= 0 else -1,
             "cloud_provider": preset,
             "cloud_model": model_id,
             "prompt": clean_prompt,
+            "negative_prompt": sent_negative_prompt,
+            "steps": sent_steps,
+            "sampler_name": None,
+            "cfg_scale": sent_cfg_scale,
+            "denoising_strength": sent_denoise,
             "width": actual_w,
             "height": actual_h,
         }

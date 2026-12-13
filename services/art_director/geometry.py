@@ -1,8 +1,9 @@
 """
 Geometry and aspect ratio management for SD 1.5 and SDXL.
 """
+import math
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 ASPECT_RATIO_BUCKETS_SD15: Dict[str, Dict[str, Any]] = {
     "fullbody":  {"width": 448, "height": 768, "extra_neg": "", "force_ad": True},
@@ -51,8 +52,94 @@ def is_xl_model(identifier: Any) -> bool:
         text = str(identifier)
 
     clean_text = re.sub(r'(?i)\b(pixel|complex|duplex|reflex|flexible|relax)\b', '', text)
+    if "cloud::" in clean_text.lower():
+        return True
     is_distilled_xl = any(k in clean_text.lower() for k in ("dmd", "mop", "_fp8", "lightning", "hyper-sd", "hyper_sd", "hypersd"))
     return bool(XL_DELIMITED_PATTERN.search(clean_text) or XL_TOKEN_PATTERN.search(clean_text)) or is_distilled_xl
+
+
+AR_ALIAS_TO_ARCHETYPE: Dict[str, str] = {
+    "portrait": "solo",
+    "vertical": "solo",
+    "tall": "solo",
+    "2:3": "solo",
+    "wide": "pair",
+    "landscape": "pair",
+    "horizontal": "pair",
+    "3:2": "pair",
+    "square": "closeup",
+    "sq": "closeup",
+    "1:1": "closeup",
+    "closeup": "closeup",
+    "fullbody": "fullbody",
+    "9:16": "fullbody",
+    "cinematic": "cinematic",
+    "pano": "cinematic",
+    "16:9": "cinematic",
+    "ultrawide": "ultrawide",
+    "wide21:9": "ultrawide",
+    "21:9": "ultrawide",
+    "anamorphic": "ultrawide",
+    "scenery": "scenery",
+}
+
+
+def resolve_aspect_ratio_geometry(
+    aspect_ratio: Optional[str],
+    model_key: Any = "realistic",
+    fallback_archetype: Optional[str] = "solo",
+) -> Dict[str, Any]:
+    """
+    Единый резолвер пропорций кадра (именованные флаги --ar, JSON aspect_ratio и произвольные W:H).
+    Используется ArtDirector, CyberpunkArtPlaceholderWidget и облачным Image API.
+    """
+    ar_clean = str(aspect_ratio or "").strip().lower()
+    if ar_clean in ("none", "null", "auto", ""):
+        ar_clean = ""
+
+    is_xl = is_xl_model(model_key)
+
+    if ar_clean:
+        mapped_arch = AR_ALIAS_TO_ARCHETYPE.get(ar_clean)
+        if not mapped_arch and ar_clean in ASPECT_RATIO_BUCKETS:
+            mapped_arch = ar_clean
+        if mapped_arch:
+            cfg = get_archetype_config(model_key, mapped_arch)
+            cfg["archetype"] = mapped_arch
+            cfg["matched"] = True
+            return cfg
+
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)", ar_clean)
+        if m:
+            try:
+                num = float(m.group(1))
+                den = float(m.group(2))
+                if num > 0 and den > 0:
+                    ratio = max(0.25, min(4.0, num / den))
+                    target_area = float(1024 * 1024) if is_xl else float(576 * 576)
+                    max_dim = 2048 if is_xl else 1024
+                    raw_h = math.sqrt(target_area / ratio)
+                    raw_w = raw_h * ratio
+                    w = max(256, min(max_dim, int(round(raw_w / 64.0)) * 64))
+                    h = max(256, min(max_dim, int(round(raw_h / 64.0)) * 64))
+                    return {
+                        "width": w,
+                        "height": h,
+                        "extra_negative": "",
+                        "force_adetailer": True,
+                        "is_xl": is_xl,
+                        "architecture": "sdxl" if is_xl else "sd15",
+                        "archetype": ar_clean,
+                        "matched": True,
+                    }
+            except (ValueError, TypeError):
+                pass
+
+    fb = fallback_archetype or "solo"
+    cfg = get_archetype_config(model_key, fb)
+    cfg["archetype"] = fb
+    cfg["matched"] = False
+    return cfg
 
 def get_archetype_config(model_key: Any, archetype: str) -> Dict[str, Any]:
     is_xl = is_xl_model(model_key)

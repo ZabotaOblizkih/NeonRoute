@@ -254,3 +254,29 @@ def test_hotfix_excluded_from_release():
     from scripts.build_release import assemble_release
     # Проверяем список source_dirs в коде
     assert 'item.startswith("hotfix_")' in build_script
+
+
+def test_exports_excluded_from_release(tmp_path):
+    """Проверяет, что папка exports/ исключена из релиза и очищается до .gitkeep."""
+    from scripts.build_release import assemble_release
+    from services.integrity_service import (
+        EXCLUDED_TOP_DIRS,
+        RELEASE_EXTRA_DIRS,
+        is_path_in_integrity_perimeter,
+    )
+
+    assert "exports" in EXCLUDED_TOP_DIRS
+    assert "exports" not in RELEASE_EXTRA_DIRS
+    assert is_path_in_integrity_perimeter("exports/personal_chat.json") is False
+
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    ver = "9.9.9-test"
+    (fake_repo / "config.py").write_text(f'APP_VERSION = "{ver}"\n', encoding="utf-8")
+    (fake_repo / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (fake_repo / "exports").mkdir()
+    (fake_repo / "exports" / "secret_chat.json").write_text('{"secret": 1}', encoding="utf-8")
+
+    rel_dir, _zip = assemble_release(fake_repo, version=ver, no_embedded_python=True)
+    exported_items = [p.name for p in (rel_dir / "exports").iterdir()]
+    assert exported_items == [".gitkeep"]

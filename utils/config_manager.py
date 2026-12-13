@@ -263,6 +263,16 @@ def infer_cloud_model_context(model_id: Optional[str], fallback: int = 65536) ->
     return fallback
 
 
+def sanitize_api_key_input(raw_key: str) -> str:
+    """Очищает введённый API-ключ от случайного префикса 'Bearer ', кавычек, пробелов и переносов строк."""
+    val = str(raw_key or "").strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1].strip()
+    val = re.sub(r"^(?:authorization\s*:\s*)?bearer\s+", "", val, flags=re.IGNORECASE).strip()
+    val = re.sub(r"[\s\r\n]+", "", val)
+    return val
+
+
 def get_cloud_key_for_preset(cloud_cfg: Optional[Dict[str, Any]], preset: Optional[str]) -> str:
     """Возвращает расшифрованный API-ключ для конкретного пресета (строго без подмешивания ключей другого сервиса)."""
     if not isinstance(cloud_cfg, dict):
@@ -305,7 +315,7 @@ def set_cloud_key_for_preset(
     """Шифрует и сохраняет API-ключ для указанного пресета в api_keys_by_preset и при совпадении в api_key."""
     preserve_legacy_cloud_key(cloud_cfg)
     pid = str(preset or "custom").strip().lower() or "custom"
-    clean_key = str(plain_key or "").strip()
+    clean_key = sanitize_api_key_input(plain_key)
     enc = dpapi_encrypt(clean_key, allow_plaintext_fallback=allow_plaintext_fallback) if clean_key else ""
     keys_map = dict(cloud_cfg.get("api_keys_by_preset") or {})
     if enc:
@@ -351,9 +361,9 @@ CLOUD_IMAGE_PROVIDER_METADATA: Dict[str, Dict[str, Any]] = {
     "cloudflare": {
         "label": "Cloudflare Workers AI (10K Neurons/день бесплатно)",
         "protocol": "cloudflare_workers_ai",
-        "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run",
-        "key_url": "https://dash.cloudflare.com/profile/api-tokens",
-        "free_tier_note": "10 000 Neurons/день бесплатно без карты (FLUX.1 Schnell / Lucid Origin / SDXL Lightning)",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run",
+        "key_url": "https://dash.cloudflare.com/?to=/:account/ai/workers-ai/api-quick-start",
+        "free_tier_note": "10 000 Neurons/день бесплатно без карты (Lucid Origin / Phoenix 1.0 / FLUX.2 / FLUX.1 Schnell)",
         "requires_key": True,
     },
     "pollinations": {
@@ -400,11 +410,60 @@ CLOUD_IMAGE_PRESET_PROTOCOLS: Dict[str, str] = {
     for pid, meta in CLOUD_IMAGE_PROVIDER_METADATA.items()
 }
 
+CLOUDFLARE_VERIFIED_IMAGE_MODELS: Tuple[Dict[str, Any], ...] = (
+    {
+        "model_id": "@cf/leonardo/lucid-origin",
+        "display_name": "Cloudflare: Leonardo Lucid Origin (по умолчанию)",
+        "tier_note": "Модель по умолчанию: произвольные width/height через JSON (10K Neurons/день бесплатно)",
+    },
+    {
+        "model_id": "@cf/leonardo/phoenix-1.0",
+        "display_name": "Cloudflare: Leonardo Phoenix 1.0",
+        "tier_note": "Детализированная генерация с поддержкой width/height и negative_prompt",
+    },
+    {
+        "model_id": "@cf/black-forest-labs/flux-2-klein-4b",
+        "display_name": "Cloudflare: FLUX.2 Klein 4B",
+        "tier_note": "Быстрая модель FLUX.2 (multipart/form-data, произвольные width/height)",
+    },
+    {
+        "model_id": "@cf/black-forest-labs/flux-2-klein-9b",
+        "display_name": "Cloudflare: FLUX.2 Klein 9B",
+        "tier_note": "Улучшенная модель FLUX.2 Klein 9B (multipart/form-data, width/height)",
+    },
+    {
+        "model_id": "@cf/black-forest-labs/flux-2-dev",
+        "display_name": "Cloudflare: FLUX.2 Dev",
+        "tier_note": "Флагманская модель FLUX.2 Dev (multipart/form-data, width/height)",
+    },
+    {
+        "model_id": "@cf/black-forest-labs/flux-1-schnell",
+        "display_name": "Cloudflare: FLUX.1 Schnell (только квадрат 1:1)",
+        "tier_note": "Быстрый 4-step FLUX.1 (рисует только квадрат 1:1 / 1024x1024, без --ar)",
+    },
+)
+
+
+def extract_cloudflare_account_id(raw_value: str) -> Optional[str]:
+    """
+    Извлекает 32-символьный Cloudflare Account ID ([0-9a-fA-F]{32})
+    из голого ID, ссылки браузера dash.cloudflare.com/<id>/... или API Base URL.
+    """
+    val = str(raw_value or "").strip()
+    if not val:
+        return None
+    if "<account_id>" in val.lower() or "{account_id}" in val.lower():
+        return None
+    m = re.search(r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])", val)
+    if m:
+        return m.group(1).lower()
+    return None
+
 
 def parse_cloudflare_ai_base_url(raw_url: str) -> Tuple[Optional[str], str, str]:
     """
     Нормализует URL Cloudflare Workers AI и извлекает Account ID (если он уже задан,
-    а не является плейсхолдером '<ACCOUNT_ID>').
+    а не является плейсхолдером '{account_id}' / '<ACCOUNT_ID>').
 
     Возвращает кортеж `(account_id, run_base_url, account_base_url)`:
     - `run_base_url` вида `https://api.cloudflare.com/client/v4/accounts/<id>/ai/run`
@@ -413,23 +472,27 @@ def parse_cloudflare_ai_base_url(raw_url: str) -> Tuple[Optional[str], str, str]
     val = str(raw_url or "").strip().rstrip("/")
     if not val:
         return None, "", ""
-    if re.fullmatch(r"[0-9a-fA-F]{32}", val):
-        acc_base = f"https://api.cloudflare.com/client/v4/accounts/{val}"
-        return val, f"{acc_base}/ai/run", acc_base
     if "<account_id>" in val.lower() or "{account_id}" in val.lower():
         return None, val, ""
+
     m = re.match(
         r"^(https?://[^/]+(?:/client/v\d+)?)/accounts/([^/]+)(?:/ai(?:/run)?)?(?:/.*)?$",
         val,
         re.IGNORECASE,
     )
-    if not m:
-        return None, val, ""
-    prefix, account_id = m.group(1), m.group(2).strip()
-    if not account_id or "<" in account_id or "{" in account_id:
-        return None, val, ""
-    acc_base = f"{prefix}/accounts/{account_id}"
-    return account_id, f"{acc_base}/ai/run", acc_base
+    if m:
+        prefix, account_id = m.group(1), m.group(2).strip()
+        if not account_id or "<" in account_id or "{" in account_id:
+            return None, val, ""
+        acc_base = f"{prefix}/accounts/{account_id}"
+        return account_id, f"{acc_base}/ai/run", acc_base
+
+    hex_id = extract_cloudflare_account_id(val)
+    if hex_id:
+        acc_base = f"https://api.cloudflare.com/client/v4/accounts/{hex_id}"
+        return hex_id, f"{acc_base}/ai/run", acc_base
+
+    return None, val, ""
 
 
 def is_cloud_image_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
@@ -477,6 +540,8 @@ def get_active_cloud_image_config(cfg: Optional[Dict[str, Any]] = None) -> Optio
         protocol = str(cloud_img.get("protocol") or p_meta.get("protocol") or "openai_images").strip().lower()
     base_url = str(cloud_img.get("base_url") or p_meta.get("base_url") or "").strip().rstrip("/")
     model_id = str(cloud_img.get("model_id") or "").strip()
+    if preset == "cloudflare" and not model_id:
+        model_id = str(CLOUDFLARE_VERIFIED_IMAGE_MODELS[0]["model_id"])
     requires_key = bool(p_meta.get("requires_key", True))
     api_key = get_cloud_key_for_preset(cloud_img, preset) or dpapi_decrypt(str(cloud_img.get("api_key") or ""))
 
@@ -740,6 +805,52 @@ def get_active_cloud_config(cfg: Optional[Dict[str, Any]] = None) -> Optional[Di
         "context_length": ctx_len,
     }
 
+
+def resolve_global_cloud_active_model_ref(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """
+    Возвращает канонический ID 'cloud::<preset>::<model_id>' активной облачной LLM
+    при включённом глобальном режиме cloud_api.enabled == True (иначе '').
+    """
+    data = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+    if not is_cloud_api_enabled(data):
+        return ""
+    cloud_cfg = data.get("cloud_api") if isinstance(data, dict) else {}
+    if not isinstance(cloud_cfg, dict):
+        return ""
+    preset = str(cloud_cfg.get("preset") or "").strip().lower()
+    model_id = str(cloud_cfg.get("model_id") or "").strip()
+    if model_id:
+        return make_cloud_model_ref(preset or "custom", model_id)
+    return str(cloud_cfg.get("active_model") or "").strip()
+
+
+def sync_cloud_active_model_to_modes(
+    cfg: Dict[str, Any],
+    active_ref: str,
+    sync_modes: bool = True,
+) -> str:
+    """
+    Единый источник правды для синхронизации cloud_api.active_model и дефолтов режимов
+    (assistant_model_name, rp_model_name / roleplay_model_name, engineer_model_name, active_model).
+    """
+    clean_ref = str(active_ref or "").strip()
+    if not isinstance(cfg, dict):
+        return clean_ref
+    cloud_cfg = cfg.get("cloud_api")
+    if not isinstance(cloud_cfg, dict):
+        cloud_cfg = {}
+        cfg["cloud_api"] = cloud_cfg
+    if clean_ref:
+        cloud_cfg["active_model"] = clean_ref
+        if sync_modes and bool(cloud_cfg.get("enabled", False)):
+            cfg["active_model"] = clean_ref
+            cfg["assistant_model_name"] = clean_ref
+            cfg["rp_model_name"] = clean_ref
+            cfg["roleplay_model_name"] = clean_ref
+            cfg["engineer_model_name"] = clean_ref
+            cfg["engineer_model"] = clean_ref
+    return clean_ref
+
 _INITIAL_CONFIG_PATH = getattr(config, "CONFIG_PATH", getattr(config, "BASE_DIR", Path(".")) / "config.json")
 CONFIG_PATH = _INITIAL_CONFIG_PATH
 
@@ -866,6 +977,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "api_key": "",
         "api_keys_by_preset": {},
         "model_id": "",
+        "active_model": "",
         "model_display_name": "",
         "context_length": 65536,
         "cached_models": [],
@@ -876,13 +988,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     # 8. Cloud Image Generation API Settings (замена SD WebUI Forge по API)
     "cloud_image_api": {
         "enabled": False,
-        "preset": "openrouter",
-        "protocol": "openrouter_chat",
-        "base_url": "https://openrouter.ai/api/v1",
+        "preset": "cloudflare",
+        "protocol": "cloudflare_workers_ai",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run",
         "api_key": "",
         "api_keys_by_preset": {},
-        "model_id": "",
-        "model_display_name": "",
+        "model_id": "@cf/leonardo/lucid-origin",
+        "model_display_name": "Cloudflare: Leonardo Lucid Origin (по умолчанию)",
         "default_aspect_ratio": "auto",
         "cached_models": [],
         "models_by_preset": {},

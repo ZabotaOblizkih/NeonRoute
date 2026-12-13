@@ -319,8 +319,14 @@ class SessionControllerMixin:
         if self.current_session and not is_initial:
             self._save_current_session()
 
+        from utils.config_manager import ConfigManager, resolve_global_cloud_active_model_ref
+        global_cloud_ref = resolve_global_cloud_active_model_ref(
+            self.app_config if isinstance(getattr(self, "app_config", None), dict) and self.app_config.get("cloud_api") else ConfigManager.load_config()
+        )
         mode_str = str(mode).lower()
-        if mode_str in ("rp", "roleplay"):
+        if global_cloud_ref:
+            current_model = global_cloud_ref
+        elif mode_str in ("rp", "roleplay"):
             char_model = None
             if isinstance(character_card, dict):
                 char_model = character_card.get("character_model") or character_card.get("model_id")
@@ -330,6 +336,7 @@ class SessionControllerMixin:
             current_model = (
                 char_model
                 or self.app_config.get("rp_model_name")
+                or self.app_config.get("roleplay_model_name")
                 or self.app_config.get("active_model", "")
             )
         elif mode_str in ("engineer", "engineering"):
@@ -379,7 +386,11 @@ class SessionControllerMixin:
 
         new_sess["sampling_params"] = initial_sampling
         new_sess["is_custom_sampling"] = False
-        logger.info(f"[SessionManager] [NEW-CHAT] Создан диалог в режиме '{effective_mode}' с дефолтами из config.json: temp={initial_sampling.get('temperature')}")
+        logger.info(
+            f"[SessionManager] [NEW-CHAT] Создан диалог в режиме '{effective_mode}' "
+            f"с моделью '{new_sess.get('model_id') or 'auto'}' и дефолтами из config.json: "
+            f"temp={initial_sampling.get('temperature')}"
+        )
 
         self.current_session = new_sess
         self.active_character = character_card if mode == "roleplay" else None

@@ -96,11 +96,18 @@ def get_mode_profile(mode: str = "assistant", model_name: Optional[str] = None) 
     profile["context_length"] = mode_target_ctx
 
     eff_model = (model_name or "").strip()
-    if not eff_model:
+    try:
+        from utils.config_manager import resolve_global_cloud_active_model_ref
+        global_cloud_ref = resolve_global_cloud_active_model_ref(cfg)
+    except Exception:
+        global_cloud_ref = ""
+    if global_cloud_ref:
+        eff_model = global_cloud_ref
+    elif not eff_model:
         if key == "engineer":
             eff_model = str(cfg.get("engineer_model_name") or cfg.get("engineer_model") or "").strip()
         elif key == "roleplay":
-            eff_model = str(cfg.get("rp_model_name") or cfg.get("active_model") or "").strip()
+            eff_model = str(cfg.get("rp_model_name") or cfg.get("roleplay_model_name") or cfg.get("active_model") or "").strip()
         else:
             eff_model = str(cfg.get("assistant_model_name") or cfg.get("active_model") or "").strip()
 
@@ -158,15 +165,23 @@ def get_effective_sampling_params(
 
     cfg = app_config if isinstance(app_config, dict) else ConfigManager.load_config()
     eff_model = str(model_name or "").strip()
-    if not eff_model and isinstance(session, dict):
-        eff_model = str(session.get("model_id") or "").strip()
-    if not eff_model:
-        if key == "engineer":
-            eff_model = str(cfg.get("engineer_model_name") or cfg.get("engineer_model") or "").strip()
-        elif key == "roleplay":
-            eff_model = str(cfg.get("rp_model_name") or cfg.get("active_model") or "").strip()
-        else:
-            eff_model = str(cfg.get("assistant_model_name") or cfg.get("active_model") or "").strip()
+    try:
+        from utils.config_manager import resolve_global_cloud_active_model_ref
+        global_cloud_ref = resolve_global_cloud_active_model_ref(cfg)
+    except Exception:
+        global_cloud_ref = ""
+    if global_cloud_ref:
+        eff_model = global_cloud_ref
+    else:
+        if not eff_model and isinstance(session, dict):
+            eff_model = str(session.get("model_id") or "").strip()
+        if not eff_model:
+            if key == "engineer":
+                eff_model = str(cfg.get("engineer_model_name") or cfg.get("engineer_model") or "").strip()
+            elif key == "roleplay":
+                eff_model = str(cfg.get("rp_model_name") or cfg.get("roleplay_model_name") or cfg.get("active_model") or "").strip()
+            else:
+                eff_model = str(cfg.get("assistant_model_name") or cfg.get("active_model") or "").strip()
     if eff_model.lower().startswith("default"):
         eff_model = ""
 
@@ -334,11 +349,31 @@ class SessionManager:
         if not is_custom_titled:
             title = "Новый диалог"
 
+        cfg: Optional[Dict[str, Any]] = None
+        try:
+            from utils.config_manager import (
+                ConfigManager,
+                is_cloud_api_enabled,
+                is_cloud_model_ref,
+                resolve_cloud_config_for_ref,
+                resolve_global_cloud_active_model_ref,
+            )
+            cfg = ConfigManager.load_config()
+            if is_cloud_api_enabled(cfg):
+                global_cloud_ref = resolve_global_cloud_active_model_ref(cfg)
+                if global_cloud_ref:
+                    model_id = global_cloud_ref
+            elif model_id and is_cloud_model_ref(model_id) and resolve_cloud_config_for_ref(model_id, cfg) is None:
+                model_id = ""
+        except Exception:
+            cfg = None
+
         if str(mode).lower() in ("assistant", ""):
             if custom_system_prompt is None:
                 try:
-                    from utils.config_manager import ConfigManager
-                    cfg = ConfigManager.load_config()
+                    if cfg is None:
+                        from utils.config_manager import ConfigManager
+                        cfg = ConfigManager.load_config()
                     custom_system_prompt = cfg.get("assistant_custom_prompt_template", "")
                 except Exception:
                     custom_system_prompt = ""

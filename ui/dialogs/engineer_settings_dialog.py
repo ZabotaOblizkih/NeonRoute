@@ -589,10 +589,12 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
 
         cfg["assistant_model_name"] = asst_model
         cfg["rp_model_name"] = rp_model
+        cfg["roleplay_model_name"] = rp_model
         cfg["engineer_model_name"] = eng_model
         cfg["engineer_model"] = eng_model
 
         if cloud_enabled:
+            from utils.config_manager import sync_cloud_active_model_to_modes
             cloud_cfg = dict(cfg.get("cloud_api") or {})
             old_ref = make_cloud_model_ref(
                 str(cloud_cfg.get("preset") or "openrouter"),
@@ -677,6 +679,10 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
                                 c_mid, fallback=int(cloud_cfg.get("context_length") or 65536)
                             )
                     cfg["cloud_api"] = cloud_cfg
+                    sync_cloud_active_model_to_modes(cfg, chosen_cloud_ref)
+                    asst_model = cfg["assistant_model_name"]
+                    rp_model = cfg["rp_model_name"]
+                    eng_model = cfg["engineer_model_name"]
             elif target_model and not is_cloud_model_ref(target_model):
                 try:
                     from ui.common.toast_helper import toast_warning
@@ -694,8 +700,11 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
             if hasattr(parent_win, "app_config") and isinstance(parent_win.app_config, dict):
                 parent_win.app_config["assistant_model_name"] = asst_model
                 parent_win.app_config["rp_model_name"] = rp_model
+                parent_win.app_config["roleplay_model_name"] = rp_model
                 parent_win.app_config["engineer_model_name"] = eng_model
                 parent_win.app_config["engineer_model"] = eng_model
+                if "active_model" in cfg:
+                    parent_win.app_config["active_model"] = cfg["active_model"]
                 if "cloud_api" in cfg:
                     parent_win.app_config["cloud_api"] = dict(cfg["cloud_api"])
 

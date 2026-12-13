@@ -44,6 +44,7 @@ from qfluentwidgets import (
     SegmentedWidget,
     PushButton,
     PrimaryPushButton,
+    CheckBox,
     TitleLabel,
     SubtitleLabel,
     BodyLabel,
@@ -257,43 +258,30 @@ CLOUD_IMAGE_ASPECT_RATIOS = [
     ("3:4", "3:4"),
 ]
 
-CURATED_FREE_CLOUD_IMAGE_MODELS = [
-    {
-        "model_id": "@cf/black-forest-labs/flux-1-schnell",
-        "display_name": "Cloudflare: FLUX.1 Schnell (10K Neurons/день бесплатно)",
-        "provider_label": "Cloudflare Workers AI",
-        "preset": "cloudflare",
-        "protocol": "cloudflare_workers_ai",
-        "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run",
-        "key_url": "https://dash.cloudflare.com/profile/api-tokens",
-        "requires_key": True,
-        "is_free": True,
-        "tier_note": "10 000 Neurons/день бесплатно без карты (требуется Account ID и API Token Workers AI)",
-    },
-    {
-        "model_id": "@cf/leonardo/lucid-origin",
-        "display_name": "Cloudflare: Leonardo Lucid Origin (Free Tier)",
-        "provider_label": "Cloudflare Workers AI",
-        "preset": "cloudflare",
-        "protocol": "cloudflare_workers_ai",
-        "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run",
-        "key_url": "https://dash.cloudflare.com/profile/api-tokens",
-        "requires_key": True,
-        "is_free": True,
-        "tier_note": "Бесплатный Free Tier Cloudflare Workers AI (в пределах 10K Neurons/день)",
-    },
-    {
-        "model_id": "@cf/bytedance/stable-diffusion-xl-lightning",
-        "display_name": "Cloudflare: SDXL Lightning (Free Tier)",
-        "provider_label": "Cloudflare Workers AI",
-        "preset": "cloudflare",
-        "protocol": "cloudflare_workers_ai",
-        "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run",
-        "key_url": "https://dash.cloudflare.com/profile/api-tokens",
-        "requires_key": True,
-        "is_free": True,
-        "tier_note": "Быстрый 4-step SDXL на Cloudflare Workers AI (10K Neurons/день)",
-    },
+def _build_curated_cloudflare_image_models() -> List[Dict[str, Any]]:
+    from utils.config_manager import CLOUDFLARE_VERIFIED_IMAGE_MODELS, CLOUD_IMAGE_PROVIDER_METADATA
+
+    meta = CLOUD_IMAGE_PROVIDER_METADATA.get("cloudflare", {})
+    base_url = str(meta.get("base_url") or "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run")
+    key_url = str(meta.get("key_url") or "https://dash.cloudflare.com/?to=/:account/ai/workers-ai/api-quick-start")
+    out: List[Dict[str, Any]] = []
+    for item in CLOUDFLARE_VERIFIED_IMAGE_MODELS:
+        out.append({
+            "model_id": item["model_id"],
+            "display_name": item["display_name"],
+            "provider_label": "Cloudflare Workers AI",
+            "preset": "cloudflare",
+            "protocol": "cloudflare_workers_ai",
+            "base_url": base_url,
+            "key_url": key_url,
+            "requires_key": True,
+            "is_free": True,
+            "tier_note": item["tier_note"],
+        })
+    return out
+
+
+CURATED_FREE_CLOUD_IMAGE_MODELS = _build_curated_cloudflare_image_models() + [
     {
         "model_id": "flux",
         "display_name": "FLUX (Pollinations.ai)",
@@ -713,19 +701,30 @@ def fetch_cloudflare_live_image_models(
     """
     Запрашивает живые Text-to-Image модели из Cloudflare Workers AI по API токену.
     Если Account ID в base_url ещё не указан, пытается автоматически получить его через /accounts.
+    Если токен имеет права только на запуск Workers AI (401/403 на /ai/models/search),
+    выполняет фоллбэк на /tokens/verify и возвращает встроенный список проверенных моделей.
 
     Возвращает `(entries, resolved_run_base_url, error_message)`.
     """
     import requests
-    from utils.config_manager import parse_cloudflare_ai_base_url
+    from utils.config_manager import (
+        CLOUDFLARE_VERIFIED_IMAGE_MODELS,
+        CLOUD_IMAGE_PROVIDER_METADATA,
+        parse_cloudflare_ai_base_url,
+        sanitize_api_key_input,
+    )
 
-    clean_key = (api_key or "").strip()
+    clean_key = sanitize_api_key_input(api_key)
     if not clean_key:
         return [], None, "Введите API Token Cloudflare Workers AI."
 
+    cf_key_url = str(
+        CLOUD_IMAGE_PROVIDER_METADATA.get("cloudflare", {}).get("key_url")
+        or "https://dash.cloudflare.com/?to=/:account/ai/workers-ai/api-quick-start"
+    )
     headers = {"Authorization": f"Bearer {clean_key}", "Accept": "application/json"}
     acc_id, run_base, acc_base = parse_cloudflare_ai_base_url(base_url)
-    resolved_url: Optional[str] = None
+    resolved_url: Optional[str] = run_base if (acc_id and run_base and run_base != (base_url or "").strip().rstrip("/")) else None
 
     if not acc_id:
         acc_resp = requests.get("https://api.cloudflare.com/client/v4/accounts", headers=headers, timeout=timeout)
@@ -737,19 +736,57 @@ def fetch_cloudflare_live_image_models(
                 acc_id = str(acc_items[0].get("id") or "").strip()
         if not acc_id:
             return [], None, (
-                "Замените <ACCOUNT_ID> в Base URL на ваш Cloudflare Account ID (32 символа из дашборда Cloudflare)."
+                "Укажите Cloudflare Account ID (32 символа) или вставьте ссылку из браузера Cloudflare."
             )
         acc_base = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}"
         run_base = f"{acc_base}/ai/run"
         resolved_url = run_base
+
+    def _fallback_verified_entries() -> List[Dict[str, Any]]:
+        return [
+            {
+                "model_id": item["model_id"],
+                "display_name": item["display_name"],
+                "provider_label": "Cloudflare Workers AI",
+                "preset": "cloudflare",
+                "protocol": "cloudflare_workers_ai",
+                "base_url": run_base,
+                "key_url": cf_key_url,
+                "requires_key": True,
+                "is_free": True,
+                "tier_note": item["tier_note"],
+            }
+            for item in CLOUDFLARE_VERIFIED_IMAGE_MODELS
+        ]
 
     search_resp = requests.get(
         f"{acc_base}/ai/models/search?task=Text-to-Image",
         headers=headers,
         timeout=timeout,
     )
-    if search_resp.status_code in (401, 403):
-        return [], resolved_url, f"Ошибка авторизации Cloudflare Workers AI (HTTP {search_resp.status_code})."
+    if search_resp.status_code in (400, 401, 403, 404):
+        verify_resp = requests.get(f"{acc_base}/tokens/verify", headers=headers, timeout=timeout)
+        if verify_resp.status_code in (400, 403, 404):
+            verify_resp = requests.get(
+                "https://api.cloudflare.com/client/v4/user/tokens/verify",
+                headers=headers,
+                timeout=timeout,
+            )
+        if verify_resp.status_code in (401, 403):
+            return [], resolved_url, f"Ошибка авторизации Cloudflare Workers AI (HTTP {verify_resp.status_code})."
+        if verify_resp.status_code != 200:
+            return [], resolved_url, f"Cloudflare Workers AI вернул HTTP {search_resp.status_code}."
+        v_payload = verify_resp.json() or {}
+        if isinstance(v_payload, dict) and v_payload.get("success") is False:
+            errs = v_payload.get("errors") or []
+            msg = errs[0].get("message") if (errs and isinstance(errs[0], dict)) else "токен недействителен"
+            return [], resolved_url, f"Cloudflare API: {msg}"
+        v_res = v_payload.get("result") if isinstance(v_payload, dict) else None
+        v_status = str(v_res.get("status") or "").strip().lower() if isinstance(v_res, dict) else ""
+        if v_status and v_status != "active":
+            return [], resolved_url, f"Cloudflare Token имеет статус '{v_status}' (ожидается active)."
+        return _fallback_verified_entries(), resolved_url, None
+
     if search_resp.status_code != 200:
         return [], resolved_url, f"Cloudflare Workers AI вернул HTTP {search_resp.status_code}."
 
@@ -769,12 +806,16 @@ def fetch_cloudflare_live_image_models(
         if not mid or mid in seen:
             continue
         props = item.get("properties") or []
-        is_deprecated = any(
-            isinstance(p, dict)
-            and str(p.get("property_id") or "").lower() == "deprecated"
-            and str(p.get("value") or "").lower() in ("true", "1", "yes")
-            for p in props
-        ) or ("deprecated" in str(item.get("tags") or "").lower())
+        is_deprecated = (
+            str(item.get("deprecated") or "").strip().lower() in ("true", "1", "yes")
+            or any(
+                isinstance(p, dict)
+                and str(p.get("property_id") or "").lower() == "deprecated"
+                and str(p.get("value") or "").lower() in ("true", "1", "yes")
+                for p in props
+            )
+            or ("deprecated" in str(item.get("tags") or "").lower())
+        )
         if is_deprecated:
             continue
         seen.add(mid)
@@ -786,11 +827,14 @@ def fetch_cloudflare_live_image_models(
             "preset": "cloudflare",
             "protocol": "cloudflare_workers_ai",
             "base_url": run_base,
-            "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+            "key_url": cf_key_url,
             "requires_key": True,
             "is_free": True,
             "tier_note": "10 000 Neurons/день бесплатно без карты (Cloudflare Workers AI)",
         })
+    priority_order = [m["model_id"] for m in CLOUDFLARE_VERIFIED_IMAGE_MODELS]
+    priority_map = {mid: idx for idx, mid in enumerate(priority_order)}
+    entries.sort(key=lambda e: (priority_map.get(e["model_id"], 999), e["model_id"]))
     return entries, resolved_url, None
 
 
@@ -1326,7 +1370,7 @@ class SettingsDialog(FramelessDialog):
         self.window = parent
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setWindowTitle("Параметры и настройки")
-        self.resize(920, 640)
+        self.resize(1000, 660)
         self.setMinimumSize(780, 520)
 
         # 1. Custom Fluent TitleBar (кнопка закрытия [X] в правом верхнем углу)
@@ -1509,7 +1553,7 @@ class SettingsDialog(FramelessDialog):
             showReturnButton=False,
             collapsible=True
         )
-        self.nav_panel.setExpandWidth(210)
+        self.nav_panel.setExpandWidth(245)
         self.nav_panel.setMinimumExpandWidth(500)
         self.nav_panel.panel.expand(useAni=False)
         body_layout.addWidget(self.nav_panel)
@@ -2169,6 +2213,47 @@ class SettingsDialog(FramelessDialog):
     # =========================================================================
     # Страница 5: Настройка облачных моделей (OpenAI-compatible API + Бесплатные)
     # =========================================================================
+    @staticmethod
+    def _configure_wrapping_setting_card(
+        card: SettingCard,
+        right_widget: Optional[QWidget] = None,
+        min_right_width: int = 210,
+        max_right_width: int = 280,
+    ) -> SettingCard:
+        """Разрешает перенос title/content в SettingCard и ограничивает ширину правого контрола."""
+        card.setMinimumWidth(0)
+        card.setMinimumHeight(70 if card.contentLabel.isVisible() else 50)
+        card.setMaximumHeight(16777215)
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+
+        card.titleLabel.setWordWrap(True)
+        card.contentLabel.setWordWrap(True)
+        card.titleLabel.setMinimumWidth(0)
+        card.contentLabel.setMinimumWidth(0)
+        card.titleLabel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        card.contentLabel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+        # Передобавляем без AlignLeft, чтобы перенесённый текст мог сжиматься до ширины колонки
+        card.vBoxLayout.removeWidget(card.titleLabel)
+        card.vBoxLayout.removeWidget(card.contentLabel)
+        card.vBoxLayout.addWidget(card.titleLabel)
+        card.vBoxLayout.addWidget(card.contentLabel)
+
+        card.hBoxLayout.setContentsMargins(16, 10, 0, 10)
+        if card.hBoxLayout.count() >= 5:
+            card.hBoxLayout.setStretch(2, 1)
+            card.hBoxLayout.setStretch(4, 0)
+
+        if right_widget is not None:
+            right_widget.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            if min_right_width > 0:
+                right_widget.setMinimumWidth(min_right_width)
+            if max_right_width > 0:
+                right_widget.setMaximumWidth(max_right_width)
+            card.hBoxLayout.addWidget(right_widget)
+            card.hBoxLayout.addSpacing(16)
+        return card
+
     def _build_cloud_page(self):
         from utils.config_manager import (
             CLOUD_PROVIDER_METADATA,
@@ -2180,12 +2265,15 @@ class SettingsDialog(FramelessDialog):
 
         page = SingleDirectionScrollArea(self)
         page.setWidgetResizable(True)
+        page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget()
+        container.setMinimumWidth(0)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(28, 20, 28, 24)
+        layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
 
         hdr = SubtitleLabel("☁️ Настройка облачных моделей", container)
+        hdr.setWordWrap(True)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
         layout.addWidget(hdr)
 
@@ -2249,6 +2337,7 @@ class SettingsDialog(FramelessDialog):
         self.switch_cloud_enabled.setChecked(bool(cloud_cfg.get("enabled", False)))
         self.switch_cloud_enabled.blockSignals(False)
         self.switch_cloud_enabled.checkedChanged.connect(self._on_cloud_enabled_toggled)
+        self._configure_wrapping_setting_card(self.switch_cloud_enabled)
         group_mode.addSettingCard(self.switch_cloud_enabled)
         layout.addWidget(group_mode)
 
@@ -2280,10 +2369,7 @@ class SettingsDialog(FramelessDialog):
 
         def _make_field_card(icon, title: str, content: str, widget: QWidget) -> SettingCard:
             card = SettingCard(icon=icon, title=title, content=content, parent=group_conn)
-            widget.setMinimumWidth(270)
-            card.hBoxLayout.addWidget(widget)
-            card.hBoxLayout.addSpacing(16)
-            return card
+            return self._configure_wrapping_setting_card(card, widget, min_right_width=210, max_right_width=275)
 
         self.combo_cloud_preset = ComboBox(conn_widget)
         for _pid, label, _url in CLOUD_PROVIDER_PRESETS:
@@ -2329,11 +2415,12 @@ class SettingsDialog(FramelessDialog):
             if has_saved_key
             else f"Вставьте API-ключ {cur_p_label}..."
         )
+        self._bind_api_key_sanitizer(self.edit_cloud_api_key)
         self.edit_cloud_api_key.textChanged.connect(self._on_cloud_api_key_text_changed)
         key_row_layout.addWidget(self.edit_cloud_api_key, 1)
 
         self.btn_cloud_get_key = PushButton("Получить ключ ↗", key_row_widget)
-        self.btn_cloud_get_key.setFixedWidth(132)
+        self.btn_cloud_get_key.setFixedWidth(120)
         self.btn_cloud_get_key.clicked.connect(self._on_cloud_open_key_page)
         key_row_layout.addWidget(self.btn_cloud_get_key)
         self._update_cloud_get_key_button(cur_preset)
@@ -2344,9 +2431,9 @@ class SettingsDialog(FramelessDialog):
             content="Шифруется через Windows DPAPI; при вводе ключа список моделей подтягивается автоматически",
             parent=group_conn,
         )
-        key_row_widget.setMinimumWidth(340)
-        key_card.hBoxLayout.addWidget(key_row_widget)
-        key_card.hBoxLayout.addSpacing(16)
+        self._configure_wrapping_setting_card(
+            key_card, key_row_widget, min_right_width=240, max_right_width=310
+        )
         group_conn.addSettingCard(key_card)
 
         self.combo_cloud_model = EditableComboBox(conn_widget)
@@ -2430,50 +2517,19 @@ class SettingsDialog(FramelessDialog):
         quick_lay.setSpacing(6)
 
         quick_hdr = BodyLabel("🔑 Бесплатные провайдеры без карты — ссылка на ключ и быстрая активация", quick_box)
+        quick_hdr.setWordWrap(True)
         quick_hdr.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 12px;")
         quick_lay.addWidget(quick_hdr)
 
-        for q_pid in _FREE_KEY_GUIDE_PRESETS:
-            pmeta = CLOUD_PROVIDER_METADATA.get(q_pid, {})
-            q_label = str(pmeta.get("label") or q_pid)
-            q_url = str(pmeta.get("key_url") or "")
-            q_note = str(pmeta.get("free_tier_note") or "")
-            has_q_key = bool(get_cloud_key_for_preset(cloud_cfg, q_pid))
-
-            q_row = QHBoxLayout()
-            q_row.setSpacing(8)
-
-            lbl_prov = CaptionLabel(f"{q_label}", quick_box)
-            lbl_prov.setFixedWidth(155)
-            lbl_prov.setStyleSheet("color: #E2E8F0; font-weight: 600; font-size: 12px;")
-            lbl_prov.setToolTip(q_note)
-            q_row.addWidget(lbl_prov)
-
-            lbl_state = CaptionLabel("✅ Ключ сохранён" if has_q_key else "Нужен ключ", quick_box)
-            lbl_state.setFixedWidth(98)
-            lbl_state.setStyleSheet(
-                f"color: {'#10B981' if has_q_key else '#F59E0B'}; font-size: 11px; font-weight: 600;"
-            )
-            lbl_state.setToolTip(q_note)
-            q_row.addWidget(lbl_state)
-
-            btn_link = PushButton("Получить ключ ↗", quick_box)
-            btn_link.setFixedWidth(122)
-            btn_link.clicked.connect(lambda _=False, u=q_url: self._open_external_url(u))
-            q_row.addWidget(btn_link)
-
-            edit_qkey = PasswordLineEdit(quick_box)
-            edit_qkey.setMinimumWidth(145)
-            edit_qkey.setPlaceholderText("Ключ сохранён (заменить...)" if has_q_key else "Вставьте ключ...")
-            q_row.addWidget(edit_qkey, 1)
-
-            btn_apply = PushButton("Применить", quick_box)
-            btn_apply.setFixedWidth(88)
-            btn_apply.clicked.connect(lambda _=False, pid=q_pid, ed=edit_qkey: self._on_quick_free_key_apply(pid, ed))
-            q_row.addWidget(btn_apply)
-
-            self._quick_key_rows[q_pid] = {"label_state": lbl_state, "edit": edit_qkey}
-            quick_lay.addLayout(q_row)
+        self._build_quick_key_rows_into(
+            quick_box,
+            quick_lay,
+            _FREE_KEY_GUIDE_PRESETS,
+            CLOUD_PROVIDER_METADATA,
+            cloud_cfg,
+            self._quick_key_rows,
+            self._on_quick_free_key_apply,
+        )
 
         free_layout.addWidget(quick_box)
 
@@ -2486,6 +2542,7 @@ class SettingsDialog(FramelessDialog):
         free_toolbar.addWidget(self.edit_free_search, 1)
 
         self.combo_free_filter = ComboBox(free_widget)
+        self.combo_free_filter.setMaximumWidth(185)
         self.combo_free_filter.addItem("Все бесплатные", userData="all")
         self.combo_free_filter.addItem("Где уже есть ключ", userData="ready")
         self.combo_free_filter.currentIndexChanged.connect(
@@ -2493,7 +2550,7 @@ class SettingsDialog(FramelessDialog):
         )
         free_toolbar.addWidget(self.combo_free_filter)
 
-        self.btn_refresh_free_models = PushButton(FIF.SYNC, "Обновить список бесплатных моделей", free_widget)
+        self.btn_refresh_free_models = PushButton(FIF.SYNC, "Обновить список", free_widget)
         self.btn_refresh_free_models.clicked.connect(self._on_refresh_free_models_clicked)
         free_toolbar.addWidget(self.btn_refresh_free_models)
         free_layout.addLayout(free_toolbar)
@@ -2518,6 +2575,22 @@ class SettingsDialog(FramelessDialog):
 
         page.setWidget(container)
         self.stacked_widget.addWidget(page)
+
+    @staticmethod
+    def _bind_api_key_sanitizer(edit_widget: PasswordLineEdit):
+        """Автоматически очищает 'Bearer ', пробелы и переносы строк при вставке в поле API Key."""
+        from utils.config_manager import sanitize_api_key_input
+
+        def _on_key_changed(raw_text: str):
+            cleaned = sanitize_api_key_input(raw_text)
+            if cleaned != raw_text:
+                pos = edit_widget.cursorPosition()
+                edit_widget.blockSignals(True)
+                edit_widget.setText(cleaned)
+                edit_widget.setCursorPosition(min(pos, len(cleaned)))
+                edit_widget.blockSignals(False)
+
+        edit_widget.textChanged.connect(_on_key_changed)
 
     @staticmethod
     def _open_external_url(url: str):
@@ -2643,9 +2716,10 @@ class SettingsDialog(FramelessDialog):
         from utils.config_manager import (
             CLOUD_PROVIDER_METADATA,
             ConfigManager,
+            sanitize_api_key_input,
             set_cloud_key_for_preset,
         )
-        raw_key = key_edit.text().strip()
+        raw_key = sanitize_api_key_input(key_edit.text())
         if not raw_key:
             show_toast(self, "Пустой ключ", "Вставьте API-ключ выбранного сервиса.", kind="warning")
             return
@@ -2807,14 +2881,16 @@ class SettingsDialog(FramelessDialog):
             row.setSpacing(10)
 
             info_col = QVBoxLayout()
-            info_col.setSpacing(3)
+            info_col.setSpacing(4)
 
-            title_row = QHBoxLayout()
-            title_row.setSpacing(8)
             lbl_name = BodyLabel(display_name, card)
             lbl_name.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 13px;")
             lbl_name.setWordWrap(True)
-            title_row.addWidget(lbl_name)
+            lbl_name.setMinimumWidth(0)
+            info_col.addWidget(lbl_name)
+
+            title_row = QHBoxLayout()
+            title_row.setSpacing(6)
 
             badge = CaptionLabel("FREE", card)
             badge.setStyleSheet(
@@ -2848,18 +2924,27 @@ class SettingsDialog(FramelessDialog):
             lbl_meta = CaptionLabel(f"{provider_label} • {ctx_k} ctx • {model_id} ({key_hint})", card)
             lbl_meta.setStyleSheet("color: #94A3B8; font-size: 11px;")
             lbl_meta.setWordWrap(True)
+            lbl_meta.setMinimumWidth(0)
             info_col.addWidget(lbl_meta)
 
             row.addLayout(info_col, 1)
 
-            if key_url and not has_prov_key:
-                btn_get_key = PushButton("Получить ключ ↗", card)
-                btn_get_key.clicked.connect(lambda _=False, u=key_url: self._open_external_url(u))
-                row.addWidget(btn_get_key)
+            btn_col = QVBoxLayout()
+            btn_col.setSpacing(6)
+            btn_col.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
 
             btn_pick = PushButton("Выбрать и сделать активной", card)
+            btn_pick.setFixedWidth(185)
             btn_pick.clicked.connect(lambda _=False, e=dict(entry): self._select_free_cloud_model(e))
-            row.addWidget(btn_pick)
+            btn_col.addWidget(btn_pick)
+
+            if key_url and not has_prov_key:
+                btn_get_key = PushButton("Получить ключ ↗", card)
+                btn_get_key.setFixedWidth(185)
+                btn_get_key.clicked.connect(lambda _=False, u=key_url: self._open_external_url(u))
+                btn_col.addWidget(btn_get_key)
+
+            row.addLayout(btn_col)
 
             card._search_blob = f"{display_name} {model_id} {provider_label}".lower()
             card._has_prov_key = has_prov_key
@@ -2946,12 +3031,14 @@ class SettingsDialog(FramelessDialog):
         self.combo_cloud_model.blockSignals(False)
         self._set_cloud_context_value(ctx_len)
 
+        ref = make_cloud_model_ref(preset, model_id)
         cloud_cfg["preset"] = preset
         if base_url:
             cloud_cfg["base_url"] = base_url
         if preset_enc_key or keys_map:
             cloud_cfg["api_key"] = preset_enc_key
         cloud_cfg["model_id"] = model_id
+        cloud_cfg["active_model"] = ref
         cloud_cfg["model_display_name"] = display_name
         cloud_cfg["context_length"] = ctx_len
 
@@ -2963,7 +3050,7 @@ class SettingsDialog(FramelessDialog):
         upsert_saved_cloud_model(
             cloud_cfg,
             {
-                "ref": make_cloud_model_ref(preset, model_id),
+                "ref": ref,
                 "model_id": model_id,
                 "display_name": display_name,
                 "preset": preset,
@@ -2973,8 +3060,11 @@ class SettingsDialog(FramelessDialog):
             },
         )
 
-        ConfigManager.update_setting("cloud_api", cloud_cfg)
-        self._sync_cloud_config_to_window(cloud_cfg)
+        from utils.config_manager import sync_cloud_active_model_to_modes
+        cfg["cloud_api"] = cloud_cfg
+        sync_cloud_active_model_to_modes(cfg, ref)
+        ConfigManager.save_config(cfg)
+        self._sync_cloud_config_to_window(cloud_cfg, full_cfg=cfg)
         self._update_active_cloud_model_label(display_name, model_id)
         self._refresh_quick_key_row_statuses(cloud_cfg)
 
@@ -3042,11 +3132,11 @@ class SettingsDialog(FramelessDialog):
             self._on_cloud_test_clicked(auto=True)
 
     def _resolve_effective_cloud_key(self) -> str:
-        from utils.config_manager import dpapi_decrypt
-        entered = self.edit_cloud_api_key.text().strip()
+        from utils.config_manager import dpapi_decrypt, sanitize_api_key_input
+        entered = sanitize_api_key_input(self.edit_cloud_api_key.text())
         if entered:
             return entered
-        return dpapi_decrypt(getattr(self, "_cloud_saved_enc_key", ""))
+        return sanitize_api_key_input(dpapi_decrypt(getattr(self, "_cloud_saved_enc_key", "")))
 
     def _on_cloud_test_clicked(self, auto: bool = False):
         if getattr(self, "_cloud_fetch_worker", None) and self._cloud_fetch_worker.isRunning():
@@ -3147,23 +3237,117 @@ class SettingsDialog(FramelessDialog):
             if not silent:
                 show_toast(self, "Ошибка подключения", message, kind="error")
 
-    def _sync_cloud_config_to_window(self, new_cloud_cfg: Dict[str, Any]):
+    def _sync_cloud_config_to_window(
+        self,
+        new_cloud_cfg: Dict[str, Any],
+        full_cfg: Optional[Dict[str, Any]] = None,
+    ):
         if self.window is not None:
             if hasattr(self.window, "app_config") and isinstance(self.window.app_config, dict):
                 self.window.app_config["cloud_api"] = dict(new_cloud_cfg)
+                if isinstance(full_cfg, dict):
+                    for k in (
+                        "active_model",
+                        "assistant_model_name",
+                        "rp_model_name",
+                        "roleplay_model_name",
+                        "engineer_model_name",
+                        "engineer_model",
+                    ):
+                        if k in full_cfg:
+                            self.window.app_config[k] = full_cfg[k]
+                elif bool(new_cloud_cfg.get("enabled", False)):
+                    from utils.config_manager import sync_cloud_active_model_to_modes
+                    active_ref = str(new_cloud_cfg.get("active_model") or "").strip()
+                    if active_ref:
+                        sync_cloud_active_model_to_modes(self.window.app_config, active_ref)
+                if bool(new_cloud_cfg.get("enabled", False)) and new_cloud_cfg.get("active_model"):
+                    self.window.active_lms_model = str(new_cloud_cfg["active_model"])
             if hasattr(self.window, "statusBar") and callable(self.window.statusBar):
                 sb = self.window.statusBar()
                 if sb and hasattr(sb, "refresh_llm_cloud_status"):
                     sb.refresh_llm_cloud_status(getattr(self.window, "app_config", None))
 
+    @staticmethod
+    def _resolve_local_mode_model_from_cfg(cfg: Dict[str, Any], mode_name: str) -> str:
+        from utils.config_manager import is_cloud_model_ref
+        mode_key = str(mode_name or "assistant").strip().lower()
+        if mode_key in ("roleplay", "rp", "tavern"):
+            candidate = cfg.get("rp_model_name") or cfg.get("roleplay_model_name") or cfg.get("active_model") or ""
+        elif mode_key in ("engineer", "engineering"):
+            candidate = cfg.get("engineer_model_name") or cfg.get("engineer_model") or cfg.get("active_model") or ""
+        else:
+            candidate = cfg.get("assistant_model_name") or cfg.get("active_model") or ""
+        cand_str = str(candidate).strip()
+        if not cand_str or cand_str.lower().startswith("default") or is_cloud_model_ref(cand_str):
+            return ""
+        return cand_str
+
+    def _restore_current_session_to_local_mode_model(self, cfg: Dict[str, Any]) -> None:
+        win = getattr(self, "window", None)
+        if win is None:
+            return
+        curr_sess = getattr(win, "current_session", None)
+        if not isinstance(curr_sess, dict):
+            return
+        from utils.config_manager import is_cloud_model_ref
+        if not is_cloud_model_ref(curr_sess.get("model_id")):
+            return
+        sess_mode = (
+            curr_sess.get("mode")
+            or curr_sess.get("type")
+            or getattr(win, "current_mode", None)
+            or "assistant"
+        )
+        local_model = self._resolve_local_mode_model_from_cfg(cfg, str(sess_mode))
+        if not local_model:
+            return
+        curr_sess["model_id"] = local_model
+        if hasattr(win, "active_lms_model"):
+            win.active_lms_model = local_model
+        if hasattr(win, "lm_combo") and win.lm_combo:
+            win.lm_combo.blockSignals(True)
+            try:
+                idx = win.lm_combo.findText(local_model)
+                if idx >= 0:
+                    win.lm_combo.setCurrentIndex(idx)
+                else:
+                    win.lm_combo.addItem(local_model)
+                    win.lm_combo.setCurrentIndex(win.lm_combo.count() - 1)
+            finally:
+                win.lm_combo.blockSignals(False)
+        save_fn = getattr(win, "_save_current_session", None)
+        if callable(save_fn):
+            save_fn()
+        else:
+            try:
+                from services.session_manager import SessionManager
+                SessionManager.get_instance().save_session(curr_sess)
+            except Exception:
+                pass
+
     def _on_cloud_enabled_toggled(self, checked: bool):
-        from utils.config_manager import ConfigManager, dpapi_decrypt
+        from utils.config_manager import (
+            ConfigManager,
+            dpapi_decrypt,
+            make_cloud_model_ref,
+            sync_cloud_active_model_to_modes,
+        )
         try:
             cfg = ConfigManager.load_config()
             cloud_cfg = dict(cfg.get("cloud_api") or {})
             cloud_cfg["enabled"] = bool(checked)
-            ConfigManager.update_setting("cloud_api", cloud_cfg)
-            self._sync_cloud_config_to_window(cloud_cfg)
+            cfg["cloud_api"] = cloud_cfg
+            if checked:
+                mid = str(cloud_cfg.get("model_id") or "").strip()
+                pid = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
+                ref = make_cloud_model_ref(pid, mid) if mid else str(cloud_cfg.get("active_model") or "").strip()
+                if ref:
+                    sync_cloud_active_model_to_modes(cfg, ref)
+            else:
+                self._restore_current_session_to_local_mode_model(cfg)
+            ConfigManager.save_config(cfg)
+            self._sync_cloud_config_to_window(cloud_cfg, full_cfg=cfg)
             if checked:
                 has_key = bool(self.edit_cloud_api_key.text().strip() or dpapi_decrypt(cloud_cfg.get("api_key", "")))
                 has_url = bool(self.edit_cloud_url.text().strip())
@@ -3201,7 +3385,8 @@ class SettingsDialog(FramelessDialog):
         )
         base_url = self.edit_cloud_url.text().strip().rstrip("/")
         model_id = self.combo_cloud_model.currentText().strip()
-        raw_new_key = self.edit_cloud_api_key.text().strip()
+        from utils.config_manager import sanitize_api_key_input
+        raw_new_key = sanitize_api_key_input(self.edit_cloud_api_key.text())
 
         existing_cfg = ConfigManager.load_config()
         existing_cloud = dict(existing_cfg.get("cloud_api") or {})
@@ -3272,6 +3457,7 @@ class SettingsDialog(FramelessDialog):
             "api_key": stored_enc_key,
             "api_keys_by_preset": keys_map,
             "model_id": model_id,
+            "active_model": ref,
             "model_display_name": resolved_disp,
             "context_length": int(ctx_val),
             "cached_models": cached_models[:200],
@@ -3292,8 +3478,12 @@ class SettingsDialog(FramelessDialog):
                 },
             )
 
-        ConfigManager.update_setting("cloud_api", new_cloud_cfg)
-        self._sync_cloud_config_to_window(new_cloud_cfg)
+        from utils.config_manager import sync_cloud_active_model_to_modes
+        existing_cfg["cloud_api"] = new_cloud_cfg
+        if ref:
+            sync_cloud_active_model_to_modes(existing_cfg, ref)
+        ConfigManager.save_config(existing_cfg)
+        self._sync_cloud_config_to_window(new_cloud_cfg, full_cfg=existing_cfg)
         self._update_active_cloud_model_label(resolved_disp, model_id)
         self._refresh_quick_key_row_statuses(new_cloud_cfg)
 
@@ -3338,34 +3528,36 @@ class SettingsDialog(FramelessDialog):
             has_q_key = bool(get_cloud_key_for_preset(section_cfg, q_pid))
 
             q_row = QHBoxLayout()
-            q_row.setSpacing(8)
+            q_row.setSpacing(6)
 
             lbl_prov = CaptionLabel(f"{q_label}", quick_box)
-            lbl_prov.setFixedWidth(185)
+            lbl_prov.setFixedWidth(135)
+            lbl_prov.setWordWrap(True)
             lbl_prov.setStyleSheet("color: #E2E8F0; font-weight: 600; font-size: 12px;")
             lbl_prov.setToolTip(q_note)
             q_row.addWidget(lbl_prov)
 
-            lbl_state = CaptionLabel("✅ Ключ сохранён" if has_q_key else "Нужен ключ", quick_box)
-            lbl_state.setFixedWidth(98)
+            lbl_state = CaptionLabel("✅ Готов" if has_q_key else "Нужен ключ", quick_box)
+            lbl_state.setFixedWidth(78)
             lbl_state.setStyleSheet(
                 f"color: {'#10B981' if has_q_key else '#F59E0B'}; font-size: 11px; font-weight: 600;"
             )
             lbl_state.setToolTip(q_note)
             q_row.addWidget(lbl_state)
 
-            btn_link = PushButton("Получить ключ ↗", quick_box)
-            btn_link.setFixedWidth(122)
+            btn_link = PushButton("Получить ↗", quick_box)
+            btn_link.setFixedWidth(96)
             btn_link.clicked.connect(lambda _=False, u=q_url: self._open_external_url(u))
             q_row.addWidget(btn_link)
 
             edit_qkey = PasswordLineEdit(quick_box)
-            edit_qkey.setMinimumWidth(145)
+            edit_qkey.setMinimumWidth(90)
             edit_qkey.setPlaceholderText("Ключ сохранён (заменить...)" if has_q_key else "Вставьте ключ...")
+            self._bind_api_key_sanitizer(edit_qkey)
             q_row.addWidget(edit_qkey, 1)
 
             btn_apply = PushButton("Применить", quick_box)
-            btn_apply.setFixedWidth(88)
+            btn_apply.setFixedWidth(84)
             btn_apply.clicked.connect(lambda _=False, pid=q_pid, ed=edit_qkey: on_apply_fn(pid, ed))
             q_row.addWidget(btn_apply)
 
@@ -3381,12 +3573,15 @@ class SettingsDialog(FramelessDialog):
 
         page = SingleDirectionScrollArea(self)
         page.setWidgetResizable(True)
+        page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget()
+        container.setMinimumWidth(0)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(28, 20, 28, 24)
+        layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
 
         hdr = SubtitleLabel("🖼️ Облачные модели генерации изображения", container)
+        hdr.setWordWrap(True)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
         layout.addWidget(hdr)
 
@@ -3400,7 +3595,7 @@ class SettingsDialog(FramelessDialog):
 
         cfg = ConfigManager.load_config()
         cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
-        cur_preset = str(cloud_img_cfg.get("preset") or "openrouter").strip().lower()
+        cur_preset = str(cloud_img_cfg.get("preset") or "cloudflare").strip().lower()
         cur_plain_key = get_cloud_image_key_for_preset(cloud_img_cfg, cur_preset)
         keys_map = cloud_img_cfg.get("api_keys_by_preset") if isinstance(cloud_img_cfg.get("api_keys_by_preset"), dict) else {}
         self._cloud_img_saved_enc_key = str(keys_map.get(cur_preset) or cloud_img_cfg.get("api_key") or "").strip()
@@ -3443,6 +3638,7 @@ class SettingsDialog(FramelessDialog):
         self.switch_cloud_image_enabled.setChecked(bool(cloud_img_cfg.get("enabled", False)))
         self.switch_cloud_image_enabled.blockSignals(False)
         self.switch_cloud_image_enabled.checkedChanged.connect(self._on_cloud_image_enabled_toggled)
+        self._configure_wrapping_setting_card(self.switch_cloud_image_enabled)
         group_mode.addSettingCard(self.switch_cloud_image_enabled)
         layout.addWidget(group_mode)
 
@@ -3469,14 +3665,49 @@ class SettingsDialog(FramelessDialog):
         conn_l.setContentsMargins(0, 4, 0, 0)
         conn_l.setSpacing(12)
 
+        # Пошаговая плашка-инструкция для Cloudflare Workers AI
+        self.cf_image_guide_box = QFrame(conn_w)
+        self.cf_image_guide_box.setProperty("class", "FreeModelCard")
+        self.cf_image_guide_box.setStyleSheet(
+            "background-color: rgba(56, 189, 248, 0.08); "
+            "border: 1px solid rgba(56, 189, 248, 0.28); "
+            "border-radius: 8px;"
+        )
+        cf_guide_lay = QVBoxLayout(self.cf_image_guide_box)
+        cf_guide_lay.setContentsMargins(12, 10, 12, 10)
+        cf_guide_lay.setSpacing(8)
+
+        cf_guide_top = QHBoxLayout()
+        cf_guide_top.setSpacing(10)
+        self.btn_cf_image_open_portal = PushButton(
+            "1. Открыть Cloudflare Workers AI и создать токен ↗",
+            self.cf_image_guide_box,
+        )
+        self.btn_cf_image_open_portal.clicked.connect(
+            lambda _=False: self._open_external_url(
+                "https://dash.cloudflare.com/?to=/:account/ai/workers-ai/api-quick-start"
+            )
+        )
+        cf_guide_top.addWidget(self.btn_cf_image_open_portal)
+        cf_guide_top.addStretch(1)
+        cf_guide_lay.addLayout(cf_guide_top)
+
+        self.lbl_cf_image_guide = CaptionLabel(
+            "1. Откройте кабинет Cloudflare по кнопке выше → нажмите «Use Workers AI REST API» → «Create a Workers AI API Token».\n"
+            "2. Скопируйте ссылку из адресной строки браузера (или 32-символьный Account ID) и вставьте в поле ниже.\n"
+            "3. Вставьте созданный токен в поле «Workers AI API Token» и нажмите «Проверить и загрузить модели» → «Сохранить».",
+            self.cf_image_guide_box,
+        )
+        self.lbl_cf_image_guide.setWordWrap(True)
+        self.lbl_cf_image_guide.setStyleSheet("color: #CBD5E1; font-size: 12px;")
+        cf_guide_lay.addWidget(self.lbl_cf_image_guide)
+        conn_l.addWidget(self.cf_image_guide_box)
+
         group_conn = SettingCardGroup("Провайдер и модель генерации изображений", conn_w)
 
         def _make_img_card(icon, title: str, content: str, widget: QWidget) -> SettingCard:
             card = SettingCard(icon=icon, title=title, content=content, parent=group_conn)
-            widget.setMinimumWidth(270)
-            card.hBoxLayout.addWidget(widget)
-            card.hBoxLayout.addSpacing(16)
-            return card
+            return self._configure_wrapping_setting_card(card, widget, min_right_width=210, max_right_width=275)
 
         self.combo_cloud_image_preset = ComboBox(conn_w)
         for _pid, label, _url, _proto in CLOUD_IMAGE_PROVIDER_PRESETS:
@@ -3498,17 +3729,18 @@ class SettingsDialog(FramelessDialog):
             )
         )
 
-        self.edit_cloud_image_url = LineEdit(conn_w)
-        self.edit_cloud_image_url.setPlaceholderText("https://openrouter.ai/api/v1")
-        self.edit_cloud_image_url.setText(str(cloud_img_cfg.get("base_url") or "https://openrouter.ai/api/v1"))
-        group_conn.addSettingCard(
-            _make_img_card(
-                FIF.LINK if hasattr(FIF, "LINK") else FIF.GLOBE,
-                "Base URL",
-                "Базовый URL выбранного сервиса (подставляется автоматически)",
-                self.edit_cloud_image_url,
-            )
+        self.edit_cloud_image_cf_account = LineEdit(conn_w)
+        self.edit_cloud_image_cf_account.setPlaceholderText(
+            "Вставьте 32-символьный Account ID или ссылку https://dash.cloudflare.com/..."
         )
+        self.edit_cloud_image_cf_account.textChanged.connect(self._on_cloud_image_cf_account_changed)
+        self.card_cloud_image_cf_account = _make_img_card(
+            FIF.PEOPLE if hasattr(FIF, "PEOPLE") else FIF.GLOBE,
+            "Cloudflare Account ID (или вставьте ссылку из браузера)",
+            "Account ID извлекается автоматически из ссылки Cloudflare и собирает URL для Workers AI",
+            self.edit_cloud_image_cf_account,
+        )
+        group_conn.addSettingCard(self.card_cloud_image_cf_account)
 
         img_key_row_w = QWidget(conn_w)
         img_key_row_l = QHBoxLayout(img_key_row_w)
@@ -3522,42 +3754,43 @@ class SettingsDialog(FramelessDialog):
             if has_saved_key
             else f"Вставьте ключ {cur_lbl}..."
         )
+        self._bind_api_key_sanitizer(self.edit_cloud_image_api_key)
         self.edit_cloud_image_api_key.textChanged.connect(self._on_cloud_image_api_key_text_changed)
         img_key_row_l.addWidget(self.edit_cloud_image_api_key, 1)
 
-        self.btn_cloud_image_copy_llm_key = PushButton("Из Cloud LLM", img_key_row_w)
-        self.btn_cloud_image_copy_llm_key.setFixedWidth(104)
+        self.btn_cloud_image_copy_llm_key = PushButton("Из LLM", img_key_row_w)
+        self.btn_cloud_image_copy_llm_key.setFixedWidth(78)
         self.btn_cloud_image_copy_llm_key.clicked.connect(self._on_copy_cloud_llm_key_for_image)
         img_key_row_l.addWidget(self.btn_cloud_image_copy_llm_key)
 
-        self.btn_cloud_image_get_key = PushButton("Получить ключ ↗", img_key_row_w)
-        self.btn_cloud_image_get_key.setFixedWidth(124)
+        self.btn_cloud_image_get_key = PushButton("Получить ↗", img_key_row_w)
+        self.btn_cloud_image_get_key.setFixedWidth(96)
         self.btn_cloud_image_get_key.clicked.connect(self._on_cloud_image_open_key_page)
         img_key_row_l.addWidget(self.btn_cloud_image_get_key)
         self._update_cloud_image_key_buttons(cur_preset, cfg)
 
-        img_key_card = SettingCard(
+        self.card_cloud_image_api_key = SettingCard(
             icon=FIF.CERTIFICATE if hasattr(FIF, "CERTIFICATE") else FIF.VPN,
-            title="API Key",
+            title="Workers AI API Token" if cur_preset == "cloudflare" else "API Key",
             content="Шифруется в DPAPI; если ключ уже добавлен в Cloud LLM (Google/OpenRouter/HF), можно скопировать в 1 клик",
             parent=group_conn,
         )
-        img_key_row_w.setMinimumWidth(400)
-        img_key_card.hBoxLayout.addWidget(img_key_row_w)
-        img_key_card.hBoxLayout.addSpacing(16)
-        group_conn.addSettingCard(img_key_card)
+        self._configure_wrapping_setting_card(
+            self.card_cloud_image_api_key, img_key_row_w, min_right_width=250, max_right_width=320
+        )
+        group_conn.addSettingCard(self.card_cloud_image_api_key)
 
         self.combo_cloud_image_model = EditableComboBox(conn_w)
-        self.combo_cloud_image_model.setPlaceholderText("Например: flux (Pollinations) или stabilityai/stable-diffusion-3-medium-diffusers")
+        self.combo_cloud_image_model.setPlaceholderText("Например: @cf/leonardo/lucid-origin или flux (Pollinations)")
+        self.combo_cloud_image_model.currentTextChanged.connect(self._on_cloud_image_model_text_changed)
         self._populate_cloud_image_model_combo_for_preset(cur_preset, cloud_img_cfg)
-        group_conn.addSettingCard(
-            _make_img_card(
-                FIF.PALETTE,
-                "Model ID",
-                "Доступные image-модели подтягиваются по ключу (или введите ID вручную)",
-                self.combo_cloud_image_model,
-            )
+        self.card_cloud_image_model = _make_img_card(
+            FIF.PALETTE,
+            "Model ID",
+            "Доступные image-модели подтягиваются по ключу (или введите ID вручную)",
+            self.combo_cloud_image_model,
         )
+        group_conn.addSettingCard(self.card_cloud_image_model)
 
         self.combo_cloud_image_ar = ComboBox(conn_w)
         for label, ar_val in CLOUD_IMAGE_ASPECT_RATIOS:
@@ -3574,7 +3807,29 @@ class SettingsDialog(FramelessDialog):
             )
         )
 
+        self.edit_cloud_image_url = LineEdit(conn_w)
+        self.edit_cloud_image_url.setPlaceholderText("https://openrouter.ai/api/v1")
+        init_base_url = str(
+            cloud_img_cfg.get("base_url")
+            or CLOUD_IMAGE_PROVIDER_METADATA.get(cur_preset, {}).get("base_url")
+            or "https://openrouter.ai/api/v1"
+        )
+        self.edit_cloud_image_url.setText(init_base_url)
+        self.card_cloud_image_url = _make_img_card(
+            FIF.LINK if hasattr(FIF, "LINK") else FIF.GLOBE,
+            "Base URL",
+            "Базовый URL выбранного сервиса (подставляется автоматически)",
+            self.edit_cloud_image_url,
+        )
+        group_conn.addSettingCard(self.card_cloud_image_url)
+
         conn_l.addWidget(group_conn)
+
+        self.chk_show_cloud_image_url = CheckBox("Показать полный Base URL (для продвинутых)", conn_w)
+        self.chk_show_cloud_image_url.toggled.connect(self._on_toggle_cloud_image_url_spoiler)
+        conn_l.addWidget(self.chk_show_cloud_image_url)
+
+        self._update_cloud_image_provider_ui(cur_preset, init_base_url, reset_spoiler=True)
 
         img_action_row = QHBoxLayout()
         img_action_row.setSpacing(10)
@@ -3622,6 +3877,7 @@ class SettingsDialog(FramelessDialog):
         quick_lay.setContentsMargins(12, 10, 12, 10)
         quick_lay.setSpacing(6)
         quick_hdr = BodyLabel("🔑 Быстрая настройка ключей для бесплатных image-моделей", quick_box)
+        quick_hdr.setWordWrap(True)
         quick_hdr.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 12px;")
         quick_lay.addWidget(quick_hdr)
 
@@ -3645,6 +3901,7 @@ class SettingsDialog(FramelessDialog):
         free_toolbar.addWidget(self.edit_free_image_search, 1)
 
         self.combo_free_image_filter = ComboBox(free_w)
+        self.combo_free_image_filter.setMaximumWidth(185)
         self.combo_free_image_filter.addItem("Все модели", userData="all")
         self.combo_free_image_filter.addItem("Где уже есть ключ", userData="ready")
         self.combo_free_image_filter.currentIndexChanged.connect(
@@ -3652,7 +3909,7 @@ class SettingsDialog(FramelessDialog):
         )
         free_toolbar.addWidget(self.combo_free_image_filter)
 
-        self.btn_refresh_free_image_models = PushButton(FIF.SYNC, "Обновить список моделей", free_w)
+        self.btn_refresh_free_image_models = PushButton(FIF.SYNC, "Обновить список", free_w)
         self.btn_refresh_free_image_models.clicked.connect(self._on_refresh_free_image_models_clicked)
         free_toolbar.addWidget(self.btn_refresh_free_image_models)
         free_l.addLayout(free_toolbar)
@@ -3736,30 +3993,156 @@ class SettingsDialog(FramelessDialog):
         pid = (preset or "openrouter").strip().lower()
         active_preset = str(cloud_img_cfg.get("preset") or "openrouter").strip().lower()
         saved_mid = str(cloud_img_cfg.get("model_id") or "").strip() if pid == active_preset else ""
-        seen = []
-        if saved_mid:
-            seen.append(saved_mid)
+        seen: List[str] = []
         models_by_preset = cloud_img_cfg.get("models_by_preset") if isinstance(cloud_img_cfg.get("models_by_preset"), dict) else {}
-        for entry in (models_by_preset.get(pid) or []):
-            mid = str(entry.get("model_id") if isinstance(entry, dict) else entry or "").strip()
-            if mid:
-                if isinstance(entry, dict):
-                    self._cloud_img_model_meta[mid] = dict(entry)
-                if mid not in seen:
-                    seen.append(mid)
-        for cur in CURATED_FREE_CLOUD_IMAGE_MODELS:
-            if cur.get("preset") == pid and cur["model_id"] not in seen:
-                seen.append(cur["model_id"])
-                self._cloud_img_model_meta.setdefault(cur["model_id"], dict(cur))
+
+        if pid == "cloudflare":
+            legacy_cf_removed = {
+                "@cf/bytedance/stable-diffusion-xl-lightning",
+                "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+            }
+            for cur in CURATED_FREE_CLOUD_IMAGE_MODELS:
+                if cur.get("preset") == "cloudflare" and cur["model_id"] not in seen:
+                    seen.append(cur["model_id"])
+                    self._cloud_img_model_meta.setdefault(cur["model_id"], dict(cur))
+            for entry in (models_by_preset.get(pid) or []):
+                mid = str(entry.get("model_id") if isinstance(entry, dict) else entry or "").strip()
+                if mid and mid not in legacy_cf_removed:
+                    if isinstance(entry, dict):
+                        self._cloud_img_model_meta.setdefault(mid, dict(entry))
+                    if mid not in seen:
+                        seen.append(mid)
+            if saved_mid and saved_mid not in legacy_cf_removed and saved_mid not in seen:
+                seen.append(saved_mid)
+            selected_mid = (
+                saved_mid
+                if (saved_mid and saved_mid != "@cf/black-forest-labs/flux-1-schnell" and saved_mid not in legacy_cf_removed)
+                else (seen[0] if seen else "@cf/leonardo/lucid-origin")
+            )
+        else:
+            if saved_mid:
+                seen.append(saved_mid)
+            for entry in (models_by_preset.get(pid) or []):
+                mid = str(entry.get("model_id") if isinstance(entry, dict) else entry or "").strip()
+                if mid:
+                    if isinstance(entry, dict):
+                        self._cloud_img_model_meta[mid] = dict(entry)
+                    if mid not in seen:
+                        seen.append(mid)
+            for cur in CURATED_FREE_CLOUD_IMAGE_MODELS:
+                if cur.get("preset") == pid and cur["model_id"] not in seen:
+                    seen.append(cur["model_id"])
+                    self._cloud_img_model_meta.setdefault(cur["model_id"], dict(cur))
+            selected_mid = saved_mid or (seen[0] if seen else "")
+
         self.combo_cloud_image_model.blockSignals(True)
         self.combo_cloud_image_model.clear()
         if seen:
             self.combo_cloud_image_model.addItems(seen)
-        if saved_mid:
-            self.combo_cloud_image_model.setText(saved_mid)
-        elif seen:
-            self.combo_cloud_image_model.setText(seen[0])
+            for idx, mid in enumerate(seen):
+                if mid == "@cf/black-forest-labs/flux-1-schnell":
+                    self.combo_cloud_image_model.setItemData(
+                        idx,
+                        "Рисует только квадрат 1:1 (1024x1024), не поддерживает --ar",
+                    )
+                elif mid == "@cf/leonardo/lucid-origin":
+                    self.combo_cloud_image_model.setItemData(
+                        idx,
+                        "Модель по умолчанию: поддерживает произвольные соотношения сторон (--ar)",
+                    )
+        if selected_mid:
+            self.combo_cloud_image_model.setText(selected_mid)
         self.combo_cloud_image_model.blockSignals(False)
+        self._on_cloud_image_model_text_changed(self.combo_cloud_image_model.currentText())
+
+    def _on_cloud_image_model_text_changed(self, text: str):
+        if not hasattr(self, "combo_cloud_image_model"):
+            return
+        mid = str(text or "").strip()
+        if mid == "@cf/black-forest-labs/flux-1-schnell":
+            tip = "Рисует только квадрат 1:1 (1024x1024), не поддерживает --ar"
+        elif mid == "@cf/leonardo/lucid-origin":
+            tip = "Модель по умолчанию: поддерживает произвольные соотношения сторон (--ar)"
+        else:
+            tip = str((self._cloud_img_model_meta.get(mid) or {}).get("tier_note") or "").strip()
+        self.combo_cloud_image_model.setToolTip(tip)
+
+    def _on_toggle_cloud_image_url_spoiler(self, checked: bool):
+        if hasattr(self, "card_cloud_image_url"):
+            self.card_cloud_image_url.setVisible(bool(checked))
+
+    def _on_cloud_image_cf_account_changed(self, text: str):
+        from utils.config_manager import CLOUD_IMAGE_PRESET_BASE_URLS, extract_cloudflare_account_id
+
+        acc_id = extract_cloudflare_account_id(text)
+        if acc_id:
+            if str(text or "").strip() != acc_id:
+                pos = self.edit_cloud_image_cf_account.cursorPosition()
+                self.edit_cloud_image_cf_account.blockSignals(True)
+                self.edit_cloud_image_cf_account.setText(acc_id)
+                self.edit_cloud_image_cf_account.setCursorPosition(min(pos, len(acc_id)))
+                self.edit_cloud_image_cf_account.blockSignals(False)
+            if hasattr(self, "edit_cloud_image_url"):
+                self.edit_cloud_image_url.setText(
+                    f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/ai/run"
+                )
+            if (
+                not os.environ.get("PYTEST_CURRENT_TEST")
+                and hasattr(self, "_resolve_effective_cloud_image_key")
+                and self._resolve_effective_cloud_image_key()
+            ):
+                self._cloud_img_key_debounce_timer.start()
+        elif not str(text or "").strip() and hasattr(self, "edit_cloud_image_url"):
+            default_cf = CLOUD_IMAGE_PRESET_BASE_URLS.get(
+                "cloudflare",
+                "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run",
+            )
+            self.edit_cloud_image_url.setText(default_cf)
+
+    def _update_cloud_image_provider_ui(
+        self,
+        preset: str,
+        base_url: str = "",
+        reset_spoiler: bool = False,
+    ):
+        from utils.config_manager import parse_cloudflare_ai_base_url
+
+        pid = (preset or "").strip().lower()
+        is_cf = pid == "cloudflare"
+        is_custom = pid == "custom"
+
+        if hasattr(self, "cf_image_guide_box"):
+            self.cf_image_guide_box.setVisible(is_cf)
+        if hasattr(self, "card_cloud_image_cf_account"):
+            self.card_cloud_image_cf_account.setVisible(is_cf)
+        if is_cf and hasattr(self, "edit_cloud_image_cf_account"):
+            acc_id, _, _ = parse_cloudflare_ai_base_url(base_url)
+            self.edit_cloud_image_cf_account.blockSignals(True)
+            self.edit_cloud_image_cf_account.setText(acc_id or "")
+            self.edit_cloud_image_cf_account.blockSignals(False)
+
+        if hasattr(self, "card_cloud_image_api_key") and hasattr(self.card_cloud_image_api_key, "setTitle"):
+            self.card_cloud_image_api_key.setTitle("Workers AI API Token" if is_cf else "API Key")
+
+        if hasattr(self, "card_cloud_image_model") and hasattr(self.card_cloud_image_model, "setContent"):
+            self.card_cloud_image_model.setContent(
+                "По умолчанию: @cf/leonardo/lucid-origin (поддерживает --ar); "
+                "@cf/black-forest-labs/flux-1-schnell рисует только квадрат 1:1"
+                if is_cf
+                else "Доступные image-модели подтягиваются по ключу (или введите ID вручную)"
+            )
+
+        if hasattr(self, "chk_show_cloud_image_url") and hasattr(self, "card_cloud_image_url"):
+            if is_custom:
+                self.chk_show_cloud_image_url.setVisible(False)
+                self.card_cloud_image_url.setVisible(True)
+            else:
+                self.chk_show_cloud_image_url.setVisible(True)
+                if reset_spoiler:
+                    self.chk_show_cloud_image_url.blockSignals(True)
+                    self.chk_show_cloud_image_url.setChecked(False)
+                    self.chk_show_cloud_image_url.blockSignals(False)
+                self.card_cloud_image_url.setVisible(bool(self.chk_show_cloud_image_url.isChecked()))
 
     def _on_cloud_image_api_key_text_changed(self, text: str):
         if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -3770,11 +4153,11 @@ class SettingsDialog(FramelessDialog):
             self._cloud_img_key_debounce_timer.stop()
 
     def _resolve_effective_cloud_image_key(self) -> str:
-        from utils.config_manager import dpapi_decrypt
-        entered = self.edit_cloud_image_api_key.text().strip()
+        from utils.config_manager import dpapi_decrypt, sanitize_api_key_input
+        entered = sanitize_api_key_input(self.edit_cloud_image_api_key.text())
         if entered:
             return entered
-        return dpapi_decrypt(getattr(self, "_cloud_img_saved_enc_key", ""))
+        return sanitize_api_key_input(dpapi_decrypt(getattr(self, "_cloud_img_saved_enc_key", "")))
 
     def _on_cloud_image_preset_changed(self, index: int):
         if not (0 <= index < len(CLOUD_IMAGE_PROVIDER_PRESETS)):
@@ -3801,6 +4184,7 @@ class SettingsDialog(FramelessDialog):
                 f"Ключ {label} сохранён в DPAPI" if plain_k else f"Вставьте ключ {label}..."
             )
         self._populate_cloud_image_model_combo_for_preset(pid, cloud_img_cfg)
+        self._update_cloud_image_provider_ui(pid, self.edit_cloud_image_url.text(), reset_spoiler=True)
         if plain_k and not os.environ.get("PYTEST_CURRENT_TEST"):
             self._on_cloud_image_test_clicked(auto=True)
 
@@ -3846,6 +4230,13 @@ class SettingsDialog(FramelessDialog):
 
         if resolved_cf_url and hasattr(self, "edit_cloud_image_url"):
             self.edit_cloud_image_url.setText(resolved_cf_url)
+            if hasattr(self, "edit_cloud_image_cf_account"):
+                from utils.config_manager import extract_cloudflare_account_id
+                cf_acc = extract_cloudflare_account_id(resolved_cf_url)
+                if cf_acc:
+                    self.edit_cloud_image_cf_account.blockSignals(True)
+                    self.edit_cloud_image_cf_account.setText(cf_acc)
+                    self.edit_cloud_image_cf_account.blockSignals(False)
 
         if ok:
             self.lbl_cloud_image_status.setText(f"✅ {message}")
@@ -3855,6 +4246,17 @@ class SettingsDialog(FramelessDialog):
                 self.combo_cloud_image_model.blockSignals(True)
                 self.combo_cloud_image_model.clear()
                 self.combo_cloud_image_model.addItems(models)
+                for m_idx, m_id in enumerate(models):
+                    if m_id == "@cf/black-forest-labs/flux-1-schnell":
+                        self.combo_cloud_image_model.setItemData(
+                            m_idx,
+                            "Рисует только квадрат 1:1 (1024x1024), не поддерживает --ar",
+                        )
+                    elif m_id == "@cf/leonardo/lucid-origin":
+                        self.combo_cloud_image_model.setItemData(
+                            m_idx,
+                            "Модель по умолчанию: поддерживает произвольные соотношения сторон (--ar)",
+                        )
                 if cur_text:
                     if cur_text not in models:
                         self.combo_cloud_image_model.addItem(cur_text)
@@ -3937,6 +4339,7 @@ class SettingsDialog(FramelessDialog):
             dpapi_decrypt,
             make_cloud_model_ref,
             parse_cloudflare_ai_base_url,
+            sanitize_api_key_input,
             set_cloud_image_key_for_preset,
             upsert_saved_cloud_model,
         )
@@ -3946,13 +4349,20 @@ class SettingsDialog(FramelessDialog):
         p_meta = CLOUD_IMAGE_PROVIDER_METADATA.get(preset_id, {})
         protocol = str(p_meta.get("protocol") or "openai_images")
         base_url = self.edit_cloud_image_url.text().strip().rstrip("/")
-        if preset_id == "cloudflare" and base_url:
-            _cf_id, cf_norm_url, _ = parse_cloudflare_ai_base_url(base_url)
-            if _cf_id and cf_norm_url:
-                base_url = cf_norm_url
-                self.edit_cloud_image_url.setText(base_url)
+        if preset_id == "cloudflare":
+            acc_cand = (
+                self.edit_cloud_image_cf_account.text().strip()
+                if hasattr(self, "edit_cloud_image_cf_account")
+                else ""
+            )
+            for cand in (acc_cand, base_url):
+                _cf_id, cf_norm_url, _ = parse_cloudflare_ai_base_url(cand)
+                if _cf_id and cf_norm_url:
+                    base_url = cf_norm_url
+                    self.edit_cloud_image_url.setText(base_url)
+                    break
         model_id = self.combo_cloud_image_model.currentText().strip()
-        raw_new_key = self.edit_cloud_image_api_key.text().strip()
+        raw_new_key = sanitize_api_key_input(self.edit_cloud_image_api_key.text())
 
         existing_cfg = ConfigManager.load_config()
         existing_img = dict(existing_cfg.get("cloud_image_api") or {})
@@ -4073,9 +4483,10 @@ class SettingsDialog(FramelessDialog):
         from utils.config_manager import (
             CLOUD_IMAGE_PROVIDER_METADATA,
             ConfigManager,
+            sanitize_api_key_input,
             set_cloud_image_key_for_preset,
         )
-        raw_key = key_edit.text().strip()
+        raw_key = sanitize_api_key_input(key_edit.text())
         if not raw_key:
             show_toast(self, "Пустой ключ", "Вставьте API-ключ выбранного сервиса.", kind="warning")
             return
@@ -4197,14 +4608,16 @@ class SettingsDialog(FramelessDialog):
             row.setSpacing(10)
 
             info_col = QVBoxLayout()
-            info_col.setSpacing(3)
+            info_col.setSpacing(4)
 
-            title_row = QHBoxLayout()
-            title_row.setSpacing(8)
             lbl_name = BodyLabel(display_name, card)
             lbl_name.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 13px;")
             lbl_name.setWordWrap(True)
-            title_row.addWidget(lbl_name)
+            lbl_name.setMinimumWidth(0)
+            info_col.addWidget(lbl_name)
+
+            title_row = QHBoxLayout()
+            title_row.setSpacing(6)
 
             if is_free_entry:
                 badge = CaptionLabel("FREE", card)
@@ -4253,17 +4666,26 @@ class SettingsDialog(FramelessDialog):
             lbl_meta = CaptionLabel(meta_txt, card)
             lbl_meta.setStyleSheet("color: #94A3B8; font-size: 11px;")
             lbl_meta.setWordWrap(True)
+            lbl_meta.setMinimumWidth(0)
             info_col.addWidget(lbl_meta)
             row.addLayout(info_col, 1)
 
-            if key_url and not has_prov_key:
-                btn_get = PushButton("Получить ключ ↗", card)
-                btn_get.clicked.connect(lambda _=False, u=key_url: self._open_external_url(u))
-                row.addWidget(btn_get)
+            btn_col = QVBoxLayout()
+            btn_col.setSpacing(6)
+            btn_col.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
 
             btn_pick = PushButton("Выбрать и сделать активной", card)
+            btn_pick.setFixedWidth(185)
             btn_pick.clicked.connect(lambda _=False, e=dict(entry): self._select_free_cloud_image_model(e))
-            row.addWidget(btn_pick)
+            btn_col.addWidget(btn_pick)
+
+            if key_url and not has_prov_key:
+                btn_get = PushButton("Получить ключ ↗", card)
+                btn_get.setFixedWidth(185)
+                btn_get.clicked.connect(lambda _=False, u=key_url: self._open_external_url(u))
+                btn_col.addWidget(btn_get)
+
+            row.addLayout(btn_col)
 
             card._search_blob = f"{display_name} {model_id} {provider_label} {tier_note}".lower()
             card._has_prov_key = has_prov_key
@@ -4336,6 +4758,7 @@ class SettingsDialog(FramelessDialog):
         self._update_cloud_image_key_buttons(preset, cfg)
         if base_url:
             self.edit_cloud_image_url.setText(base_url)
+        self._update_cloud_image_provider_ui(preset, self.edit_cloud_image_url.text(), reset_spoiler=True)
 
         self._cloud_img_saved_enc_key = preset_enc_key
         p_label = str(p_meta.get("label") or preset)

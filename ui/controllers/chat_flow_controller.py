@@ -1152,6 +1152,7 @@ class ChatFlowControllerMixin:
             checkpoint = "SD Forge"
 
         forge_info = getattr(self.forge_client, "last_generation_info", {}) or {}
+        is_cloud = bool(forge_info.get("is_cloud")) or str(checkpoint or "").startswith("cloud::")
         seed = forge_info.get("seed")
         if seed is None and plan:
             seed = getattr(plan, "seed", -1)
@@ -1175,16 +1176,24 @@ class ChatFlowControllerMixin:
 
         if not pos_prompt and "prompt" in forge_info:
             pos_prompt = forge_info.get("prompt", "")
-        if not neg_prompt and "negative_prompt" in forge_info:
-            neg_prompt = forge_info.get("negative_prompt", "")
-        if "steps" in forge_info:
-            steps = forge_info.get("steps", steps)
-        if "sampler_name" in forge_info:
-            sampler = forge_info.get("sampler_name", sampler)
-        if "cfg_scale" in forge_info:
-            cfg = forge_info.get("cfg_scale", cfg)
-        if "denoising_strength" in forge_info:
-            denoise = forge_info.get("denoising_strength", denoise)
+        if is_cloud:
+            if "negative_prompt" in forge_info:
+                neg_prompt = forge_info.get("negative_prompt") or ""
+            steps = forge_info.get("steps") if "steps" in forge_info else (steps if steps else None)
+            sampler = forge_info.get("sampler_name") if "sampler_name" in forge_info else (sampler or None)
+            cfg = forge_info.get("cfg_scale") if "cfg_scale" in forge_info else (cfg if cfg else None)
+            denoise = forge_info.get("denoising_strength") if "denoising_strength" in forge_info else (denoise if denoise else None)
+        else:
+            if not neg_prompt and "negative_prompt" in forge_info:
+                neg_prompt = forge_info.get("negative_prompt", "")
+            if "steps" in forge_info:
+                steps = forge_info.get("steps", steps)
+            if "sampler_name" in forge_info:
+                sampler = forge_info.get("sampler_name", sampler)
+            if "cfg_scale" in forge_info:
+                cfg = forge_info.get("cfg_scale", cfg)
+            if "denoising_strength" in forge_info:
+                denoise = forge_info.get("denoising_strength", denoise)
 
         raw_img_path = result.get("image_path")
         actual_w = getattr(plan, "width", None) if plan else None
@@ -1200,6 +1209,7 @@ class ChatFlowControllerMixin:
                 pass
 
         return {
+            "is_cloud": is_cloud,
             "checkpoint": str(checkpoint),
             "seed": seed,
             "positive_prompt": pos_prompt,
