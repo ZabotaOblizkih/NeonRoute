@@ -234,9 +234,9 @@ def run_test_gate(repo_root: Path, fast: bool = False) -> bool:
     if fast:
         cmd.extend([
             "tests/smoke",
-            "tests/test_main_window_baseline.py",
+            "tests/ui/test_main_window_baseline.py",
             "tests/unit/test_path_normalization.py",
-            "tests/unit/test_default_avatars.py"
+            "tests/ui/test_default_avatars.py"
         ])
 
     print(f"\n[Stage B] Running Test Quality Gate: {' '.join(cmd)}")

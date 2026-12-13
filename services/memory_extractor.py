@@ -279,7 +279,7 @@ class MemoryExtractor:
                 raw_resp = client.chat_completion(
                     messages=req_messages,
                     temperature=0.1,
-                    max_tokens=512,
+                    max_tokens=2000,
                     stream=True,
                     emit_signal=False,
                     enable_thinking=False,
@@ -297,7 +297,7 @@ class MemoryExtractor:
                     raw_resp = client.chat_completion(
                         messages=req_messages,
                         temperature=0.1,
-                        max_tokens=512,
+                        max_tokens=2000,
                         stream=True,
                         emit_signal=False,
                         enable_thinking=False,

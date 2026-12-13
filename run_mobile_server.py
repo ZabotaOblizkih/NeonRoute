@@ -53,6 +53,7 @@ def main():
         reload=False,
         workers=1,
         log_level="info",
+        access_log=False,
     )
     if cert_path and key_path:
         run_kwargs["ssl_certfile"] = cert_path

@@ -29,7 +29,7 @@ def test_extractor_triggers_on_two_messages():
     assert mock_client.chat_completion.called
     kwargs = mock_client.chat_completion.call_args[1]
     assert kwargs.get("enable_thinking") is False
-    assert kwargs.get("max_tokens") == 512
+    assert kwargs.get("max_tokens") == 2000
 
     assert mock_mem_db.add_fact.call_count == 2
     saved_facts = [call.args[0] for call in mock_mem_db.add_fact.call_args_list]
