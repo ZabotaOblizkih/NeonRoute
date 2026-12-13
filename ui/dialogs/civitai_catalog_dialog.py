@@ -120,82 +120,22 @@ def resolve_civitai_target_dir(
     return base_ckpt
 
 
-def _dpapi_protect(raw_bytes: bytes) -> Optional[bytes]:
-    import ctypes
-    import ctypes.wintypes as wintypes
-
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
-    buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
-    in_blob = DATA_BLOB(len(raw_bytes), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-    out_blob = DATA_BLOB()
-    if not crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
-        return None
-    try:
-        out_buf = ctypes.create_string_buffer(out_blob.cbData)
-        ctypes.memmove(out_buf, out_blob.pbData, out_blob.cbData)
-        return out_buf.raw
-    finally:
-        kernel32.LocalFree(out_blob.pbData)
-
-
-def _dpapi_unprotect(enc_bytes: bytes) -> Optional[bytes]:
-    import ctypes
-    import ctypes.wintypes as wintypes
-
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
-    buf = ctypes.create_string_buffer(enc_bytes, len(enc_bytes))
-    in_blob = DATA_BLOB(len(enc_bytes), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-    out_blob = DATA_BLOB()
-    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
-        return None
-    try:
-        out_buf = ctypes.create_string_buffer(out_blob.cbData)
-        ctypes.memmove(out_buf, out_blob.pbData, out_blob.cbData)
-        return out_buf.raw
-    finally:
-        kernel32.LocalFree(out_blob.pbData)
+from utils.config_manager import (
+    _dpapi_protect,
+    _dpapi_unprotect,
+    dpapi_decrypt,
+    dpapi_encrypt,
+)
 
 
 def encrypt_civitai_token(plain: str) -> str:
     """Шифрует API-ключ Civitai через Windows DPAPI (привязка к текущему пользователю ОС)."""
-    import base64
-
-    clean = (plain or "").strip()
-    if not clean:
-        return ""
-    try:
-        protected = _dpapi_protect(clean.encode("utf-8"))
-        if protected:
-            return "dpapi:" + base64.b64encode(protected).decode("ascii")
-    except Exception:
-        pass
-    return clean
+    return dpapi_encrypt(plain, allow_plaintext_fallback=True)
 
 
 def decrypt_civitai_token(stored: str) -> str:
     """Расшифровывает API-ключ Civitai (поддерживает префикс dpapi: и legacy plain)."""
-    import base64
-
-    raw = str(stored or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith("dpapi:"):
-        try:
-            enc_bytes = base64.b64decode(raw[6:].encode("ascii"))
-            plain_bytes = _dpapi_unprotect(enc_bytes)
-            if plain_bytes is not None:
-                return plain_bytes.decode("utf-8").strip()
-        except Exception:
-            return ""
-    return raw
+    return dpapi_decrypt(stored)
 
 
 def load_civitai_downloads_history(history_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:

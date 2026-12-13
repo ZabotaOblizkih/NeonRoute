@@ -41,6 +41,12 @@ class HardwareEngineMixin:
     @pyqtSlot(str, str)
     def _on_server_state_changed(self, old_state: str, new_state: str):
         logger.info(f"[ServerState] {old_state} -> {new_state}")
+        from utils.config_manager import is_cloud_api_enabled
+        if is_cloud_api_enabled(getattr(self, "app_config", None)):
+            sb = self.statusBar() if hasattr(self, "statusBar") and callable(self.statusBar) else None
+            if sb and hasattr(sb, "refresh_llm_cloud_status"):
+                sb.refresh_llm_cloud_status(getattr(self, "app_config", None))
+            return
         norm = (new_state or "").lower()
         if norm == "ready":
             self.pill_lm.set_status(True, "llama-server Online")
@@ -61,10 +67,19 @@ class HardwareEngineMixin:
 
     @pyqtSlot(dict)
     def _on_health_updated(self, health: dict):
-        # 1. LM Studio
+        # 1. LM Studio / Cloud API
+        from utils.config_manager import is_cloud_api_enabled
+        sb = self.statusBar() if hasattr(self, "statusBar") and callable(self.statusBar) else None
+        if is_cloud_api_enabled(getattr(self, "app_config", None)):
+            if sb and hasattr(sb, "refresh_llm_cloud_status"):
+                sb.refresh_llm_cloud_status(getattr(self, "app_config", None))
+        else:
+            if sb and hasattr(sb, "refresh_llm_cloud_status"):
+                sb.refresh_llm_cloud_status(getattr(self, "app_config", None))
+            lm_ok = health.get("lm_ok", False)
+            lm_msg = health.get("lm_msg", "LM Studio Offline")
+            self.pill_lm.set_status(lm_ok, lm_msg)
         lm_ok = health.get("lm_ok", False)
-        lm_msg = health.get("lm_msg", "LM Studio Offline")
-        self.pill_lm.set_status(lm_ok, lm_msg)
         pm_state = getattr(self.process_manager, "server_state", None) if hasattr(self, "process_manager") else None
         is_lms_up = lm_ok or (pm_state is not None and getattr(pm_state, "name", "") in ("READY", "STARTING"))
         if is_lms_up:
@@ -356,6 +371,9 @@ class HardwareEngineMixin:
         """
         if not hasattr(self, "process_manager") or not self.process_manager:
             return
+        from utils.config_manager import is_cloud_api_enabled
+        if is_cloud_api_enabled(getattr(self, "app_config", None)):
+            return
         if self.process_manager.is_lm_studio_running():
             return
         if not self._can_start_llm_engine():
@@ -560,6 +578,11 @@ class HardwareEngineMixin:
         if self.current_session and not self.current_session.get("is_model_locked", False):
             self.current_session["model_id"] = model_name
             self._save_current_session()
+
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+        if is_cloud_api_enabled(getattr(self, "app_config", None)) or is_cloud_model_ref(model_name):
+            self.btn_send.setEnabled(True)
+            return
 
         self.btn_send.setEnabled(False)
         self.statusBar().showMessage(f"⏳ Загрузка модели '{model_name}' в память...")

@@ -1953,9 +1953,34 @@ class LayerBudgeter:
     ) -> int:
         """
         Единый SSOT-резолвер физического контекста модели:
+        0) При активном cloud_api или ссылке cloud:: — возвращает context_length из cloud_api.
         1) Ручной оверрайд из config.json (model_context_overrides), ограниченный native_ctx.
         2) Иначе recommended_ctx из resolve_model_adaptive_context.
         """
+        from utils.config_manager import (
+            ConfigManager,
+            get_active_cloud_config,
+            is_cloud_api_enabled,
+            is_cloud_model_ref,
+            resolve_cloud_config_for_ref,
+        )
+
+        cfg = ConfigManager.load_config()
+        model_str = str(model_path or "")
+        if is_cloud_model_ref(model_str) or is_cloud_api_enabled(cfg):
+            cloud_cfg = (
+                resolve_cloud_config_for_ref(model_str, cfg)
+                if is_cloud_model_ref(model_str)
+                else get_active_cloud_config(cfg)
+            )
+            if cloud_cfg is not None:
+                return int(cloud_cfg.get("context_length") or 65536)
+            raw_cloud = cfg.get("cloud_api") if isinstance(cfg, dict) else {}
+            try:
+                return max(4096, int((raw_cloud or {}).get("context_length") or 65536))
+            except (ValueError, TypeError):
+                return 65536
+
         if not model_path:
             return 14336
 

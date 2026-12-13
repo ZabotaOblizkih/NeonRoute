@@ -44,6 +44,8 @@ def isolated_memory_env(tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
+    from utils.config_manager import ConfigManager
+    monkeypatch.setattr(ConfigManager, "CONFIG_FILE", tmp_path / "config.json")
     monkeypatch.setattr("services.user_profile_manager.USER_PROFILES_FILE", profiles_path)
 
     mdb = MemoryDB(db_path=db_path)

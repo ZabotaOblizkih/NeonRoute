@@ -280,6 +280,7 @@ class MainStatusBar(QStatusBar):
 
         self.pill_lm = ServiceStatusBadge("LLM Server", 1234, self)
         self.addPermanentWidget(self.pill_lm)
+        self.refresh_llm_cloud_status()
 
         # 4. SD WebUI Forge Process Controls & Status Badge
         self.btn_forge_toggle = PillPushButton("▶ Запустить Forge", self)
@@ -338,11 +339,36 @@ class MainStatusBar(QStatusBar):
         if hasattr(self.lbl_ram, "update_ram"):
             self.lbl_ram.update_ram(r_used, r_total, r_pct)
 
+    def refresh_llm_cloud_status(self, cfg: Optional[dict] = None) -> bool:
+        """Обновляет бейдж pill_lm при включённом режиме Cloud API; возвращает True, если облачный режим активен."""
+        from utils.config_manager import ConfigManager, get_active_cloud_config, is_cloud_api_enabled
+        app_cfg = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+        if not is_cloud_api_enabled(app_cfg):
+            if hasattr(self.pill_lm, "label"):
+                self.pill_lm.label.setText(f"{self.pill_lm.name} ({self.pill_lm.port})")
+            return False
+
+        cloud_cfg = get_active_cloud_config(app_cfg)
+        if cloud_cfg is not None:
+            model_id = str(cloud_cfg.get("model_id") or "").strip()
+            short_name = model_id.rsplit("/", 1)[-1]
+            if len(short_name) > 22:
+                short_name = short_name[:20] + "…"
+            if hasattr(self.pill_lm, "label"):
+                self.pill_lm.label.setText(f"Cloud API ({short_name})" if short_name else "Cloud API")
+            self.pill_lm.set_status(True, f"Cloud API: {model_id}")
+        else:
+            if hasattr(self.pill_lm, "label"):
+                self.pill_lm.label.setText("Cloud API")
+            self.pill_lm.set_status(False, "Cloud API: не настроен (укажите URL, ключ и модель)")
+        return True
+
     @pyqtSlot(dict)
     def _on_health_updated(self, health: dict):
-        lm_ok = health.get("lm_ok", False)
-        lm_msg = health.get("lm_msg", "LM Studio Offline")
-        self.pill_lm.set_status(lm_ok, lm_msg)
+        if not self.refresh_llm_cloud_status():
+            lm_ok = health.get("lm_ok", False)
+            lm_msg = health.get("lm_msg", "LM Studio Offline")
+            self.pill_lm.set_status(lm_ok, lm_msg)
 
         forge_ok = health.get("forge_ok", False)
         forge_msg = health.get("forge_msg", "SD Forge Offline")

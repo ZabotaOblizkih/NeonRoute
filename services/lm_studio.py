@@ -46,6 +46,11 @@ class LlamaServerStartupError(RuntimeError):
     pass
 
 
+class CloudAPIError(RuntimeError):
+    """Выбрасывается при ошибке конфигурации, авторизации или ответа облачного OpenAI-compatible API."""
+    pass
+
+
 
 def _get_vram_telemetry_str() -> str:
     """Возвращает строку с текущим состоянием VRAM через NVML или пустую строку при ошибке."""
@@ -129,8 +134,100 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         self._persistent_session.mount("http://", adapter)
         self._persistent_session.mount("https://", adapter)
 
+    def _resolve_cloud_target(
+        self,
+        requested_model: Optional[str],
+        app_cfg: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Определяет облачную конфигурацию запроса при включённом cloud_api.enabled
+        или явной ссылке вида 'cloud::<model_id>'.
+        При cloud_api.enabled == True и неполной конфигурации выбрасывает CloudAPIError,
+        не допуская тихого отката к локальному .gguf.
+        """
+        from utils.config_manager import (
+            CLOUD_PRESET_BASE_URLS,
+            ConfigManager,
+            dpapi_decrypt,
+            get_active_cloud_config,
+            is_cloud_api_enabled,
+            is_cloud_model_ref,
+            parse_cloud_model_ref,
+            resolve_cloud_config_for_ref,
+        )
+
+        cfg = app_cfg if isinstance(app_cfg, dict) else ConfigManager.load_config()
+        cloud_enabled = is_cloud_api_enabled(cfg)
+        explicit_cloud = is_cloud_model_ref(requested_model)
+        if not cloud_enabled and not explicit_cloud:
+            return None
+
+        raw_cloud = cfg.get("cloud_api") if isinstance(cfg, dict) else {}
+        if not isinstance(raw_cloud, dict):
+            raw_cloud = {}
+
+        if explicit_cloud and requested_model:
+            resolved_ref = resolve_cloud_config_for_ref(requested_model, cfg)
+            if resolved_ref is not None:
+                return resolved_ref
+            parsed = parse_cloud_model_ref(requested_model)
+            override_preset, override_model = parsed if parsed else ("", "")
+        else:
+            override_preset, override_model = "", ""
+
+        active_cfg = get_active_cloud_config(cfg)
+        if active_cfg is not None:
+            if override_model:
+                active_cfg = dict(active_cfg)
+                active_cfg["model_id"] = override_model
+                if override_preset and CLOUD_PRESET_BASE_URLS.get(override_preset):
+                    active_cfg["preset"] = override_preset
+                    active_cfg["base_url"] = CLOUD_PRESET_BASE_URLS[override_preset]
+            return active_cfg
+
+        eff_preset = override_preset or str(raw_cloud.get("preset") or "openrouter").strip().lower() or "openrouter"
+        base_url = str(
+            (CLOUD_PRESET_BASE_URLS.get(override_preset) if override_preset else "")
+            or raw_cloud.get("base_url")
+            or CLOUD_PRESET_BASE_URLS.get(eff_preset)
+            or ""
+        ).strip().rstrip("/")
+        api_key = dpapi_decrypt(str(raw_cloud.get("api_key") or ""))
+        model_id = override_model or str(raw_cloud.get("model_id") or "").strip()
+
+        missing = []
+        if not base_url:
+            missing.append("Base URL")
+        if not api_key:
+            missing.append("API Key")
+        if not model_id:
+            missing.append("Model ID")
+        if missing:
+            raise CloudAPIError(
+                f"Режим облачного API включён, но не заполнены параметры: {', '.join(missing)}. "
+                f"Откройте «Параметры и настройки → Настройка облачных моделей»."
+            )
+
+        try:
+            ctx_len = max(4096, int(raw_cloud.get("context_length") or 65536))
+        except (ValueError, TypeError):
+            ctx_len = 65536
+
+        return {
+            "enabled": cloud_enabled,
+            "preset": eff_preset,
+            "base_url": base_url,
+            "api_key": api_key,
+            "model_id": model_id,
+            "context_length": ctx_len,
+        }
+
     def is_model_loaded(self, model_name: Optional[str] = None) -> bool:
         """Проверяет готовность целевой модели в VRAM по состоянию жизненного цикла клиента."""
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+        if is_cloud_api_enabled() or is_cloud_model_ref(model_name):
+            return True
+
         if getattr(self, "_is_model_unloaded", False):
             return False
 
@@ -180,6 +277,13 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
     def check_health(self) -> Tuple[bool, str]:
         """Быстрая неблокирующая проверка доступности сервера (Keep-Alive, таймаут 1.2 сек)."""
+        from utils.config_manager import get_active_cloud_config, is_cloud_api_enabled
+        if is_cloud_api_enabled():
+            cloud_cfg = get_active_cloud_config()
+            if cloud_cfg is not None:
+                return True, f"Cloud API ({cloud_cfg.get('preset', 'api')})"
+            return False, "Cloud API: не настроен"
+
         try:
             resp = self._persistent_session.get(f"{self.base_url}/models", timeout=1.2)
             if resp.status_code == 200:
@@ -192,6 +296,20 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
     def get_models(self) -> List[str]:
         """Возвращает список активных моделей через пул соединений."""
+        from utils.config_manager import ConfigManager, get_active_cloud_config, is_cloud_api_enabled
+        cfg = ConfigManager.load_config()
+        if is_cloud_api_enabled(cfg):
+            cloud_cfg = get_active_cloud_config(cfg)
+            models: List[str] = []
+            if cloud_cfg and cloud_cfg.get("model_id"):
+                models.append(cloud_cfg["model_id"])
+            cached = (cfg.get("cloud_api") or {}).get("cached_models") or []
+            for m in cached:
+                ms = str(m or "").strip()
+                if ms and ms not in models:
+                    models.append(ms)
+            return models
+
         try:
             resp = self._persistent_session.get(f"{self.base_url}/models", timeout=2.0)
             if resp.status_code == 200:
@@ -402,6 +520,11 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         """
         Гарантирует загрузку строго одной модели в VRAM с заданными параметрами контекста и GPU ratio.
         """
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+        if is_cloud_api_enabled() or is_cloud_model_ref(preferred_model):
+            logger.debug("[LMStudio] Пропуск ensure_model_loaded: активен режим облачного API.")
+            return True
+
         with self._reload_lock:
             target_model = preferred_model or getattr(self, "_last_loaded_model_id", None)
             if _is_default_model_placeholder(target_model):
@@ -709,54 +832,73 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             enable_thinking = kwargs.pop("enable_thinking")
         if "respect_master_cap" in kwargs:
             respect_master_cap = kwargs.pop("respect_master_cap")
-        with _LMS_SOCKET_LOCK:
-            target_m = model or getattr(self, "_last_loaded_model_id", None)
-            if _is_default_model_placeholder(target_m):
-                target_m = self.get_active_model_id(None)
 
-            current_ctx = getattr(self, "_current_loaded_ctx", 8192)
-            current_gpu = getattr(self, "_current_loaded_gpu", "1.0")
+        from utils.config_manager import ConfigManager
+        from config import HARDWARE_MAX_CONTEXT_LENGTH, MASTER_MAX_RESPONSE_TOKENS, MODE_PROFILES
+        app_cfg = ConfigManager.load_config()
+        cloud_cfg = self._resolve_cloud_target(model, app_cfg)
+        is_cloud = cloud_cfg is not None
 
-            from utils.config_manager import ConfigManager
-            from config import HARDWARE_MAX_CONTEXT_LENGTH, MASTER_MAX_RESPONSE_TOKENS, MODE_PROFILES
-            app_cfg = ConfigManager.load_config()
-            m_key = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
-            def_ctx = MODE_PROFILES.get(m_key, {}).get("context_length", 14336)
-
-            has_pm_headless = bool(self.process_manager and hasattr(self.process_manager, "has_headless_server") and self.process_manager.has_headless_server())
-            target_ctx = self._resolve_target_context(
-                model_name=target_m,
-                context_length=context_length,
-                m_key=m_key,
-                app_cfg=app_cfg,
-                def_ctx=def_ctx,
-                has_pm_headless=has_pm_headless,
-                current_ctx=current_ctx,
-                use_current_when_no_pm=True,
-            )
-            target_ctx = min(target_ctx, HARDWARE_MAX_CONTEXT_LENGTH)
-            target_gpu = str(gpu_ratio) if gpu_ratio is not None else "1.0"
-
-            # Модель перезагружается только при смене модели, сбросе VRAM или нехватке контекста
-            needs_reload = (
-                getattr(self, "_is_model_unloaded", False)
-                or not self.is_model_loaded(target_m)
-                or current_ctx < target_ctx
-                or current_gpu != target_gpu
-            )
-            if needs_reload:
-                self.ensure_model_loaded(target_m, context_length=target_ctx, gpu_ratio=target_gpu)
-
+        if is_cloud:
+            target_m = cloud_cfg["model_id"]
+            has_pm_headless = False
+            target_ctx = int(context_length or cloud_cfg.get("context_length") or 65536)
             self._is_aborted = False
-        self._current_session = self._persistent_session
+            self._current_session = self._persistent_session
+            active_model_id = target_m
+            logged_model_label = f"cloud:{active_model_id}"
+            t_start = time.time()
+            first_token_time = None
+            tokens_count = 0
+            logger.info(
+                f"Sending cloud chat completion to '{cloud_cfg['base_url']}' for '{logged_model_label}' (stream={stream})..."
+            )
+        else:
+            with _LMS_SOCKET_LOCK:
+                target_m = model or getattr(self, "_last_loaded_model_id", None)
+                if _is_default_model_placeholder(target_m):
+                    target_m = self.get_active_model_id(None)
 
-        active_model_id = target_m
-        self._last_loaded_model_id = active_model_id
-        logged_model_label = self._format_active_model_label(active_model_id)
-        t_start = time.time()
-        first_token_time = None
-        tokens_count = 0
-        logger.info(f"Sending chat completion to LM Studio for '{logged_model_label}' (stream={stream}) {_get_vram_telemetry_str()}...")
+                current_ctx = getattr(self, "_current_loaded_ctx", 8192)
+                current_gpu = getattr(self, "_current_loaded_gpu", "1.0")
+
+                m_key = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
+                def_ctx = MODE_PROFILES.get(m_key, {}).get("context_length", 14336)
+
+                has_pm_headless = bool(self.process_manager and hasattr(self.process_manager, "has_headless_server") and self.process_manager.has_headless_server())
+                target_ctx = self._resolve_target_context(
+                    model_name=target_m,
+                    context_length=context_length,
+                    m_key=m_key,
+                    app_cfg=app_cfg,
+                    def_ctx=def_ctx,
+                    has_pm_headless=has_pm_headless,
+                    current_ctx=current_ctx,
+                    use_current_when_no_pm=True,
+                )
+                target_ctx = min(target_ctx, HARDWARE_MAX_CONTEXT_LENGTH)
+                target_gpu = str(gpu_ratio) if gpu_ratio is not None else "1.0"
+
+                # Модель перезагружается только при смене модели, сбросе VRAM или нехватке контекста
+                needs_reload = (
+                    getattr(self, "_is_model_unloaded", False)
+                    or not self.is_model_loaded(target_m)
+                    or current_ctx < target_ctx
+                    or current_gpu != target_gpu
+                )
+                if needs_reload:
+                    self.ensure_model_loaded(target_m, context_length=target_ctx, gpu_ratio=target_gpu)
+
+                self._is_aborted = False
+            self._current_session = self._persistent_session
+
+            active_model_id = target_m
+            self._last_loaded_model_id = active_model_id
+            logged_model_label = self._format_active_model_label(active_model_id)
+            t_start = time.time()
+            first_token_time = None
+            tokens_count = 0
+            logger.info(f"Sending chat completion to LM Studio for '{logged_model_label}' (stream={stream}) {_get_vram_telemetry_str()}...")
 
         from services.session_manager import SessionManager
         from services.context_window_builder import ContextWindowBuilder
@@ -770,7 +912,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
         est_tokens = sum(SessionManager._estimate_message_tokens(m) for m in req_messages if isinstance(m, dict))
 
-        context_limit = max(target_ctx, getattr(self, "_current_loaded_ctx", target_ctx))
+        context_limit = target_ctx if is_cloud else max(target_ctx, getattr(self, "_current_loaded_ctx", target_ctx))
         raw_req = int(max_tokens or 1536)
         requested = min(raw_req, MASTER_MAX_RESPONSE_TOKENS) if respect_master_cap else raw_req
         available_tokens = context_limit - est_tokens - 64
@@ -781,89 +923,111 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             "messages": req_messages,
             "temperature": float(temperature),
             "stream": stream,
-            "cache_prompt": bool(kwargs.get("cache_prompt", True))
         }
 
-        # Принудительная привязка к слоту 0 для встроенного llama-server
-        if "id_slot" in kwargs:
-            if kwargs["id_slot"] is not None:
-                payload["id_slot"] = int(kwargs["id_slot"])
-        elif has_pm_headless:
-            payload["id_slot"] = 0
+        if is_cloud:
+            if stream:
+                payload["stream_options"] = {"include_usage": True}
+            if stop:
+                payload["stop"] = stop
+            if safe_max_tokens > 0:
+                payload["max_tokens"] = safe_max_tokens
+            for extra_k in ("presence_penalty", "frequency_penalty", "top_p", "response_format"):
+                if extra_k in kwargs and kwargs[extra_k] is not None:
+                    payload[extra_k] = kwargs[extra_k]
 
-        # [KV-DIAG] Диагностический замер вызова chat_completion
-        try:
-            caller_fn = inspect.stack()[1].function
-        except Exception:
-            caller_fn = "unknown"
-        logger.info(
-            f"[KV-DIAG] chat_completion: id_slot={payload.get('id_slot')}, caller={caller_fn}, messages_count={len(req_messages)}"
-        )
-
-        if stream:
-            payload["stream_options"] = {"include_usage": True}
-
-        if enable_thinking is not None:
-            payload["chat_template_kwargs"] = {
-                "enable_thinking": bool(enable_thinking),
-                "thinking": bool(enable_thinking),
+            logger.info(
+                f"[CLOUD-PARAMS] model='{logged_model_label}', temp={payload.get('temperature')}, "
+                f"top_p={payload.get('top_p')}, max_tokens={payload.get('max_tokens')} (context_limit={context_limit})"
+            )
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {cloud_cfg['api_key']}",
             }
-            if enable_thinking is False and not kwargs.get("response_format"):
-                from config import THINKING_MODEL_KEYWORDS
-                _target_lower = str(active_model_id or "").lower()
-                if any(k in _target_lower for k in THINKING_MODEL_KEYWORDS):
-                    has_last_assistant = bool(req_messages and req_messages[-1].get("role") == "assistant")
-                    if not has_last_assistant:
-                        req_messages.append({"role": "assistant", "content": "<think>\n\n</think>\n\n"})
-                        payload["messages"] = req_messages
-        if stop:
-            payload["stop"] = stop
-        if safe_max_tokens > 0:
-            payload["max_tokens"] = safe_max_tokens
-            payload["max_completion_tokens"] = safe_max_tokens
+            endpoint = f"{cloud_cfg['base_url'].rstrip('/')}/chat/completions"
+        else:
+            payload["cache_prompt"] = bool(kwargs.get("cache_prompt", True))
 
-        # Поддержка синтаксиса LM Studio / llama.cpp REST
-        rep_val = kwargs.get("repetition_penalty") or kwargs.get("repeat_penalty")
-        if rep_val is not None:
-            payload["repetition_penalty"] = float(rep_val)
-            payload["repeat_penalty"] = float(rep_val)
+            # Принудительная привязка к слоту 0 для встроенного llama-server
+            if "id_slot" in kwargs:
+                if kwargs["id_slot"] is not None:
+                    payload["id_slot"] = int(kwargs["id_slot"])
+            elif has_pm_headless:
+                payload["id_slot"] = 0
 
-        if "min_p" in kwargs and kwargs["min_p"] is not None:
-            payload["min_p"] = float(kwargs["min_p"])
+            # [KV-DIAG] Диагностический замер вызова chat_completion
+            try:
+                caller_fn = inspect.stack()[1].function
+            except Exception:
+                caller_fn = "unknown"
+            logger.info(
+                f"[KV-DIAG] chat_completion: id_slot={payload.get('id_slot')}, caller={caller_fn}, messages_count={len(req_messages)}"
+            )
 
-        for extra_k in ("presence_penalty", "frequency_penalty", "top_p", "top_k", "response_format"):
-            if extra_k in kwargs and kwargs[extra_k] is not None:
-                payload[extra_k] = kwargs[extra_k]
+            if stream:
+                payload["stream_options"] = {"include_usage": True}
 
-        # Нативный сэмплер повторов DRY (Don't Repeat Yourself) для llama-server
-        if "dry_multiplier" in kwargs and kwargs["dry_multiplier"] is not None:
-            payload["dry_multiplier"] = float(kwargs["dry_multiplier"])
-        if "dry_base" in kwargs and kwargs["dry_base"] is not None:
-            payload["dry_base"] = float(kwargs["dry_base"])
-        if "dry_allowed_length" in kwargs and kwargs["dry_allowed_length"] is not None:
-            payload["dry_allowed_length"] = int(kwargs["dry_allowed_length"])
-        if "dry_penalty_last_n" in kwargs and kwargs["dry_penalty_last_n"] is not None:
-            payload["dry_penalty_last_n"] = int(kwargs["dry_penalty_last_n"])
+            if enable_thinking is not None:
+                payload["chat_template_kwargs"] = {
+                    "enable_thinking": bool(enable_thinking),
+                    "thinking": bool(enable_thinking),
+                }
+                if enable_thinking is False and not kwargs.get("response_format"):
+                    from config import THINKING_MODEL_KEYWORDS
+                    _target_lower = str(active_model_id or "").lower()
+                    if any(k in _target_lower for k in THINKING_MODEL_KEYWORDS):
+                        has_last_assistant = bool(req_messages and req_messages[-1].get("role") == "assistant")
+                        if not has_last_assistant:
+                            req_messages.append({"role": "assistant", "content": "<think>\n\n</think>\n\n"})
+                            payload["messages"] = req_messages
+            if stop:
+                payload["stop"] = stop
+            if safe_max_tokens > 0:
+                payload["max_tokens"] = safe_max_tokens
+                payload["max_completion_tokens"] = safe_max_tokens
 
-        # Нативный сэмплер XTC (Exclude Top Choices) для llama-server
-        if "xtc_probability" in kwargs and kwargs["xtc_probability"] is not None:
-            payload["xtc_probability"] = float(kwargs["xtc_probability"])
-        if "xtc_threshold" in kwargs and kwargs["xtc_threshold"] is not None:
-            payload["xtc_threshold"] = float(kwargs["xtc_threshold"])
+            # Поддержка синтаксиса LM Studio / llama.cpp REST
+            rep_val = kwargs.get("repetition_penalty") or kwargs.get("repeat_penalty")
+            if rep_val is not None:
+                payload["repetition_penalty"] = float(rep_val)
+                payload["repeat_penalty"] = float(rep_val)
 
-        logger.info(
-            f"[LMS-PARAMS] model='{logged_model_label}', temp={payload.get('temperature')}, "
-            f"top_p={payload.get('top_p')}, min_p={payload.get('min_p')}, "
-            f"rep_pen={payload.get('repetition_penalty')}, dry_mult={payload.get('dry_multiplier')}, "
-            f"xtc_p={payload.get('xtc_probability')}, xtc_t={payload.get('xtc_threshold')}, "
-            f"cache_prompt={payload.get('cache_prompt')}, "
-            f"max_tokens={payload.get('max_tokens')} (context_limit={context_limit})"
-        )
+            if "min_p" in kwargs and kwargs["min_p"] is not None:
+                payload["min_p"] = float(kwargs["min_p"])
 
-        headers = {
-            "Content-Type": "application/json"
-        }
-        endpoint = f"{self.base_url}/chat/completions"
+            for extra_k in ("presence_penalty", "frequency_penalty", "top_p", "top_k", "response_format"):
+                if extra_k in kwargs and kwargs[extra_k] is not None:
+                    payload[extra_k] = kwargs[extra_k]
+
+            # Нативный сэмплер повторов DRY (Don't Repeat Yourself) для llama-server
+            if "dry_multiplier" in kwargs and kwargs["dry_multiplier"] is not None:
+                payload["dry_multiplier"] = float(kwargs["dry_multiplier"])
+            if "dry_base" in kwargs and kwargs["dry_base"] is not None:
+                payload["dry_base"] = float(kwargs["dry_base"])
+            if "dry_allowed_length" in kwargs and kwargs["dry_allowed_length"] is not None:
+                payload["dry_allowed_length"] = int(kwargs["dry_allowed_length"])
+            if "dry_penalty_last_n" in kwargs and kwargs["dry_penalty_last_n"] is not None:
+                payload["dry_penalty_last_n"] = int(kwargs["dry_penalty_last_n"])
+
+            # Нативный сэмплер XTC (Exclude Top Choices) для llama-server
+            if "xtc_probability" in kwargs and kwargs["xtc_probability"] is not None:
+                payload["xtc_probability"] = float(kwargs["xtc_probability"])
+            if "xtc_threshold" in kwargs and kwargs["xtc_threshold"] is not None:
+                payload["xtc_threshold"] = float(kwargs["xtc_threshold"])
+
+            logger.info(
+                f"[LMS-PARAMS] model='{logged_model_label}', temp={payload.get('temperature')}, "
+                f"top_p={payload.get('top_p')}, min_p={payload.get('min_p')}, "
+                f"rep_pen={payload.get('repetition_penalty')}, dry_mult={payload.get('dry_multiplier')}, "
+                f"xtc_p={payload.get('xtc_probability')}, xtc_t={payload.get('xtc_threshold')}, "
+                f"cache_prompt={payload.get('cache_prompt')}, "
+                f"max_tokens={payload.get('max_tokens')} (context_limit={context_limit})"
+            )
+
+            headers = {
+                "Content-Type": "application/json"
+            }
+            endpoint = f"{self.base_url}/chat/completions"
 
         try:
             self._raise_if_aborted(purpose, abort_event, abort_reason, "pre_request", t_start)
@@ -873,7 +1037,10 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     f"thinking={enable_thinking} | stream={stream} | messages={len(req_messages)}"
                 )
 
-            req_timeout = (3.0, 45.0) if purpose is not None else 180.0
+            if is_cloud:
+                req_timeout = (10.0, 60.0) if purpose is not None else (10.0, 180.0)
+            else:
+                req_timeout = (3.0, 45.0) if purpose is not None else 180.0
             resp = self._current_session.post(
                 endpoint,
                 json=payload,
@@ -906,6 +1073,57 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             self._raise_if_aborted(purpose, abort_event, abort_reason, "headers", t_start)
 
             if resp.status_code != 200:
+                if is_cloud:
+                    if resp.status_code in (401, 403):
+                        err_text = (
+                            f"Ошибка авторизации облачного API (HTTP {resp.status_code}): "
+                            "проверьте API-ключ и права доступа."
+                        )
+                    elif resp.status_code == 429:
+                        err_text = "Превышен лимит запросов облачного API (HTTP 429 Rate Limit). Повторите попытку позже."
+                    elif resp.status_code == 404:
+                        detail = ""
+                        try:
+                            err_json = resp.json()
+                            if isinstance(err_json, list) and err_json:
+                                err_json = err_json[0]
+                            if isinstance(err_json, dict):
+                                inner = err_json.get("error")
+                                if isinstance(inner, dict):
+                                    detail = str(inner.get("message") or "").strip()
+                                else:
+                                    detail = str(err_json.get("message") or "").strip()
+                        except Exception:
+                            detail = ""
+                        if not detail:
+                            detail = (resp.text or "").strip()[:240]
+                        if detail:
+                            try:
+                                from services.bug_report_service import sanitize_text
+                                detail = sanitize_text(detail)
+                            except Exception:
+                                pass
+                            detail = detail.replace("\n", " ")[:240]
+                            err_text = (
+                                f"Модель '{active_model_id}' или эндпоинт не найдены у облачного провайдера "
+                                f"(HTTP 404): {detail}"
+                            )
+                        else:
+                            err_text = (
+                                f"Модель '{active_model_id}' или эндпоинт не найдены у облачного провайдера (HTTP 404)."
+                            )
+                    else:
+                        raw_err = (resp.text or "")[:300]
+                        try:
+                            from services.bug_report_service import sanitize_text
+                            raw_err = sanitize_text(raw_err)
+                        except Exception:
+                            pass
+                        err_text = f"Ошибка облачного API [HTTP {resp.status_code}]: {raw_err}"
+                    logger.error(err_text)
+                    self.error_occurred.emit(err_text)
+                    raise CloudAPIError(err_text)
+
                 resp_text = resp.text
                 resp_lower = resp_text.lower()
                 has_image = any(isinstance(m.get("content"), list) for m in payload.get("messages", []))
@@ -1178,10 +1396,30 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
         except InterruptedError:
             raise
+        except CloudAPIError:
+            raise
         except ModelNotFoundError:
             raise
         except (requests.RequestException, OSError, ValueError, AttributeError, RuntimeError) as err:
             self._raise_if_aborted(purpose, abort_event, abort_reason, "stream_iter", t_start)
+            if is_cloud:
+                if isinstance(err, requests.exceptions.ConnectionError):
+                    err_msg = (
+                        f"Не удалось подключиться к облачному API ({cloud_cfg['base_url']}). "
+                        f"Проверьте интернет-соединение и Base URL."
+                    )
+                    logger.error(err_msg)
+                    self.error_occurred.emit(err_msg)
+                    raise ConnectionError(err_msg)
+                if isinstance(err, requests.exceptions.Timeout):
+                    err_msg = f"Превышено время ожидания ответа от облачного API ({cloud_cfg['base_url']})."
+                    logger.error(err_msg)
+                    self.error_occurred.emit(err_msg)
+                    raise CloudAPIError(err_msg)
+                if not self._is_call_aborted(abort_event):
+                    self.error_occurred.emit(str(err))
+                raise
+
             if isinstance(err, requests.exceptions.HTTPError):
                 resp_text = getattr(err.response, "text", "")
                 if "No models loaded" in resp_text or "not found" in resp_text.lower():

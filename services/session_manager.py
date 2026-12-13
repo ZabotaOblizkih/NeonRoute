@@ -74,6 +74,23 @@ def get_mode_profile(mode: str = "assistant", model_name: Optional[str] = None) 
             pass
 
     # Мастер-предохранитель: аппаратный потолок VRAM и длины ответа
+    from utils.config_manager import get_active_cloud_config, is_cloud_api_enabled, is_cloud_model_ref
+    cloud_active = is_cloud_api_enabled(cfg) or is_cloud_model_ref(model_name)
+    if cloud_active:
+        cloud_cfg = get_active_cloud_config(cfg)
+        raw_cloud_ctx = (cloud_cfg or cfg.get("cloud_api") or {}).get("context_length", 65536)
+        try:
+            cloud_ctx = max(4096, int(raw_cloud_ctx or 65536))
+        except (ValueError, TypeError):
+            cloud_ctx = 65536
+        profile["context_length"] = cloud_ctx
+        profile["mode_target_context"] = cloud_ctx
+        profile["model_effective_context"] = cloud_ctx
+        profile["history_tokens"] = max(int(profile.get("history_tokens", 11000)), cloud_ctx - 4096)
+        if "sampling" in profile and "max_tokens" in profile["sampling"]:
+            profile["sampling"]["max_tokens"] = min(int(profile["sampling"]["max_tokens"]), MASTER_MAX_RESPONSE_TOKENS)
+        return profile
+
     mode_target_ctx = min(int(profile.get("context_length", 14336)), HARDWARE_MAX_CONTEXT_LENGTH)
     profile["mode_target_context"] = mode_target_ctx
     profile["context_length"] = mode_target_ctx

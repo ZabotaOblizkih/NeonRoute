@@ -41,7 +41,15 @@ _TOKEN_PREFIX_RE = re.compile(
     r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}\b"
     r"|\bgithub_pat_[A-Za-z0-9_]{10,}\b"
     r"|\bhf_[A-Za-z0-9]{10,}\b"
+    r"|\bsk-or-v1-[A-Za-z0-9_\-]{16,}\b"
     r"|\bsk-[A-Za-z0-9_\-]{12,}\b"
+    r"|\bAIza[A-Za-z0-9_\-]{20,}\b"
+    r"|\bAQ\.[A-Za-z0-9_\-.]{20,}"
+    r"|\bgsk_[A-Za-z0-9_\-]{16,}\b"
+    r"|\bxai-[A-Za-z0-9_\-]{16,}\b"
+    r"|\bnvapi-[A-Za-z0-9_\-]{16,}\b"
+    r"|\bpplx-[A-Za-z0-9_\-]{16,}\b"
+    r"|\bdpapi:[^\s\"',;\}]+"
 )
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|api_key|apikey|key|secret|password|auth|access_token|x-amz-signature|x-amz-credential|x-amz-security-token|signature|awsaccesskeyid)=)([^&\s\"']+)"
@@ -50,7 +58,7 @@ _BEARER_RE = re.compile(
     r"(?i)\b(authorization\s*:\s*bearer\s+)([^\s\"']+)"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(github_token|hf_token|civitai_api_key|api_key|secret_key|password)\b(\s*[=:]\s*[\"']?)([^\s\"',;\}]+)"
+    r"(?i)\b(github_token|hf_token|civitai_api_key|cloud_api_key|api_key|secret_key|password)\b(\s*[=:]\s*[\"']?)([^\s\"',;\}]+)"
 )
 
 
@@ -450,6 +458,12 @@ def collect_environment_summary() -> Dict[str, Any]:
                 val = cfg.get(key)
                 if val is not None and str(val).strip():
                     profile[key] = sanitize_text(str(val).strip())[:120]
+            cloud_cfg = cfg.get("cloud_api")
+            if isinstance(cloud_cfg, dict):
+                profile["cloud_api_enabled"] = bool(cloud_cfg.get("enabled", False))
+                c_url = str(cloud_cfg.get("base_url") or "").strip()
+                if c_url:
+                    profile["cloud_base_url"] = sanitize_text(c_url)[:120]
             profile["forge_configured"] = bool(getattr(_cfg, "FORGE_ROOT_DIR", None))
             summary["runtime_profile"] = profile
     except Exception:

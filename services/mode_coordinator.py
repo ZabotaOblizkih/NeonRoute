@@ -285,6 +285,14 @@ class ModeCoordinator:
             current_model = self.mw.lm_combo.currentText().strip()
             if current_model.startswith("default"):
                 current_model = ""
+        if not current_model:
+            app_cfg_m = getattr(self.mw, "app_config", None) or {}
+            if target_mode == AppMode.ENGINEER:
+                current_model = str(app_cfg_m.get("engineer_model_name") or app_cfg_m.get("engineer_model") or "").strip()
+            elif target_mode == AppMode.ROLEPLAY:
+                current_model = str(app_cfg_m.get("rp_model_name") or app_cfg_m.get("active_model") or "").strip()
+            else:
+                current_model = str(app_cfg_m.get("assistant_model_name") or app_cfg_m.get("active_model") or "").strip()
 
         new_sess = SessionManager.get_instance().create_session(
             mode=mode_val,

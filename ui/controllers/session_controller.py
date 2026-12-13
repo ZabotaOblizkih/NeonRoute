@@ -959,6 +959,9 @@ class SessionControllerMixin:
             target_model = None
 
         current_model = getattr(self.lm_client, "_last_loaded_model_id", None) or getattr(self, "active_lms_model", "")
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+        if is_cloud_api_enabled(getattr(self, "app_config", None)) or is_cloud_model_ref(target_model):
+            return
         if target_model and current_model != target_model:
             self.active_lms_model = target_model
             logger.info(f"[ModeSwitch] Запланировано переключение модели для '{target_mode}': '{current_model}' -> '{target_model}' (debounce 400ms)")
@@ -971,6 +974,9 @@ class SessionControllerMixin:
         target_model = self._pending_switch_model
         target_mode = self._pending_switch_mode
         if not target_model:
+            return
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+        if is_cloud_api_enabled(getattr(self, "app_config", None)) or is_cloud_model_ref(target_model):
             return
 
         if hasattr(self, "lm_client") and hasattr(self.lm_client, "ensure_model_loaded"):

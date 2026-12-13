@@ -35,6 +35,18 @@ def resolve_active_llm_target(
         or (isinstance(session_data, dict) and str(session_data.get("type", "")).lower() == "engineering")
     )
 
+    from utils.config_manager import get_active_cloud_config, is_cloud_api_enabled
+    if is_cloud_api_enabled(app_config):
+        cloud_cfg = get_active_cloud_config(app_config) or {}
+        raw_cloud = app_config.get("cloud_api") if isinstance(app_config, dict) else {}
+        cloud_model_id = str(cloud_cfg.get("model_id") or (raw_cloud or {}).get("model_id") or "").strip()
+        try:
+            cloud_ctx = max(4096, int(cloud_cfg.get("context_length") or (raw_cloud or {}).get("context_length") or 65536))
+        except (ValueError, TypeError):
+            cloud_ctx = 65536
+        target_ref = f"cloud::{cloud_model_id}" if cloud_model_id else "cloud::"
+        return target_ref, cloud_ctx, is_eng, is_rp
+
     if is_eng:
         target_model = app_config.get("engineer_model_name") or app_config.get("engineer_model")
         ctx_len = int(app_config.get("context_length_engineer", 28672) or 28672)
@@ -124,6 +136,27 @@ class VRAMArbiter:
 
             # ── 1. ЗАДАЧИ ЯЗЫКОВОЙ МОДЕЛИ (LLM, Текстовый диалог, Перевод, Инженер) ──
             if task_type in ("llm", "translation", "file") or meta.get("is_ephemeral_doc"):
+                from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+                is_target_cloud = bool(
+                    meta.get("is_cloud_llm")
+                    or is_cloud_api_enabled()
+                    or is_cloud_model_ref(meta.get("model"))
+                )
+                if not is_target_cloud and not meta.get("model"):
+                    try:
+                        resolved_m, _, _, _ = resolve_active_llm_target(
+                            session_id=meta.get("session_id"),
+                            mode=meta.get("mode"),
+                        )
+                        is_target_cloud = is_cloud_model_ref(resolved_m)
+                    except Exception:
+                        pass
+                if is_target_cloud:
+                    logger.debug(
+                        f"[VRAMArbiter] Пропуск выгрузки Forge и смены GPUOwner для '{task_type}': активен облачный API."
+                    )
+                    return
+
                 if self._current_owner != GPUOwner.LLM:
                     old_owner = self._current_owner
                     t0 = time.monotonic()
@@ -170,7 +203,12 @@ class VRAMArbiter:
 
             old_owner = self._current_owner
             t0 = time.monotonic()
-            if self.lm_client and hasattr(self.lm_client, "unload_models_cli"):
+            from utils.config_manager import is_cloud_api_enabled
+            pm = getattr(self.lm_client, "process_manager", None) if self.lm_client else None
+            pm_running = bool(pm and hasattr(pm, "is_lm_studio_running") and pm.is_lm_studio_running())
+            if is_cloud_api_enabled() and self._current_owner != GPUOwner.LLM and not pm_running:
+                logger.debug("[VRAMArbiter] Облачный режим: локальная LLM не запущена, выгрузка пропущена.")
+            elif self.lm_client and hasattr(self.lm_client, "unload_models_cli"):
                 logger.info("[VRAMArbiter] Синхронная выгрузка LLM перед стартом диффузии...")
                 self.lm_client.unload_models_cli()
             if self.forge_client:
@@ -330,6 +368,12 @@ class VRAMArbiter:
         fallback_model: Optional[str] = None,
     ) -> bool:
         """Планирует тихий возврат активной LLM в VRAM после освобождения Forge (без привязки к Qt)."""
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+        if is_cloud_api_enabled() or is_cloud_model_ref(fallback_model):
+            self.cancel_llm_reload(reason="cloud_api_enabled")
+            logger.debug("[VRAMArbiter] Возврат локальной LLM в VRAM пропущен: активен облачный API.")
+            return False
+
         if not self.lm_client or not hasattr(self.lm_client, "ensure_model_loaded"):
             return False
 
@@ -373,6 +417,10 @@ class VRAMArbiter:
         if not self.lm_client or not hasattr(self.lm_client, "ensure_model_loaded"):
             return
 
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+        if is_cloud_api_enabled() or is_cloud_model_ref(fallback_model):
+            return
+
         pm = getattr(self.lm_client, "process_manager", None)
         if pm is not None:
             state = getattr(pm, "_server_state", None)
@@ -395,7 +443,7 @@ class VRAMArbiter:
             mode=mode,
             fallback_model=fallback_model,
         )
-        if not target_model or target_model.startswith("default"):
+        if not target_model or target_model.startswith("default") or is_cloud_model_ref(target_model):
             return
 
         task = InferenceTask(

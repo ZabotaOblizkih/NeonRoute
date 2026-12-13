@@ -249,6 +249,22 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         sep.setFixedHeight(1)
         body_layout.addWidget(sep)
 
+        self.lbl_cloud_banner = QLabel(
+            "☁️ Включён глобальный режим API — все режимы работают через выбранную облачную модель. "
+            "Переключение здесь также обновит активную облачную модель.",
+            self.body_widget,
+        )
+        self.lbl_cloud_banner.setObjectName("lbl_cloud_banner")
+        self.lbl_cloud_banner.setWordWrap(True)
+        self.lbl_cloud_banner.setStyleSheet(
+            "background-color: rgba(0, 240, 255, 0.08); "
+            "border: 1px solid rgba(0, 240, 255, 0.30); "
+            "border-radius: 8px; padding: 8px 12px; "
+            "color: #E2E8F0; font-size: 11px; font-weight: 500;"
+        )
+        self.lbl_cloud_banner.setVisible(False)
+        body_layout.addWidget(self.lbl_cloud_banner)
+
         # Селектор 1: Ассистент
         self.card_asst = QFrame(self.body_widget)
         self.card_asst.setProperty("class", "ModeCard")
@@ -357,7 +373,12 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         root_layout.addWidget(self.body_widget)
 
     def _get_available_models(self) -> List[str]:
-        """Получает список доступных .gguf моделей через ServerConfigResolver и lm_client."""
+        """Получает список доступных .gguf моделей и сохранённых облачных моделей."""
+        from utils.config_manager import (
+            is_cloud_api_enabled,
+            make_cloud_model_ref,
+        )
+
         models: List[str] = []
         try:
             from services.server_config import ServerConfigResolver
@@ -367,8 +388,11 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         except Exception as e:
             logger.debug(f"Ошибка ServerConfigResolver.discover_gguf_models: {e}")
 
+        cfg = ConfigManager.load_config()
+        cloud_enabled = is_cloud_api_enabled(cfg)
+
         parent_win = getattr(self, "_parent_ref", None) or self.parent()
-        if parent_win and hasattr(parent_win, "lm_client") and parent_win.lm_client:
+        if not cloud_enabled and parent_win and hasattr(parent_win, "lm_client") and parent_win.lm_client:
             try:
                 client_models = parent_win.lm_client.get_models() or []
                 for m in client_models:
@@ -385,19 +409,57 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
                     if txt and not txt.startswith("default") and txt not in models:
                         models.append(txt)
 
+        cloud_cfg = cfg.get("cloud_api") if isinstance(cfg, dict) else {}
+        if isinstance(cloud_cfg, dict):
+            active_mid = str(cloud_cfg.get("model_id") or "").strip()
+            active_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
+            if active_mid:
+                active_ref = make_cloud_model_ref(active_preset, active_mid)
+                if active_ref and active_ref not in models:
+                    models.append(active_ref)
+
+            for item in (cloud_cfg.get("saved_models") or []):
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("model_id") or "").strip()
+                preset = str(item.get("preset") or active_preset or "openrouter").strip().lower()
+                ref = str(item.get("ref") or (make_cloud_model_ref(preset, mid) if mid else "")).strip()
+                if ref and ref not in models:
+                    models.append(ref)
+
         return models
 
+    @staticmethod
+    def _format_model_display_label(model_val: str, cfg: Optional[Dict] = None) -> str:
+        from utils.config_manager import get_cloud_model_display_name, is_cloud_model_ref
+        if is_cloud_model_ref(model_val):
+            disp = get_cloud_model_display_name(model_val, cfg)
+            return f"☁️ [Cloud] {disp}"
+        return model_val
+
+    @staticmethod
+    def _get_combo_model_value(combo: ComboBox) -> str:
+        data = combo.currentData() if hasattr(combo, "currentData") else None
+        if isinstance(data, str) and data.strip():
+            return data.strip()
+        return combo.currentText().strip()
+
     def _populate_combo(self, combo: ComboBox, current_val: str, models: List[str]) -> None:
+        cfg = ConfigManager.load_config()
         combo.blockSignals(True)
         combo.clear()
         for m in models:
-            combo.addItem(m)
+            label = self._format_model_display_label(m, cfg)
+            combo.addItem(label, userData=m)
         if current_val:
-            idx = combo.findText(current_val)
+            idx = combo.findData(current_val)
+            if idx < 0:
+                idx = combo.findText(current_val)
             if idx >= 0:
                 combo.setCurrentIndex(idx)
             else:
-                combo.addItem(current_val)
+                label = self._format_model_display_label(current_val, cfg)
+                combo.addItem(label, userData=current_val)
                 combo.setCurrentIndex(combo.count() - 1)
         elif combo.count() > 0:
             combo.setCurrentIndex(0)
@@ -405,10 +467,26 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
 
     def _load_models_and_settings(self) -> None:
         """Считывает сохранённые модели из config.json и заполняет комбобоксы."""
+        from utils.config_manager import is_cloud_api_enabled, make_cloud_model_ref
+
         cfg = ConfigManager.load_config()
+        cloud_enabled = is_cloud_api_enabled(cfg)
+        if hasattr(self, "lbl_cloud_banner"):
+            self.lbl_cloud_banner.setVisible(cloud_enabled)
+
         asst_model = (cfg.get("assistant_model_name") or cfg.get("active_model", "")).strip()
         rp_model = (cfg.get("rp_model_name") or cfg.get("active_model", "")).strip()
         eng_model = (cfg.get("engineer_model_name") or cfg.get("engineer_model", "")).strip()
+
+        if cloud_enabled:
+            cloud_cfg = cfg.get("cloud_api") if isinstance(cfg, dict) else {}
+            active_mid = str((cloud_cfg or {}).get("model_id") or "").strip()
+            active_preset = str((cloud_cfg or {}).get("preset") or "openrouter").strip().lower()
+            if active_mid:
+                active_ref = make_cloud_model_ref(active_preset, active_mid)
+                asst_model = active_ref
+                rp_model = active_ref
+                eng_model = active_ref
 
         models = self._get_available_models()
 
@@ -425,9 +503,9 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
 
     def _on_refresh_clicked(self) -> None:
         """Обновляет список моделей при нажатии на кнопку обновления."""
-        asst_sel = self.combo_assistant.currentText().strip()
-        rp_sel = self.combo_rp.currentText().strip()
-        eng_sel = self.combo_engineer.currentText().strip()
+        asst_sel = self._get_combo_model_value(self.combo_assistant)
+        rp_sel = self._get_combo_model_value(self.combo_rp)
+        eng_sel = self._get_combo_model_value(self.combo_engineer)
 
         models = self._get_available_models()
 
@@ -438,49 +516,115 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
     def _on_save_clicked(self) -> None:
         """
         Сохраняет выбранные модели для всех трех режимов в config.json.
-        При необходимости инициирует фоновый hot-swap активной модели.
+        При необходимости инициирует фоновый hot-swap активной модели или синхронизирует cloud_api.
         """
-        asst_model = self.combo_assistant.currentText().strip()
-        rp_model = self.combo_rp.currentText().strip()
-        eng_model = self.combo_engineer.currentText().strip()
+        from utils.config_manager import (
+            CLOUD_PRESET_BASE_URLS,
+            get_cloud_model_display_name,
+            is_cloud_api_enabled,
+            is_cloud_model_ref,
+            make_cloud_model_ref,
+            parse_cloud_model_ref,
+        )
+
+        asst_model = self._get_combo_model_value(self.combo_assistant)
+        rp_model = self._get_combo_model_value(self.combo_rp)
+        eng_model = self._get_combo_model_value(self.combo_engineer)
+
+        # Определение активного режима текущей сессии
+        parent_win = getattr(self, "_parent_ref", None) or self.parent()
+        current_sess = getattr(parent_win, "current_session", None) if parent_win else None
+        active_mode = "assistant"
+        if current_sess and isinstance(current_sess, dict):
+            raw_mode = str(current_sess.get("mode") or "assistant").lower()
+            raw_type = str(current_sess.get("type") or "").lower()
+            if raw_type == "engineering" or raw_mode in ("engineer", "engineering"):
+                active_mode = "engineer"
+            elif raw_mode in ("rp", "roleplay"):
+                active_mode = "rp"
+        elif parent_win and hasattr(parent_win, "is_engineer_mode_active") and parent_win.is_engineer_mode_active():
+            active_mode = "engineer"
+
+        if active_mode == "engineer":
+            target_model = eng_model
+        elif active_mode == "rp":
+            target_model = rp_model
+        else:
+            target_model = asst_model
 
         # 1. Запись в config.json
         cfg = ConfigManager.load_config()
+        cloud_enabled = is_cloud_api_enabled(cfg)
+
         cfg["assistant_model_name"] = asst_model
         cfg["rp_model_name"] = rp_model
         cfg["engineer_model_name"] = eng_model
         cfg["engineer_model"] = eng_model
+
+        if cloud_enabled:
+            cloud_cfg = dict(cfg.get("cloud_api") or {})
+            old_ref = make_cloud_model_ref(
+                str(cloud_cfg.get("preset") or "openrouter"),
+                str(cloud_cfg.get("model_id") or ""),
+            )
+            chosen_cloud_ref = ""
+            if is_cloud_model_ref(target_model) and target_model != old_ref:
+                chosen_cloud_ref = target_model
+            else:
+                for cand in (asst_model, rp_model, eng_model):
+                    if is_cloud_model_ref(cand) and cand != old_ref:
+                        chosen_cloud_ref = cand
+                        break
+                if not chosen_cloud_ref and is_cloud_model_ref(target_model):
+                    chosen_cloud_ref = target_model
+
+            if chosen_cloud_ref:
+                parsed = parse_cloud_model_ref(chosen_cloud_ref)
+                if parsed:
+                    c_preset, c_mid = parsed
+                    if c_preset:
+                        cloud_cfg["preset"] = c_preset
+                    cloud_cfg["model_id"] = c_mid
+                    cloud_cfg["model_display_name"] = get_cloud_model_display_name(chosen_cloud_ref, cfg)
+                    for item in (cloud_cfg.get("saved_models") or []):
+                        if isinstance(item, dict) and (
+                            item.get("ref") == chosen_cloud_ref
+                            or (item.get("model_id") == c_mid and item.get("preset") == c_preset)
+                        ):
+                            if item.get("base_url"):
+                                cloud_cfg["base_url"] = str(item["base_url"]).strip().rstrip("/")
+                            elif c_preset and CLOUD_PRESET_BASE_URLS.get(c_preset):
+                                cloud_cfg["base_url"] = CLOUD_PRESET_BASE_URLS[c_preset]
+                            if item.get("context_length"):
+                                cloud_cfg["context_length"] = int(item["context_length"])
+                            break
+                    cfg["cloud_api"] = cloud_cfg
+            elif target_model and not is_cloud_model_ref(target_model):
+                try:
+                    from ui.common.toast_helper import toast_warning
+                    toast_warning(
+                        parent_win or self,
+                        "Глобальный режим API",
+                        "Включён глобальный режим API — для возврата к локальным GGUF-моделям отключите его в «Настройка облачных моделей».",
+                    )
+                except Exception:
+                    pass
+
         ConfigManager.save_config(cfg)
 
-        parent_win = getattr(self, "_parent_ref", None) or self.parent()
         if parent_win:
             if hasattr(parent_win, "app_config") and isinstance(parent_win.app_config, dict):
                 parent_win.app_config["assistant_model_name"] = asst_model
                 parent_win.app_config["rp_model_name"] = rp_model
                 parent_win.app_config["engineer_model_name"] = eng_model
                 parent_win.app_config["engineer_model"] = eng_model
+                if "cloud_api" in cfg:
+                    parent_win.app_config["cloud_api"] = dict(cfg["cloud_api"])
 
-            # Определение активного режима текущей сессии
-            current_sess = getattr(parent_win, "current_session", None)
-            active_mode = "assistant"
-            if current_sess and isinstance(current_sess, dict):
-                raw_mode = str(current_sess.get("mode") or "assistant").lower()
-                raw_type = str(current_sess.get("type") or "").lower()
-                if raw_type == "engineering" or raw_mode in ("engineer", "engineering"):
-                    active_mode = "engineer"
-                elif raw_mode in ("rp", "roleplay"):
-                    active_mode = "rp"
-                else:
-                    active_mode = "assistant"
-            elif hasattr(parent_win, "is_engineer_mode_active") and parent_win.is_engineer_mode_active():
-                active_mode = "engineer"
-
-            if active_mode == "engineer":
-                target_model = eng_model
-            elif active_mode == "rp":
-                target_model = rp_model
-            else:
-                target_model = asst_model
+            if hasattr(parent_win, "statusBar") and callable(parent_win.statusBar):
+                sb = parent_win.statusBar()
+                if sb and hasattr(sb, "refresh_llm_cloud_status"):
+                    sb.refresh_llm_cloud_status(cfg)
 
             current_loaded = getattr(getattr(parent_win, "lm_client", None), "_last_loaded_model_id", None) or getattr(parent_win, "active_lms_model", "")
             if target_model:
@@ -501,7 +645,13 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
                         parent_win.lm_combo.addItem(target_model)
                         parent_win.lm_combo.setCurrentIndex(parent_win.lm_combo.count() - 1)
 
-                if current_loaded != target_model and hasattr(parent_win, "lm_client") and hasattr(parent_win.lm_client, "ensure_model_loaded"):
+                if (
+                    not cloud_enabled
+                    and not is_cloud_model_ref(target_model)
+                    and current_loaded != target_model
+                    and hasattr(parent_win, "lm_client")
+                    and hasattr(parent_win.lm_client, "ensure_model_loaded")
+                ):
                     import threading
                     def _hot_swap():
                         try:

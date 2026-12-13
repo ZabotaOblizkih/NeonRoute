@@ -108,6 +108,11 @@ class MenuBuilder:
         act_llm_engine_settings.triggered.connect(lambda *_: window._open_llm_engine_settings_dialog())
         system_menu.addAction(act_llm_engine_settings)
 
+        act_cloud_models = Action(FIF.CLOUD if hasattr(FIF, "CLOUD") else FIF.GLOBE, "Настройка облачных моделей...", root_menu)
+        act_cloud_models.setToolTip("Подключение OpenRouter, OpenAI, DeepSeek, Groq и других API по ключу")
+        act_cloud_models.triggered.connect(lambda *_: window._open_settings_dialog("cloud"))
+        system_menu.addAction(act_cloud_models)
+
         act_forge_settings = Action(FIF.PHOTO, "SD Forge...", root_menu)
         act_forge_settings.setToolTip("Путь к SD WebUI Forge, FP8-оптимизация и совместимость")
         act_forge_settings.triggered.connect(lambda *_: window._open_forge_settings_dialog())

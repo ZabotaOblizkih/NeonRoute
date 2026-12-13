@@ -269,9 +269,11 @@ class AssistantFlowControllerMixin:
         if hasattr(self, "lm_combo") and self.lm_combo:
             model_name = self.lm_combo.currentText().strip()
         if not model_name:
+            _cfg_m = getattr(self, "app_config", {}) if isinstance(getattr(self, "app_config", None), dict) else {}
             model_name = (
-                getattr(self, "active_lms_model", "")
-                or (self.current_session.get("model_id") if getattr(self, "current_session", None) else "")
+                (self.current_session.get("model_id") if getattr(self, "current_session", None) else "")
+                or str(_cfg_m.get("assistant_model_name") or "").strip()
+                or getattr(self, "active_lms_model", "")
                 or getattr(self.lm_client, "_last_loaded_model_id", None)
                 or ""
             )
@@ -449,6 +451,7 @@ class AssistantFlowControllerMixin:
         if art_response_format:
             llm_kwargs["response_format"] = art_response_format
 
+        from utils.config_manager import is_cloud_model_ref
         task = InferenceTask(
             name="LLM Ответ",
             task_type="llm",
@@ -460,6 +463,10 @@ class AssistantFlowControllerMixin:
                 "is_word": is_word,
                 "is_roleplay": False,
                 "has_vision": bool(vision_content),
+                "model": model_name,
+                "is_cloud_llm": is_cloud_model_ref(model_name),
+                "session_id": curr_sess_id,
+                "mode": "assistant",
                 "knowledge_sources": getattr(self, "_pending_knowledge_sources", []) or []
             }
         )

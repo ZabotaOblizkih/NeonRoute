@@ -728,13 +728,19 @@ class MainWindow(
                 return
             llm_was_running = False
             try:
-                llm_was_running = bool(self.process_manager.is_lm_studio_running())
-                if llm_was_running:
-                    self._emit_service_state("llm_server", ServiceReadiness.READY)
+                from utils.config_manager import is_cloud_api_enabled
+                if is_cloud_api_enabled(getattr(self, "app_config", None)):
+                    llm_was_running = True
+                    self._emit_service_state("llm_server", ServiceReadiness.READY, "Cloud API")
                     self._startup_milestone_done.emit("llm_server")
                 else:
-                    self._emit_service_state("llm_server", ServiceReadiness.WARMING, "Запуск LLM...")
-                    self.process_manager.start_lm_studio_async()
+                    llm_was_running = bool(self.process_manager.is_lm_studio_running())
+                    if llm_was_running:
+                        self._emit_service_state("llm_server", ServiceReadiness.READY)
+                        self._startup_milestone_done.emit("llm_server")
+                    else:
+                        self._emit_service_state("llm_server", ServiceReadiness.WARMING, "Запуск LLM...")
+                        self.process_manager.start_lm_studio_async()
             except Exception as lms_err:
                 logger.warning(f"[MainWindow] Ошибка фонового запуска LLM: {lms_err}")
                 self._emit_service_state("llm_server", ServiceReadiness.ERROR, str(lms_err))

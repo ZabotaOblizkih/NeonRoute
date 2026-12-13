@@ -548,7 +548,7 @@ class DialogControllerMixin:
             dialog = SettingsDialog(self)
             self._active_settings_dialog = dialog
             if initial_route:
-                route_map = {"system": 0, "appearance": 1, "dialogs": 2, "help": 3}
+                route_map = {"system": 0, "appearance": 1, "dialogs": 2, "help": 3, "cloud": 4}
                 idx = route_map.get(initial_route, 0)
                 dialog.switch_to_page(idx)
             dialog.exec()

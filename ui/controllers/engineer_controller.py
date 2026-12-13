@@ -77,7 +77,11 @@ class EngineerControllerMixin:
         self._open_mode_model_settings_dialog()
 
     def _switch_to_engineer_model(self, model_name: Optional[str] = None):
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
         eng_model = (model_name or self.app_config.get("engineer_model", "")).strip()
+        if is_cloud_api_enabled(getattr(self, "app_config", None)) or is_cloud_model_ref(eng_model):
+            logger.debug("[EngineerController] Пропуск загрузки локальной модели инженера: активен облачный API.")
+            return
         if not eng_model:
             return
 
@@ -166,7 +170,10 @@ class EngineerControllerMixin:
             self._apply_engine_mode_styling(checked)
 
         if checked:
-            eng_model = getattr(self, "app_config", {}).get("engineer_model", "").strip()
+            eng_model = (
+                getattr(self, "app_config", {}).get("engineer_model_name")
+                or getattr(self, "app_config", {}).get("engineer_model", "")
+            ).strip()
             if eng_model:
                 if hasattr(self, "lm_combo") and self.lm_combo:
                     self.lm_combo.blockSignals(True)
@@ -180,6 +187,17 @@ class EngineerControllerMixin:
                 self.active_lms_model = eng_model
                 if getattr(self, "current_session", None) and isinstance(self.current_session, dict):
                     self.current_session["model_id"] = eng_model
+                    if hasattr(self, "_save_current_session"):
+                        self._save_current_session()
+        else:
+            asst_model = (
+                getattr(self, "app_config", {}).get("assistant_model_name")
+                or getattr(self, "app_config", {}).get("active_model", "")
+            ).strip()
+            if asst_model:
+                self.active_lms_model = asst_model
+                if getattr(self, "current_session", None) and isinstance(self.current_session, dict):
+                    self.current_session["model_id"] = asst_model
                     if hasattr(self, "_save_current_session"):
                         self._save_current_session()
 
@@ -444,6 +462,11 @@ class EngineerControllerMixin:
 
         abort_cb = getattr(self.lm_client, "abort", None) if hasattr(self, "lm_client") and self.lm_client else None
 
+        from utils.config_manager import is_cloud_model_ref
+        eng_model = (
+            getattr(self, "app_config", {}).get("engineer_model_name")
+            or getattr(self, "app_config", {}).get("engineer_model", "")
+        ).strip()
         task = InferenceTask(
             name=action_name,
             task_type="file",
@@ -463,7 +486,11 @@ class EngineerControllerMixin:
                 "bubble": None,
                 "task_prompt": task_prompt,
                 "context_hint": context_hint,
-                "image_path": image_path
+                "image_path": image_path,
+                "model": eng_model,
+                "is_cloud_llm": is_cloud_model_ref(eng_model),
+                "session_id": active_sid,
+                "mode": "engineer",
             }
         )
         if hasattr(self, "workspace_inspector") and self.workspace_inspector:

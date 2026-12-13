@@ -1,7 +1,7 @@
 """
 Background Idle User Dossier Consolidator for NeonRoute.
 Synthesizes active atomic facts from MemoryDB into a compact user_dossier
-strictly during user idle when GPUOwner.LLM is active and no tasks are pending.
+strictly during user idle when GPUOwner.LLM (or configured Cloud API model) is active and no tasks are pending.
 Supports instant preemptive cancellation via task.is_aborted without touching global lm_client state.
 """
 
@@ -86,6 +86,36 @@ class MemoryConsolidator:
     def _get_db(self) -> MemoryDB:
         return self._db or global_memory_db
 
+    @staticmethod
+    def _resolve_cloud_consolidation_target() -> Tuple[bool, Optional[str], Optional[str]]:
+        """
+        Определяет, должна ли фоновая консолидация идти через облачный API.
+        Возвращает (is_cloud, error_reason_if_blocked, explicit_cloud_model_ref).
+        """
+        try:
+            from utils.config_manager import (
+                ConfigManager,
+                get_active_cloud_config,
+                is_cloud_api_enabled,
+                is_cloud_model_ref,
+                resolve_cloud_config_for_ref,
+            )
+            cfg = ConfigManager.load_config()
+            if is_cloud_api_enabled(cfg):
+                if get_active_cloud_config(cfg) is None:
+                    return True, "cloud_config_incomplete", None
+                return True, None, None
+
+            from services.vram_arbiter import resolve_active_llm_target
+            resolved_model, _, _, _ = resolve_active_llm_target(mode="assistant")
+            if is_cloud_model_ref(resolved_model):
+                if resolve_cloud_config_for_ref(resolved_model, cfg) is None:
+                    return True, "cloud_config_incomplete", None
+                return True, None, resolved_model
+        except Exception:
+            pass
+        return False, None, None
+
     def can_run_consolidation(
         self,
         ignore_idle_timer: bool = False,
@@ -94,33 +124,39 @@ class MemoryConsolidator:
         """
         Проверяет все инварианты безопасности перед запуском фоновой консолидации:
         - dirty-флаг в SQLite
-        - GPUOwner.LLM (не выгружает Forge)
-        - активная LLM уже загружена в VRAM
+        - для локальной модели: GPUOwner.LLM (не выгружает Forge) и модель загружена в VRAM
+        - для облачной модели (cloud_api.enabled или cloud::... в режиме Ассистент): валидная облачная конфигурация (без требования GPUOwner.LLM)
         - очередь задач пуста
-        - прошло >= IDLE_CONSOLIDATION_DELAY_SEC с последней активности (если ignore_idle_timer=False)
+        - прошло >= IDLE_CONSOLIDATION_DELAY_SEC (90 с) с последней активности (если ignore_idle_timer=False)
         """
         db = self._get_db()
         if not db.is_dossier_dirty():
             return False, "dossier_not_dirty"
 
-        arbiter = VRAMArbiter.get_instance()
-        if arbiter.current_owner != GPUOwner.LLM:
-            return False, f"gpu_owner_is_{arbiter.current_owner.value}"
+        is_cloud, cloud_err, _ = self._resolve_cloud_consolidation_target()
+        if cloud_err:
+            return False, cloud_err
 
+        arbiter = VRAMArbiter.get_instance()
         lm_client = getattr(arbiter, "lm_client", None)
         if lm_client is None:
             return False, "lm_client_missing"
-        if getattr(lm_client, "_is_model_unloaded", False) is True:
-            return False, "llm_unloaded"
 
-        model_id = getattr(lm_client, "_last_loaded_model_id", None)
-        if not model_id:
-            return False, "no_active_model_id"
-        try:
-            if not lm_client.is_model_loaded(model_id):
-                return False, "model_not_loaded"
-        except Exception:
-            return False, "model_check_failed"
+        if not is_cloud:
+            if arbiter.current_owner != GPUOwner.LLM:
+                return False, f"gpu_owner_is_{arbiter.current_owner.value}"
+
+            if getattr(lm_client, "_is_model_unloaded", False) is True:
+                return False, "llm_unloaded"
+
+            model_id = getattr(lm_client, "_last_loaded_model_id", None)
+            if not model_id:
+                return False, "no_active_model_id"
+            try:
+                if not lm_client.is_model_loaded(model_id):
+                    return False, "model_not_loaded"
+            except Exception:
+                return False, "model_check_failed"
 
         tq = get_task_queue()
         if tq is None or not getattr(tq, "_running", True):
@@ -215,20 +251,26 @@ class MemoryConsolidator:
             {"role": "user", "content": user_payload},
         ]
 
+        _, _, cloud_model_ref = self._resolve_cloud_consolidation_target()
+        call_kwargs: Dict[str, Any] = {
+            "messages": req_messages,
+            "temperature": 0.2,
+            "max_tokens": 1500,
+            "stream": True,
+            "emit_signal": False,
+            "enable_thinking": False,
+            "id_slot": None,
+            "purpose": "memory_dossier_consolidation",
+            "abort_event": task.is_aborted,
+            "abort_reason": lambda: task.abort_reason,
+            "response_format": CONSOLIDATION_JSON_SCHEMA,
+        }
+        if cloud_model_ref:
+            call_kwargs["model"] = cloud_model_ref
+
+        raw_resp = ""
         try:
-            raw_resp = lm_client.chat_completion(
-                messages=req_messages,
-                temperature=0.2,
-                max_tokens=500,
-                stream=True,
-                emit_signal=False,
-                enable_thinking=False,
-                id_slot=None,
-                purpose="memory_dossier_consolidation",
-                abort_event=task.is_aborted,
-                abort_reason=lambda: task.abort_reason,
-                response_format=CONSOLIDATION_JSON_SCHEMA,
-            )
+            raw_resp = lm_client.chat_completion(**call_kwargs)
         except InterruptedError:
             elapsed = time.monotonic() - t0
             logger.info(
@@ -236,6 +278,26 @@ class MemoryConsolidator:
                 f"потрачено: {elapsed:.2f}s | прогресс сброшен до следующего простоя"
             )
             return
+        except Exception as _e_schema:
+            logger.debug(f"[MemoryConsolidator] Structured outputs fallback: {_e_schema}")
+            if task.is_aborted.is_set():
+                return
+            fallback_kwargs = dict(call_kwargs)
+            fallback_kwargs.pop("response_format", None)
+            try:
+                raw_resp = lm_client.chat_completion(**fallback_kwargs)
+            except InterruptedError:
+                elapsed = time.monotonic() - t0
+                logger.info(
+                    f"[MemoryConsolidator] Задача прервана | причина: {task.abort_reason or 'user_activity'} | "
+                    f"потрачено: {elapsed:.2f}s | прогресс сброшен до следующего простоя"
+                )
+                return
+            except Exception as _e_raw:
+                logger.warning(
+                    f"[MemoryConsolidator] Ошибка фоновой консолидации (dossier_dirty сохранён): {_e_raw}"
+                )
+                return
 
         if task.is_aborted.is_set():
             elapsed = time.monotonic() - t0

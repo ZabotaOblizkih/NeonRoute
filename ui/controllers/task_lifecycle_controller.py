@@ -543,8 +543,14 @@ class TaskLifecycleMixin:
             or "compute pp buffers" in error_msg.lower()
         )
 
-        # Проверка на удаленную/отсутствующую модель (исключая аппаратный сбой / OOM)
-        is_model_missing = (not is_startup_or_oom) and (
+        # Проверка на удаленную/отсутствующую модель (исключая аппаратный сбой / OOM и ошибки облачного API)
+        is_cloud_error = (
+            "CloudAPIError" in error_msg
+            or "облачного API" in error_msg
+            or "облачного провайдера" in error_msg
+            or "Режим облачного API включён" in error_msg
+        )
+        is_model_missing = (not is_startup_or_oom) and (not is_cloud_error) and (
             "не найдена в хранилище" in error_msg
             or "No models loaded" in error_msg
             or "Model not found" in error_msg

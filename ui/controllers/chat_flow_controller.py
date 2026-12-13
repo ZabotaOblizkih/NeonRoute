@@ -933,13 +933,23 @@ class ChatFlowControllerMixin:
             "enable_thinking": enable_thinking
         }
 
+        from utils.config_manager import is_cloud_model_ref
         task = InferenceTask(
             name="LLM Ответ",
             task_type="llm",
             func=self.lm_client.chat_completion,
             kwargs=llm_kwargs,
             abort_fn=self.lm_client.abort,
-            metadata={"is_excel": is_excel, "is_word": is_word, "is_roleplay": is_roleplay, "has_vision": bool(vision_content)}
+            metadata={
+                "is_excel": is_excel,
+                "is_word": is_word,
+                "is_roleplay": is_roleplay,
+                "has_vision": bool(vision_content),
+                "model": model_name,
+                "is_cloud_llm": is_cloud_model_ref(model_name),
+                "session_id": curr_sess_id,
+                "mode": active_mode,
+            }
         )
 
         self._active_tasks[task.id] = task

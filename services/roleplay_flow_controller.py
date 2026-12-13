@@ -876,9 +876,13 @@ class RoleplayFlowControllerMixin:
         if hasattr(self, "lm_combo") and self.lm_combo:
             model_name = self.lm_combo.currentText().strip()
         if not model_name:
+            _cfg_m = getattr(self, "app_config", {}) if isinstance(getattr(self, "app_config", None), dict) else {}
+            _char_d = (self.current_session.get("character_data") or {}) if isinstance(getattr(self, "current_session", None), dict) else {}
             model_name = (
-                getattr(self, "active_lms_model", "")
+                (_char_d.get("character_model") if isinstance(_char_d, dict) else getattr(_char_d, "character_model", None))
                 or (self.current_session.get("model_id") if getattr(self, "current_session", None) else "")
+                or str(_cfg_m.get("rp_model_name") or "").strip()
+                or getattr(self, "active_lms_model", "")
                 or getattr(self.lm_client, "_last_loaded_model_id", None)
                 or ""
             )
@@ -921,13 +925,21 @@ class RoleplayFlowControllerMixin:
             "lm_client": self.lm_client,
         }
 
+        from utils.config_manager import is_cloud_model_ref
         task = InferenceTask(
             name="LLM Ответ",
             task_type="llm",
             func=self._run_roleplay_inference_deferred,
             kwargs=llm_kwargs,
             abort_fn=self.lm_client.abort,
-            metadata={"is_roleplay": True, "has_vision": bool(vision_content)}
+            metadata={
+                "is_roleplay": True,
+                "has_vision": bool(vision_content),
+                "model": model_name,
+                "is_cloud_llm": is_cloud_model_ref(model_name),
+                "session_id": curr_sess_id,
+                "mode": "roleplay",
+            }
         )
 
         logger.info(f"[RoleplayFlow] Задача инференса поставлена в очередь (Deferred RAG) [ID: {task.id}]")
