@@ -1384,6 +1384,10 @@ def run_forge_art_generation(
     forge_kwargs = plan.to_forge_kwargs(output_dir=target_dir, session_id=session_id)
     if override_params and isinstance(override_params, dict):
         forge_kwargs.update(override_params)
+    if "cloud_prompt" not in forge_kwargs:
+        natural_p = getattr(visual_intent, "prompt", None) or raw_prompt or ""
+        if natural_p:
+            forge_kwargs["cloud_prompt"] = str(natural_p).strip()
     if callable(on_image_saved):
         forge_kwargs["on_image_saved"] = on_image_saved
 

@@ -818,6 +818,8 @@ def run_scene_background_pipeline(
     arbiter.release_llm_for_diffusion()
 
     kwargs = plan.to_forge_kwargs(output_dir=output_dir, session_id=session_id)
+    if english_loc_prompt and "cloud_prompt" not in kwargs:
+        kwargs["cloud_prompt"] = english_loc_prompt
     img_path = forge_client.text_to_image(**kwargs)
 
     if unload_after:

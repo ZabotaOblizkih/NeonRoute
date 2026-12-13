@@ -1006,3 +1006,548 @@ def test_legacy_cloud_key_preserved_when_switching_to_another_provider(isolated_
     finally:
         dlg.reject()
         win.close()
+
+
+# =============================================================================
+# 7. Облачные модели генерации изображений (ForgeClient Cloud API + UI)
+# =============================================================================
+
+def _reset_forge_client_singleton():
+    from services.forge_client import ForgeClient
+    ForgeClient._instance = None
+
+
+def _make_valid_png_bytes(color=(12, 34, 56)) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+    # 64x64 градиент гарантирует размер PNG > 100 байт (валидация реального изображения в ForgeClient)
+    img = Image.new("RGB", (64, 64), color=color)
+    px = img.load()
+    for x in range(64):
+        for y in range(64):
+            px[x, y] = ((color[0] + x * 3) % 256, (color[1] + y * 3) % 256, (color[2] + x + y) % 256)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_cloud_image_config_helpers_and_legacy_key_migration(isolated_config):
+    from utils.config_manager import (
+        get_active_cloud_image_config,
+        get_cloud_image_key_for_preset,
+        is_cloud_image_enabled,
+        set_cloud_image_key_for_preset,
+    )
+
+    cfg = ConfigManager.load_config()
+    assert is_cloud_image_enabled(cfg) is False
+    assert get_active_cloud_image_config(cfg) is None
+
+    # Имитируем legacy cloud_image_api только с api_key (без api_keys_by_preset)
+    cfg["cloud_image_api"] = {
+        "enabled": True,
+        "preset": "huggingface",
+        "base_url": "https://router.huggingface.co/hf-inference/models",
+        "api_key": dpapi_encrypt("hf_LegacyImageToken123456789012345"),
+        "model_id": "black-forest-labs/FLUX.1-schnell",
+        "default_aspect_ratio": "16:9",
+    }
+    ConfigManager.save_config(cfg)
+
+    loaded = ConfigManager.load_config()
+    assert is_cloud_image_enabled(loaded) is True
+    assert get_cloud_image_key_for_preset(loaded["cloud_image_api"], "huggingface") == "hf_LegacyImageToken123456789012345"
+
+    active = get_active_cloud_image_config(loaded)
+    assert active is not None
+    assert active["protocol"] == "hf_inference"
+    assert active["api_key"] == "hf_LegacyImageToken123456789012345"
+    assert active["default_aspect_ratio"] == "16:9"
+
+    # Добавляем ключ другого пресета — старый ключ huggingface должен сохраниться
+    set_cloud_image_key_for_preset(loaded["cloud_image_api"], "openai", "sk-ImgOpenAIKey123456789012345")
+    assert get_cloud_image_key_for_preset(loaded["cloud_image_api"], "openai") == "sk-ImgOpenAIKey123456789012345"
+    assert get_cloud_image_key_for_preset(loaded["cloud_image_api"], "huggingface") == "hf_LegacyImageToken123456789012345"
+
+
+def test_forge_client_cloud_openrouter_and_no_local_7860(isolated_config, tmp_path):
+    import base64
+    from PIL import Image
+    from services.forge_client import ForgeClient
+
+    _reset_forge_client_singleton()
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_bytes = _make_valid_png_bytes((200, 100, 50))
+    data_uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+    cfg = ConfigManager.load_config()
+    cfg["cloud_image_api"] = {
+        "enabled": True,
+        "preset": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key": dpapi_encrypt("sk-or-v1-imgtestsecret1234567890"),
+        "model_id": "black-forest-labs/flux.2-klein-4b",
+        "default_aspect_ratio": "16:9",
+    }
+    ConfigManager.save_config(cfg)
+
+    captured_calls = []
+
+    def _fake_post(url, headers=None, json=None, data=None, files=None, timeout=None):
+        captured_calls.append({"url": url, "headers": headers or {}, "json": json, "timeout": timeout})
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "images": [{"type": "image_url", "image_url": {"url": data_uri}}],
+                }
+            }]
+        }
+        return resp
+
+    def _forbid_local_get(*args, **kwargs):
+        raise AssertionError("Локальный Forge 127.0.0.1:7860 не должен вызываться в облачном режиме")
+
+    client = ForgeClient()
+    saved_signals = []
+    progress_signals = []
+    callback_paths = []
+    client.image_saved.connect(lambda p: saved_signals.append(p))
+    client.generation_progress.connect(lambda msg, pct: progress_signals.append((msg, pct)))
+
+    try:
+        with patch("services.forge_client.requests.get", side_effect=_forbid_local_get), \
+             patch("services.forge_client.requests.post", side_effect=_fake_post):
+            assert client.is_server_ready() is True
+            ok, label = client.check_health()
+            assert ok is True and "Cloud Art" in label or "Cloud" in label
+            models = client.get_models()
+            assert len(models) == 1 and models[0]["model_name"] == "black-forest-labs/flux.2-klein-4b"
+            assert client.unload_checkpoint() is True
+            assert client.free_vram() is True
+
+            result_path = client.text_to_image(
+                prompt="score_9, masterpiece, <lora:test_lora:0.8>, neon cyberpunk city at night",
+                cloud_prompt="Neon cyberpunk city at night, rain reflections",
+                seed=12345,
+                output_dir=out_dir,
+                on_image_saved=lambda p: callback_paths.append(p),
+            )
+
+        assert result_path.exists()
+        assert result_path.suffix == ".png"
+        with Image.open(result_path) as im:
+            assert im.format == "PNG"
+            assert im.size == (64, 64)
+
+        assert len(captured_calls) == 1
+        call = captured_calls[0]
+        assert call["url"] == "https://openrouter.ai/api/v1/chat/completions"
+        assert call["headers"].get("Authorization") == "Bearer sk-or-v1-imgtestsecret1234567890"
+        assert call["json"]["model"] == "black-forest-labs/flux.2-klein-4b"
+        assert call["json"]["modalities"] == ["image", "text"]
+        assert call["json"]["image_config"] == {"aspect_ratio": "16:9"}
+        assert "Neon cyberpunk city at night" in call["json"]["messages"][0]["content"]
+        assert "<lora:" not in call["json"]["messages"][0]["content"]
+        assert len(saved_signals) == 1 and str(result_path) == saved_signals[0]
+        assert len(callback_paths) == 1 and result_path == callback_paths[0]
+        assert any(pct == 100 for _, pct in progress_signals)
+    finally:
+        _reset_forge_client_singleton()
+
+
+def test_forge_client_cloud_protocols_gemini_hf_openai_and_errors(isolated_config, tmp_path):
+    import base64
+    from services.forge_client import CloudImageAPIError, ForgeClient
+
+    _reset_forge_client_singleton()
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_bytes = _make_valid_png_bytes((20, 180, 90))
+    b64_png = base64.b64encode(png_bytes).decode("ascii")
+
+    init_img = tmp_path / "init.png"
+    init_img.write_bytes(png_bytes)
+
+    client = ForgeClient()
+    client.output_dir = out_dir
+
+    try:
+        # 1) Gemini native img2img (AQ./AIza через x-goog-api-key)
+        cfg = ConfigManager.load_config()
+        cfg["cloud_image_api"] = {
+            "enabled": True,
+            "preset": "gemini",
+            "base_url": "https://generativelanguage.googleapis.com/v1beta",
+            "api_key": dpapi_encrypt("AQ.GeminiImageKey1234567890123456"),
+            "model_id": "gemini-2.5-flash-image",
+            "aspect_ratio": "1:1",
+        }
+        ConfigManager.save_config(cfg)
+
+        gemini_calls = []
+
+        def _fake_gemini_post(url, headers=None, json=None, timeout=None, **kwargs):
+            gemini_calls.append({"url": url, "headers": headers or {}, "json": json})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": b64_png}}]}}]
+            }
+            return resp
+
+        with patch("services.forge_client.requests.post", side_effect=_fake_gemini_post):
+            p = client.image_to_image(init_img, "Add soft golden sunset lighting")
+        assert p.exists()
+        assert gemini_calls[0]["url"].endswith("/models/gemini-2.5-flash-image:generateContent")
+        assert gemini_calls[0]["headers"].get("x-goog-api-key") == "AQ.GeminiImageKey1234567890123456"
+        parts = gemini_calls[0]["json"]["contents"][0]["parts"]
+        assert any("inline_data" in item for item in parts)
+
+        # 2) HuggingFace Inference binary PNG + явный запрет img2img
+        cfg["cloud_image_api"] = {
+            "enabled": True,
+            "preset": "huggingface",
+            "base_url": "https://router.huggingface.co/hf-inference/models",
+            "api_key": dpapi_encrypt("hf_TestImgKey123456789012345678"),
+            "model_id": "black-forest-labs/FLUX.1-schnell",
+            "aspect_ratio": "1:1",
+        }
+        ConfigManager.save_config(cfg)
+
+        def _fake_hf_post(url, headers=None, json=None, timeout=None, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {"Content-Type": "image/png"}
+            resp.content = png_bytes
+            return resp
+
+        with patch("services.forge_client.requests.post", side_effect=_fake_hf_post):
+            p_hf = client.text_to_image("Minimalist cabin in snowy pines")
+        assert p_hf.exists()
+
+        with pytest.raises(CloudImageAPIError):
+            client.image_to_image(init_img, "Edit")
+
+        # 3) OpenAI Images generations + retry без response_format + 401 без утечки ключа
+        cfg["cloud_image_api"] = {
+            "enabled": True,
+            "preset": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": dpapi_encrypt("sk-SecretOpenAIImageKey999999"),
+            "model_id": "gpt-image-1",
+            "default_aspect_ratio": "3:4",
+        }
+        ConfigManager.save_config(cfg)
+
+        oai_payloads = []
+
+        def _fake_oai_post(url, headers=None, json=None, timeout=None, **kwargs):
+            oai_payloads.append(dict(json or {}))
+            resp = MagicMock()
+            if len(oai_payloads) == 1:
+                resp.status_code = 400
+                resp.text = "Unknown parameter: response_format"
+                resp.json.return_value = {"error": {"message": "Unknown parameter: response_format"}}
+                return resp
+            resp.status_code = 200
+            resp.json.return_value = {"data": [{"b64_json": b64_png}]}
+            return resp
+
+        with patch("services.forge_client.requests.post", side_effect=_fake_oai_post):
+            p_oai = client.text_to_image("Warm film portrait")
+        assert p_oai.exists()
+        assert len(oai_payloads) == 2
+        assert "response_format" in oai_payloads[0]
+        assert "response_format" not in oai_payloads[1]
+        assert oai_payloads[1]["size"] == "1024x1536"
+
+        def _fake_401(url, headers=None, json=None, timeout=None, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 401
+            resp.text = "Unauthorized"
+            resp.json.return_value = {"error": {"message": "Bad key sk-SecretOpenAIImageKey999999"}}
+            return resp
+
+        with patch("services.forge_client.requests.post", side_effect=_fake_401):
+            with pytest.raises(CloudImageAPIError) as exc_info:
+                client.text_to_image("Test 401")
+        assert "401" in str(exc_info.value)
+        assert "sk-SecretOpenAIImageKey999999" not in str(exc_info.value)
+    finally:
+        _reset_forge_client_singleton()
+
+
+def test_vram_arbiter_skips_local_llm_eviction_when_cloud_image_enabled(isolated_config):
+    from services.vram_arbiter import GPUOwner, VRAMArbiter
+
+    _reset_vram_arbiter_singleton()
+    cfg = ConfigManager.load_config()
+    cfg["cloud_api"]["enabled"] = False
+    cfg["cloud_image_api"] = {
+        "enabled": True,
+        "preset": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key": dpapi_encrypt("sk-or-v1-imgtestsecret1234567890"),
+        "model_id": "black-forest-labs/flux.2-klein-4b",
+        "aspect_ratio": "1:1",
+    }
+    ConfigManager.save_config(cfg)
+
+    mock_lm = MagicMock()
+    mock_lm._last_loaded_model_id = "local-llm.gguf"
+    mock_forge = MagicMock()
+    arbiter = VRAMArbiter(lm_client=mock_lm, forge_client=mock_forge)
+    arbiter._current_owner = GPUOwner.LLM
+
+    try:
+        arbiter.prepare_for_task("image", metadata={})
+        assert arbiter.current_owner == GPUOwner.LLM
+        mock_lm.unload_models_cli.assert_not_called()
+
+        assert arbiter.release_llm_for_diffusion() is True
+        mock_lm.unload_models_cli.assert_not_called()
+
+        assert arbiter.release_diffusion_for_llm() is True
+        mock_forge.unload_checkpoint.assert_not_called()
+        mock_forge.free_vram.assert_not_called()
+
+        assert arbiter.schedule_llm_reload(delay=0.1) is False
+    finally:
+        _reset_vram_arbiter_singleton()
+
+
+def test_bug_report_masks_cloud_image_prefixes_and_hides_keys(isolated_config):
+    from services.bug_report_service import collect_environment_summary, sanitize_text
+
+    raw = "tokens r8_AbCdEfGhIjKlMnOpQrStUvWx and plln_SecretToken1234567890"
+    sanitized = sanitize_text(raw)
+    assert "r8_AbCdEfGhIjKlMnOpQrStUvWx" not in sanitized
+    assert "plln_SecretToken1234567890" not in sanitized
+
+    cfg = ConfigManager.load_config()
+    cfg["cloud_image_api"] = {
+        "enabled": True,
+        "preset": "huggingface",
+        "base_url": "https://router.huggingface.co/hf-inference/models",
+        "api_key": dpapi_encrypt("hf_VerySecretImageToken123456"),
+        "model_id": "black-forest-labs/FLUX.1-schnell",
+    }
+    ConfigManager.save_config(cfg)
+
+    summary = collect_environment_summary()
+    assert summary["runtime_profile"]["cloud_image_enabled"] is True
+    assert summary["runtime_profile"]["cloud_image_base_url"] == "https://router.huggingface.co/hf-inference/models"
+    assert "hf_VerySecretImageToken123456" not in json.dumps(summary)
+
+
+def test_parse_openrouter_image_models_and_cloud_image_settings_page(isolated_config, qapp):
+    from PyQt6.QtWidgets import QMainWindow
+    from ui.builders.menu_builder import MenuBuilder
+    from ui.components.status_bar_widget import MainStatusBar
+    from ui.controllers.dialog_controller import DialogControllerMixin
+    from ui.dialogs.settings_dialog import SettingsDialog, parse_openrouter_image_models
+    from utils.config_manager import get_cloud_image_key_for_preset
+
+    sample_payload = {
+        "data": [
+            {
+                "id": "black-forest-labs/flux.2-klein-4b",
+                "name": "Black Forest Labs: FLUX.2 Klein 4B",
+                "architecture": {"output_modalities": ["image"]},
+                "pricing": {"prompt": "0.00001", "completion": "0.00001"},
+            },
+            {
+                "id": "google/gemini-2.5-flash-image:free",
+                "name": "Google: Nano Banana (free)",
+                "architecture": {"output_modalities": ["image", "text"]},
+                "pricing": {"prompt": "0", "completion": "0"},
+            },
+            {
+                "id": "meta-llama/llama-3.3-70b-instruct:free",
+                "name": "Meta Llama 3.3 70B",
+                "architecture": {"output_modalities": ["text"]},
+                "pricing": {"prompt": "0", "completion": "0"},
+            },
+        ]
+    }
+    all_imgs = parse_openrouter_image_models(sample_payload, only_free=False)
+    assert {m["model_id"] for m in all_imgs} == {
+        "google/gemini-2.5-flash-image:free",
+        "black-forest-labs/flux.2-klein-4b",
+    }
+    free_imgs = parse_openrouter_image_models(sample_payload, only_free=True)
+    assert [m["model_id"] for m in free_imgs] == ["google/gemini-2.5-flash-image:free"]
+
+    # Сохраняем ключ Gemini в Cloud LLM, чтобы проверить копирование ключа в Cloud Image
+    cfg = ConfigManager.load_config()
+    cfg["cloud_api"]["preset"] = "gemini"
+    cfg["cloud_api"]["api_key"] = dpapi_encrypt("AIzaSyCloudImageCopyTestKey1234567890")
+    cfg["cloud_api"]["api_keys_by_preset"] = {
+        "gemini": cfg["cloud_api"]["api_key"],
+    }
+    ConfigManager.save_config(cfg)
+
+    class _HostWin(QMainWindow, DialogControllerMixin):
+        pass
+
+    win = _HostWin()
+    win.app_config = ConfigManager.load_config()
+    status = MainStatusBar(win)
+    win.statusBar = MagicMock(return_value=status)
+
+    # Проверяем пункт меню шестерёнки (внутри подменю «Система»)
+    from qfluentwidgets import RoundMenu
+    menu = MenuBuilder.create_settings_menu(win)
+    all_actions = []
+    for sub in [menu] + menu.findChildren(RoundMenu):
+        act_list = sub.menuActions() if hasattr(sub, "menuActions") else sub.actions()
+        all_actions.extend(act.text() for act in act_list if not act.isSeparator())
+    assert any("облачные модели генерации изображения" in t.lower() for t in all_actions)
+
+    dlg = SettingsDialog(win)
+    try:
+        # Должно быть 6 вкладок, индекс 5 = ROUTE_CLOUD_IMAGE
+        assert dlg.stacked_widget.count() == 6
+        assert SettingsDialog.ROUTE_CLOUD_IMAGE == "cloud_image"
+
+        # Переход по карточке из раздела «Система»
+        dlg.card_cloud_image_models.clicked.emit()
+        assert dlg.stacked_widget.currentIndex() == 5
+
+        # Быстрый ввод HF-ключа из секции бесплатных моделей (блокируем реальную сеть для воркеров)
+        hf_row = dlg._quick_image_key_rows["huggingface"]
+        hf_row["edit"].setText("hf_QuickApplyToken1234567890123456")
+        with patch("ui.dialogs.settings_dialog.show_toast"), \
+             patch("requests.get", side_effect=OSError("no-net-in-test")):
+            dlg._on_quick_free_image_key_apply("huggingface", hf_row["edit"])
+        assert get_cloud_image_key_for_preset(ConfigManager.load_config()["cloud_image_api"], "huggingface") == "hf_QuickApplyToken1234567890123456"
+
+        # Выбор бесплатной модели и копирование ключа из Cloud LLM для Gemini
+        dlg._select_free_cloud_image_model({
+            "model_id": "gemini-2.5-flash-image",
+            "display_name": "Nano Banana (Gemini 2.5 Flash Image)",
+            "preset": "gemini",
+            "base_url": "https://generativelanguage.googleapis.com/v1beta",
+            "is_free": True,
+        })
+        with patch("ui.dialogs.settings_dialog.show_toast"), \
+             patch("requests.get", side_effect=OSError("no-net-in-test")):
+            dlg._on_copy_cloud_llm_key_for_image()
+        assert dlg.edit_cloud_image_api_key.text() == "AIzaSyCloudImageCopyTestKey1234567890"
+
+        dlg.switch_cloud_image_enabled.setChecked(True)
+        with patch("ui.dialogs.settings_dialog.show_toast"):
+            dlg._on_cloud_image_save_clicked()
+
+        saved = ConfigManager.load_config()
+        assert saved["cloud_image_api"]["enabled"] is True
+        assert saved["cloud_image_api"]["preset"] == "gemini"
+        assert saved["cloud_image_api"]["model_id"] == "gemini-2.5-flash-image"
+        assert get_cloud_image_key_for_preset(saved["cloud_image_api"], "gemini") == "AIzaSyCloudImageCopyTestKey1234567890"
+
+        # Проверяем MainStatusBar в облачном режиме изображений
+        assert status.refresh_forge_cloud_status(saved) is True
+        assert "Cloud Art" in status.pill_forge.label.text()
+    finally:
+        dlg._stop_cloud_worker()
+        dlg.reject()
+        win.close()
+
+
+def test_forge_client_cloud_429_preserves_sanitized_provider_detail(isolated_config):
+    from services.forge_client import CloudImageAPIError, ForgeClient
+
+    _reset_forge_client_singleton()
+    cfg = ConfigManager.load_config()
+    cfg["cloud_image_api"] = {
+        "enabled": True,
+        "preset": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "api_key": dpapi_encrypt("AQ.SecretGeminiKey1234567890123456"),
+        "model_id": "nano-banana-pro-preview",
+    }
+    ConfigManager.save_config(cfg)
+
+    def _fake_429(url, headers=None, json=None, timeout=None, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 429
+        resp.text = "Quota exceeded"
+        resp.json.return_value = {
+            "error": {
+                "message": (
+                    "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0 "
+                    "(key AQ.SecretGeminiKey1234567890123456)"
+                )
+            }
+        }
+        return resp
+
+    client = ForgeClient()
+    try:
+        with patch("services.forge_client.requests.post", side_effect=_fake_429):
+            with pytest.raises(CloudImageAPIError) as exc_info:
+                client.text_to_image("Cute cat portrait")
+        err_msg = str(exc_info.value)
+        assert "429" in err_msg
+        assert "limit: 0" in err_msg
+        assert "AQ.SecretGeminiKey1234567890123456" not in err_msg
+    finally:
+        _reset_forge_client_singleton()
+
+
+def test_huggingface_live_image_fetch_replaces_deprecated_hardcodes(isolated_config, qapp):
+    from ui.dialogs.settings_dialog import (
+        CURATED_FREE_CLOUD_IMAGE_MODELS,
+        _CloudImageModelsFetchWorker,
+        fetch_huggingface_live_image_models,
+    )
+
+    # В CURATED_FREE_CLOUD_IMAGE_MODELS больше нет устаревших hf-inference ID
+    hf_curated_ids = {
+        m.get("model_id")
+        for m in CURATED_FREE_CLOUD_IMAGE_MODELS
+        if m.get("preset") == "huggingface"
+    }
+    assert hf_curated_ids == set()
+
+    def _fake_hf_get(url, headers=None, timeout=None, **kwargs):
+        resp = MagicMock()
+        if "whoami-v2" in url:
+            resp.status_code = 200
+            resp.json.return_value = {"name": "tester"}
+            return resp
+        if "inference_provider=hf-inference" in url:
+            resp.status_code = 200
+            resp.json.return_value = [
+                {"id": "stabilityai/stable-diffusion-3-medium-diffusers", "gated": "auto"}
+            ]
+            return resp
+        resp.status_code = 404
+        return resp
+
+    with patch("requests.get", side_effect=_fake_hf_get):
+        live_entries, err = fetch_huggingface_live_image_models(api_key="hf_LiveTestToken1234567890")
+        assert err is None
+        assert len(live_entries) == 1
+        assert live_entries[0]["model_id"] == "stabilityai/stable-diffusion-3-medium-diffusers"
+        assert live_entries[0]["gated"] is True
+
+        worker = _CloudImageModelsFetchWorker(
+            base_url="https://router.huggingface.co/hf-inference/models",
+            api_key="hf_LiveTestToken1234567890",
+            preset="huggingface",
+        )
+        results = []
+        worker.finished_sig.connect(lambda ok, models, msg: results.append((ok, list(models), msg)))
+        worker.run()
+        assert len(results) == 1
+        ok, models, msg = results[0]
+        assert ok is True
+        assert models == ["stabilityai/stable-diffusion-3-medium-diffusers"]
+        assert "black-forest-labs/FLUX.1-schnell" not in models
+        assert "hf-inference" in msg
+

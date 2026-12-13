@@ -175,6 +175,12 @@ class VRAMArbiter:
 
             # ── 2. ЗАДАЧИ ДИФФУЗИИ (Forge txt2img, scene_art, scene_background) ──
             elif task_type in ("image", "scene_art", "scene_background"):
+                from utils.config_manager import is_cloud_image_enabled
+                if is_cloud_image_enabled():
+                    logger.debug(
+                        f"[VRAMArbiter] Пропуск выгрузки локальной LLM для '{task_type}': активен облачный Image API."
+                    )
+                    return
                 if meta.get("needs_llm_prompt_gen"):
                     logger.info("[VRAMArbiter] Пропуск предварительной выгрузки LLM: сначала требуется генерация арт-промта в РП.")
                     return
@@ -187,6 +193,11 @@ class VRAMArbiter:
 
     def release_llm_for_diffusion(self) -> bool:
         """Гарантированно выгружает LLM из VRAM в RAM и ожидает освобождения памяти драйвером перед стартом Forge."""
+        from utils.config_manager import is_cloud_image_enabled
+        if is_cloud_image_enabled():
+            logger.debug("[VRAMArbiter] Облачный Image API: локальная LLM не выгружается из VRAM.")
+            return True
+
         with self._lock:
             if self._current_owner == GPUOwner.DIFFUSION:
                 lm_unloaded = getattr(self.lm_client, "_is_model_unloaded", False) is True
@@ -299,6 +310,11 @@ class VRAMArbiter:
 
     def release_diffusion_for_llm(self, force: bool = True, wait_stabilization: bool = False) -> bool:
         """Освобождает VRAM от диффузии и сбрасывает владельца GPU перед последующим запуском LLM."""
+        from utils.config_manager import is_cloud_image_enabled
+        if is_cloud_image_enabled() and getattr(self.forge_client, "_has_loaded_model_in_vram", False) is not True:
+            logger.debug("[VRAMArbiter] Облачный Image API: локальный Forge не занимал VRAM, сброс пропущен.")
+            return True
+
         with self._lock:
             old_owner = self._current_owner
             t0 = time.monotonic()
@@ -368,10 +384,13 @@ class VRAMArbiter:
         fallback_model: Optional[str] = None,
     ) -> bool:
         """Планирует тихий возврат активной LLM в VRAM после освобождения Forge (без привязки к Qt)."""
-        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
+        from utils.config_manager import is_cloud_api_enabled, is_cloud_image_enabled, is_cloud_model_ref
         if is_cloud_api_enabled() or is_cloud_model_ref(fallback_model):
             self.cancel_llm_reload(reason="cloud_api_enabled")
             logger.debug("[VRAMArbiter] Возврат локальной LLM в VRAM пропущен: активен облачный API.")
+            return False
+        if is_cloud_image_enabled() and getattr(self.lm_client, "_is_model_unloaded", False) is not True:
+            logger.debug("[VRAMArbiter] Возврат локальной LLM в VRAM пропущен: облачный Image API не выгружал LLM.")
             return False
 
         if not self.lm_client or not hasattr(self.lm_client, "ensure_model_loaded"):

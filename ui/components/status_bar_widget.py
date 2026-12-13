@@ -363,6 +363,30 @@ class MainStatusBar(QStatusBar):
             self.pill_lm.set_status(False, "Cloud API: не настроен (укажите URL, ключ и модель)")
         return True
 
+    def refresh_forge_cloud_status(self, cfg: Optional[dict] = None) -> bool:
+        """Обновляет бейдж pill_forge при включённой облачной генерации изображений; возвращает True, если облачный режим активен."""
+        from utils.config_manager import ConfigManager, get_active_cloud_image_config, is_cloud_image_enabled
+        app_cfg = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+        if not is_cloud_image_enabled(app_cfg):
+            if hasattr(self.pill_forge, "label"):
+                self.pill_forge.label.setText(f"{self.pill_forge.name} ({self.pill_forge.port})")
+            return False
+
+        cloud_img_cfg = get_active_cloud_image_config(app_cfg)
+        if cloud_img_cfg is not None:
+            model_id = str(cloud_img_cfg.get("model_id") or "").strip()
+            short_name = model_id.rsplit("/", 1)[-1]
+            if len(short_name) > 20:
+                short_name = short_name[:18] + "…"
+            if hasattr(self.pill_forge, "label"):
+                self.pill_forge.label.setText(f"Cloud Art ({short_name})" if short_name else "Cloud Art")
+            self.pill_forge.set_status(True, f"Cloud Art: {model_id}")
+        else:
+            if hasattr(self.pill_forge, "label"):
+                self.pill_forge.label.setText("Cloud Art")
+            self.pill_forge.set_status(False, "Cloud Art: не настроен (укажите URL, ключ и модель)")
+        return True
+
     @pyqtSlot(dict)
     def _on_health_updated(self, health: dict):
         if not self.refresh_llm_cloud_status():
@@ -370,9 +394,10 @@ class MainStatusBar(QStatusBar):
             lm_msg = health.get("lm_msg", "LM Studio Offline")
             self.pill_lm.set_status(lm_ok, lm_msg)
 
-        forge_ok = health.get("forge_ok", False)
-        forge_msg = health.get("forge_msg", "SD Forge Offline")
-        self.pill_forge.set_status(forge_ok, forge_msg)
+        if not self.refresh_forge_cloud_status():
+            forge_ok = health.get("forge_ok", False)
+            forge_msg = health.get("forge_msg", "SD Forge Offline")
+            self.pill_forge.set_status(forge_ok, forge_msg)
 
         tts_ok = health.get("tts_ok", False)
         tts_msg = health.get("tts_msg", "F5-TTS Offline")

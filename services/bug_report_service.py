@@ -50,6 +50,8 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|\bxai-[A-Za-z0-9_\-]{16,}\b"
     r"|\bnvapi-[A-Za-z0-9_\-]{16,}\b"
     r"|\bpplx-[A-Za-z0-9_\-]{16,}\b"
+    r"|\br8_[A-Za-z0-9_\-]{16,}\b"
+    r"|\bplln_[A-Za-z0-9_\-]{12,}"
     r"|\bdpapi:[^\s\"',;\}]+"
 )
 _QUERY_SECRET_RE = re.compile(
@@ -465,6 +467,12 @@ def collect_environment_summary() -> Dict[str, Any]:
                 c_url = str(cloud_cfg.get("base_url") or "").strip()
                 if c_url:
                     profile["cloud_base_url"] = sanitize_text(c_url)[:120]
+            cloud_img_cfg = cfg.get("cloud_image_api")
+            if isinstance(cloud_img_cfg, dict):
+                profile["cloud_image_enabled"] = bool(cloud_img_cfg.get("enabled", False))
+                ci_url = str(cloud_img_cfg.get("base_url") or "").strip()
+                if ci_url:
+                    profile["cloud_image_base_url"] = sanitize_text(ci_url)[:120]
             profile["forge_configured"] = bool(getattr(_cfg, "FORGE_ROOT_DIR", None))
             summary["runtime_profile"] = profile
     except Exception:

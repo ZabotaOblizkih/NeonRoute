@@ -103,6 +103,11 @@ class ForgeOfflineError(ConnectionError):
     pass
 
 
+class CloudImageAPIError(RuntimeError):
+    """Raised when cloud image generation fails due to config, auth, quota, or provider error."""
+    pass
+
+
 class ForgeClient(QObject):
     generation_progress = pyqtSignal(str, int)  # stage_name, percent
     image_saved = pyqtSignal(str)  # file_path
@@ -326,7 +331,12 @@ class ForgeClient(QObject):
         """
         Fast lightweight pre-flight check to verify if Forge port is open
         and responding to API requests via /sdapi/v1/options (with 404 fallback to cached get_models).
+        In Cloud Image API mode, validates active cloud configuration without touching port 7860.
         """
+        from utils.config_manager import get_active_cloud_image_config, is_cloud_image_enabled
+        if is_cloud_image_enabled():
+            return get_active_cloud_image_config() is not None
+
         try:
             with socket.create_connection(("127.0.0.1", 7860), timeout=timeout):
                 pass
@@ -344,7 +354,14 @@ class ForgeClient(QObject):
             return False
 
     def check_health(self) -> Tuple[bool, str]:
-        """Checks if SD Forge server is reachable via /sdapi/v1/options (with 404 fallback)."""
+        """Checks if SD Forge server (or active Cloud Image API) is reachable."""
+        from utils.config_manager import get_active_cloud_image_config, is_cloud_image_enabled
+        if is_cloud_image_enabled():
+            cloud_cfg = get_active_cloud_image_config()
+            if cloud_cfg is not None:
+                return True, f"Cloud Art: {cloud_cfg['model_id']}"
+            return False, "Cloud Art: не настроен"
+
         try:
             resp = requests.get(f"{self.base_url}/sdapi/v1/options", timeout=1.5)
             if resp.status_code == 200:
@@ -441,8 +458,22 @@ class ForgeClient(QObject):
 
     def get_models(self, force_refresh: bool = False) -> List[Dict[str, str]]:
         """
-        Retrieves list of checkpoints available in Forge and updates the 10s TTL cache.
+        Retrieves list of checkpoints available in Forge (or active Cloud Image model) and updates the 10s TTL cache.
         """
+        from utils.config_manager import get_active_cloud_image_config, is_cloud_image_enabled
+        if is_cloud_image_enabled():
+            cloud_cfg = get_active_cloud_image_config()
+            if cloud_cfg is None:
+                return []
+            entry = {
+                "title": f"cloud::{cloud_cfg['preset']}::{cloud_cfg['model_id']}",
+                "model_name": cloud_cfg["model_id"],
+                "display_name": cloud_cfg["model_display_name"],
+            }
+            self._cached_models = [entry]
+            self._cached_models_ts = time.monotonic()
+            return [entry]
+
         try:
             resp = requests.get(f"{self.base_url}/sdapi/v1/sd-models", timeout=2.5)
             if resp.status_code == 200:
@@ -800,6 +831,9 @@ class ForgeClient(QObject):
 
     def unload_checkpoint(self) -> bool:
         """Unloads checkpoint from VRAM to RAM (~3.2GB) and purges PyTorch CUDA cache."""
+        from utils.config_manager import is_cloud_image_enabled
+        if is_cloud_image_enabled() and not getattr(self, "_has_loaded_model_in_vram", False):
+            return True
         with self._unload_lock:
             if getattr(self, "_checkpoint_unloaded", False):
                 return True
@@ -859,6 +893,9 @@ class ForgeClient(QObject):
 
     def free_vram(self, always_offload: Optional[bool] = None, inference_memory_mb: Optional[int] = None, unload_models: bool = True, force: bool = False) -> bool:
         """Принудительно очищает PyTorch CUDA кэш и синхронизирует режим выгрузки с vram_policy."""
+        from utils.config_manager import is_cloud_image_enabled
+        if is_cloud_image_enabled() and not getattr(self, "_has_loaded_model_in_vram", False):
+            return True
         if getattr(self, "_free_vram_supported", True) is False:
             return False
 
@@ -1000,6 +1037,19 @@ class ForgeClient(QObject):
         for _hr_k in ("enable_hr", "hr_scale", "hr_upscaler", "hr_second_pass_steps"):
             kwargs.pop(_hr_k, None)
 
+        from utils.config_manager import is_cloud_image_enabled
+        if is_cloud_image_enabled():
+            return self._run_cloud_image_pipeline(
+                tab="txt2img",
+                prompt=prompt,
+                width=width,
+                height=height,
+                seed=seed,
+                output_dir=output_dir,
+                session_id=session_id,
+                **kwargs,
+            )
+
         return self._run_sdapi_pipeline(
             endpoint="/sdapi/v1/txt2img",
             tab="txt2img",
@@ -1087,6 +1137,20 @@ class ForgeClient(QObject):
 
         for _hr_k in ("enable_hr", "hr_scale", "hr_upscaler", "hr_second_pass_steps"):
             kwargs.pop(_hr_k, None)
+
+        from utils.config_manager import is_cloud_image_enabled
+        if is_cloud_image_enabled():
+            return self._run_cloud_image_pipeline(
+                tab="img2img",
+                prompt=prompt,
+                width=width,
+                height=height,
+                seed=seed,
+                init_image_path=src_path,
+                output_dir=output_dir,
+                session_id=session_id,
+                **kwargs,
+            )
 
         return self._run_sdapi_pipeline(
             endpoint="/sdapi/v1/img2img",
@@ -1862,6 +1926,476 @@ class ForgeClient(QObject):
                     logger.warning("[ForgeClient] Выгрузка чекпоинта Forge завершилась с ошибкой, выполнена аварийная очистка кэша.")
             except Exception as _e_clean:
                 logger.debug(f"[ForgeClient] Не удалось выполнить автозачистку VRAM: {_e_clean}")
+
+    # =========================================================================
+    # Облачный транспорт генерации изображений (OpenAI / OpenRouter / Gemini / HF)
+    # =========================================================================
+
+    @staticmethod
+    def _clean_prompt_for_cloud_image(prompt: str, cloud_prompt: Optional[str] = None) -> str:
+        """Очищает локальные Pony/SDXL теги (<lora:...>, score_9, absurdres), сохраняя естественное описание."""
+        raw = str(cloud_prompt or "").strip()
+        if raw:
+            return re.sub(r"<lora:[^>]+>", "", raw, flags=re.IGNORECASE).strip(" ,")
+        txt = str(prompt or "").strip()
+        txt = re.sub(r"<lora:[^>]+>", "", txt, flags=re.IGNORECASE)
+        noise_tokens = (
+            r"\bscore_9\b",
+            r"\bscore_8_up\b",
+            r"\bscore_7_up\b",
+            r"\bscore_6_up\b",
+            r"\bscore_5_up\b",
+            r"\bscore_4_up\b",
+            r"\bmasterpiece\b",
+            r"\bbest quality\b",
+            r"\babsurdres\b",
+            r"\bvery aesthetic\b",
+            r"\bsource_anime\b",
+        )
+        for pat in noise_tokens:
+            txt = re.sub(pat, "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*,\s*(?:,\s*)+", ", ", txt)
+        return txt.strip(" ,")
+
+    @staticmethod
+    def _resolve_cloud_aspect_and_size(
+        width: Optional[int],
+        height: Optional[int],
+        configured_ar: str = "auto",
+        model_id: str = "",
+    ) -> Tuple[str, str, int, int]:
+        """Преобразует габариты кадра в стандартный aspect_ratio и (size, w, h) для облачных Image API."""
+        ar_cfg = str(configured_ar or "auto").strip()
+        allowed_ratios = {
+            "1:1": 1.0,
+            "16:9": 16 / 9,
+            "9:16": 9 / 16,
+            "4:3": 4 / 3,
+            "3:4": 3 / 4,
+            "3:2": 1.5,
+            "2:3": 2 / 3,
+        }
+        if ar_cfg in allowed_ratios:
+            ar = ar_cfg
+        else:
+            try:
+                w_num = float(width or 1024)
+                h_num = float(height or 1024)
+                ratio = (w_num / h_num) if h_num > 0 else 1.0
+            except (ValueError, TypeError):
+                ratio = 1.0
+            ar = min(allowed_ratios.keys(), key=lambda k: abs(allowed_ratios[k] - ratio))
+
+        mid_low = (model_id or "").lower()
+        is_dalle3 = "dall-e-3" in mid_low
+        if ar in ("16:9", "4:3", "3:2"):
+            size = "1792x1024" if is_dalle3 else "1536x1024"
+            out_w, out_h = (1792, 1024) if is_dalle3 else (1344, 768)
+        elif ar in ("9:16", "3:4", "2:3"):
+            size = "1024x1792" if is_dalle3 else "1024x1536"
+            out_w, out_h = (1024, 1792) if is_dalle3 else (768, 1344)
+        else:
+            size = "1024x1024"
+            out_w, out_h = 1024, 1024
+        return ar, size, out_w, out_h
+
+    @staticmethod
+    def _decode_cloud_image_ref(raw_ref: str, timeout: float = 30.0) -> bytes:
+        """Декодирует data:image/...;base64,... или скачивает временный URL изображения."""
+        val = str(raw_ref or "").strip()
+        if not val:
+            raise CloudImageAPIError("Облачный API вернул пустую ссылку на изображение.")
+        if val.startswith("data:") and ";base64," in val:
+            b64_part = val.split(";base64,", 1)[1].strip()
+            return base64.b64decode(b64_part)
+        if val.startswith(("https://", "http://")):
+            dl = requests.get(val, timeout=timeout)
+            if dl.status_code != 200:
+                raise CloudImageAPIError(f"Не удалось скачать сгенерированное изображение (HTTP {dl.status_code}).")
+            return dl.content
+        return base64.b64decode(val)
+
+    @staticmethod
+    def _raise_cloud_image_http_error(resp: requests.Response, model_id: str) -> None:
+        if resp.status_code in (401, 403):
+            raise CloudImageAPIError(
+                f"Ошибка авторизации облачного Image API (HTTP {resp.status_code}): проверьте API-ключ и права доступа."
+            )
+        detail = ""
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, list) and err_json:
+                err_json = err_json[0]
+            if isinstance(err_json, dict):
+                inner = err_json.get("error")
+                if isinstance(inner, dict):
+                    detail = str(inner.get("message") or "").strip()
+                elif isinstance(err_json.get("errors"), list) and err_json["errors"]:
+                    first_e = err_json["errors"][0]
+                    if isinstance(first_e, dict):
+                        detail = str(first_e.get("message") or first_e.get("code") or "").strip()
+                    else:
+                        detail = str(first_e).strip()
+                else:
+                    detail = str(err_json.get("message") or err_json.get("error") or "").strip()
+        except Exception:
+            detail = ""
+        if not detail:
+            detail = (resp.text or "").strip()[:320]
+        if detail:
+            try:
+                from services.bug_report_service import sanitize_text
+                detail = sanitize_text(detail).replace("\n", " ")[:320]
+            except Exception:
+                detail = detail.replace("\n", " ")[:320]
+        if resp.status_code == 429:
+            suffix = f": {detail}" if detail else ". Повторите попытку позже."
+            raise CloudImageAPIError(
+                f"Ограничение / квота облачного Image API (HTTP 429){suffix}"
+            )
+        if resp.status_code == 404:
+            suffix = f": {detail}" if detail else "."
+            raise CloudImageAPIError(
+                f"Модель '{model_id}' или эндпоинт не найдены у облачного Image-провайдера (HTTP 404){suffix}"
+            )
+        raise CloudImageAPIError(f"Ошибка облачного Image API [HTTP {resp.status_code}]: {detail}")
+
+    def _run_cloud_image_pipeline(
+        self,
+        *,
+        tab: str,
+        prompt: str,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        seed: int = -1,
+        init_image_path: Optional[Path] = None,
+        output_dir: Optional[Path | str] = None,
+        session_id: Optional[str] = None,
+        **kwargs,
+    ) -> Path:
+        from utils.config_manager import ConfigManager, get_active_cloud_image_config, is_cloud_image_enabled
+
+        cfg = ConfigManager.load_config()
+        if not is_cloud_image_enabled(cfg):
+            raise CloudImageAPIError("Облачная генерация изображений отключена в конфигурации.")
+        cloud_cfg = get_active_cloud_image_config(cfg)
+        if cloud_cfg is None:
+            raise CloudImageAPIError(
+                "Облачная генерация изображений включена, но не заполнены Base URL, API Key или Model ID. "
+                "Откройте «Параметры и настройки → Облачные модели генерации изображения»."
+            )
+
+        self._is_aborted = False
+        protocol = cloud_cfg["protocol"]
+        preset = cloud_cfg["preset"]
+        base_url = cloud_cfg["base_url"].rstrip("/")
+        api_key = cloud_cfg["api_key"]
+        model_id = cloud_cfg["model_id"]
+        clean_prompt = self._clean_prompt_for_cloud_image(prompt, kwargs.get("cloud_prompt"))
+        if not clean_prompt:
+            raise CloudImageAPIError("Промпт для генерации изображения пуст.")
+
+        ar, size_str, req_w, req_h = self._resolve_cloud_aspect_and_size(
+            width, height, cloud_cfg.get("default_aspect_ratio", "auto"), model_id
+        )
+
+        logger.info(
+            f"[CloudImage] Генерация ({tab}) через '{preset}' [{protocol}] | model='{model_id}' | ar={ar} ({size_str})"
+        )
+        try:
+            self.generation_progress.emit(f"☁️ Генерация ({cloud_cfg['model_display_name']})...", 25)
+        except Exception:
+            pass
+
+        init_b64: Optional[str] = None
+        init_mime = "image/png"
+        if init_image_path is not None and Path(init_image_path).is_file():
+            raw_src = Path(init_image_path).read_bytes()
+            init_b64 = base64.b64encode(raw_src).decode("utf-8")
+            suf = Path(init_image_path).suffix.lower()
+            if suf in (".jpg", ".jpeg"):
+                init_mime = "image/jpeg"
+            elif suf == ".webp":
+                init_mime = "image/webp"
+
+        if self._is_aborted:
+            raise InterruptedError("Генерация изображения была отменена пользователем.")
+
+        image_bytes: Optional[bytes] = None
+
+        if protocol == "openrouter_chat":
+            endpoint = f"{base_url}/chat/completions"
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+            if init_b64 is not None:
+                msg_content: Any = [
+                    {"type": "text", "text": clean_prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{init_mime};base64,{init_b64}"}},
+                ]
+            else:
+                msg_content = clean_prompt
+            payload: Dict[str, Any] = {
+                "model": model_id,
+                "messages": [{"role": "user", "content": msg_content}],
+                "modalities": ["image", "text"],
+                "image_config": {"aspect_ratio": ar},
+            }
+            resp = requests.post(endpoint, json=payload, headers=headers, timeout=(15.0, 180.0))
+            if resp.status_code != 200:
+                self._raise_cloud_image_http_error(resp, model_id)
+            data = resp.json()
+            choices = data.get("choices") or []
+            msg_obj = choices[0].get("message", {}) if choices else {}
+            imgs = msg_obj.get("images") or []
+            if imgs and isinstance(imgs[0], dict):
+                img_u = imgs[0].get("image_url")
+                raw_url = img_u.get("url") if isinstance(img_u, dict) else str(img_u or "")
+                image_bytes = self._decode_cloud_image_ref(raw_url)
+            if image_bytes is None:
+                m_content = msg_obj.get("content")
+                if isinstance(m_content, list):
+                    for part in m_content:
+                        if isinstance(part, dict) and part.get("type") == "image_url":
+                            iu = part.get("image_url")
+                            raw_u = iu.get("url") if isinstance(iu, dict) else str(iu or "")
+                            if raw_u:
+                                image_bytes = self._decode_cloud_image_ref(raw_u)
+                                break
+                elif isinstance(m_content, str):
+                    m_b64 = re.search(r"data:image/[a-zA-Z0-9+]+;base64,[A-Za-z0-9+/=]+", m_content)
+                    if m_b64:
+                        image_bytes = self._decode_cloud_image_ref(m_b64.group(0))
+
+        elif protocol == "gemini_native":
+            clean_mid = model_id[7:] if model_id.startswith("models/") else model_id
+            endpoint = f"{base_url}/models/{clean_mid}:generateContent"
+            headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+            parts: List[Dict[str, Any]] = [{"text": clean_prompt}]
+            if init_b64 is not None:
+                parts.append({"inline_data": {"mime_type": init_mime, "data": init_b64}})
+            payload = {
+                "contents": [{"parts": parts}],
+                "generationConfig": {
+                    "responseModalities": ["TEXT", "IMAGE"],
+                    "imageConfig": {"aspectRatio": ar},
+                },
+            }
+            resp = requests.post(endpoint, json=payload, headers=headers, timeout=(15.0, 180.0))
+            if resp.status_code != 200:
+                self._raise_cloud_image_http_error(resp, model_id)
+            data = resp.json()
+            for cand in (data.get("candidates") or []):
+                c_parts = (cand.get("content") or {}).get("parts") or []
+                for part in c_parts:
+                    if not isinstance(part, dict):
+                        continue
+                    inl = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(inl, dict) and inl.get("data"):
+                        image_bytes = base64.b64decode(str(inl["data"]))
+                        break
+                if image_bytes is not None:
+                    break
+
+        elif protocol == "cloudflare_workers_ai":
+            from utils.config_manager import parse_cloudflare_ai_base_url
+
+            acc_id, cf_run_base, _cf_acc_base = parse_cloudflare_ai_base_url(base_url)
+            if not acc_id:
+                raise CloudImageAPIError(
+                    "Не указан Cloudflare Account ID в Base URL. Замените <ACCOUNT_ID> на ваш 32-символьный Account ID "
+                    "или нажмите «Проверить и загрузить модели» для автоподстановки."
+                )
+            clean_mid = model_id.lstrip("/")
+            endpoint = f"{cf_run_base.rstrip('/')}/{clean_mid}"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            low_mid = clean_mid.lower()
+            is_flux1_schnell = "flux-1-schnell" in low_mid
+            if init_b64 is not None:
+                if is_flux1_schnell:
+                    raise CloudImageAPIError(
+                        "Модель '@cf/black-forest-labs/flux-1-schnell' в Cloudflare Workers AI поддерживает только txt2img."
+                    )
+                payload: Dict[str, Any] = {
+                    "prompt": clean_prompt,
+                    "image_b64": init_b64,
+                    "strength": 0.65,
+                }
+            elif is_flux1_schnell:
+                payload = {"prompt": clean_prompt, "steps": 4}
+                if isinstance(seed, int) and seed >= 0:
+                    payload["seed"] = seed
+            else:
+                payload = {
+                    "prompt": clean_prompt,
+                    "width": req_w,
+                    "height": req_h,
+                }
+                if isinstance(seed, int) and seed >= 0:
+                    payload["seed"] = seed
+
+            resp = requests.post(endpoint, json=payload, headers=headers, timeout=(15.0, 180.0))
+            if resp.status_code in (400, 422) and init_b64 is None and (
+                "width" in payload or "height" in payload or "seed" in payload
+            ):
+                # Некоторые модели Workers AI принимают только {"prompt": ...} без width/height/seed
+                resp = requests.post(
+                    endpoint,
+                    json={"prompt": clean_prompt},
+                    headers=headers,
+                    timeout=(15.0, 180.0),
+                )
+            if resp.status_code != 200:
+                self._raise_cloud_image_http_error(resp, model_id)
+
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            raw_body = resp.content or b""
+            if "json" in ctype or raw_body.lstrip().startswith(b"{"):
+                cf_data = resp.json()
+                if isinstance(cf_data, dict) and cf_data.get("success") is False:
+                    self._raise_cloud_image_http_error(resp, model_id)
+                res_obj = cf_data.get("result") if isinstance(cf_data, dict) else None
+                raw_img = ""
+                if isinstance(res_obj, dict):
+                    raw_img = str(res_obj.get("image") or "").strip()
+                    if not raw_img and isinstance(res_obj.get("images"), list) and res_obj["images"]:
+                        raw_img = str(res_obj["images"][0] or "").strip()
+                elif isinstance(cf_data, dict):
+                    raw_img = str(cf_data.get("image") or "").strip()
+                if raw_img:
+                    image_bytes = self._decode_cloud_image_ref(raw_img)
+            else:
+                image_bytes = raw_body
+
+        elif protocol == "hf_inference":
+            if init_b64 is not None:
+                raise CloudImageAPIError(
+                    "Hugging Face Inference поддерживает только текстовую генерацию (txt2img) без редактирования исходного кадра."
+                )
+            endpoint = base_url if base_url.endswith(f"/{model_id}") else f"{base_url}/{model_id}"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "image/png",
+            }
+            payload = {"inputs": clean_prompt, "parameters": {"width": req_w, "height": req_h}}
+            resp = requests.post(endpoint, json=payload, headers=headers, timeout=(15.0, 180.0))
+            if resp.status_code in (400, 422):
+                resp = requests.post(endpoint, json={"inputs": clean_prompt}, headers=headers, timeout=(15.0, 180.0))
+            if resp.status_code != 200:
+                self._raise_cloud_image_http_error(resp, model_id)
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "json" in ctype:
+                try:
+                    j_data = resp.json()
+                    if isinstance(j_data, dict) and j_data.get("error"):
+                        raise CloudImageAPIError(f"Hugging Face API: {j_data['error']}")
+                except CloudImageAPIError:
+                    raise
+                except Exception:
+                    pass
+            image_bytes = resp.content
+
+        else:
+            auth_headers: Dict[str, str] = {}
+            if api_key:
+                auth_headers["Authorization"] = f"Bearer {api_key}"
+            if init_image_path is not None and Path(init_image_path).is_file():
+                endpoint = f"{base_url}/images/edits"
+                with open(init_image_path, "rb") as img_f:
+                    resp = requests.post(
+                        endpoint,
+                        headers=auth_headers,
+                        data={"model": model_id, "prompt": clean_prompt, "size": size_str},
+                        files={"image": (Path(init_image_path).name, img_f, init_mime)},
+                        timeout=(15.0, 180.0),
+                    )
+            else:
+                endpoint = f"{base_url}/images/generations"
+                req_headers = {"Content-Type": "application/json", **auth_headers}
+                payload = {
+                    "model": model_id,
+                    "prompt": clean_prompt,
+                    "n": 1,
+                    "size": size_str,
+                    "response_format": "b64_json",
+                }
+                resp = requests.post(endpoint, json=payload, headers=req_headers, timeout=(15.0, 180.0))
+                if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
+                    payload.pop("response_format", None)
+                    resp = requests.post(endpoint, json=payload, headers=req_headers, timeout=(15.0, 180.0))
+            if resp.status_code != 200:
+                self._raise_cloud_image_http_error(resp, model_id)
+            data = resp.json()
+            items = data.get("data") or []
+            if items and isinstance(items[0], dict):
+                if items[0].get("b64_json"):
+                    image_bytes = self._decode_cloud_image_ref(str(items[0]["b64_json"]))
+                elif items[0].get("url"):
+                    image_bytes = self._decode_cloud_image_ref(str(items[0]["url"]))
+
+        if self._is_aborted:
+            raise InterruptedError("Генерация изображения была отменена пользователем.")
+
+        if not image_bytes or len(image_bytes) < 100:
+            raise CloudImageAPIError(
+                f"Облачный провайдер '{preset}' ({model_id}) не вернул изображение в ответе."
+            )
+
+        actual_w, actual_h = req_w, req_h
+        try:
+            import io
+            from PIL import Image
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                actual_w, actual_h = img.size
+                if img.format != "PNG":
+                    buf = io.BytesIO()
+                    img.convert("RGBA" if "A" in img.getbands() else "RGB").save(buf, format="PNG")
+                    image_bytes = buf.getvalue()
+        except Exception:
+            pass
+
+        if output_dir:
+            save_dir = Path(output_dir)
+        elif session_id:
+            save_dir = OUTPUTS_DIR / "sessions" / str(session_id) / "images"
+        else:
+            save_dir = OUTPUTS_DIR
+
+        save_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"cloud_gen_{int(time.time())}_{os.urandom(3).hex()}.png"
+        file_path = save_dir / filename
+        with open(file_path, "wb") as f:
+            f.write(image_bytes)
+
+        self.last_generation_info = {
+            "seed": seed if seed != -1 else -1,
+            "cloud_provider": preset,
+            "cloud_model": model_id,
+            "prompt": clean_prompt,
+            "width": actual_w,
+            "height": actual_h,
+        }
+        try:
+            self.generation_progress.emit("☁️ Готово", 100)
+        except Exception:
+            pass
+        try:
+            self.image_saved.emit(str(file_path))
+        except Exception:
+            pass
+        on_image_saved = kwargs.get("on_image_saved")
+        if callable(on_image_saved):
+            try:
+                on_image_saved(file_path)
+            except Exception as _cb_err:
+                logger.debug(f"[ForgeClient] on_image_saved callback error: {_cb_err}")
+
+        logger.info(
+            f"[CloudImage] Изображение сохранено: {file_path} ({len(image_bytes)} bytes, {actual_w}x{actual_h})"
+        )
+        return file_path
 
     # Alias txt2img / img2img
     txt2img = text_to_image

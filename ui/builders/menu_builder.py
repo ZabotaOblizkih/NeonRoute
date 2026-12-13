@@ -113,6 +113,11 @@ class MenuBuilder:
         act_cloud_models.triggered.connect(lambda *_: window._open_settings_dialog("cloud"))
         system_menu.addAction(act_cloud_models)
 
+        act_cloud_image_models = Action(FIF.PHOTO, "Облачные модели генерации изображения...", root_menu)
+        act_cloud_image_models.setToolTip("Подключение облачной генерации картинок (Gemini Nano Banana, OpenRouter, FLUX) вместо SD Forge")
+        act_cloud_image_models.triggered.connect(lambda *_: window._open_settings_dialog("cloud_image"))
+        system_menu.addAction(act_cloud_image_models)
+
         act_forge_settings = Action(FIF.PHOTO, "SD Forge...", root_menu)
         act_forge_settings.setToolTip("Путь к SD WebUI Forge, FP8-оптимизация и совместимость")
         act_forge_settings.triggered.connect(lambda *_: window._open_forge_settings_dialog())

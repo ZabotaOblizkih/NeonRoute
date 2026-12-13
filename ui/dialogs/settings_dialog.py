@@ -13,7 +13,7 @@ Refactored from legacy cascade popup menu into a unified Windows 11 Fluent Desig
 """
 
 import os
-from typing import TYPE_CHECKING, Optional, Dict, Any
+from typing import TYPE_CHECKING, Optional, Dict, Any, List, Tuple
 
 from PyQt6.QtCore import Qt, QPoint, QSize, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QFont, QCursor, QColor, QPixmap, QImage, QDesktopServices
@@ -220,6 +220,204 @@ CURATED_FREE_CLOUD_MODELS = [
 _FREE_KEY_GUIDE_PRESETS = ("gemini", "openrouter", "groq", "cerebras", "huggingface")
 
 
+def _build_cloud_image_provider_presets() -> list:
+    from utils.config_manager import CLOUD_IMAGE_PROVIDER_METADATA
+    order = (
+        "cloudflare",
+        "pollinations",
+        "huggingface",
+        "gemini",
+        "openrouter",
+        "together",
+        "openai",
+        "custom",
+    )
+    out = []
+    for pid in order:
+        meta = CLOUD_IMAGE_PROVIDER_METADATA.get(pid, {})
+        out.append(
+            (
+                pid,
+                str(meta.get("label") or pid),
+                str(meta.get("base_url") or ""),
+                str(meta.get("protocol") or "openai_images"),
+            )
+        )
+    return out
+
+
+CLOUD_IMAGE_PROVIDER_PRESETS = _build_cloud_image_provider_presets()
+
+CLOUD_IMAGE_ASPECT_RATIOS = [
+    ("Авто (из промпта)", "auto"),
+    ("1:1 (Квадрат)", "1:1"),
+    ("16:9 (Альбомный)", "16:9"),
+    ("9:16 (Портретный)", "9:16"),
+    ("4:3", "4:3"),
+    ("3:4", "3:4"),
+]
+
+CURATED_FREE_CLOUD_IMAGE_MODELS = [
+    {
+        "model_id": "@cf/black-forest-labs/flux-1-schnell",
+        "display_name": "Cloudflare: FLUX.1 Schnell (10K Neurons/день бесплатно)",
+        "provider_label": "Cloudflare Workers AI",
+        "preset": "cloudflare",
+        "protocol": "cloudflare_workers_ai",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run",
+        "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+        "requires_key": True,
+        "is_free": True,
+        "tier_note": "10 000 Neurons/день бесплатно без карты (требуется Account ID и API Token Workers AI)",
+    },
+    {
+        "model_id": "@cf/leonardo/lucid-origin",
+        "display_name": "Cloudflare: Leonardo Lucid Origin (Free Tier)",
+        "provider_label": "Cloudflare Workers AI",
+        "preset": "cloudflare",
+        "protocol": "cloudflare_workers_ai",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run",
+        "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+        "requires_key": True,
+        "is_free": True,
+        "tier_note": "Бесплатный Free Tier Cloudflare Workers AI (в пределах 10K Neurons/день)",
+    },
+    {
+        "model_id": "@cf/bytedance/stable-diffusion-xl-lightning",
+        "display_name": "Cloudflare: SDXL Lightning (Free Tier)",
+        "provider_label": "Cloudflare Workers AI",
+        "preset": "cloudflare",
+        "protocol": "cloudflare_workers_ai",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run",
+        "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+        "requires_key": True,
+        "is_free": True,
+        "tier_note": "Быстрый 4-step SDXL на Cloudflare Workers AI (10K Neurons/день)",
+    },
+    {
+        "model_id": "flux",
+        "display_name": "FLUX (Pollinations.ai)",
+        "provider_label": "Pollinations.ai",
+        "preset": "pollinations",
+        "protocol": "openai_images",
+        "base_url": "https://gen.pollinations.ai/v1",
+        "key_url": "https://enter.pollinations.ai",
+        "requires_key": True,
+        "is_free": True,
+        "tier_note": "Стартовый бесплатный баланс Pollen без привязки карты",
+    },
+    {
+        "model_id": "black-forest-labs/FLUX.1-schnell-Free",
+        "display_name": "Black Forest Labs: FLUX.1 Schnell Free (Together AI)",
+        "provider_label": "Together AI",
+        "preset": "together",
+        "protocol": "openai_images",
+        "base_url": "https://api.together.xyz/v1",
+        "key_url": "https://api.together.xyz/settings/api-keys",
+        "requires_key": True,
+        "is_free": True,
+        "tier_note": "Бесплатные стартовые кредиты Together AI",
+    },
+    {
+        "model_id": "gemini-2.5-flash-image",
+        "display_name": "Google: Nano Banana (Gemini 2.5 Flash Image)",
+        "provider_label": "Google Gemini AI Studio",
+        "preset": "gemini",
+        "protocol": "gemini_native",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "key_url": "https://aistudio.google.com/api-keys",
+        "requires_key": True,
+        "is_free": False,
+        "tier_note": "Обычно нужен привязанный Cloud Billing (иначе Google возвращает 429 / limit=0)",
+    },
+    {
+        "model_id": "gemini-3.1-flash-image-preview",
+        "display_name": "Google: Nano Banana 2 (Gemini 3.1 Flash Image)",
+        "provider_label": "Google Gemini AI Studio",
+        "preset": "gemini",
+        "protocol": "gemini_native",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "key_url": "https://aistudio.google.com/api-keys",
+        "requires_key": True,
+        "is_free": False,
+        "tier_note": "Требуется Cloud Billing в Google AI Studio (Preview)",
+    },
+    {
+        "model_id": "gemini-3-pro-image-preview",
+        "display_name": "Google: Nano Banana Pro (Gemini 3 Pro Image)",
+        "provider_label": "Google Gemini AI Studio",
+        "preset": "gemini",
+        "protocol": "gemini_native",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "key_url": "https://aistudio.google.com/api-keys",
+        "requires_key": True,
+        "is_free": False,
+        "tier_note": "Только Pay-As-You-Go / Cloud Billing в Google AI Studio (limit=0 на Free Tier)",
+    },
+]
+
+_FREE_IMAGE_KEY_GUIDE_PRESETS = ("cloudflare", "pollinations", "huggingface", "together", "gemini", "openrouter")
+
+
+def fetch_huggingface_live_image_models(
+    base_url: str = "https://router.huggingface.co/hf-inference/models",
+    api_key: str = "",
+    timeout: float = 10.0,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    Динамически запрашивает актуальные text-to-image модели провайдера hf-inference
+    через Hugging Face Hub API, чтобы не предлагать снятые с поддержки (HTTP 410) модели.
+    """
+    import requests
+
+    eff_base = (base_url or "https://router.huggingface.co/hf-inference/models").strip().rstrip("/")
+    headers = {"Accept": "application/json"}
+    clean_key = (api_key or "").strip()
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
+    resp = requests.get(
+        "https://huggingface.co/api/models?pipeline_tag=text-to-image&inference_provider=hf-inference&limit=50",
+        headers=headers,
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        return [], f"Hugging Face Hub вернул HTTP {resp.status_code}"
+
+    raw_items = resp.json()
+    if not isinstance(raw_items, list):
+        return [], None
+
+    entries: List[Dict[str, Any]] = []
+    seen: set = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or item.get("modelId") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        is_gated = bool(item.get("gated"))
+        short_name = mid.split("/", 1)[-1]
+        entries.append({
+            "model_id": mid,
+            "display_name": f"HF: {short_name}",
+            "provider_label": "Hugging Face (hf-inference)",
+            "preset": "huggingface",
+            "protocol": "hf_inference",
+            "base_url": eff_base,
+            "key_url": "https://huggingface.co/settings/tokens",
+            "requires_key": True,
+            "is_free": True,
+            "gated": is_gated,
+            "tier_note": (
+                "Живой hf-inference • требуется подтвердить лицензию на странице модели HF"
+                if is_gated
+                else "Живой hf-inference • работает по бесплатному HF Token"
+            ),
+        })
+    return entries, None
+
+
 def _detect_cloud_key_provider_mismatch(base_url: str, api_key: str) -> Optional[str]:
     """Проверяет явное несоответствие формата API-ключа и выбранного Base URL."""
     url = (base_url or "").strip().lower()
@@ -306,6 +504,507 @@ def parse_openrouter_free_models(payload: Any) -> list:
             "is_free": True,
         })
     return results
+
+
+def parse_openrouter_image_models(payload: Any, only_free: bool = False) -> list:
+    """
+    Извлекает из ответа OpenRouter GET /api/v1/models модели с генерацией изображений
+    (architecture.output_modalities содержит 'image' или modality содержит '->image').
+    """
+    raw_list = payload.get("data", []) if isinstance(payload, dict) else []
+    results = []
+    seen = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
+        out_mods = arch.get("output_modalities") or item.get("output_modalities") or []
+        modality = str(arch.get("modality") or item.get("modality") or "").lower()
+        has_image_out = (
+            isinstance(out_mods, list) and any(str(m).lower() == "image" for m in out_mods)
+        ) or ("->image" in modality) or ("+image" in modality and "text" in modality)
+        if not has_image_out:
+            continue
+
+        pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+        is_free = mid.endswith(":free") or bool(
+            pricing
+            and _is_zero_price(pricing.get("prompt"))
+            and _is_zero_price(pricing.get("completion"))
+            and _is_zero_price(pricing.get("image") if "image" in pricing else 0)
+        )
+        if only_free and not is_free:
+            continue
+
+        seen.add(mid)
+        display_name = str(item.get("name") or mid).strip() or mid
+        results.append({
+            "model_id": mid,
+            "display_name": display_name,
+            "provider_label": "OpenRouter",
+            "preset": "openrouter",
+            "protocol": "openrouter_chat",
+            "base_url": "https://openrouter.ai/api/v1",
+            "key_url": "https://openrouter.ai/settings/keys",
+            "requires_key": True,
+            "is_free": is_free,
+        })
+    return results
+
+
+class FreeCloudImageModelsWorker(QThread):
+    """Фоновый QThread(parent=None) для загрузки каталога облачных моделей генерации изображений."""
+
+    finished_sig = pyqtSignal(bool, list, str)
+
+    def __init__(
+        self,
+        preset: str = "openrouter",
+        base_url: str = "",
+        api_key: str = "",
+        timeout: float = 10.0,
+        extra_providers: Optional[list] = None,
+    ):
+        super().__init__(parent=None)
+        self._preset = (preset or "openrouter").strip().lower()
+        self._base_url = (base_url or "").strip().rstrip("/")
+        self._api_key = (api_key or "").strip()
+        self._timeout = float(timeout)
+        self._extra_providers = list(extra_providers or [])
+
+    def run(self):
+        if self.isInterruptionRequested():
+            return
+
+        import requests
+        collected = []
+        seen_keys = set()
+        notes = []
+        or_ok = False
+
+        def _append_entry(entry: dict):
+            k = (str(entry.get("preset") or "").lower(), str(entry.get("model_id") or "").strip())
+            if k[1] and k not in seen_keys:
+                seen_keys.add(k)
+                collected.append(dict(entry))
+
+        # 1. Публичный каталог OpenRouter image-capable моделей
+        try:
+            or_headers = {"Accept": "application/json"}
+            if self._preset == "openrouter" and self._api_key:
+                or_headers["Authorization"] = f"Bearer {self._api_key}"
+            resp = requests.get("https://openrouter.ai/api/v1/models", headers=or_headers, timeout=self._timeout)
+            if self.isInterruptionRequested():
+                return
+            if resp.status_code == 200:
+                or_img_models = parse_openrouter_image_models(resp.json(), only_free=False)
+                free_first = [m for m in or_img_models if m.get("is_free")]
+                paid_rest = [m for m in or_img_models if not m.get("is_free")]
+                for entry in free_first + (paid_rest[:25] if (self._preset == "openrouter" and self._api_key) else []):
+                    _append_entry(entry)
+                or_ok = True
+                notes.append(f"OpenRouter: {len(free_first)} free / {len(or_img_models)} img")
+        except Exception:
+            notes.append("OpenRouter недоступен")
+
+        if self.isInterruptionRequested():
+            return
+
+        # 2. Живые image-модели Gemini AI Studio при наличии ключа
+        probe_list = [(self._preset, self._base_url, self._api_key)] + list(self._extra_providers)
+        seen_probes = set()
+        for pid_c, purl_c, pkey_c in probe_list:
+            pid_c = str(pid_c or "").strip().lower()
+            purl_c = str(purl_c or "").strip().rstrip("/")
+            pkey_c = str(pkey_c or "").strip()
+            if not (pid_c and pkey_c) or pid_c in seen_probes:
+                continue
+            seen_probes.add(pid_c)
+            if pid_c == "gemini":
+                try:
+                    gr = requests.get(
+                        "https://generativelanguage.googleapis.com/v1beta/models",
+                        headers={"x-goog-api-key": pkey_c, "Accept": "application/json"},
+                        timeout=self._timeout,
+                    )
+                    if self.isInterruptionRequested():
+                        return
+                    if gr.status_code == 200:
+                        g_cnt = 0
+                        for item in (gr.json().get("models") or []):
+                            if not isinstance(item, dict):
+                                continue
+                            raw_n = str(item.get("name") or "").strip()
+                            cid = raw_n[7:] if raw_n.startswith("models/") else raw_n
+                            low = cid.lower()
+                            if not cid or not any(tok in low for tok in ("-image", "nano-banana", "imagen")):
+                                continue
+                            disp = str(item.get("displayName") or cid).strip()
+                            _append_entry({
+                                "model_id": cid,
+                                "display_name": f"Google: {disp}" if not disp.startswith("Google") else disp,
+                                "provider_label": "Google Gemini AI Studio",
+                                "preset": "gemini",
+                                "protocol": "gemini_native",
+                                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                                "key_url": "https://aistudio.google.com/api-keys",
+                                "requires_key": True,
+                                "is_free": False,
+                                "tier_note": "Квота image-моделей Google зависит от Cloud Billing (при limit=0 вернётся HTTP 429)",
+                            })
+                            g_cnt += 1
+                        if g_cnt:
+                            notes.append(f"Gemini Image: {g_cnt}")
+                except Exception:
+                    pass
+            elif pid_c == "cloudflare":
+                try:
+                    cf_entries, _cf_res_url, cf_err = fetch_cloudflare_live_image_models(
+                        base_url=purl_c,
+                        api_key=pkey_c,
+                        timeout=self._timeout,
+                    )
+                    if self.isInterruptionRequested():
+                        return
+                    if not cf_err and cf_entries:
+                        for cf_e in cf_entries:
+                            _append_entry(cf_e)
+                        notes.append(f"Cloudflare: {len(cf_entries)}")
+                except Exception:
+                    pass
+
+        # 2.5. Динамический список живых text-to-image моделей Hugging Face (hf-inference)
+        hf_key = ""
+        for pid_c, _purl_c, pkey_c in probe_list:
+            if str(pid_c or "").strip().lower() == "huggingface" and str(pkey_c or "").strip():
+                hf_key = str(pkey_c).strip()
+                break
+        try:
+            hf_live, hf_err = fetch_huggingface_live_image_models(api_key=hf_key, timeout=self._timeout)
+            if self.isInterruptionRequested():
+                return
+            if hf_live:
+                for hf_entry in hf_live:
+                    _append_entry(hf_entry)
+                notes.append(f"Hugging Face (live): {len(hf_live)}")
+            elif hf_err:
+                notes.append("HF Hub недоступен")
+            else:
+                notes.append("HF (hf-inference): 0")
+        except Exception:
+            notes.append("HF Hub недоступен")
+
+        # 3. Курируемый справочник стартовых и популярных image-моделей
+        for cur in CURATED_FREE_CLOUD_IMAGE_MODELS:
+            _append_entry(cur)
+
+        summary = f"Найдено image-моделей: {len(collected)} ({', '.join(notes)})" if notes else f"Image-моделей: {len(collected)}"
+        self.finished_sig.emit(or_ok or bool(collected), collected, summary)
+
+
+def fetch_cloudflare_live_image_models(
+    base_url: str,
+    api_key: str,
+    timeout: float = 10.0,
+) -> Tuple[List[Dict[str, Any]], Optional[str], Optional[str]]:
+    """
+    Запрашивает живые Text-to-Image модели из Cloudflare Workers AI по API токену.
+    Если Account ID в base_url ещё не указан, пытается автоматически получить его через /accounts.
+
+    Возвращает `(entries, resolved_run_base_url, error_message)`.
+    """
+    import requests
+    from utils.config_manager import parse_cloudflare_ai_base_url
+
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return [], None, "Введите API Token Cloudflare Workers AI."
+
+    headers = {"Authorization": f"Bearer {clean_key}", "Accept": "application/json"}
+    acc_id, run_base, acc_base = parse_cloudflare_ai_base_url(base_url)
+    resolved_url: Optional[str] = None
+
+    if not acc_id:
+        acc_resp = requests.get("https://api.cloudflare.com/client/v4/accounts", headers=headers, timeout=timeout)
+        if acc_resp.status_code in (401, 403):
+            return [], None, f"Ошибка авторизации Cloudflare Token (HTTP {acc_resp.status_code})."
+        if acc_resp.status_code == 200:
+            acc_items = (acc_resp.json() or {}).get("result") or []
+            if isinstance(acc_items, list) and acc_items and isinstance(acc_items[0], dict):
+                acc_id = str(acc_items[0].get("id") or "").strip()
+        if not acc_id:
+            return [], None, (
+                "Замените <ACCOUNT_ID> в Base URL на ваш Cloudflare Account ID (32 символа из дашборда Cloudflare)."
+            )
+        acc_base = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}"
+        run_base = f"{acc_base}/ai/run"
+        resolved_url = run_base
+
+    search_resp = requests.get(
+        f"{acc_base}/ai/models/search?task=Text-to-Image",
+        headers=headers,
+        timeout=timeout,
+    )
+    if search_resp.status_code in (401, 403):
+        return [], resolved_url, f"Ошибка авторизации Cloudflare Workers AI (HTTP {search_resp.status_code})."
+    if search_resp.status_code != 200:
+        return [], resolved_url, f"Cloudflare Workers AI вернул HTTP {search_resp.status_code}."
+
+    payload = search_resp.json() or {}
+    if isinstance(payload, dict) and payload.get("success") is False:
+        errs = payload.get("errors") or []
+        msg = errs[0].get("message") if (errs and isinstance(errs[0], dict)) else "ошибка API"
+        return [], resolved_url, f"Cloudflare API: {msg}"
+
+    raw_items = payload.get("result") if isinstance(payload, dict) else []
+    entries: List[Dict[str, Any]] = []
+    seen: set = set()
+    for item in (raw_items or []):
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("name") or item.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        props = item.get("properties") or []
+        is_deprecated = any(
+            isinstance(p, dict)
+            and str(p.get("property_id") or "").lower() == "deprecated"
+            and str(p.get("value") or "").lower() in ("true", "1", "yes")
+            for p in props
+        ) or ("deprecated" in str(item.get("tags") or "").lower())
+        if is_deprecated:
+            continue
+        seen.add(mid)
+        short_name = mid.split("/", 1)[-1] if "/" in mid else mid
+        entries.append({
+            "model_id": mid,
+            "display_name": f"Cloudflare: {short_name}",
+            "provider_label": "Cloudflare Workers AI",
+            "preset": "cloudflare",
+            "protocol": "cloudflare_workers_ai",
+            "base_url": run_base,
+            "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+            "requires_key": True,
+            "is_free": True,
+            "tier_note": "10 000 Neurons/день бесплатно без карты (Cloudflare Workers AI)",
+        })
+    return entries, resolved_url, None
+
+
+class _CloudImageModelsFetchWorker(QThread):
+    """Фоновый QThread(parent=None) для проверки подключения и загрузки облачных image-моделей."""
+
+    finished_sig = pyqtSignal(bool, list, str)
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 10.0, preset: str = ""):
+        super().__init__(parent=None)
+        self._base_url = (base_url or "").strip().rstrip("/")
+        self._api_key = (api_key or "").strip()
+        self._timeout = float(timeout)
+        self._preset = (preset or "").strip().lower()
+        self.fetched_meta: Dict[str, Dict[str, Any]] = {}
+        self.resolved_base_url: Optional[str] = None
+
+    def run(self):
+        if self.isInterruptionRequested():
+            return
+        if not self._base_url or not self._base_url.startswith(("https://", "http://")):
+            self.finished_sig.emit(False, [], "Укажите корректный Base URL (http:// или https://).")
+            return
+
+        from utils.config_manager import CLOUD_IMAGE_PROVIDER_METADATA
+        requires_key = bool(CLOUD_IMAGE_PROVIDER_METADATA.get(self._preset, {}).get("requires_key", True))
+        if requires_key and not self._api_key:
+            self.finished_sig.emit(False, [], "Введите API-ключ для проверки подключения.")
+            return
+
+        import requests
+        try:
+            # 0. Cloudflare Workers AI: /accounts/<id>/ai/models/search?task=Text-to-Image
+            if self._preset == "cloudflare" or "api.cloudflare.com" in self._base_url.lower():
+                cf_entries, cf_resolved_url, cf_err = fetch_cloudflare_live_image_models(
+                    base_url=self._base_url,
+                    api_key=self._api_key,
+                    timeout=self._timeout,
+                )
+                if cf_resolved_url:
+                    self.resolved_base_url = cf_resolved_url
+                if self.isInterruptionRequested():
+                    return
+                if cf_err:
+                    self.finished_sig.emit(False, [], cf_err)
+                    return
+                models = []
+                for entry in cf_entries:
+                    mid = entry["model_id"]
+                    models.append(mid)
+                    self.fetched_meta[mid] = entry
+                msg = (
+                    f"Cloudflare Workers AI подключён: найдено Text-to-Image моделей — {len(models)}."
+                    if models
+                    else "Cloudflare Workers AI подключён, но модели Text-to-Image не найдены — введите Model ID вручную."
+                )
+                self.finished_sig.emit(True, models, msg)
+                return
+
+            # 1. Hugging Face Inference: проверяем токен через whoami-v2 и запрашиваем живой список hf-inference
+            if self._preset == "huggingface":
+                resp = requests.get(
+                    "https://huggingface.co/api/whoami-v2",
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    timeout=self._timeout,
+                )
+                if resp.status_code in (401, 403):
+                    self.finished_sig.emit(False, [], f"Ошибка авторизации HF Token (HTTP {resp.status_code}).")
+                    return
+                if resp.status_code != 200:
+                    self.finished_sig.emit(False, [], f"Hugging Face вернул HTTP {resp.status_code}.")
+                    return
+                hf_live, hf_err = fetch_huggingface_live_image_models(
+                    base_url=self._base_url,
+                    api_key=self._api_key,
+                    timeout=self._timeout,
+                )
+                if self.isInterruptionRequested():
+                    return
+                models = []
+                for entry in hf_live:
+                    mid = entry["model_id"]
+                    models.append(mid)
+                    self.fetched_meta[mid] = entry
+                if models:
+                    msg = f"Токен Hugging Face подтверждён: найдено живых моделей hf-inference — {len(models)}."
+                elif hf_err:
+                    msg = f"Токен Hugging Face подтверждён, но не удалось загрузить каталог ({hf_err}). Введите Model ID вручную."
+                else:
+                    msg = "Токен Hugging Face подтверждён, но активных text-to-image моделей на hf-inference не найдено."
+                self.finished_sig.emit(True, models, msg)
+                return
+
+            # 2. Google Gemini AI Studio: /v1beta/models + фильтр -image / nano-banana / imagen
+            if self._preset == "gemini" or "generativelanguage.googleapis.com" in self._base_url.lower():
+                url_g = (
+                    f"{self._base_url}/models"
+                    if self._base_url.endswith("/v1beta")
+                    else "https://generativelanguage.googleapis.com/v1beta/models"
+                )
+                resp = requests.get(
+                    url_g,
+                    headers={"x-goog-api-key": self._api_key, "Accept": "application/json"},
+                    timeout=self._timeout,
+                )
+                if resp.status_code in (401, 403):
+                    self.finished_sig.emit(False, [], f"Ошибка авторизации (HTTP {resp.status_code}): проверьте ключ Google AI Studio.")
+                    return
+                if resp.status_code != 200:
+                    self.finished_sig.emit(False, [], f"Сервер Google вернул HTTP {resp.status_code}.")
+                    return
+                models = []
+                for item in (resp.json().get("models") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    raw_n = str(item.get("name") or "").strip()
+                    mid = raw_n[7:] if raw_n.startswith("models/") else raw_n
+                    low = mid.lower()
+                    if not mid or not any(tok in low for tok in ("-image", "nano-banana", "imagen")):
+                        continue
+                    if mid not in models:
+                        models.append(mid)
+                        self.fetched_meta[mid] = {
+                            "display_name": str(item.get("displayName") or mid).strip(),
+                            "preset": "gemini",
+                            "protocol": "gemini_native",
+                            "base_url": self._base_url,
+                        }
+                msg = (
+                    f"Подключение успешно: найдено image-моделей — {len(models)}."
+                    if models
+                    else "Подключение успешно, но image-модели не найдены — введите Model ID вручную."
+                )
+                self.finished_sig.emit(True, models, msg)
+                return
+
+            # 3. OpenRouter / Pollinations / Together / OpenAI / Custom -> GET /models
+            headers = {"Accept": "application/json"}
+            if self._api_key:
+                headers["Authorization"] = f"Bearer {self._api_key}"
+            resp = requests.get(f"{self._base_url}/models", headers=headers, timeout=self._timeout)
+            if resp.status_code in (401, 403):
+                self.finished_sig.emit(False, [], f"Ошибка авторизации (HTTP {resp.status_code}): проверьте API-ключ.")
+                return
+            if resp.status_code == 429:
+                self.finished_sig.emit(False, [], "Превышен лимит запросов (HTTP 429). Повторите позже.")
+                return
+            if resp.status_code != 200:
+                self.finished_sig.emit(False, [], f"Сервер вернул HTTP {resp.status_code}. Укажите Model ID вручную.")
+                return
+
+            payload = resp.json()
+            if self._preset == "openrouter" or "openrouter.ai" in self._base_url.lower():
+                or_imgs = parse_openrouter_image_models(payload, only_free=False)
+                models = []
+                for entry in or_imgs:
+                    mid = entry["model_id"]
+                    models.append(mid)
+                    self.fetched_meta[mid] = entry
+                self.finished_sig.emit(
+                    True,
+                    models,
+                    f"Подключение успешно: найдено image-моделей OpenRouter — {len(models)}."
+                    if models else "Подключение успешно, но image-модели не найдены.",
+                )
+                return
+
+            raw_list = payload.get("data", payload if isinstance(payload, list) else []) if isinstance(payload, (dict, list)) else []
+            all_ids = []
+            img_ids = []
+            for item in raw_list:
+                if isinstance(item, str):
+                    mid = item.strip()
+                    item_dict = {"id": mid}
+                elif isinstance(item, dict) and item.get("id"):
+                    mid = str(item["id"]).strip()
+                    item_dict = item
+                else:
+                    continue
+                if not mid or mid in all_ids:
+                    continue
+                all_ids.append(mid)
+                mtype = str(item_dict.get("type") or "").lower()
+                low = mid.lower()
+                is_img = (
+                    mtype == "image"
+                    or any(k in low for k in ("flux", "image", "dall-e", "sdxl", "stable-diffusion", "seedream", "kolors", "recraft", "ideogram", "turbo", "kontext"))
+                )
+                if is_img:
+                    img_ids.append(mid)
+                self.fetched_meta[mid] = {
+                    "display_name": str(item_dict.get("display_name") or item_dict.get("name") or mid).strip() or mid,
+                    "preset": self._preset,
+                    "protocol": str(CLOUD_IMAGE_PROVIDER_METADATA.get(self._preset, {}).get("protocol") or "openai_images"),
+                    "base_url": self._base_url,
+                }
+            models = img_ids if img_ids else all_ids
+            msg = (
+                f"Подключение успешно: загружено моделей — {len(models)}."
+                if models else "Подключение успешно, но список /models пуст. Введите Model ID вручную."
+            )
+            self.finished_sig.emit(True, models, msg)
+        except requests.exceptions.Timeout:
+            self.finished_sig.emit(False, [], "Таймаут подключения к облачному Image API (10 с).")
+        except requests.exceptions.ConnectionError:
+            self.finished_sig.emit(False, [], "Не удалось подключиться к указанному Base URL.")
+        except Exception as exc:
+            msg = str(exc)
+            try:
+                from services.bug_report_service import sanitize_text
+                msg = sanitize_text(msg)
+            except Exception:
+                pass
+            self.finished_sig.emit(False, [], f"Ошибка проверки подключения: {msg[:180]}")
 
 
 class FreeCloudModelsWorker(QThread):
@@ -618,6 +1317,7 @@ class SettingsDialog(FramelessDialog):
     ROUTE_DIALOGS = "dialogs"
     ROUTE_HELP = "help"
     ROUTE_CLOUD = "cloud"
+    ROUTE_CLOUD_IMAGE = "cloud_image"
 
     def __init__(self, parent: Optional[QWidget] = None):
         # Изолируем owner HWND от MainWindow (как в ImagePreviewDialog), чтобы
@@ -821,12 +1521,13 @@ class SettingsDialog(FramelessDialog):
         root_layout.addWidget(self.titleBar)
         root_layout.addWidget(body_widget, 1)
 
-        # Построение 5 разделов
+        # Построение 6 разделов
         self._build_system_page()
         self._build_appearance_page()
         self._build_dialogs_page()
         self._build_help_page()
         self._build_cloud_page()
+        self._build_cloud_image_page()
 
         # Регистрация элементов навигации
         self.nav_panel.addItem(
@@ -859,6 +1560,12 @@ class SettingsDialog(FramelessDialog):
             text="Настройка облачных моделей",
             onClick=lambda: self.switch_to_page(4)
         )
+        self.nav_panel.addItem(
+            routeKey=self.ROUTE_CLOUD_IMAGE,
+            icon=FIF.PHOTO,
+            text="Облачные модели генерации изображения",
+            onClick=lambda: self.switch_to_page(5)
+        )
 
         # Выбираем первую категорию по умолчанию
         self.switch_to_page(0)
@@ -873,6 +1580,7 @@ class SettingsDialog(FramelessDialog):
                 self.ROUTE_DIALOGS,
                 self.ROUTE_HELP,
                 self.ROUTE_CLOUD,
+                self.ROUTE_CLOUD_IMAGE,
             ]
             if index < len(keys):
                 self.nav_panel.setCurrentItem(keys[index])
@@ -884,6 +1592,14 @@ class SettingsDialog(FramelessDialog):
                 self._cloud_tab_auto_fetched = True
                 if hasattr(self, "_resolve_effective_cloud_key") and self._resolve_effective_cloud_key():
                     QTimer.singleShot(120, lambda: self._on_cloud_test_clicked(auto=True))
+            elif (
+                index == 5
+                and not getattr(self, "_cloud_img_tab_auto_fetched", False)
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+            ):
+                self._cloud_img_tab_auto_fetched = True
+                if hasattr(self, "_resolve_effective_cloud_image_key") and self._resolve_effective_cloud_image_key():
+                    QTimer.singleShot(120, lambda: self._on_cloud_image_test_clicked(auto=True))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -920,13 +1636,19 @@ class SettingsDialog(FramelessDialog):
                     self.move(geo.topLeft())
 
     def _stop_cloud_worker(self):
-        deb_timer = getattr(self, "_cloud_key_debounce_timer", None)
-        if deb_timer is not None:
-            try:
-                deb_timer.stop()
-            except RuntimeError:
-                pass
-        for attr in ("_cloud_fetch_worker", "_free_models_worker"):
+        for t_attr in ("_cloud_key_debounce_timer", "_cloud_img_key_debounce_timer"):
+            deb_timer = getattr(self, t_attr, None)
+            if deb_timer is not None:
+                try:
+                    deb_timer.stop()
+                except RuntimeError:
+                    pass
+        for attr in (
+            "_cloud_fetch_worker",
+            "_free_models_worker",
+            "_cloud_image_fetch_worker",
+            "_free_image_models_worker",
+        ):
             worker = getattr(self, attr, None)
             if worker is not None:
                 try:
@@ -1018,6 +1740,16 @@ class SettingsDialog(FramelessDialog):
         )
         self.card_cloud_models.clicked.connect(lambda: self.switch_to_page(4))
         group_models.addSettingCard(self.card_cloud_models)
+
+        self.card_cloud_image_models = PushSettingCard(
+            text="Настроить",
+            icon=FIF.PHOTO,
+            title="Облачные модели генерации изображения",
+            content="Генерация картинок по API (Google Nano Banana, OpenRouter, FLUX) вместо SD Forge",
+            parent=group_models
+        )
+        self.card_cloud_image_models.clicked.connect(lambda: self.switch_to_page(5))
+        group_models.addSettingCard(self.card_cloud_image_models)
 
         self.card_forge_settings = PushSettingCard(
             text="Настроить",
@@ -2583,6 +3315,1099 @@ class SettingsDialog(FramelessDialog):
             self.lbl_cloud_status.setText("✅ Настройки облачных моделей сохранены.")
             self.lbl_cloud_status.setStyleSheet("color: #10B981; font-size: 12px;")
             show_toast(self, "Настройка облачных моделей", "Настройки успешно сохранены.", kind="success")
+
+    # =========================================================================
+    # Страница 6: Облачные модели генерации изображения (замена SD WebUI Forge)
+    # =========================================================================
+    def _build_quick_key_rows_into(
+        self,
+        quick_box: QWidget,
+        quick_lay: QVBoxLayout,
+        presets: tuple,
+        metadata_map: Dict[str, Dict[str, Any]],
+        section_cfg: Dict[str, Any],
+        target_rows_dict: Dict[str, Dict[str, Any]],
+        on_apply_fn,
+    ):
+        from utils.config_manager import get_cloud_key_for_preset
+        for q_pid in presets:
+            pmeta = metadata_map.get(q_pid, {})
+            q_label = str(pmeta.get("label") or q_pid)
+            q_url = str(pmeta.get("key_url") or "")
+            q_note = str(pmeta.get("free_tier_note") or "")
+            has_q_key = bool(get_cloud_key_for_preset(section_cfg, q_pid))
+
+            q_row = QHBoxLayout()
+            q_row.setSpacing(8)
+
+            lbl_prov = CaptionLabel(f"{q_label}", quick_box)
+            lbl_prov.setFixedWidth(185)
+            lbl_prov.setStyleSheet("color: #E2E8F0; font-weight: 600; font-size: 12px;")
+            lbl_prov.setToolTip(q_note)
+            q_row.addWidget(lbl_prov)
+
+            lbl_state = CaptionLabel("✅ Ключ сохранён" if has_q_key else "Нужен ключ", quick_box)
+            lbl_state.setFixedWidth(98)
+            lbl_state.setStyleSheet(
+                f"color: {'#10B981' if has_q_key else '#F59E0B'}; font-size: 11px; font-weight: 600;"
+            )
+            lbl_state.setToolTip(q_note)
+            q_row.addWidget(lbl_state)
+
+            btn_link = PushButton("Получить ключ ↗", quick_box)
+            btn_link.setFixedWidth(122)
+            btn_link.clicked.connect(lambda _=False, u=q_url: self._open_external_url(u))
+            q_row.addWidget(btn_link)
+
+            edit_qkey = PasswordLineEdit(quick_box)
+            edit_qkey.setMinimumWidth(145)
+            edit_qkey.setPlaceholderText("Ключ сохранён (заменить...)" if has_q_key else "Вставьте ключ...")
+            q_row.addWidget(edit_qkey, 1)
+
+            btn_apply = PushButton("Применить", quick_box)
+            btn_apply.setFixedWidth(88)
+            btn_apply.clicked.connect(lambda _=False, pid=q_pid, ed=edit_qkey: on_apply_fn(pid, ed))
+            q_row.addWidget(btn_apply)
+
+            target_rows_dict[q_pid] = {"label_state": lbl_state, "edit": edit_qkey}
+            quick_lay.addLayout(q_row)
+
+    def _build_cloud_image_page(self):
+        from utils.config_manager import (
+            CLOUD_IMAGE_PROVIDER_METADATA,
+            ConfigManager,
+            get_cloud_image_key_for_preset,
+        )
+
+        page = SingleDirectionScrollArea(self)
+        page.setWidgetResizable(True)
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(28, 20, 28, 24)
+        layout.setSpacing(14)
+
+        hdr = SubtitleLabel("🖼️ Облачные модели генерации изображения", container)
+        hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
+        layout.addWidget(hdr)
+
+        desc = CaptionLabel(
+            "Облачная генерация артов, фонов сцен и иллюстраций (Cloudflare Workers AI, Pollinations, Hugging Face, Gemini Nano Banana, OpenRouter, Together, OpenAI) вместо локального SD WebUI Forge",
+            container,
+        )
+        desc.setStyleSheet("color: #94A3B8; font-size: 13px; margin-bottom: 2px;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        cfg = ConfigManager.load_config()
+        cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
+        cur_preset = str(cloud_img_cfg.get("preset") or "openrouter").strip().lower()
+        cur_plain_key = get_cloud_image_key_for_preset(cloud_img_cfg, cur_preset)
+        keys_map = cloud_img_cfg.get("api_keys_by_preset") if isinstance(cloud_img_cfg.get("api_keys_by_preset"), dict) else {}
+        self._cloud_img_saved_enc_key = str(keys_map.get(cur_preset) or cloud_img_cfg.get("api_key") or "").strip()
+        self._cloud_img_model_meta: Dict[str, Dict[str, Any]] = {}
+        self._free_image_models_catalog: list = list(CURATED_FREE_CLOUD_IMAGE_MODELS)
+        self._free_image_model_cards: list = []
+        self._free_img_tab_auto_fetched: bool = False
+        self._cloud_img_tab_auto_fetched: bool = False
+        self._cloud_img_test_silent: bool = False
+        self._quick_image_key_rows: Dict[str, Dict[str, Any]] = {}
+        has_saved_key = bool(cur_plain_key)
+
+        self._cloud_img_key_debounce_timer = QTimer(self)
+        self._cloud_img_key_debounce_timer.setSingleShot(True)
+        self._cloud_img_key_debounce_timer.setInterval(750)
+        self._cloud_img_key_debounce_timer.timeout.connect(lambda: self._on_cloud_image_test_clicked(auto=True))
+
+        self.lbl_active_cloud_image_model = QLabel(container)
+        self.lbl_active_cloud_image_model.setObjectName("ActiveCloudImageModelLabel")
+        self.lbl_active_cloud_image_model.setWordWrap(True)
+        self.lbl_active_cloud_image_model.setStyleSheet(
+            "background-color: rgba(168, 85, 247, 0.10); "
+            "border: 1px solid rgba(168, 85, 247, 0.30); "
+            "border-radius: 8px; padding: 8px 12px; "
+            "color: #E2E8F0; font-size: 12px; font-weight: 600;"
+        )
+        init_mid = str(cloud_img_cfg.get("model_id") or "").strip()
+        init_disp = str(cloud_img_cfg.get("model_display_name") or "").strip() or init_mid
+        self._update_active_cloud_image_model_label(init_disp, init_mid)
+        layout.addWidget(self.lbl_active_cloud_image_model)
+
+        group_mode = SettingCardGroup("Режим генерации изображений", container)
+        self.switch_cloud_image_enabled = SwitchSettingCard(
+            icon=FIF.PHOTO,
+            title="Облачная генерация изображений (вместо SD Forge)",
+            content="При включении все арты и фоны сцен создаются в облаке без запуска SD Forge и без выгрузки локальной LLM из VRAM.",
+            parent=group_mode,
+        )
+        self.switch_cloud_image_enabled.blockSignals(True)
+        self.switch_cloud_image_enabled.setChecked(bool(cloud_img_cfg.get("enabled", False)))
+        self.switch_cloud_image_enabled.blockSignals(False)
+        self.switch_cloud_image_enabled.checkedChanged.connect(self._on_cloud_image_enabled_toggled)
+        group_mode.addSettingCard(self.switch_cloud_image_enabled)
+        layout.addWidget(group_mode)
+
+        self.cloud_img_sub_nav = SegmentedWidget(container)
+        self.cloud_img_sub_stack = QStackedWidget(container)
+
+        self.cloud_img_sub_nav.addItem(
+            routeKey="img_connection",
+            text="Подключение и модель",
+            onClick=lambda: self._switch_cloud_image_subtab(0),
+        )
+        self.cloud_img_sub_nav.addItem(
+            routeKey="img_free",
+            text="Бесплатные модели",
+            onClick=lambda: self._switch_cloud_image_subtab(1),
+        )
+        self.cloud_img_sub_nav.setCurrentItem("img_connection")
+        layout.addWidget(self.cloud_img_sub_nav)
+        layout.addWidget(self.cloud_img_sub_stack, 1)
+
+        # --- Подвкладка 0: Подключение и модель ---
+        conn_w = QWidget(container)
+        conn_l = QVBoxLayout(conn_w)
+        conn_l.setContentsMargins(0, 4, 0, 0)
+        conn_l.setSpacing(12)
+
+        group_conn = SettingCardGroup("Провайдер и модель генерации изображений", conn_w)
+
+        def _make_img_card(icon, title: str, content: str, widget: QWidget) -> SettingCard:
+            card = SettingCard(icon=icon, title=title, content=content, parent=group_conn)
+            widget.setMinimumWidth(270)
+            card.hBoxLayout.addWidget(widget)
+            card.hBoxLayout.addSpacing(16)
+            return card
+
+        self.combo_cloud_image_preset = ComboBox(conn_w)
+        for _pid, label, _url, _proto in CLOUD_IMAGE_PROVIDER_PRESETS:
+            self.combo_cloud_image_preset.addItem(label, userData=_pid)
+        preset_idx = next(
+            (i for i, (pid, _, _, _) in enumerate(CLOUD_IMAGE_PROVIDER_PRESETS) if pid == cur_preset),
+            0,
+        )
+        self.combo_cloud_image_preset.blockSignals(True)
+        self.combo_cloud_image_preset.setCurrentIndex(preset_idx)
+        self.combo_cloud_image_preset.blockSignals(False)
+        self.combo_cloud_image_preset.currentIndexChanged.connect(self._on_cloud_image_preset_changed)
+        group_conn.addSettingCard(
+            _make_img_card(
+                FIF.GLOBE,
+                "Провайдер",
+                "Выберите API генерации картинок (ключи каждого сервиса сохраняются отдельно в DPAPI)",
+                self.combo_cloud_image_preset,
+            )
+        )
+
+        self.edit_cloud_image_url = LineEdit(conn_w)
+        self.edit_cloud_image_url.setPlaceholderText("https://openrouter.ai/api/v1")
+        self.edit_cloud_image_url.setText(str(cloud_img_cfg.get("base_url") or "https://openrouter.ai/api/v1"))
+        group_conn.addSettingCard(
+            _make_img_card(
+                FIF.LINK if hasattr(FIF, "LINK") else FIF.GLOBE,
+                "Base URL",
+                "Базовый URL выбранного сервиса (подставляется автоматически)",
+                self.edit_cloud_image_url,
+            )
+        )
+
+        img_key_row_w = QWidget(conn_w)
+        img_key_row_l = QHBoxLayout(img_key_row_w)
+        img_key_row_l.setContentsMargins(0, 0, 0, 0)
+        img_key_row_l.setSpacing(6)
+
+        self.edit_cloud_image_api_key = PasswordLineEdit(img_key_row_w)
+        cur_lbl = str(CLOUD_IMAGE_PROVIDER_METADATA.get(cur_preset, {}).get("label") or cur_preset)
+        self.edit_cloud_image_api_key.setPlaceholderText(
+            f"Ключ {cur_lbl} сохранён в DPAPI"
+            if has_saved_key
+            else f"Вставьте ключ {cur_lbl}..."
+        )
+        self.edit_cloud_image_api_key.textChanged.connect(self._on_cloud_image_api_key_text_changed)
+        img_key_row_l.addWidget(self.edit_cloud_image_api_key, 1)
+
+        self.btn_cloud_image_copy_llm_key = PushButton("Из Cloud LLM", img_key_row_w)
+        self.btn_cloud_image_copy_llm_key.setFixedWidth(104)
+        self.btn_cloud_image_copy_llm_key.clicked.connect(self._on_copy_cloud_llm_key_for_image)
+        img_key_row_l.addWidget(self.btn_cloud_image_copy_llm_key)
+
+        self.btn_cloud_image_get_key = PushButton("Получить ключ ↗", img_key_row_w)
+        self.btn_cloud_image_get_key.setFixedWidth(124)
+        self.btn_cloud_image_get_key.clicked.connect(self._on_cloud_image_open_key_page)
+        img_key_row_l.addWidget(self.btn_cloud_image_get_key)
+        self._update_cloud_image_key_buttons(cur_preset, cfg)
+
+        img_key_card = SettingCard(
+            icon=FIF.CERTIFICATE if hasattr(FIF, "CERTIFICATE") else FIF.VPN,
+            title="API Key",
+            content="Шифруется в DPAPI; если ключ уже добавлен в Cloud LLM (Google/OpenRouter/HF), можно скопировать в 1 клик",
+            parent=group_conn,
+        )
+        img_key_row_w.setMinimumWidth(400)
+        img_key_card.hBoxLayout.addWidget(img_key_row_w)
+        img_key_card.hBoxLayout.addSpacing(16)
+        group_conn.addSettingCard(img_key_card)
+
+        self.combo_cloud_image_model = EditableComboBox(conn_w)
+        self.combo_cloud_image_model.setPlaceholderText("Например: flux (Pollinations) или stabilityai/stable-diffusion-3-medium-diffusers")
+        self._populate_cloud_image_model_combo_for_preset(cur_preset, cloud_img_cfg)
+        group_conn.addSettingCard(
+            _make_img_card(
+                FIF.PALETTE,
+                "Model ID",
+                "Доступные image-модели подтягиваются по ключу (или введите ID вручную)",
+                self.combo_cloud_image_model,
+            )
+        )
+
+        self.combo_cloud_image_ar = ComboBox(conn_w)
+        for label, ar_val in CLOUD_IMAGE_ASPECT_RATIOS:
+            self.combo_cloud_image_ar.addItem(label, userData=ar_val)
+        cur_ar = str(cloud_img_cfg.get("default_aspect_ratio") or "auto").strip()
+        ar_idx = next((i for i, (_, v) in enumerate(CLOUD_IMAGE_ASPECT_RATIOS) if v == cur_ar), 0)
+        self.combo_cloud_image_ar.setCurrentIndex(ar_idx)
+        group_conn.addSettingCard(
+            _make_img_card(
+                FIF.ASPECT_RATIO if hasattr(FIF, "ASPECT_RATIO") else FIF.PHOTO,
+                "Соотношение сторон",
+                "Автоматически из промпта Арт-директора или фиксированный формат кадра",
+                self.combo_cloud_image_ar,
+            )
+        )
+
+        conn_l.addWidget(group_conn)
+
+        img_action_row = QHBoxLayout()
+        img_action_row.setSpacing(10)
+
+        self.btn_cloud_image_test = PushButton(FIF.SYNC, "Проверить и загрузить модели", conn_w)
+        self.btn_cloud_image_test.clicked.connect(lambda _=False: self._on_cloud_image_test_clicked(auto=False))
+        img_action_row.addWidget(self.btn_cloud_image_test)
+
+        self.lbl_cloud_image_status = CaptionLabel("", conn_w)
+        self.lbl_cloud_image_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        self.lbl_cloud_image_status.setWordWrap(True)
+        img_action_row.addWidget(self.lbl_cloud_image_status, 1)
+
+        self.btn_cloud_image_save = PrimaryPushButton(FIF.ACCEPT, "Сохранить", conn_w)
+        self.btn_cloud_image_save.clicked.connect(self._on_cloud_image_save_clicked)
+        img_action_row.addWidget(self.btn_cloud_image_save)
+
+        conn_l.addLayout(img_action_row)
+        conn_l.addStretch(1)
+        self.cloud_img_sub_stack.addWidget(conn_w)
+
+        # --- Подвкладка 1: Бесплатные модели ---
+        free_w = QWidget(container)
+        free_l = QVBoxLayout(free_w)
+        free_l.setContentsMargins(0, 4, 0, 0)
+        free_l.setSpacing(10)
+
+        free_notice = CaptionLabel(
+            "Бесплатный старт без карты дают Cloudflare Workers AI (10 000 Neurons/день на FLUX.1 Schnell / SDXL Lightning / Lucid Origin), "
+            "Pollinations.ai (баланс Pollen) и Hugging Face (активные модели hf-inference подгружаются вживую; для gated-моделей нужно подтвердить лицензию на HF). "
+            "Google AI Studio (Nano Banana) и Together AI / OpenRouter обычно требуют привязанный биллинг или баланс.",
+            free_w,
+        )
+        free_notice.setWordWrap(True)
+        free_notice.setStyleSheet(
+            "background-color: rgba(168, 85, 247, 0.08); "
+            "border: 1px solid rgba(168, 85, 247, 0.25); "
+            "border-radius: 8px; padding: 8px 12px; color: #CBD5E1; font-size: 12px;"
+        )
+        free_l.addWidget(free_notice)
+
+        quick_box = QFrame(free_w)
+        quick_box.setProperty("class", "FreeModelCard")
+        quick_lay = QVBoxLayout(quick_box)
+        quick_lay.setContentsMargins(12, 10, 12, 10)
+        quick_lay.setSpacing(6)
+        quick_hdr = BodyLabel("🔑 Быстрая настройка ключей для бесплатных image-моделей", quick_box)
+        quick_hdr.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 12px;")
+        quick_lay.addWidget(quick_hdr)
+
+        self._build_quick_key_rows_into(
+            quick_box,
+            quick_lay,
+            _FREE_IMAGE_KEY_GUIDE_PRESETS,
+            CLOUD_IMAGE_PROVIDER_METADATA,
+            cloud_img_cfg,
+            self._quick_image_key_rows,
+            self._on_quick_free_image_key_apply,
+        )
+        free_l.addWidget(quick_box)
+
+        free_toolbar = QHBoxLayout()
+        free_toolbar.setSpacing(8)
+
+        self.edit_free_image_search = SearchLineEdit(free_w)
+        self.edit_free_image_search.setPlaceholderText("Поиск image-модели (FLUX, Nano Banana, SDXL, OpenRouter)...")
+        self.edit_free_image_search.textChanged.connect(self._filter_free_image_models_list)
+        free_toolbar.addWidget(self.edit_free_image_search, 1)
+
+        self.combo_free_image_filter = ComboBox(free_w)
+        self.combo_free_image_filter.addItem("Все модели", userData="all")
+        self.combo_free_image_filter.addItem("Где уже есть ключ", userData="ready")
+        self.combo_free_image_filter.currentIndexChanged.connect(
+            lambda _i=0: self._filter_free_image_models_list(self.edit_free_image_search.text())
+        )
+        free_toolbar.addWidget(self.combo_free_image_filter)
+
+        self.btn_refresh_free_image_models = PushButton(FIF.SYNC, "Обновить список моделей", free_w)
+        self.btn_refresh_free_image_models.clicked.connect(self._on_refresh_free_image_models_clicked)
+        free_toolbar.addWidget(self.btn_refresh_free_image_models)
+        free_l.addLayout(free_toolbar)
+
+        self.lbl_free_image_status = CaptionLabel(
+            "Каталог бесплатных и стартовых облачных генераторов изображений",
+            free_w,
+        )
+        self.lbl_free_image_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        self.lbl_free_image_status.setWordWrap(True)
+        free_l.addWidget(self.lbl_free_image_status)
+
+        self.free_image_models_container = QWidget(free_w)
+        self.free_image_models_list_layout = QVBoxLayout(self.free_image_models_container)
+        self.free_image_models_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.free_image_models_list_layout.setSpacing(8)
+        self.free_image_models_list_layout.addStretch(1)
+        free_l.addWidget(self.free_image_models_container, 1)
+
+        self.cloud_img_sub_stack.addWidget(free_w)
+        self._render_free_image_models_list(self._free_image_models_catalog)
+
+        page.setWidget(container)
+        self.stacked_widget.addWidget(page)
+
+    def _update_active_cloud_image_model_label(self, display_name: str, model_id: str = ""):
+        if not hasattr(self, "lbl_active_cloud_image_model"):
+            return
+        name = (display_name or model_id or "").strip()
+        if name:
+            suffix = f" ({model_id})" if model_id and model_id != name else ""
+            self.lbl_active_cloud_image_model.setText(f"🖼️ Активная облачная модель изображений: {name}{suffix}")
+        else:
+            self.lbl_active_cloud_image_model.setText("🖼️ Активная облачная модель изображений: не выбрана")
+
+    def _switch_cloud_image_subtab(self, index: int):
+        if not hasattr(self, "cloud_img_sub_stack"):
+            return
+        self.cloud_img_sub_stack.setCurrentIndex(index)
+        key = "img_connection" if index == 0 else "img_free"
+        if hasattr(self, "cloud_img_sub_nav"):
+            self.cloud_img_sub_nav.setCurrentItem(key)
+        if index == 1 and not getattr(self, "_free_img_tab_auto_fetched", False):
+            self._free_img_tab_auto_fetched = True
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                self._on_refresh_free_image_models_clicked()
+
+    def _update_cloud_image_key_buttons(self, preset: str, cfg: Optional[Dict[str, Any]] = None):
+        from utils.config_manager import CLOUD_IMAGE_PROVIDER_METADATA, ConfigManager, get_cloud_key_for_preset
+        pid = (preset or "").strip().lower()
+        meta = CLOUD_IMAGE_PROVIDER_METADATA.get(pid, {})
+        url = str(meta.get("key_url") or "").strip()
+        self._current_cloud_image_key_url = url
+        if hasattr(self, "btn_cloud_image_get_key"):
+            self.btn_cloud_image_get_key.setVisible(bool(url))
+            if url:
+                self.btn_cloud_image_get_key.setToolTip(f"Открыть страницу получения API-ключа: {url}")
+        if hasattr(self, "btn_cloud_image_copy_llm_key"):
+            data = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+            llm_cfg = data.get("cloud_api") if isinstance(data, dict) else {}
+            has_llm_key = bool(pid in ("gemini", "openrouter", "huggingface", "openai") and get_cloud_key_for_preset(llm_cfg, pid))
+            self.btn_cloud_image_copy_llm_key.setVisible(has_llm_key)
+
+    def _on_cloud_image_open_key_page(self):
+        self._open_external_url(getattr(self, "_current_cloud_image_key_url", ""))
+
+    def _on_copy_cloud_llm_key_for_image(self):
+        from utils.config_manager import CLOUD_IMAGE_PROVIDER_METADATA, ConfigManager, get_cloud_key_for_preset
+        idx_p = self.combo_cloud_image_preset.currentIndex()
+        pid = CLOUD_IMAGE_PROVIDER_PRESETS[idx_p][0] if 0 <= idx_p < len(CLOUD_IMAGE_PROVIDER_PRESETS) else "openrouter"
+        cfg = ConfigManager.load_config()
+        llm_key = get_cloud_key_for_preset(cfg.get("cloud_api"), pid)
+        if not llm_key:
+            show_toast(self, "Ключ не найден", "В разделе Cloud LLM нет сохранённого ключа для этого провайдера.", kind="warning")
+            return
+        self.edit_cloud_image_api_key.setText(llm_key)
+        p_lbl = str(CLOUD_IMAGE_PROVIDER_METADATA.get(pid, {}).get("label") or pid)
+        show_toast(self, "Ключ скопирован", f"Подставлен ключ {p_lbl} из Cloud LLM. Нажмите «Сохранить» или проверьте модели.", kind="info")
+
+    def _populate_cloud_image_model_combo_for_preset(self, preset: str, cloud_img_cfg: Dict[str, Any]):
+        pid = (preset or "openrouter").strip().lower()
+        active_preset = str(cloud_img_cfg.get("preset") or "openrouter").strip().lower()
+        saved_mid = str(cloud_img_cfg.get("model_id") or "").strip() if pid == active_preset else ""
+        seen = []
+        if saved_mid:
+            seen.append(saved_mid)
+        models_by_preset = cloud_img_cfg.get("models_by_preset") if isinstance(cloud_img_cfg.get("models_by_preset"), dict) else {}
+        for entry in (models_by_preset.get(pid) or []):
+            mid = str(entry.get("model_id") if isinstance(entry, dict) else entry or "").strip()
+            if mid:
+                if isinstance(entry, dict):
+                    self._cloud_img_model_meta[mid] = dict(entry)
+                if mid not in seen:
+                    seen.append(mid)
+        for cur in CURATED_FREE_CLOUD_IMAGE_MODELS:
+            if cur.get("preset") == pid and cur["model_id"] not in seen:
+                seen.append(cur["model_id"])
+                self._cloud_img_model_meta.setdefault(cur["model_id"], dict(cur))
+        self.combo_cloud_image_model.blockSignals(True)
+        self.combo_cloud_image_model.clear()
+        if seen:
+            self.combo_cloud_image_model.addItems(seen)
+        if saved_mid:
+            self.combo_cloud_image_model.setText(saved_mid)
+        elif seen:
+            self.combo_cloud_image_model.setText(seen[0])
+        self.combo_cloud_image_model.blockSignals(False)
+
+    def _on_cloud_image_api_key_text_changed(self, text: str):
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        if len((text or "").strip()) >= 16 and self.edit_cloud_image_url.text().strip().startswith(("http://", "https://")):
+            self._cloud_img_key_debounce_timer.start()
+        else:
+            self._cloud_img_key_debounce_timer.stop()
+
+    def _resolve_effective_cloud_image_key(self) -> str:
+        from utils.config_manager import dpapi_decrypt
+        entered = self.edit_cloud_image_api_key.text().strip()
+        if entered:
+            return entered
+        return dpapi_decrypt(getattr(self, "_cloud_img_saved_enc_key", ""))
+
+    def _on_cloud_image_preset_changed(self, index: int):
+        if not (0 <= index < len(CLOUD_IMAGE_PROVIDER_PRESETS)):
+            return
+        from utils.config_manager import ConfigManager, get_cloud_image_key_for_preset, parse_cloudflare_ai_base_url
+        pid, label, default_url, _proto = CLOUD_IMAGE_PROVIDER_PRESETS[index]
+        cfg = ConfigManager.load_config()
+        cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
+        if pid != "custom" and default_url:
+            saved_url = str(cloud_img_cfg.get("base_url") or "").strip()
+            if pid == "cloudflare" and parse_cloudflare_ai_base_url(saved_url)[0]:
+                self.edit_cloud_image_url.setText(parse_cloudflare_ai_base_url(saved_url)[1])
+            else:
+                self.edit_cloud_image_url.setText(default_url)
+        self._update_cloud_image_key_buttons(pid, cfg)
+
+        keys_map = cloud_img_cfg.get("api_keys_by_preset") if isinstance(cloud_img_cfg.get("api_keys_by_preset"), dict) else {}
+        plain_k = get_cloud_image_key_for_preset(cloud_img_cfg, pid)
+        self._cloud_img_saved_enc_key = str(
+            keys_map.get(pid) or (cloud_img_cfg.get("api_key") if pid == cloud_img_cfg.get("preset") else "") or ""
+        ).strip()
+        if not self.edit_cloud_image_api_key.text().strip():
+            self.edit_cloud_image_api_key.setPlaceholderText(
+                f"Ключ {label} сохранён в DPAPI" if plain_k else f"Вставьте ключ {label}..."
+            )
+        self._populate_cloud_image_model_combo_for_preset(pid, cloud_img_cfg)
+        if plain_k and not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._on_cloud_image_test_clicked(auto=True)
+
+    def _on_cloud_image_test_clicked(self, auto: bool = False):
+        if getattr(self, "_cloud_image_fetch_worker", None) and self._cloud_image_fetch_worker.isRunning():
+            return
+        base_url = self.edit_cloud_image_url.text().strip()
+        api_key = self._resolve_effective_cloud_image_key()
+        idx_p = self.combo_cloud_image_preset.currentIndex()
+        preset_id = CLOUD_IMAGE_PROVIDER_PRESETS[idx_p][0] if 0 <= idx_p < len(CLOUD_IMAGE_PROVIDER_PRESETS) else ""
+        if auto and (not api_key or not base_url.startswith(("http://", "https://"))):
+            return
+        self._cloud_img_test_silent = bool(auto)
+        self.btn_cloud_image_test.setEnabled(False)
+        self.lbl_cloud_image_status.setText("⏳ Проверка подключения и загрузка image-моделей...")
+        self.lbl_cloud_image_status.setStyleSheet("color: #38BDF8; font-size: 12px;")
+
+        worker = _CloudImageModelsFetchWorker(base_url=base_url, api_key=api_key, timeout=10.0, preset=preset_id)
+        self._cloud_image_fetch_worker = worker
+        worker.finished_sig.connect(self._on_cloud_image_fetch_finished)
+        worker.start()
+
+    def _on_cloud_image_fetch_finished(self, ok: bool, models: list, message: str):
+        from utils.config_manager import CLOUD_IMAGE_PROVIDER_METADATA, ConfigManager
+        self.btn_cloud_image_test.setEnabled(True)
+        silent = bool(getattr(self, "_cloud_img_test_silent", False))
+        self._cloud_img_test_silent = False
+
+        worker = getattr(self, "_cloud_image_fetch_worker", None)
+        worker_preset = ""
+        resolved_cf_url = ""
+        if worker is not None:
+            worker_preset = str(getattr(worker, "_preset", "") or "").strip().lower()
+            resolved_cf_url = str(getattr(worker, "resolved_base_url", "") or "").strip()
+            fetched_meta = getattr(worker, "fetched_meta", None)
+            if isinstance(fetched_meta, dict):
+                self._cloud_img_model_meta.update(fetched_meta)
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
+            self._cloud_image_fetch_worker = None
+
+        if resolved_cf_url and hasattr(self, "edit_cloud_image_url"):
+            self.edit_cloud_image_url.setText(resolved_cf_url)
+
+        if ok:
+            self.lbl_cloud_image_status.setText(f"✅ {message}")
+            self.lbl_cloud_image_status.setStyleSheet("color: #10B981; font-size: 12px;")
+            if models:
+                cur_text = self.combo_cloud_image_model.currentText().strip()
+                self.combo_cloud_image_model.blockSignals(True)
+                self.combo_cloud_image_model.clear()
+                self.combo_cloud_image_model.addItems(models)
+                if cur_text:
+                    if cur_text not in models:
+                        self.combo_cloud_image_model.addItem(cur_text)
+                    self.combo_cloud_image_model.setText(cur_text)
+                else:
+                    self.combo_cloud_image_model.setText(models[0])
+                self.combo_cloud_image_model.blockSignals(False)
+
+                idx_p = self.combo_cloud_image_preset.currentIndex()
+                preset_id = worker_preset or (
+                    CLOUD_IMAGE_PROVIDER_PRESETS[idx_p][0] if 0 <= idx_p < len(CLOUD_IMAGE_PROVIDER_PRESETS) else "custom"
+                )
+                try:
+                    cfg = ConfigManager.load_config()
+                    cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
+                    models_by_preset = dict(cloud_img_cfg.get("models_by_preset") or {})
+                    models_by_preset[preset_id] = [
+                        {
+                            "model_id": mid,
+                            "display_name": str(self._cloud_img_model_meta.get(mid, {}).get("display_name") or mid).strip(),
+                            "preset": preset_id,
+                            "protocol": str(CLOUD_IMAGE_PROVIDER_METADATA.get(preset_id, {}).get("protocol") or "openai_images"),
+                            "base_url": self.edit_cloud_image_url.text().strip().rstrip("/"),
+                        }
+                        for mid in models[:150]
+                    ]
+                    cloud_img_cfg["models_by_preset"] = models_by_preset
+                    cloud_img_cfg["cached_models"] = list(models[:200])
+                    ConfigManager.update_setting("cloud_image_api", cloud_img_cfg)
+                    self._sync_cloud_image_config_to_window(cloud_img_cfg)
+                except Exception:
+                    pass
+            if not silent:
+                show_toast(self, "Облачные модели изображений", message, kind="success")
+        else:
+            self.lbl_cloud_image_status.setText(f"⚠️ {message}")
+            self.lbl_cloud_image_status.setStyleSheet("color: #F59E0B; font-size: 12px;")
+            if not silent:
+                show_toast(self, "Ошибка подключения", message, kind="error")
+
+    def _sync_cloud_image_config_to_window(self, new_cloud_img_cfg: Dict[str, Any]):
+        if self.window is not None:
+            if hasattr(self.window, "app_config") and isinstance(self.window.app_config, dict):
+                self.window.app_config["cloud_image_api"] = dict(new_cloud_img_cfg)
+            if hasattr(self.window, "statusBar") and callable(self.window.statusBar):
+                sb = self.window.statusBar()
+                if sb and hasattr(sb, "refresh_forge_cloud_status"):
+                    sb.refresh_forge_cloud_status(getattr(self.window, "app_config", None))
+
+    def _on_cloud_image_enabled_toggled(self, checked: bool):
+        from utils.config_manager import ConfigManager, dpapi_decrypt
+        try:
+            cfg = ConfigManager.load_config()
+            cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
+            cloud_img_cfg["enabled"] = bool(checked)
+            ConfigManager.update_setting("cloud_image_api", cloud_img_cfg)
+            self._sync_cloud_image_config_to_window(cloud_img_cfg)
+            if checked:
+                has_key = bool(self.edit_cloud_image_api_key.text().strip() or dpapi_decrypt(cloud_img_cfg.get("api_key", "")))
+                has_url = bool(self.edit_cloud_image_url.text().strip())
+                has_model = bool(self.combo_cloud_image_model.currentText().strip())
+                if not (has_url and has_model and has_key):
+                    show_toast(
+                        self,
+                        "Облачный Арт включён",
+                        "Заполните Base URL, API Key, Model ID и нажмите «Сохранить».",
+                        kind="warning",
+                    )
+                else:
+                    show_toast(self, "Облачный Арт включён", "Генерация изображений направлена в облачный API вместо SD Forge.", kind="info")
+            else:
+                show_toast(self, "Локальный SD Forge", "Переключено обратно на локальный SD WebUI Forge.", kind="info")
+        except Exception as exc:
+            show_toast(self, "Ошибка", f"Не удалось обновить режим изображений: {exc}", kind="error")
+
+    def _on_cloud_image_save_clicked(self):
+        from utils.config_manager import (
+            CLOUD_IMAGE_PROVIDER_METADATA,
+            ConfigManager,
+            dpapi_decrypt,
+            make_cloud_model_ref,
+            parse_cloudflare_ai_base_url,
+            set_cloud_image_key_for_preset,
+            upsert_saved_cloud_model,
+        )
+
+        idx_p = self.combo_cloud_image_preset.currentIndex()
+        preset_id = CLOUD_IMAGE_PROVIDER_PRESETS[idx_p][0] if 0 <= idx_p < len(CLOUD_IMAGE_PROVIDER_PRESETS) else "custom"
+        p_meta = CLOUD_IMAGE_PROVIDER_METADATA.get(preset_id, {})
+        protocol = str(p_meta.get("protocol") or "openai_images")
+        base_url = self.edit_cloud_image_url.text().strip().rstrip("/")
+        if preset_id == "cloudflare" and base_url:
+            _cf_id, cf_norm_url, _ = parse_cloudflare_ai_base_url(base_url)
+            if _cf_id and cf_norm_url:
+                base_url = cf_norm_url
+                self.edit_cloud_image_url.setText(base_url)
+        model_id = self.combo_cloud_image_model.currentText().strip()
+        raw_new_key = self.edit_cloud_image_api_key.text().strip()
+
+        existing_cfg = ConfigManager.load_config()
+        existing_img = dict(existing_cfg.get("cloud_image_api") or {})
+        keys_map = dict(existing_img.get("api_keys_by_preset") or {})
+
+        if raw_new_key:
+            temp_cfg = {"preset": preset_id, "api_keys_by_preset": dict(keys_map)}
+            try:
+                stored_enc_key = set_cloud_image_key_for_preset(
+                    temp_cfg, preset_id, raw_new_key, allow_plaintext_fallback=False
+                )
+            except Exception as exc:
+                show_toast(self, "Ошибка шифрования", str(exc), kind="error")
+                return
+            keys_map = temp_cfg["api_keys_by_preset"]
+            self._cloud_img_saved_enc_key = stored_enc_key
+            self.edit_cloud_image_api_key.clear()
+            p_lbl = str(p_meta.get("label") or preset_id)
+            self.edit_cloud_image_api_key.setPlaceholderText(f"Ключ {p_lbl} сохранён в DPAPI")
+        else:
+            stored_enc_key = getattr(self, "_cloud_img_saved_enc_key", "") or str(keys_map.get(preset_id) or "")
+            if stored_enc_key and preset_id not in keys_map:
+                keys_map[preset_id] = stored_enc_key
+
+        ar_idx = self.combo_cloud_image_ar.currentIndex()
+        ar_val = CLOUD_IMAGE_ASPECT_RATIOS[ar_idx][1] if 0 <= ar_idx < len(CLOUD_IMAGE_ASPECT_RATIOS) else "auto"
+
+        cached_models = [
+            self.combo_cloud_image_model.itemText(i).strip()
+            for i in range(self.combo_cloud_image_model.count())
+            if self.combo_cloud_image_model.itemText(i).strip()
+        ]
+        if model_id and model_id not in cached_models:
+            cached_models.insert(0, model_id)
+
+        meta_entry = self._cloud_img_model_meta.get(model_id, {})
+        resolved_disp = str(meta_entry.get("display_name") or model_id).strip() or model_id
+
+        models_by_preset = dict(existing_img.get("models_by_preset") or {})
+        if cached_models:
+            models_by_preset[preset_id] = [
+                {
+                    "model_id": mid,
+                    "display_name": str(self._cloud_img_model_meta.get(mid, {}).get("display_name") or mid).strip() or mid,
+                    "preset": preset_id,
+                    "protocol": protocol,
+                    "base_url": base_url,
+                }
+                for mid in cached_models[:150]
+            ]
+
+        enabled = bool(self.switch_cloud_image_enabled.isChecked())
+        new_cloud_img_cfg = {
+            "enabled": enabled,
+            "preset": preset_id,
+            "protocol": protocol,
+            "base_url": base_url,
+            "api_key": stored_enc_key,
+            "api_keys_by_preset": keys_map,
+            "model_id": model_id,
+            "model_display_name": resolved_disp,
+            "default_aspect_ratio": ar_val,
+            "cached_models": cached_models[:200],
+            "models_by_preset": models_by_preset,
+            "saved_models": list(existing_img.get("saved_models") or []),
+        }
+        if model_id:
+            upsert_saved_cloud_model(
+                new_cloud_img_cfg,
+                {
+                    "ref": make_cloud_model_ref(preset_id, model_id),
+                    "model_id": model_id,
+                    "display_name": resolved_disp,
+                    "preset": preset_id,
+                    "base_url": base_url,
+                    "is_free": model_id.endswith(":free"),
+                },
+            )
+
+        ConfigManager.update_setting("cloud_image_api", new_cloud_img_cfg)
+        self._sync_cloud_image_config_to_window(new_cloud_img_cfg)
+        self._update_active_cloud_image_model_label(resolved_disp, model_id)
+        self._refresh_quick_image_key_row_statuses(new_cloud_img_cfg)
+
+        plain_key = dpapi_decrypt(stored_enc_key)
+        mismatch = _detect_cloud_key_provider_mismatch(base_url, plain_key) if plain_key else None
+        if enabled and not (base_url and model_id and (plain_key or not p_meta.get("requires_key", True))):
+            show_toast(
+                self,
+                "Сохранено с предупреждением",
+                "Профиль сохранён, но для работы заполните Base URL, API Key и Model ID.",
+                kind="warning",
+            )
+        elif mismatch:
+            self.lbl_cloud_image_status.setText(f"⚠️ {mismatch}")
+            self.lbl_cloud_image_status.setStyleSheet("color: #F59E0B; font-size: 12px;")
+            show_toast(self, "Несоответствие ключа и провайдера", mismatch, kind="warning")
+        else:
+            self.lbl_cloud_image_status.setText("✅ Настройки облачных моделей изображений сохранены.")
+            self.lbl_cloud_image_status.setStyleSheet("color: #10B981; font-size: 12px;")
+            show_toast(self, "Облачная генерация изображений", "Настройки успешно сохранены.", kind="success")
+
+    def _refresh_quick_image_key_row_statuses(self, cloud_img_cfg: Dict[str, Any]):
+        from utils.config_manager import get_cloud_image_key_for_preset
+        for q_pid, widgets in getattr(self, "_quick_image_key_rows", {}).items():
+            has_k = bool(get_cloud_image_key_for_preset(cloud_img_cfg, q_pid))
+            lbl = widgets.get("label_state")
+            if lbl is not None:
+                lbl.setText("✅ Ключ сохранён" if has_k else "Нужен ключ")
+                lbl.setStyleSheet(
+                    f"color: {'#10B981' if has_k else '#F59E0B'}; font-size: 11px; font-weight: 600;"
+                )
+            ed = widgets.get("edit")
+            if ed is not None:
+                ed.setPlaceholderText("Ключ сохранён (заменить...)" if has_k else "Вставьте ключ...")
+
+    def _on_quick_free_image_key_apply(self, preset_id: str, key_edit: PasswordLineEdit):
+        from utils.config_manager import (
+            CLOUD_IMAGE_PROVIDER_METADATA,
+            ConfigManager,
+            set_cloud_image_key_for_preset,
+        )
+        raw_key = key_edit.text().strip()
+        if not raw_key:
+            show_toast(self, "Пустой ключ", "Вставьте API-ключ выбранного сервиса.", kind="warning")
+            return
+        cfg = ConfigManager.load_config()
+        cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
+        try:
+            enc = set_cloud_image_key_for_preset(cloud_img_cfg, preset_id, raw_key, allow_plaintext_fallback=False)
+        except Exception as exc:
+            show_toast(self, "Ошибка шифрования", str(exc), kind="error")
+            return
+
+        if str(cloud_img_cfg.get("preset") or "").strip().lower() == preset_id:
+            cloud_img_cfg["api_key"] = enc
+            self._cloud_img_saved_enc_key = enc
+            p_lbl = str(CLOUD_IMAGE_PROVIDER_METADATA.get(preset_id, {}).get("label") or preset_id)
+            self.edit_cloud_image_api_key.setPlaceholderText(f"Ключ {p_lbl} сохранён в DPAPI")
+
+        ConfigManager.update_setting("cloud_image_api", cloud_img_cfg)
+        self._sync_cloud_image_config_to_window(cloud_img_cfg)
+        key_edit.clear()
+        self._refresh_quick_image_key_row_statuses(cloud_img_cfg)
+        self._render_free_image_models_list(self._free_image_models_catalog)
+        p_label = str(CLOUD_IMAGE_PROVIDER_METADATA.get(preset_id, {}).get("label") or preset_id)
+        show_toast(self, "Ключ сохранён", f"Image API-ключ для {p_label} зашифрован в DPAPI.", kind="success")
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._on_refresh_free_image_models_clicked()
+
+    def _on_refresh_free_image_models_clicked(self):
+        if getattr(self, "_free_image_models_worker", None) and self._free_image_models_worker.isRunning():
+            return
+        from utils.config_manager import CLOUD_IMAGE_PRESET_BASE_URLS, ConfigManager, get_cloud_image_key_for_preset
+        idx_p = self.combo_cloud_image_preset.currentIndex()
+        preset_id = CLOUD_IMAGE_PROVIDER_PRESETS[idx_p][0] if 0 <= idx_p < len(CLOUD_IMAGE_PROVIDER_PRESETS) else "openrouter"
+        base_url = self.edit_cloud_image_url.text().strip()
+        api_key = self._resolve_effective_cloud_image_key()
+
+        cfg = ConfigManager.load_config()
+        cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
+        extra = []
+        saved_ci_url = str(cloud_img_cfg.get("base_url") or "").strip()
+        for pid in ("cloudflare", "gemini", "openrouter", "huggingface", "pollinations", "together"):
+            pk = get_cloud_image_key_for_preset(cloud_img_cfg, pid)
+            pu = (
+                saved_ci_url
+                if (pid == str(cloud_img_cfg.get("preset") or "").strip().lower() and saved_ci_url)
+                else CLOUD_IMAGE_PRESET_BASE_URLS.get(pid, "")
+            )
+            if pk and pu:
+                extra.append((pid, pu, pk))
+
+        self.btn_refresh_free_image_models.setEnabled(False)
+        self.lbl_free_image_status.setText("⏳ Загрузка каталога бесплатных и доступных image-моделей...")
+        self.lbl_free_image_status.setStyleSheet("color: #38BDF8; font-size: 12px;")
+
+        worker = FreeCloudImageModelsWorker(
+            preset=preset_id,
+            base_url=base_url,
+            api_key=api_key,
+            timeout=10.0,
+            extra_providers=extra,
+        )
+        self._free_image_models_worker = worker
+        worker.finished_sig.connect(self._on_free_image_models_fetched)
+        worker.start()
+
+    def _on_free_image_models_fetched(self, ok: bool, models: list, message: str):
+        self.btn_refresh_free_image_models.setEnabled(True)
+        if getattr(self, "_free_image_models_worker", None) is not None:
+            try:
+                self._free_image_models_worker.deleteLater()
+            except Exception:
+                pass
+            self._free_image_models_worker = None
+        if models:
+            self._free_image_models_catalog = list(models)
+            self._render_free_image_models_list(self._free_image_models_catalog)
+        if ok:
+            self.lbl_free_image_status.setText(f"✅ {message}")
+            self.lbl_free_image_status.setStyleSheet("color: #10B981; font-size: 12px;")
+        else:
+            self.lbl_free_image_status.setText(f"⚠️ {message}")
+            self.lbl_free_image_status.setStyleSheet("color: #F59E0B; font-size: 12px;")
+
+    def _render_free_image_models_list(self, entries: list):
+        from utils.config_manager import CLOUD_IMAGE_PROVIDER_METADATA, ConfigManager, get_cloud_image_key_for_preset
+
+        cfg = ConfigManager.load_config()
+        cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
+
+        layout = self.free_image_models_list_layout
+        while layout.count() > 0:
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._free_image_model_cards = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            model_id = str(entry.get("model_id") or "").strip()
+            display_name = str(entry.get("display_name") or model_id).strip()
+            preset = str(entry.get("preset") or "openrouter").strip().lower()
+            provider_label = str(entry.get("provider_label") or preset or "API").strip()
+            is_free_entry = bool(entry.get("is_free", True))
+            key_url = str(
+                entry.get("key_url")
+                or CLOUD_IMAGE_PROVIDER_METADATA.get(preset, {}).get("key_url")
+                or ""
+            ).strip()
+            requires_key = bool(entry.get("requires_key", True))
+            has_prov_key = (not requires_key) or bool(get_cloud_image_key_for_preset(cloud_img_cfg, preset))
+
+            card = QFrame(self.free_image_models_container)
+            card.setProperty("class", "FreeModelCard")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(14, 10, 14, 10)
+            row.setSpacing(10)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(3)
+
+            title_row = QHBoxLayout()
+            title_row.setSpacing(8)
+            lbl_name = BodyLabel(display_name, card)
+            lbl_name.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 13px;")
+            lbl_name.setWordWrap(True)
+            title_row.addWidget(lbl_name)
+
+            if is_free_entry:
+                badge = CaptionLabel("FREE", card)
+                badge.setStyleSheet(
+                    "background-color: rgba(16, 185, 129, 0.18); color: #10B981; "
+                    "border: 1px solid rgba(16, 185, 129, 0.45); border-radius: 4px; "
+                    "padding: 1px 6px; font-weight: 700; font-size: 10px;"
+                )
+                title_row.addWidget(badge)
+            elif preset == "gemini":
+                billing_badge = CaptionLabel("БИЛЛИНГ / КВОТА", card)
+                billing_badge.setStyleSheet(
+                    "background-color: rgba(245, 158, 11, 0.16); color: #FBBF24; "
+                    "border: 1px solid rgba(245, 158, 11, 0.40); border-radius: 4px; "
+                    "padding: 1px 6px; font-weight: 700; font-size: 10px;"
+                )
+                title_row.addWidget(billing_badge)
+
+            if entry.get("gated"):
+                gated_badge = CaptionLabel("ЛИЦЕНЗИЯ HF", card)
+                gated_badge.setStyleSheet(
+                    "background-color: rgba(56, 189, 248, 0.14); color: #38BDF8; "
+                    "border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 4px; "
+                    "padding: 1px 6px; font-weight: 700; font-size: 10px;"
+                )
+                title_row.addWidget(gated_badge)
+
+            key_badge = CaptionLabel("✅ Ключ готов" if has_prov_key else "🔑 Нужен ключ", card)
+            key_badge.setStyleSheet(
+                (
+                    "background-color: rgba(16, 185, 129, 0.12); color: #34D399; "
+                    "border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 4px; padding: 1px 6px; font-size: 10px;"
+                )
+                if has_prov_key
+                else (
+                    "background-color: rgba(245, 158, 11, 0.14); color: #FBBF24; "
+                    "border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 4px; padding: 1px 6px; font-size: 10px;"
+                )
+            )
+            title_row.addWidget(key_badge)
+            title_row.addStretch(1)
+            info_col.addLayout(title_row)
+
+            tier_note = str(entry.get("tier_note") or "").strip()
+            meta_txt = f"{provider_label} • {model_id}" + (f" • {tier_note}" if tier_note else "")
+            lbl_meta = CaptionLabel(meta_txt, card)
+            lbl_meta.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            lbl_meta.setWordWrap(True)
+            info_col.addWidget(lbl_meta)
+            row.addLayout(info_col, 1)
+
+            if key_url and not has_prov_key:
+                btn_get = PushButton("Получить ключ ↗", card)
+                btn_get.clicked.connect(lambda _=False, u=key_url: self._open_external_url(u))
+                row.addWidget(btn_get)
+
+            btn_pick = PushButton("Выбрать и сделать активной", card)
+            btn_pick.clicked.connect(lambda _=False, e=dict(entry): self._select_free_cloud_image_model(e))
+            row.addWidget(btn_pick)
+
+            card._search_blob = f"{display_name} {model_id} {provider_label} {tier_note}".lower()
+            card._has_prov_key = has_prov_key
+            card._model_entry = dict(entry)
+            self._free_image_model_cards.append(card)
+            layout.addWidget(card)
+
+        layout.addStretch(1)
+        self._filter_free_image_models_list(
+            self.edit_free_image_search.text() if hasattr(self, "edit_free_image_search") else ""
+        )
+
+    def _filter_free_image_models_list(self, query: str):
+        q = (query or "").strip().lower()
+        only_ready = bool(
+            hasattr(self, "combo_free_image_filter")
+            and self.combo_free_image_filter.currentData() == "ready"
+        )
+        for card in getattr(self, "_free_image_model_cards", []):
+            blob = getattr(card, "_search_blob", "")
+            has_k = getattr(card, "_has_prov_key", True)
+            card.setVisible((not q or q in blob) and (not only_ready or has_k))
+
+    def _select_free_cloud_image_model(self, entry: Dict[str, Any]):
+        from utils.config_manager import (
+            CLOUD_IMAGE_PRESET_BASE_URLS,
+            CLOUD_IMAGE_PROVIDER_METADATA,
+            ConfigManager,
+            dpapi_encrypt,
+            get_cloud_image_key_for_preset,
+            make_cloud_model_ref,
+            parse_cloudflare_ai_base_url,
+            upsert_saved_cloud_model,
+        )
+
+        model_id = str(entry.get("model_id") or "").strip()
+        if not model_id:
+            return
+        display_name = str(entry.get("display_name") or model_id).strip() or model_id
+        preset = str(entry.get("preset") or "openrouter").strip().lower() or "openrouter"
+        p_meta = CLOUD_IMAGE_PROVIDER_METADATA.get(preset, {})
+        protocol = str(entry.get("protocol") or p_meta.get("protocol") or "openai_images")
+        base_url = str(entry.get("base_url") or CLOUD_IMAGE_PRESET_BASE_URLS.get(preset) or "").strip().rstrip("/")
+
+        cfg = ConfigManager.load_config()
+        cloud_img_cfg = dict(cfg.get("cloud_image_api") or {})
+        if preset == "cloudflare":
+            for cand in (
+                self.edit_cloud_image_url.text().strip() if hasattr(self, "edit_cloud_image_url") else "",
+                str(cloud_img_cfg.get("base_url") or "").strip(),
+            ):
+                _cf_acc, _cf_run, _ = parse_cloudflare_ai_base_url(cand)
+                if _cf_acc and _cf_run:
+                    base_url = _cf_run
+                    break
+        preset_plain_key = get_cloud_image_key_for_preset(cloud_img_cfg, preset)
+        keys_map = cloud_img_cfg.get("api_keys_by_preset") if isinstance(cloud_img_cfg.get("api_keys_by_preset"), dict) else {}
+        preset_enc_key = str(keys_map.get(preset) or "").strip()
+        if not preset_enc_key and preset_plain_key:
+            preset_enc_key = dpapi_encrypt(preset_plain_key)
+
+        preset_idx = next(
+            (i for i, (pid, _, _, _) in enumerate(CLOUD_IMAGE_PROVIDER_PRESETS) if pid == preset),
+            -1,
+        )
+        if preset_idx >= 0:
+            self.combo_cloud_image_preset.blockSignals(True)
+            self.combo_cloud_image_preset.setCurrentIndex(preset_idx)
+            self.combo_cloud_image_preset.blockSignals(False)
+        self._update_cloud_image_key_buttons(preset, cfg)
+        if base_url:
+            self.edit_cloud_image_url.setText(base_url)
+
+        self._cloud_img_saved_enc_key = preset_enc_key
+        p_label = str(p_meta.get("label") or preset)
+        self.edit_cloud_image_api_key.setPlaceholderText(
+            f"Ключ {p_label} сохранён в DPAPI" if preset_plain_key else f"Вставьте ключ {p_label}..."
+        )
+
+        self._cloud_img_model_meta[model_id] = {
+            "display_name": display_name,
+            "preset": preset,
+            "protocol": protocol,
+            "base_url": base_url,
+        }
+        existing_items = [
+            self.combo_cloud_image_model.itemText(i).strip()
+            for i in range(self.combo_cloud_image_model.count())
+        ]
+        self.combo_cloud_image_model.blockSignals(True)
+        if model_id not in existing_items:
+            self.combo_cloud_image_model.addItem(model_id)
+        self.combo_cloud_image_model.setText(model_id)
+        self.combo_cloud_image_model.blockSignals(False)
+
+        cloud_img_cfg["preset"] = preset
+        cloud_img_cfg["protocol"] = protocol
+        if base_url:
+            cloud_img_cfg["base_url"] = base_url
+        if preset_enc_key or keys_map:
+            cloud_img_cfg["api_key"] = preset_enc_key
+        cloud_img_cfg["model_id"] = model_id
+        cloud_img_cfg["model_display_name"] = display_name
+
+        cached = list(cloud_img_cfg.get("cached_models") or [])
+        if model_id not in cached:
+            cached.insert(0, model_id)
+        cloud_img_cfg["cached_models"] = cached[:200]
+
+        upsert_saved_cloud_model(
+            cloud_img_cfg,
+            {
+                "ref": make_cloud_model_ref(preset, model_id),
+                "model_id": model_id,
+                "display_name": display_name,
+                "preset": preset,
+                "base_url": base_url or str(cloud_img_cfg.get("base_url") or ""),
+                "is_free": bool(entry.get("is_free", True)),
+            },
+        )
+
+        ConfigManager.update_setting("cloud_image_api", cloud_img_cfg)
+        self._sync_cloud_image_config_to_window(cloud_img_cfg)
+        self._update_active_cloud_image_model_label(display_name, model_id)
+        self._refresh_quick_image_key_row_statuses(cloud_img_cfg)
+
+        eff_key = self._resolve_effective_cloud_image_key()
+        if entry.get("requires_key", True) and not eff_key:
+            key_url = str(entry.get("key_url") or p_meta.get("key_url") or "").strip()
+            hint = f" (ссылка: {key_url})" if key_url else ""
+            show_toast(
+                self,
+                "Нужен API-ключ",
+                f"Модель {display_name} выбрана. Вставьте ключ {p_label}{hint}.",
+                kind="warning",
+            )
+            return
+
+        show_toast(
+            self,
+            "Облачная модель выбрана",
+            f"Выбрана модель генерации изображений: {display_name}",
+            kind="success",
+        )
 
     def _on_open_characters_gallery(self):
         """Закрывает окно настроек перед открытием галереи, предотвращая наслоение DWM-слоев."""

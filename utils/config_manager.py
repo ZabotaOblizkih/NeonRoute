@@ -8,6 +8,7 @@ import base64
 import copy
 import json
 import logging
+import re
 import sys
 import threading
 from pathlib import Path
@@ -316,6 +317,187 @@ def set_cloud_key_for_preset(
     if pid == cur_preset:
         cloud_cfg["api_key"] = enc
     return enc
+
+
+# =============================================================================
+# Облачная генерация изображений (замена SD WebUI Forge по API)
+# =============================================================================
+
+CLOUD_IMAGE_PROVIDER_METADATA: Dict[str, Dict[str, Any]] = {
+    "openrouter": {
+        "label": "OpenRouter (Images / Multimodal)",
+        "protocol": "openrouter_chat",
+        "base_url": "https://openrouter.ai/api/v1",
+        "key_url": "https://openrouter.ai/settings/keys",
+        "free_tier_note": "Единый шлюз OpenRouter (большинство image-моделей платные по балансу)",
+        "requires_key": True,
+    },
+    "gemini": {
+        "label": "Google Gemini / Nano Banana (AI Studio)",
+        "protocol": "gemini_native",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "key_url": "https://aistudio.google.com/api-keys",
+        "free_tier_note": "Ключ AI Studio (для генерации картинок обычно нужен привязанный Cloud Billing)",
+        "requires_key": True,
+    },
+    "huggingface": {
+        "label": "Hugging Face Inference (Images)",
+        "protocol": "hf_inference",
+        "base_url": "https://router.huggingface.co/hf-inference/models",
+        "key_url": "https://huggingface.co/settings/tokens",
+        "free_tier_note": "Живой каталог hf-inference (для gated-моделей подтвердите лицензию на HF)",
+        "requires_key": True,
+    },
+    "cloudflare": {
+        "label": "Cloudflare Workers AI (10K Neurons/день бесплатно)",
+        "protocol": "cloudflare_workers_ai",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run",
+        "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+        "free_tier_note": "10 000 Neurons/день бесплатно без карты (FLUX.1 Schnell / Lucid Origin / SDXL Lightning)",
+        "requires_key": True,
+    },
+    "pollinations": {
+        "label": "Pollinations.ai",
+        "protocol": "openai_images",
+        "base_url": "https://gen.pollinations.ai/v1",
+        "key_url": "https://enter.pollinations.ai",
+        "free_tier_note": "Стартовый баланс Pollen без карты (enter.pollinations.ai)",
+        "requires_key": True,
+    },
+    "together": {
+        "label": "Together AI (FLUX)",
+        "protocol": "openai_images",
+        "base_url": "https://api.together.xyz/v1",
+        "key_url": "https://api.together.xyz/settings/api-keys",
+        "free_tier_note": "Быстрый инференс FLUX (стартовые кредиты / платный тариф)",
+        "requires_key": True,
+    },
+    "openai": {
+        "label": "OpenAI (GPT Image / DALL-E)",
+        "protocol": "openai_images",
+        "base_url": "https://api.openai.com/v1",
+        "key_url": "https://platform.openai.com/api-keys",
+        "free_tier_note": "Платное API (gpt-image-1 / dall-e-3)",
+        "requires_key": True,
+    },
+    "custom": {
+        "label": "Custom (OpenAI /images/generations)",
+        "protocol": "openai_images",
+        "base_url": "",
+        "key_url": "",
+        "free_tier_note": "Произвольный OpenAI-compatible image сервер или прокси",
+        "requires_key": False,
+    },
+}
+
+CLOUD_IMAGE_PRESET_BASE_URLS: Dict[str, str] = {
+    pid: str(meta.get("base_url") or "")
+    for pid, meta in CLOUD_IMAGE_PROVIDER_METADATA.items()
+}
+
+CLOUD_IMAGE_PRESET_PROTOCOLS: Dict[str, str] = {
+    pid: str(meta.get("protocol") or "openai_images")
+    for pid, meta in CLOUD_IMAGE_PROVIDER_METADATA.items()
+}
+
+
+def parse_cloudflare_ai_base_url(raw_url: str) -> Tuple[Optional[str], str, str]:
+    """
+    Нормализует URL Cloudflare Workers AI и извлекает Account ID (если он уже задан,
+    а не является плейсхолдером '<ACCOUNT_ID>').
+
+    Возвращает кортеж `(account_id, run_base_url, account_base_url)`:
+    - `run_base_url` вида `https://api.cloudflare.com/client/v4/accounts/<id>/ai/run`
+    - `account_base_url` вида `https://api.cloudflare.com/client/v4/accounts/<id>`
+    """
+    val = str(raw_url or "").strip().rstrip("/")
+    if not val:
+        return None, "", ""
+    if re.fullmatch(r"[0-9a-fA-F]{32}", val):
+        acc_base = f"https://api.cloudflare.com/client/v4/accounts/{val}"
+        return val, f"{acc_base}/ai/run", acc_base
+    if "<account_id>" in val.lower() or "{account_id}" in val.lower():
+        return None, val, ""
+    m = re.match(
+        r"^(https?://[^/]+(?:/client/v\d+)?)/accounts/([^/]+)(?:/ai(?:/run)?)?(?:/.*)?$",
+        val,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None, val, ""
+    prefix, account_id = m.group(1), m.group(2).strip()
+    if not account_id or "<" in account_id or "{" in account_id:
+        return None, val, ""
+    acc_base = f"{prefix}/accounts/{account_id}"
+    return account_id, f"{acc_base}/ai/run", acc_base
+
+
+def is_cloud_image_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """Возвращает True, если включена облачная генерация изображений вместо локального SD Forge."""
+    data = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+    cloud_img = data.get("cloud_image_api") if isinstance(data, dict) else None
+    return bool(isinstance(cloud_img, dict) and cloud_img.get("enabled", False))
+
+
+def get_cloud_image_key_for_preset(cloud_img_cfg: Optional[Dict[str, Any]], preset: Optional[str]) -> str:
+    """Возвращает расшифрованный API-ключ для конкретного image-провайдера."""
+    return get_cloud_key_for_preset(cloud_img_cfg, preset)
+
+
+def set_cloud_image_key_for_preset(
+    cloud_img_cfg: Dict[str, Any],
+    preset: str,
+    plain_key: str,
+    allow_plaintext_fallback: bool = False,
+) -> str:
+    """Шифрует и сохраняет API-ключ для конкретного image-провайдера."""
+    return set_cloud_key_for_preset(
+        cloud_img_cfg,
+        preset,
+        plain_key,
+        allow_plaintext_fallback=allow_plaintext_fallback,
+    )
+
+
+def get_active_cloud_image_config(cfg: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """
+    Возвращает расшифрованную конфигурацию активного облачного генератора изображений,
+    если cloud_image_api.enabled == True и заданы base_url, model_id (и api_key, если требуется).
+    """
+    data = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+    cloud_img = data.get("cloud_image_api") if isinstance(data, dict) else None
+    if not isinstance(cloud_img, dict) or not cloud_img.get("enabled", False):
+        return None
+
+    preset = str(cloud_img.get("preset") or "openrouter").strip().lower() or "openrouter"
+    p_meta = CLOUD_IMAGE_PROVIDER_METADATA.get(preset, {})
+    if preset in CLOUD_IMAGE_PROVIDER_METADATA and preset != "custom":
+        protocol = str(p_meta.get("protocol") or "openai_images").strip().lower()
+    else:
+        protocol = str(cloud_img.get("protocol") or p_meta.get("protocol") or "openai_images").strip().lower()
+    base_url = str(cloud_img.get("base_url") or p_meta.get("base_url") or "").strip().rstrip("/")
+    model_id = str(cloud_img.get("model_id") or "").strip()
+    requires_key = bool(p_meta.get("requires_key", True))
+    api_key = get_cloud_key_for_preset(cloud_img, preset) or dpapi_decrypt(str(cloud_img.get("api_key") or ""))
+
+    if not base_url or not model_id:
+        return None
+    if requires_key and not api_key:
+        return None
+
+    display_name = str(cloud_img.get("model_display_name") or "").strip() or model_id
+    aspect_ratio = str(cloud_img.get("default_aspect_ratio") or "auto").strip().lower() or "auto"
+    return {
+        "enabled": True,
+        "preset": preset,
+        "protocol": protocol,
+        "base_url": base_url,
+        "api_key": api_key,
+        "requires_key": requires_key,
+        "model_id": model_id,
+        "model_display_name": display_name,
+        "default_aspect_ratio": aspect_ratio,
+    }
 
 
 def make_cloud_model_ref(preset: str, model_id: str) -> str:
@@ -690,6 +872,22 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "models_by_preset": {},
         "saved_models": [],
     },
+
+    # 8. Cloud Image Generation API Settings (замена SD WebUI Forge по API)
+    "cloud_image_api": {
+        "enabled": False,
+        "preset": "openrouter",
+        "protocol": "openrouter_chat",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key": "",
+        "api_keys_by_preset": {},
+        "model_id": "",
+        "model_display_name": "",
+        "default_aspect_ratio": "auto",
+        "cached_models": [],
+        "models_by_preset": {},
+        "saved_models": [],
+    },
 }
 
 
@@ -733,6 +931,7 @@ class ConfigManager:
                 except Exception as e:
                     logger.warning(f"Could not load {target_path.name}: {e}")
             preserve_legacy_cloud_key(config.get("cloud_api"))
+            preserve_legacy_cloud_key(config.get("cloud_image_api"))
             return config
 
     @classmethod

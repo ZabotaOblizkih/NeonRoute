@@ -118,62 +118,82 @@ class HardwareEngineMixin:
             """)
 
         # 2. Forge
-        forge_ok = health.get("forge_ok", False)
-        forge_msg = health.get("forge_msg", "SD Forge Offline")
-        self.pill_forge.set_status(forge_ok, forge_msg)
-
-        if forge_ok:
+        sb = self.statusBar() if hasattr(self, "statusBar") and callable(self.statusBar) else None
+        if sb and hasattr(sb, "refresh_forge_cloud_status") and sb.refresh_forge_cloud_status():
             self._forge_launching = False
-            self.btn_forge_toggle.setText("⏹ Остановить Forge")
+            self.btn_forge_toggle.setText("☁️ Cloud Art API")
             self.btn_forge_toggle.setStyleSheet("""
                 QPushButton {
-                    background-color: #2D1120;
-                    color: #FF007F;
-                    border: 1px solid #FF007F;
+                    background-color: #0D1B2A;
+                    color: #38BDF8;
+                    border: 1px solid #38BDF8;
                     border-radius: 4px;
                     padding: 2px 9px;
                     font-size: 11px;
                     font-weight: bold;
                 }
                 QPushButton:hover {
-                    background-color: #FF007F;
-                    color: #FFFFFF;
-                }
-            """)
-        elif getattr(self, "_forge_launching", False):
-            self.btn_forge_toggle.setText("⏳ Запуск Forge... (ожидание 7860)")
-            self.btn_forge_toggle.setStyleSheet("""
-                QPushButton {
-                    background-color: #2D2311;
-                    color: #FBBF24;
-                    border: 1px solid #F59E0B;
-                    border-radius: 4px;
-                    padding: 2px 9px;
-                    font-size: 11px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #F59E0B;
-                    color: #050B14;
+                    background-color: #17253B;
+                    border-color: #00F0FF;
                 }
             """)
         else:
-            self.btn_forge_toggle.setText("▶ Запустить Forge")
-            self.btn_forge_toggle.setStyleSheet("""
-                QPushButton {
-                    background-color: #111A28;
-                    color: #00F0FF;
-                    border: 1px solid #00F0FF;
-                    border-radius: 4px;
-                    padding: 2px 9px;
-                    font-size: 11px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #00F0FF;
-                    color: #050B14;
-                }
-            """)
+            forge_ok = health.get("forge_ok", False)
+            forge_msg = health.get("forge_msg", "SD Forge Offline")
+            self.pill_forge.set_status(forge_ok, forge_msg)
+
+            if forge_ok:
+                self._forge_launching = False
+                self.btn_forge_toggle.setText("⏹ Остановить Forge")
+                self.btn_forge_toggle.setStyleSheet("""
+                    QPushButton {
+                        background-color: #2D1120;
+                        color: #FF007F;
+                        border: 1px solid #FF007F;
+                        border-radius: 4px;
+                        padding: 2px 9px;
+                        font-size: 11px;
+                        font-weight: bold;
+                    }
+                    QPushButton:hover {
+                        background-color: #FF007F;
+                        color: #FFFFFF;
+                    }
+                """)
+            elif getattr(self, "_forge_launching", False):
+                self.btn_forge_toggle.setText("⏳ Запуск Forge... (ожидание 7860)")
+                self.btn_forge_toggle.setStyleSheet("""
+                    QPushButton {
+                        background-color: #2D2311;
+                        color: #FBBF24;
+                        border: 1px solid #F59E0B;
+                        border-radius: 4px;
+                        padding: 2px 9px;
+                        font-size: 11px;
+                        font-weight: bold;
+                    }
+                    QPushButton:hover {
+                        background-color: #F59E0B;
+                        color: #050B14;
+                    }
+                """)
+            else:
+                self.btn_forge_toggle.setText("▶ Запустить Forge")
+                self.btn_forge_toggle.setStyleSheet("""
+                    QPushButton {
+                        background-color: #111A28;
+                        color: #00F0FF;
+                        border: 1px solid #00F0FF;
+                        border-radius: 4px;
+                        padding: 2px 9px;
+                        font-size: 11px;
+                        font-weight: bold;
+                    }
+                    QPushButton:hover {
+                        background-color: #00F0FF;
+                        color: #050B14;
+                    }
+                """)
 
         # 3. F5-TTS
         tts_ok = health.get("tts_ok", False)
@@ -313,6 +333,11 @@ class HardwareEngineMixin:
             )
 
     def _toggle_forge_server(self):
+        from utils.config_manager import is_cloud_image_enabled
+        if is_cloud_image_enabled(getattr(self, "app_config", None)):
+            if hasattr(self, "_open_settings_dialog"):
+                self._open_settings_dialog("cloud_image")
+            return
         if self.process_manager.is_forge_running() or self.pill_forge.is_online:
             self._forge_launching = False
             self.statusBar().showMessage("Остановка SD WebUI Forge и освобождение VRAM...")
@@ -1033,9 +1058,19 @@ class HardwareEngineMixin:
 
     def _is_forge_available(self) -> bool:
         """
-        Неблокирующая проверка доступности Forge перед любыми манипуляциями с VRAM.
-        Проверяет ProcessManager.is_forge_running() или ForgeClient.get_instance().is_server_ready(timeout=0.3).
+        Неблокирующая проверка доступности Forge (или облачного Image API) перед манипуляциями с VRAM.
         """
+        from utils.config_manager import is_cloud_image_enabled
+        if is_cloud_image_enabled(getattr(self, "app_config", None)):
+            try:
+                fc = getattr(self, "forge_client", None)
+                if fc and hasattr(fc, "is_server_ready"):
+                    return bool(fc.is_server_ready(timeout=0.3))
+                from services.forge_client import ForgeClient
+                return bool(ForgeClient.get_instance().is_server_ready(timeout=0.3))
+            except Exception:
+                return False
+
         try:
             if hasattr(self, "process_manager") and self.process_manager:
                 if hasattr(self.process_manager, "is_forge_running") and self.process_manager.is_forge_running():
