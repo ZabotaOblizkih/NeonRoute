@@ -1281,6 +1281,7 @@ def _sync_wrapping_setting_card_height(card: SettingCard) -> None:
         right_w = 0
         right_h = 0
         right_widget = getattr(card, "_wrapping_right_widget", None)
+        rw_state = None
         if right_widget is not None and not right_widget.isHidden():
             cfg_min_rw = int(getattr(card, "_wrapping_min_right_width", 210) or 0)
             cfg_max_rw = int(getattr(card, "_wrapping_max_right_width", 350) or 350)
@@ -1293,22 +1294,49 @@ def _sync_wrapping_setting_card_height(card: SettingCard) -> None:
             rw = max(right_widget.minimumWidth(), min(allowed_max_rw, hint.width()))
             right_w = rw + 16
             right_h = max(hint.height(), right_widget.height())
+            rw_state = (allowed_max_rw, right_w, right_h)
         elif hasattr(card, "switchButton"):
             sw = card.switchButton
             sh = sw.sizeHint()
             right_w = max(sh.width(), sw.width()) + 16
             right_h = max(sh.height(), sw.height())
-
-        avail_text_w = max(140, card_w - base_non_right - right_w)
+            rw_state = ("sw", right_w, right_h)
 
         has_title = bool(card.titleLabel.text())
         has_content = bool(card.contentLabel.text()) and not card.contentLabel.isHidden()
+        state_key = (
+            card_w,
+            card.titleLabel.text() if has_title else "",
+            card.contentLabel.text() if has_content else "",
+            has_content,
+            rw_state,
+            card.titleLabel.font().pointSizeF(),
+            card.contentLabel.font().pointSizeF(),
+            (margins.left(), margins.top(), margins.right(), margins.bottom()),
+        )
+        last_needed_h = getattr(card, "_last_wrap_needed_h", None)
+        if (
+            getattr(card, "_last_wrap_sync_key", None) == state_key
+            and last_needed_h is not None
+            and card.minimumHeight() == last_needed_h
+            and card.height() == last_needed_h
+        ):
+            return
+
+        avail_text_w = max(140, card_w - base_non_right - right_w)
+
+        prev_t_min, prev_t_max = card.titleLabel.minimumHeight(), card.titleLabel.maximumHeight()
+        prev_c_min, prev_c_max = card.contentLabel.minimumHeight(), card.contentLabel.maximumHeight()
+        old_th = prev_t_min if (has_title and prev_t_min == prev_t_max) else None
+        old_ch = prev_c_min if (has_content and prev_c_min == prev_c_max) else None
 
         # Сбрасываем ограничения высоты перед замером, чтобы узкий размер не защёлкивался
-        card.titleLabel.setMinimumHeight(0)
-        card.titleLabel.setMaximumHeight(16777215)
-        card.contentLabel.setMinimumHeight(0)
-        card.contentLabel.setMaximumHeight(16777215)
+        if prev_t_min != 0 or prev_t_max != 16777215:
+            card.titleLabel.setMinimumHeight(0)
+            card.titleLabel.setMaximumHeight(16777215)
+        if prev_c_min != 0 or prev_c_max != 16777215:
+            card.contentLabel.setMinimumHeight(0)
+            card.contentLabel.setMaximumHeight(16777215)
 
         th = card.titleLabel.heightForWidth(avail_text_w) if has_title else 0
         ch = card.contentLabel.heightForWidth(avail_text_w) if has_content else 0
@@ -1317,34 +1345,48 @@ def _sync_wrapping_setting_card_height(card: SettingCard) -> None:
         base_min = 70 if has_content else 50
         needed_h = max(base_min, max(text_h, right_h) + margins.top() + margins.bottom() + 6)
 
+        changed = False
         if has_title:
-            card.titleLabel.setFixedHeight(th)
+            if card.titleLabel.minimumHeight() != th or card.titleLabel.maximumHeight() != th:
+                card.titleLabel.setFixedHeight(th)
+            if old_th != th:
+                changed = True
         if has_content:
-            card.contentLabel.setFixedHeight(ch)
+            if card.contentLabel.minimumHeight() != ch or card.contentLabel.maximumHeight() != ch:
+                card.contentLabel.setFixedHeight(ch)
+            if old_ch != ch:
+                changed = True
 
         if card.minimumHeight() != needed_h:
             card.setMinimumHeight(needed_h)
+            changed = True
         if card.maximumHeight() != 16777215:
             card.setMaximumHeight(16777215)
+            changed = True
         if card.height() != needed_h:
             card.resize(card_w, needed_h)
+            changed = True
 
-        card.vBoxLayout.invalidate()
-        card.hBoxLayout.invalidate()
-        card.hBoxLayout.activate()
-        card.updateGeometry()
+        card._last_wrap_sync_key = state_key
+        card._last_wrap_needed_h = needed_h
 
-        group = card.parentWidget()
-        if group is not None and hasattr(group, "cardLayout"):
-            group.cardLayout.invalidate()
-            group.adjustSize()
-            group.updateGeometry()
-            p = group.parentWidget()
-            while p is not None:
-                if isinstance(p, _AutoHeightStackedWidget):
-                    p.sync_active_height()
-                    break
-                p = p.parentWidget()
+        if changed:
+            card.vBoxLayout.invalidate()
+            card.hBoxLayout.invalidate()
+            card.hBoxLayout.activate()
+            card.updateGeometry()
+
+            group = card.parentWidget()
+            if group is not None and hasattr(group, "cardLayout"):
+                group.cardLayout.invalidate()
+                group.adjustSize()
+                group.updateGeometry()
+                p = group.parentWidget()
+                while p is not None:
+                    if isinstance(p, _AutoHeightStackedWidget):
+                        p.sync_active_height()
+                        break
+                    p = p.parentWidget()
     finally:
         card._syncing_card_height = False
 
@@ -1358,15 +1400,17 @@ class _WrappingCardResizeFilter(QObject):
             if event.size().width() != event.oldSize().width() or not getattr(obj, "_wrapping_synced_once", False):
                 obj._wrapping_synced_once = True
                 _sync_wrapping_setting_card_height(obj)
-        elif etype in (QEvent.Type.Show, QEvent.Type.LayoutRequest):
+        elif etype == QEvent.Type.Show:
             _sync_wrapping_setting_card_height(obj)
-            if etype == QEvent.Type.Show:
+            if not getattr(obj, "_wrapping_show_deferred", False):
+                obj._wrapping_show_deferred = True
                 ref = weakref.ref(obj)
 
                 def _deferred():
                     c = ref()
                     if c is not None:
                         try:
+                            c._wrapping_show_deferred = False
                             _sync_wrapping_setting_card_height(c)
                         except RuntimeError:
                             pass
@@ -1393,6 +1437,8 @@ class _AutoHeightStackedWidget(QStackedWidget):
         else:
             h = cur.sizeHint().height()
         h = max(0, int(h))
+        if self.maximumHeight() == h and self.minimumHeight() == h and self.height() == h:
+            return
         if self.maximumHeight() != h:
             self.setMaximumHeight(h)
         if self.minimumHeight() != h:
