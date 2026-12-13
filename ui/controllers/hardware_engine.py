@@ -562,11 +562,10 @@ class HardwareEngineMixin:
         try:
             if hasattr(self, "lm_combo") and self.lm_combo:
                 from utils.config_manager import (
-                    get_cloud_key_for_preset,
+                    get_available_cloud_model_refs,
                     get_cloud_model_display_name,
                     is_cloud_api_enabled,
                     is_cloud_model_ref,
-                    make_cloud_model_ref,
                 )
 
                 current_data = self.lm_combo.currentData() if hasattr(self.lm_combo, "currentData") else None
@@ -578,30 +577,8 @@ class HardwareEngineMixin:
                 cfg_snap = getattr(self, "app_config", None)
                 if not isinstance(cfg_snap, dict) or not cfg_snap:
                     cfg_snap = ConfigManager.load_config()
-                cloud_cfg = cfg_snap.get("cloud_api") if isinstance(cfg_snap.get("cloud_api"), dict) else {}
                 cloud_enabled = is_cloud_api_enabled(cfg_snap)
-
-                cloud_refs = []
-                active_mid = str(cloud_cfg.get("model_id") or "").strip()
-                active_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
-                if active_mid:
-                    cloud_refs.append(make_cloud_model_ref(active_preset, active_mid))
-                for item in (cloud_cfg.get("saved_models") or []):
-                    if isinstance(item, dict) and item.get("model_id"):
-                        ref = str(item.get("ref") or make_cloud_model_ref(str(item.get("preset") or active_preset), str(item["model_id"]))).strip()
-                        if ref and ref not in cloud_refs:
-                            cloud_refs.append(ref)
-                models_by_preset = cloud_cfg.get("models_by_preset")
-                if isinstance(models_by_preset, dict):
-                    for pid, entries in models_by_preset.items():
-                        pid_c = str(pid or "").strip().lower()
-                        if pid_c and (get_cloud_key_for_preset(cloud_cfg, pid_c) or pid_c == active_preset):
-                            for entry in (entries or []):
-                                mid = str(entry.get("model_id") if isinstance(entry, dict) else entry or "").strip()
-                                if mid:
-                                    ref = make_cloud_model_ref(pid_c, mid)
-                                    if ref not in cloud_refs:
-                                        cloud_refs.append(ref)
+                cloud_refs = get_available_cloud_model_refs(cfg_snap, prune=False)
 
                 self.lm_combo.blockSignals(True)
                 self.lm_combo.clear()

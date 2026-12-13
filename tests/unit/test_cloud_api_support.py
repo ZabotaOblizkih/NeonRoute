@@ -583,7 +583,46 @@ def test_free_model_selection_syncs_with_mode_model_settings_dialog(isolated_con
     finally:
         settings_dlg.reject()
 
-    # 2. Открытие ModeModelSettingsDialog при cloud_api.enabled=False -> модели видны с префиксом ☁️ [Cloud]
+    # Без API-ключа OpenRouter недоступные модели НЕ появляются в ModeModelSettingsDialog
+    mode_dlg_no_key = ModeModelSettingsDialog(parent=win)
+    try:
+        refs_no_key = [mode_dlg_no_key.combo_engineer.itemData(i) for i in range(mode_dlg_no_key.combo_engineer.count())]
+        assert "cloud::openrouter::google/gemma-3-27b-it:free" not in refs_no_key
+    finally:
+        mode_dlg_no_key.reject()
+
+    # После добавления API-ключа OpenRouter (даже при enabled=False) модели видны с префиксом ☁️ [Cloud]
+    from utils.config_manager import set_cloud_key_for_preset
+    cfg = ConfigManager.load_config()
+    set_cloud_key_for_preset(cfg["cloud_api"], "openrouter", "sk-or-v1-sync-key-123456")
+    ConfigManager.save_config(cfg)
+
+    settings_dlg2 = SettingsDialog(win)
+    try:
+        for entry in (
+            {
+                "model_id": "google/gemma-3-27b-it:free",
+                "display_name": "Google: Gemma 3 27B (free)",
+                "context_length": 131072,
+                "provider_label": "OpenRouter",
+                "preset": "openrouter",
+                "base_url": "https://openrouter.ai/api/v1",
+                "is_free": True,
+            },
+            {
+                "model_id": "deepseek/deepseek-r1:free",
+                "display_name": "DeepSeek: R1 (free)",
+                "context_length": 65536,
+                "provider_label": "OpenRouter",
+                "preset": "openrouter",
+                "base_url": "https://openrouter.ai/api/v1",
+                "is_free": True,
+            },
+        ):
+            settings_dlg2._select_free_cloud_model(entry)
+    finally:
+        settings_dlg2.reject()
+
     mode_dlg_off = ModeModelSettingsDialog(parent=win)
     try:
         labels = [mode_dlg_off.combo_engineer.itemText(i) for i in range(mode_dlg_off.combo_engineer.count())]
@@ -597,7 +636,6 @@ def test_free_model_selection_syncs_with_mode_model_settings_dialog(isolated_con
     # 3. Включаем глобальный режим API -> ModeModelSettingsDialog выделяет активную облачную модель и синхронизирует выбор обратно
     cfg = ConfigManager.load_config()
     cfg["cloud_api"]["enabled"] = True
-    cfg["cloud_api"]["api_key"] = dpapi_encrypt("sk-or-v1-sync-key-123456")
     ConfigManager.save_config(cfg)
 
     mode_dlg_on = ModeModelSettingsDialog(parent=win)
@@ -773,8 +811,10 @@ def test_memory_consolidator_runs_in_cloud_mode_and_90s_idle_delay(isolated_conf
 
         # 3. Точечная облачная модель режима Ассистент при cloud_api.enabled=False
         # + проверка fallback без response_format при ошибке json_schema
+        from utils.config_manager import set_cloud_key_for_preset
         cloud_cfg = dict(ConfigManager.load_config()["cloud_api"])
         cloud_cfg["enabled"] = False
+        set_cloud_key_for_preset(cloud_cfg, "openrouter", "sk-or-v1-consolidation-test-123456")
         ref = make_cloud_model_ref("openrouter", "google/gemma-3-27b-it:free")
         upsert_saved_cloud_model(
             cloud_cfg,
@@ -1605,7 +1645,9 @@ def test_cloudflare_workers_ai_art_director_dimensions_and_transports(isolated_c
             resp.json.return_value = {"success": True, "result": {"image": b64_png}}
             return resp
 
-        with patch("services.forge_client.requests.post", side_effect=_fake_cf_json_post):
+        with patch("services.forge_client.requests.post", side_effect=_fake_cf_json_post), patch(
+            "services.forge_client.logger"
+        ) as mock_cf_log:
             for ar_flag, (exp_w, exp_h) in expected_ar_dims:
                 plan = director.plan_generation(
                     raw_prompt=f"cyberpunk street neon rain --ar {ar_flag}",
@@ -1615,6 +1657,10 @@ def test_cloudflare_workers_ai_art_director_dimensions_and_transports(isolated_c
                 fk = plan.to_forge_kwargs(output_dir=out_dir)
                 out_path = client.text_to_image(**fk)
                 assert out_path.exists()
+
+        cf_log_lines = [str(c.args[0]) for c in mock_cf_log.info.call_args_list if c.args and "[CloudImage]" in str(c.args[0])]
+        assert any("ar=3:4 (896x1152)" in line for line in cf_log_lines)
+        assert not any("1024x1536" in line for line in cf_log_lines)
 
         assert len(leonardo_calls) == len(expected_ar_dims)
         for call, (_ar, (exp_w, exp_h)) in zip(leonardo_calls, expected_ar_dims):
@@ -1676,9 +1722,14 @@ def test_cloudflare_workers_ai_art_director_dimensions_and_transports(isolated_c
             resp.json.return_value = {"success": True, "result": {"image": b64_png}}
             return resp
 
-        with patch("services.forge_client.requests.post", side_effect=_fake_schnell_post):
+        with patch("services.forge_client.requests.post", side_effect=_fake_schnell_post), patch(
+            "services.forge_client.logger"
+        ) as mock_s_log:
             out_s = client.text_to_image("neon samurai", negative_prompt="blurry", width=1344, height=768, steps=25)
             assert out_s.exists()
+
+        s_log_lines = [str(c.args[0]) for c in mock_s_log.info.call_args_list if c.args and "[CloudImage]" in str(c.args[0])]
+        assert any("ar=1:1 (1024x1024)" in line for line in s_log_lines)
 
         assert len(schnell_calls) == 1
         s_payload = schnell_calls[0]["json"]
@@ -1724,10 +1775,10 @@ def test_settings_dialog_cloudflare_account_extraction_spoiler_and_bearer_strip(
     from PyQt6.QtWidgets import QMainWindow
     from ui.dialogs.settings_dialog import SettingsDialog, fetch_cloudflare_live_image_models
 
-    # Для новой конфигурации по умолчанию выбраны Cloudflare и @cf/leonardo/lucid-origin
+    # Для новой конфигурации по умолчанию выбраны Cloudflare и самая дешёвая @cf/black-forest-labs/flux-1-schnell
     fresh_cfg = ConfigManager.load_config()["cloud_image_api"]
     assert fresh_cfg["preset"] == "cloudflare"
-    assert fresh_cfg["model_id"] == "@cf/leonardo/lucid-origin"
+    assert fresh_cfg["model_id"] == "@cf/black-forest-labs/flux-1-schnell"
 
     win = QMainWindow()
     win.app_config = {}
@@ -1746,12 +1797,13 @@ def test_settings_dialog_cloudflare_account_extraction_spoiler_and_bearer_strip(
         assert dlg.chk_show_cloud_image_url.isChecked() is False
         assert dlg.card_cloud_image_url.isHidden() is True
         assert dlg.btn_cf_image_open_portal.text() == "1. Открыть Cloudflare Workers AI и создать токен ↗"
-        assert dlg.combo_cloud_image_model.currentText() == "@cf/leonardo/lucid-origin"
-        assert dlg.combo_cloud_image_model.itemText(0) == "@cf/leonardo/lucid-origin"
-        schnell_idx = dlg.combo_cloud_image_model.findText("@cf/black-forest-labs/flux-1-schnell")
-        assert schnell_idx >= 0
-        assert "1:1" in str(dlg.combo_cloud_image_model.itemData(schnell_idx) or "")
-        assert "1:1" in dlg.card_cloud_image_model.contentLabel.text()
+        assert dlg.combo_cloud_image_model.currentText() == "@cf/black-forest-labs/flux-1-schnell"
+        assert dlg.combo_cloud_image_model.itemText(0) == "@cf/black-forest-labs/flux-1-schnell"
+        assert "1:1" in str(dlg.combo_cloud_image_model.itemData(0) or "")
+        lucid_idx = dlg.combo_cloud_image_model.findText("@cf/leonardo/lucid-origin")
+        assert lucid_idx >= 0
+        assert "636/тайл" in str(dlg.combo_cloud_image_model.itemData(lucid_idx) or "")
+        assert "flux-1-schnell" in dlg.card_cloud_image_model.contentLabel.text()
 
         # Раскрытие спойлера показывает Base URL
         dlg.chk_show_cloud_image_url.setChecked(True)
@@ -1789,16 +1841,16 @@ def test_settings_dialog_cloudflare_account_extraction_spoiler_and_bearer_strip(
             dlg2._stop_cloud_worker()
             dlg2.reject()
 
-        # Даже если в старом конфиге была flux-1-schnell и устаревшие модели, UI ставит lucid-origin первой
+        # Устаревшая (deprecated) модель Cloudflare заменяется на дефолтную flux-1-schnell и не отображается в списке
         legacy_cfg = ConfigManager.load_config()
         legacy_cfg["cloud_image_api"] = {
             "enabled": False,
             "preset": "cloudflare",
             "base_url": "https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
-            "model_id": "@cf/black-forest-labs/flux-1-schnell",
+            "model_id": "@cf/bytedance/stable-diffusion-xl-lightning",
             "models_by_preset": {
                 "cloudflare": [
-                    {"model_id": "@cf/black-forest-labs/flux-1-schnell"},
+                    {"model_id": "@cf/leonardo/lucid-origin"},
                     {"model_id": "@cf/bytedance/stable-diffusion-xl-lightning"},
                 ]
             },
@@ -1807,9 +1859,42 @@ def test_settings_dialog_cloudflare_account_extraction_spoiler_and_bearer_strip(
         dlg3 = SettingsDialog(win)
         try:
             items3 = [dlg3.combo_cloud_image_model.itemText(i) for i in range(dlg3.combo_cloud_image_model.count())]
-            assert items3[0] == "@cf/leonardo/lucid-origin"
+            assert items3[0] == "@cf/black-forest-labs/flux-1-schnell"
             assert "@cf/bytedance/stable-diffusion-xl-lightning" not in items3
-            assert dlg3.combo_cloud_image_model.currentText() == "@cf/leonardo/lucid-origin"
+            assert dlg3.combo_cloud_image_model.currentText() == "@cf/black-forest-labs/flux-1-schnell"
+            assert dlg3.combo_cloud_image_model.currentIndex() == 0
+
+            # Переключение на @cf/leonardo/lucid-origin, @cf/black-forest-labs/flux-2-klein-4b или custom ID не перетирается
+            for chosen_mid in (
+                "@cf/leonardo/lucid-origin",
+                "@cf/black-forest-labs/flux-2-klein-4b",
+                "@cf/black-forest-labs/flux-1-schnell",
+                "@cf/custom/my-model-test",
+            ):
+                dlg3.combo_cloud_image_model.setText(chosen_mid)
+                with patch("ui.dialogs.settings_dialog.show_toast"):
+                    dlg3._on_cloud_image_save_clicked()
+                assert ConfigManager.load_config()["cloud_image_api"]["model_id"] == chosen_mid
+
+                dlg_reopen = SettingsDialog(win)
+                try:
+                    assert dlg_reopen.combo_cloud_image_model.currentText() == chosen_mid
+                    expected_idx = dlg_reopen.combo_cloud_image_model.findText(chosen_mid)
+                    assert expected_idx >= 0
+                    assert dlg_reopen.combo_cloud_image_model.currentIndex() == expected_idx
+
+                    # Повторное обновление списка моделей через fetch сохраняет выбранную пользователем модель
+                    with patch("ui.dialogs.settings_dialog.show_toast"):
+                        dlg_reopen._on_cloud_image_fetch_finished(
+                            True,
+                            ["@cf/leonardo/lucid-origin", "@cf/black-forest-labs/flux-1-schnell"],
+                            "OK",
+                        )
+                    assert dlg_reopen.combo_cloud_image_model.currentText() == chosen_mid
+                    assert dlg_reopen.combo_cloud_image_model.currentIndex() == dlg_reopen.combo_cloud_image_model.findText(chosen_mid)
+                finally:
+                    dlg_reopen._stop_cloud_worker()
+                    dlg_reopen.reject()
         finally:
             dlg3._stop_cloud_worker()
             dlg3.reject()
@@ -1864,9 +1949,9 @@ def test_settings_dialog_cloudflare_account_extraction_spoiler_and_bearer_strip(
         )
     assert fb_err is None
     fb_ids = [e["model_id"] for e in fb_entries]
-    assert fb_ids[0] == "@cf/leonardo/lucid-origin"
+    assert fb_ids[0] == "@cf/black-forest-labs/flux-1-schnell"
     assert "@cf/black-forest-labs/flux-2-klein-4b" in fb_ids
-    assert "@cf/black-forest-labs/flux-1-schnell" in fb_ids
+    assert "@cf/leonardo/lucid-origin" in fb_ids
 
 
 def test_art_director_no_cloud_fallback_when_disabled_and_strips_lora_when_enabled(isolated_config):
@@ -2367,6 +2452,313 @@ def test_settings_dialog_cloud_pages_wrap_text_without_horizontal_overflow(isola
     finally:
         dlg.close()
         dlg.deleteLater()
+
+
+def test_sync_cloud_models_prunes_stale_keyless_and_unavailable_models(isolated_config, qapp):
+    from PyQt6.QtWidgets import QMainWindow
+    from ui.dialogs.engineer_settings_dialog import ModeModelSettingsDialog
+    from ui.dialogs.settings_dialog import SettingsDialog
+    from utils.config_manager import (
+        resolve_cloud_config_for_ref,
+        set_cloud_key_for_preset,
+        sync_cloud_models_from_keys,
+    )
+
+    cfg = ConfigManager.load_config()
+    cloud_cfg = dict(cfg["cloud_api"])
+    set_cloud_key_for_preset(cloud_cfg, "gemini", "AQ.ValidGeminiKey1234567890")
+    set_cloud_key_for_preset(cloud_cfg, "groq", "gsk_RevokedGroqKey1234567890")
+    cloud_cfg["enabled"] = True
+    cloud_cfg["preset"] = "gemini"
+    cloud_cfg["base_url"] = "https://generativelanguage.googleapis.com/v1beta/openai"
+    cloud_cfg["model_id"] = "google/gemma-4-31b-it:free"
+    cloud_cfg["active_model"] = "cloud::gemini::google/gemma-4-31b-it:free"
+    cloud_cfg["models_by_preset"] = {
+        "gemini": [
+            {"model_id": "gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash Lite", "preset": "gemini"},
+            {"model_id": "gemma-4-31b-it", "display_name": "Gemma 4 31B IT", "preset": "gemini"},
+        ],
+        "groq": [
+            {"model_id": "qwen/qwen3.8-27b", "display_name": "Qwen 3.8 27B", "preset": "groq"},
+            {"model_id": "canopylabs/orpheus-arabic-saudi", "display_name": "Orpheus", "preset": "groq"},
+        ],
+        "openrouter": [
+            {"model_id": "google/gemma-4-31b-it:free", "display_name": "OR Gemma 4", "preset": "openrouter"},
+        ],
+    }
+    cloud_cfg["saved_models"] = [
+        {"ref": "cloud::gemini::google/gemma-4-31b-it:free", "model_id": "google/gemma-4-31b-it:free", "preset": "gemini"},
+        {"ref": "cloud::openrouter::google/gemma-4-31b-it:free", "model_id": "google/gemma-4-31b-it:free", "preset": "openrouter"},
+        {"ref": "cloud::groq::canopylabs/orpheus-arabic-saudi", "model_id": "canopylabs/orpheus-arabic-saudi", "preset": "groq"},
+        {"ref": "cloud::groq::qwen/qwen3.8-27b", "model_id": "qwen/qwen3.8-27b", "preset": "groq"},
+        {"ref": "cloud::gemini::gemma-4-31b-it", "model_id": "gemma-4-31b-it", "preset": "gemini"},
+    ]
+    cfg["cloud_api"] = cloud_cfg
+    cfg["assistant_model_name"] = "cloud::gemini::google/gemma-4-31b-it:free"
+    ConfigManager.save_config(cfg)
+
+    # 1) Без ключа openrouter и при чужой модели в gemini, resolve_cloud_config_for_ref не смешивает ключ gemini с openrouter
+    assert resolve_cloud_config_for_ref("cloud::openrouter::google/gemma-4-31b-it:free") is None
+
+    win = QMainWindow()
+    win.app_config = ConfigManager.load_config()
+    win.lm_client = MagicMock()
+    win.lm_client.get_models.return_value = []
+    win.statusBar = MagicMock(return_value=MagicMock())
+
+    # 2) Открытие ModeModelSettingsDialog сразу очищает: openrouter (без ключа), google/gemma-4-31b-it:free (нет у gemini), orpheus (не чат)
+    mode_dlg = ModeModelSettingsDialog(parent=win)
+    try:
+        refs = [mode_dlg.combo_assistant.itemData(i) for i in range(mode_dlg.combo_assistant.count())]
+        assert "cloud::openrouter::google/gemma-4-31b-it:free" not in refs
+        assert "cloud::gemini::google/gemma-4-31b-it:free" not in refs
+        assert "cloud::groq::canopylabs/orpheus-arabic-saudi" not in refs
+        assert "cloud::gemini::gemma-4-31b-it" in refs
+        assert "cloud::gemini::gemini-3.5-flash-lite" in refs
+        assert "cloud::groq::qwen/qwen3.8-27b" in refs
+        # Зависшая в конфиге старая модель ассистента не передобавлена, выбран доступный вариант
+        assert mode_dlg.combo_assistant.currentData() in ("cloud::gemini::gemini-3.5-flash-lite", "cloud::gemini::gemma-4-31b-it")
+    finally:
+        mode_dlg.reject()
+
+    # 3) Живой опрос нескольких ключей (sync_cloud_models_from_keys): gemini -> 1 модель, groq -> 401
+    def _fake_multi_models(url, headers=None, timeout=None, **kwargs):
+        resp = MagicMock()
+        if "generativelanguage.googleapis.com" in url:
+            resp.status_code = 200
+            resp.json.return_value = {"data": [{"id": "models/gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash Lite"}]}
+        else:
+            resp.status_code = 401
+            resp.json.return_value = {"error": {"message": "Invalid API Key"}}
+        return resp
+
+    with patch("requests.get", side_effect=_fake_multi_models):
+        synced_cfg, live_refs = sync_cloud_models_from_keys(verify_remote=True)
+
+    assert live_refs == ["cloud::gemini::gemini-3.5-flash-lite"]
+    assert [x["model_id"] for x in synced_cfg["cloud_api"]["models_by_preset"]["gemini"]] == ["gemini-3.5-flash-lite"]
+    assert synced_cfg["cloud_api"]["models_by_preset"]["groq"] == []
+    ConfigManager.save_config(synced_cfg)
+
+    mode_dlg_after = ModeModelSettingsDialog(parent=win)
+    try:
+        refs_after = [mode_dlg_after.combo_assistant.itemData(i) for i in range(mode_dlg_after.combo_assistant.count())]
+        cloud_refs_after = [r for r in refs_after if str(r).startswith("cloud::")]
+        assert cloud_refs_after == ["cloud::gemini::gemini-3.5-flash-lite"]
+        assert mode_dlg_after.combo_assistant.currentData() == "cloud::gemini::gemini-3.5-flash-lite"
+    finally:
+        mode_dlg_after.reject()
+
+    # 4) В SettingsDialog при смене провайдера и загрузке /models старый текст чужого провайдера не возвращается в combo_cloud_model
+    settings_dlg = SettingsDialog(win)
+    try:
+        gem_idx = settings_dlg.combo_cloud_preset.findData("gemini")
+        settings_dlg.combo_cloud_preset.setCurrentIndex(gem_idx)
+        settings_dlg.combo_cloud_model.setText("google/gemma-4-31b-it:free")
+        with patch("requests.get", side_effect=_fake_multi_models):
+            settings_dlg._on_cloud_test_clicked()
+            settings_dlg._cloud_fetch_worker.wait(3000)
+            qapp.processEvents()
+        gem_items = [settings_dlg.combo_cloud_model.itemText(i) for i in range(settings_dlg.combo_cloud_model.count())]
+        assert gem_items == ["gemini-3.5-flash-lite"]
+        assert settings_dlg.combo_cloud_model.currentText().strip() == "gemini-3.5-flash-lite"
+    finally:
+        settings_dlg.reject()
+        win.close()
+
+
+def test_mode_model_settings_is_ssot_for_live_cloud_switching(isolated_config, qapp):
+    from PyQt6.QtWidgets import QMainWindow
+    from services.lm_studio import LMStudioClient
+    from ui.dialogs.engineer_settings_dialog import ModeModelSettingsDialog
+    from utils.config_manager import get_mode_model_from_config, set_cloud_key_for_preset
+
+    _reset_lm_client_singleton()
+    try:
+        cfg = ConfigManager.load_config()
+        cloud_cfg = dict(cfg["cloud_api"])
+        set_cloud_key_for_preset(cloud_cfg, "gemini", "AQ.LiveSwitchGeminiKey123456")
+        set_cloud_key_for_preset(cloud_cfg, "groq", "gsk_LiveSwitchGroqKey123456")
+        cloud_cfg["enabled"] = True
+        cloud_cfg["preset"] = "gemini"
+        cloud_cfg["base_url"] = "https://generativelanguage.googleapis.com/v1beta/openai"
+        cloud_cfg["model_id"] = "gemini-3.5-flash-lite"
+        cloud_cfg["active_model"] = "cloud::gemini::gemini-3.5-flash-lite"
+        cloud_cfg["models_by_preset"] = {
+            "gemini": [{"model_id": "gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash Lite", "preset": "gemini"}],
+            "groq": [{"model_id": "qwen/qwen3.8-27b", "display_name": "Qwen 3.8 27B", "preset": "groq"}],
+        }
+        cfg["cloud_api"] = cloud_cfg
+        cfg["assistant_model_name"] = "cloud::gemini::gemini-3.5-flash-lite"
+        cfg["rp_model_name"] = "cloud::gemini::gemini-3.5-flash-lite"
+        cfg["roleplay_model_name"] = "cloud::gemini::gemini-3.5-flash-lite"
+        cfg["engineer_model_name"] = "cloud::gemini::gemini-3.5-flash-lite"
+        ConfigManager.save_config(cfg)
+
+        win = QMainWindow()
+        win.app_config = ConfigManager.load_config()
+        win.active_lms_model = "cloud::gemini::gemini-3.5-flash-lite"
+        win.current_session = {
+            "id": "live-sess-1",
+            "mode": "assistant",
+            "model_id": "cloud::gemini::gemini-3.5-flash-lite",
+            "is_model_locked": True,
+        }
+        win._save_current_session = MagicMock()
+        win.lm_client = MagicMock()
+        win.lm_client.get_models.return_value = []
+        win.statusBar = MagicMock(return_value=MagicMock())
+
+        # 1) Переключение облачной модели в «Выбор моделей по режимам» при уже залоченном диалоге
+        dlg = ModeModelSettingsDialog(parent=win)
+        try:
+            groq_idx = dlg.combo_assistant.findData("cloud::groq::qwen/qwen3.8-27b")
+            assert groq_idx >= 0
+            dlg.combo_assistant.setCurrentIndex(groq_idx)
+            dlg._on_save_clicked()
+        finally:
+            dlg.reject()
+
+        assert win.current_session["model_id"] == "cloud::groq::qwen/qwen3.8-27b"
+        assert win.active_lms_model == "cloud::groq::qwen/qwen3.8-27b"
+        assert win._save_current_session.called
+        assert get_mode_model_from_config(ConfigManager.load_config(), "assistant") == "cloud::groq::qwen/qwen3.8-27b"
+
+        # Даже если откуда-то пришла старая ссылка сессии, LMStudioClient в глобальном облачном режиме берёт активную модель
+        lm = LMStudioClient()
+        resolved = lm._resolve_cloud_target("cloud::gemini::gemini-3.5-flash-lite")
+        assert resolved is not None
+        assert resolved["preset"] == "groq"
+        assert resolved["model_id"] == "qwen/qwen3.8-27b"
+
+        # 2) При выключенном глобальном API пер-режимный выбор в «Выбор моделей по режимам» тоже обновляет залоченную сессию
+        cfg2 = ConfigManager.load_config()
+        cfg2["cloud_api"]["enabled"] = False
+        cfg2["rp_model_name"] = "cloud::gemini::gemini-3.5-flash-lite"
+        ConfigManager.save_config(cfg2)
+        win.current_session = {
+            "id": "live-sess-rp",
+            "mode": "roleplay",
+            "model_id": "cloud::gemini::gemini-3.5-flash-lite",
+            "is_model_locked": True,
+        }
+        dlg_rp = ModeModelSettingsDialog(parent=win)
+        try:
+            groq_rp_idx = dlg_rp.combo_rp.findData("cloud::groq::qwen/qwen3.8-27b")
+            assert groq_rp_idx >= 0
+            dlg_rp.combo_rp.setCurrentIndex(groq_rp_idx)
+            dlg_rp._on_save_clicked()
+        finally:
+            dlg_rp.reject()
+            win.close()
+
+        assert win.current_session["model_id"] == "cloud::groq::qwen/qwen3.8-27b"
+        assert get_mode_model_from_config(ConfigManager.load_config(), "roleplay") == "cloud::groq::qwen/qwen3.8-27b"
+
+        # 3) RoleplayFlowControllerMixin._enqueue_roleplay_llm_task при выключенном cloud_api и локальной rp_model_name игнорирует старую cloud:: в сессии
+        from services.roleplay_flow_controller import RoleplayFlowControllerMixin
+
+        cfg3 = ConfigManager.load_config()
+        cfg3["cloud_api"]["enabled"] = False
+        cfg3["rp_model_name"] = "Qwen3.5-9B-Local.gguf"
+        cfg3["roleplay_model_name"] = "Qwen3.5-9B-Local.gguf"
+        ConfigManager.save_config(cfg3)
+
+        class _DummyRPHost(RoleplayFlowControllerMixin):
+            def __init__(self):
+                self.app_config = cfg3
+                self.current_session = {
+                    "id": "rp-stale-cloud",
+                    "mode": "roleplay",
+                    "model_id": "cloud::groq::openai/gpt-oss-20b",
+                    "is_model_locked": True,
+                    "character_data": {"character_model": None},
+                }
+                self.chat_history = [{"role": "user", "content": "Привет"}]
+                self._current_user_request = "Привет"
+                self.active_character = None
+                self.active_lms_model = "cloud::groq::openai/gpt-oss-20b"
+                self.lm_client = MagicMock()
+                self.lm_client._last_loaded_model_id = None
+                self._active_tasks = {}
+                self.is_busy = False
+                self._stream_flush_timer = None
+                self.task_queue = MagicMock()
+
+        host = _DummyRPHost()
+        host._enqueue_roleplay_llm_task()
+        assert host.task_queue.enqueue.called
+        enqueued_task = host.task_queue.enqueue.call_args[0][0]
+        assert enqueued_task.kwargs["model"] == "Qwen3.5-9B-Local.gguf"
+        assert enqueued_task.metadata["is_cloud_llm"] is False
+    finally:
+        _reset_lm_client_singleton()
+
+
+def test_settings_dialog_cloud_cards_expand_without_vertical_clipping(isolated_config, qapp):
+    """Проверяет, что карточки настроек облака и изображений не обрезают многострочный текст по высоте."""
+    from PyQt6.QtWidgets import QMainWindow
+    from qfluentwidgets import SettingCard
+    from ui.dialogs.settings_dialog import SettingsDialog
+
+    cfg = ConfigManager.load_config()
+    cfg["cloud_image_api"] = {
+        "enabled": False,
+        "preset": "cloudflare",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/c3ec61974ee61d0882377dcf9c0f8cef/ai/run",
+        "model_id": "@cf/black-forest-labs/flux-1-schnell",
+    }
+    ConfigManager.save_config(cfg)
+
+    win = QMainWindow()
+    win.app_config = dict(cfg)
+    win.statusBar = MagicMock(return_value=MagicMock())
+
+    dlg = SettingsDialog(win)
+    dlg.show()
+    try:
+        nav_item = dlg.nav_panel.panel.items[SettingsDialog.ROUTE_CLOUD_IMAGE].widget
+        assert nav_item.text() == "Облачные модели генерации"
+        assert "изображения" in (nav_item.toolTip() or "").lower()
+        assert dlg.nav_panel.panel.expandWidth >= 265
+
+        for size in ((1060, 680), (780, 520)):
+            dlg.resize(*size)
+            for page_idx in (4, 5):
+                dlg.switch_to_page(page_idx)
+                qapp.processEvents()
+                page = dlg.stacked_widget.widget(page_idx)
+                for card in page.findChildren(SettingCard):
+                    if not card.isVisibleTo(page):
+                        continue
+                    tw = card.titleLabel.width()
+                    cw = card.contentLabel.width()
+                    if tw > 0 and card.titleLabel.text():
+                        need_t = card.titleLabel.heightForWidth(tw)
+                        assert card.titleLabel.height() + 1 >= need_t
+                    if cw > 0 and card.contentLabel.isVisible() and card.contentLabel.text():
+                        need_c = card.contentLabel.heightForWidth(cw)
+                        assert card.contentLabel.height() + 1 >= need_c
+                    assert card.height() >= card.minimumHeight()
+                    assert card.maximumHeight() > 70
+
+        dlg.resize(1060, 680)
+        dlg.switch_to_page(5)
+        dlg.chk_show_cloud_image_url.setChecked(True)
+        qapp.processEvents()
+        assert dlg.card_cloud_image_url.isVisibleTo(dlg.stacked_widget.widget(5))
+        assert dlg.card_cloud_image_url.contentLabel.height() + 1 >= dlg.card_cloud_image_url.contentLabel.heightForWidth(
+            dlg.card_cloud_image_url.contentLabel.width()
+        )
+        assert dlg.combo_cloud_image_model.cursorPosition() == 0
+        assert dlg.edit_cloud_image_cf_account.cursorPosition() == 0
+        assert dlg.cloud_img_sub_stack.height() < dlg.cloud_img_sub_stack.widget(1).sizeHint().height()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+
+
+
 
 
 

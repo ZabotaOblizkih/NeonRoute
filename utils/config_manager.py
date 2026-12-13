@@ -12,7 +12,7 @@ import re
 import sys
 import threading
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Set, Tuple
 
 import config
 
@@ -412,34 +412,49 @@ CLOUD_IMAGE_PRESET_PROTOCOLS: Dict[str, str] = {
 
 CLOUDFLARE_VERIFIED_IMAGE_MODELS: Tuple[Dict[str, Any], ...] = (
     {
-        "model_id": "@cf/leonardo/lucid-origin",
-        "display_name": "Cloudflare: Leonardo Lucid Origin (по умолчанию)",
-        "tier_note": "Модель по умолчанию: произвольные width/height через JSON (10K Neurons/день бесплатно)",
-    },
-    {
-        "model_id": "@cf/leonardo/phoenix-1.0",
-        "display_name": "Cloudflare: Leonardo Phoenix 1.0",
-        "tier_note": "Детализированная генерация с поддержкой width/height и negative_prompt",
+        "model_id": "@cf/black-forest-labs/flux-1-schnell",
+        "display_name": "Cloudflare: FLUX.1 Schnell (по умолчанию, только 1:1)",
+        "tier_note": (
+            "По умолчанию: самый экономичный (~4.8 Neurons/тайл, ~170 кадров/день на 10K Neurons); "
+            "рисует только квадрат 1:1 (1024x1024), без --ar"
+        ),
     },
     {
         "model_id": "@cf/black-forest-labs/flux-2-klein-4b",
         "display_name": "Cloudflare: FLUX.2 Klein 4B",
-        "tier_note": "Быстрая модель FLUX.2 (multipart/form-data, произвольные width/height)",
+        "tier_note": (
+            "Экономный FLUX.2 с поддержкой --ar (multipart/form-data, width/height; "
+            "~26 Neurons за output-тайл 512x512)"
+        ),
+    },
+    {
+        "model_id": "@cf/leonardo/lucid-origin",
+        "display_name": "Cloudflare: Leonardo Lucid Origin",
+        "tier_note": (
+            "Поддерживает --ar и negative_prompt, но высокий расход Neurons "
+            "(636/тайл + 12/шаг ≈ 2–3 кадра в день на бесплатных 10K)"
+        ),
+    },
+    {
+        "model_id": "@cf/leonardo/phoenix-1.0",
+        "display_name": "Cloudflare: Leonardo Phoenix 1.0",
+        "tier_note": (
+            "Детализированная модель Leonardo с --ar и negative_prompt "
+            "(высокий расход: 530 Neurons/тайл + 10/шаг)"
+        ),
     },
     {
         "model_id": "@cf/black-forest-labs/flux-2-klein-9b",
         "display_name": "Cloudflare: FLUX.2 Klein 9B",
-        "tier_note": "Улучшенная модель FLUX.2 Klein 9B (multipart/form-data, width/height)",
+        "tier_note": (
+            "Улучшенный FLUX.2 Klein 9B с поддержкой --ar "
+            "(повышенный расход ~1 364+ Neurons/кадр, multipart/form-data)"
+        ),
     },
     {
         "model_id": "@cf/black-forest-labs/flux-2-dev",
         "display_name": "Cloudflare: FLUX.2 Dev",
-        "tier_note": "Флагманская модель FLUX.2 Dev (multipart/form-data, width/height)",
-    },
-    {
-        "model_id": "@cf/black-forest-labs/flux-1-schnell",
-        "display_name": "Cloudflare: FLUX.1 Schnell (только квадрат 1:1)",
-        "tier_note": "Быстрый 4-step FLUX.1 (рисует только квадрат 1:1 / 1024x1024, без --ar)",
+        "tier_note": "Флагманская модель FLUX.2 Dev с высоким расходом Neurons (multipart/form-data, width/height)",
     },
 )
 
@@ -740,7 +755,7 @@ def resolve_cloud_config_for_ref(
         or cloud_cfg.get("base_url")
         or ""
     ).strip().rstrip("/")
-    api_key = get_cloud_key_for_preset(cloud_cfg, preset) or dpapi_decrypt(str(cloud_cfg.get("api_key") or ""))
+    api_key = get_cloud_key_for_preset(cloud_cfg, preset)
     if not base_url or not api_key or not req_model_id:
         return None
 
@@ -824,6 +839,28 @@ def resolve_global_cloud_active_model_ref(cfg: Optional[Dict[str, Any]] = None) 
     return str(cloud_cfg.get("active_model") or "").strip()
 
 
+def get_mode_model_from_config(cfg: Optional[Dict[str, Any]], mode: Optional[str]) -> str:
+    """Единый источник правды (SSOT) для модели режима из «Выбор моделей по режимам»."""
+    data = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+    if not isinstance(data, dict):
+        return ""
+    if is_cloud_api_enabled(data):
+        global_ref = resolve_global_cloud_active_model_ref(data)
+        if global_ref:
+            return global_ref
+    mode_key = str(mode or "assistant").strip().lower()
+    if mode_key in ("roleplay", "rp", "tavern"):
+        raw = data.get("rp_model_name") or data.get("roleplay_model_name") or data.get("active_model") or ""
+    elif mode_key in ("engineer", "engineering"):
+        raw = data.get("engineer_model_name") or data.get("engineer_model") or data.get("active_model") or ""
+    else:
+        raw = data.get("assistant_model_name") or data.get("active_model") or ""
+    val = str(raw).strip()
+    if val.lower().startswith("default"):
+        return ""
+    return val
+
+
 def sync_cloud_active_model_to_modes(
     cfg: Dict[str, Any],
     active_ref: str,
@@ -850,6 +887,401 @@ def sync_cloud_active_model_to_modes(
             cfg["engineer_model_name"] = clean_ref
             cfg["engineer_model"] = clean_ref
     return clean_ref
+
+
+def fetch_cloud_models_from_endpoint(
+    base_url: str,
+    api_key: str,
+    preset: str = "",
+    timeout: float = 10.0,
+) -> Tuple[bool, List[str], Dict[str, Dict[str, Any]], str]:
+    """
+    Запрашивает /models у OpenAI-compatible облачного провайдера и фильтрует чатовые модели.
+    Возвращает (ok, models, fetched_meta, message).
+    """
+    clean_url = (base_url or "").strip().rstrip("/")
+    clean_key = sanitize_api_key_input(api_key or "")
+    clean_preset = (preset or "").strip().lower()
+    if not clean_url or not (clean_url.startswith("https://") or clean_url.startswith("http://")):
+        return False, [], {}, "Укажите корректный Base URL (http:// или https://)."
+    if CLOUD_PROVIDER_METADATA.get(clean_preset, {}).get("requires_key", True) and not clean_key:
+        return False, [], {}, "Введите API-ключ для проверки подключения."
+
+    import requests
+
+    endpoint = f"{clean_url}/models"
+    headers: Dict[str, str] = {"Accept": "application/json"}
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
+
+    fetched_meta: Dict[str, Dict[str, Any]] = {}
+    try:
+        resp = requests.get(endpoint, headers=headers, timeout=float(timeout))
+        if resp.status_code in (401, 403):
+            return False, [], {}, f"Ошибка авторизации (HTTP {resp.status_code}): проверьте API-ключ."
+        if resp.status_code == 429:
+            return False, [], {}, "Превышен лимит запросов (HTTP 429). Повторите позже."
+        if resp.status_code != 200:
+            return (
+                False,
+                [],
+                {},
+                f"Сервер вернул HTTP {resp.status_code}. Вы можете указать Model ID вручную.",
+            )
+
+        payload = resp.json()
+        raw_list = payload.get("data", []) if isinstance(payload, dict) else []
+        all_models: List[str] = []
+        chat_models: List[str] = []
+        for item in raw_list:
+            if isinstance(item, dict) and item.get("id"):
+                raw_mid = str(item["id"]).strip()
+                mid = raw_mid[7:] if raw_mid.startswith("models/") else raw_mid
+                if mid and mid not in all_models:
+                    all_models.append(mid)
+                    if is_likely_chat_cloud_model(mid):
+                        chat_models.append(mid)
+                    disp = (
+                        str(item.get("display_name") or item.get("displayName") or item.get("name") or "").strip()
+                        or mid
+                    )
+                    try:
+                        ctx_v = int(
+                            item.get("context_length")
+                            or item.get("context_window")
+                            or item.get("inputTokenLimit")
+                            or 0
+                        )
+                    except (ValueError, TypeError):
+                        ctx_v = 0
+                    if ctx_v <= 0:
+                        ctx_v = infer_cloud_model_context(mid, fallback=0)
+                    fetched_meta[mid] = {
+                        "display_name": disp,
+                        "context_length": ctx_v,
+                        "preset": clean_preset,
+                        "base_url": clean_url,
+                    }
+        if chat_models:
+            chat_models.sort(
+                key=lambda m: 1
+                if 0 < int(fetched_meta.get(m, {}).get("context_length") or 0) < 16384
+                else 0
+            )
+        models = chat_models if chat_models else all_models
+        if not models:
+            return True, [], fetched_meta, "Подключение успешно, но список /models пуст. Введите Model ID вручную."
+        return True, models, fetched_meta, f"Подключение успешно: загружено моделей — {len(models)}."
+    except requests.exceptions.Timeout:
+        return False, [], {}, f"Таймаут подключения к облачному API ({int(timeout)} с)."
+    except requests.exceptions.ConnectionError:
+        return False, [], {}, "Не удалось подключиться к указанному Base URL."
+    except Exception as exc:
+        msg = str(exc)
+        try:
+            from services.bug_report_service import sanitize_text
+            msg = sanitize_text(msg)
+        except Exception:
+            pass
+        return False, [], {}, f"Ошибка проверки подключения: {msg[:180]}"
+
+
+def get_available_cloud_model_refs(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    prune: bool = False,
+) -> List[str]:
+    """
+    Возвращает синхронизированный список доступных ссылок 'cloud::<preset>::<model_id>'
+    строго для провайдеров с рабочими ключами (и живым списком models_by_preset, если он загружен).
+    При prune=True очищает устаревшие/недоступные записи из cloud_api и режимов.
+    """
+    data = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+    if not isinstance(data, dict):
+        return []
+    cloud_cfg = data.get("cloud_api")
+    if not isinstance(cloud_cfg, dict):
+        return []
+
+    preserve_legacy_cloud_key(cloud_cfg)
+    active_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
+    active_mid = str(cloud_cfg.get("model_id") or "").strip()
+    models_by_preset = cloud_cfg.get("models_by_preset")
+    saved_models = cloud_cfg.get("saved_models")
+
+    candidate_presets: List[str] = []
+    keys_map = cloud_cfg.get("api_keys_by_preset")
+    if isinstance(keys_map, dict):
+        for k in keys_map.keys():
+            kp = str(k or "").strip().lower()
+            if kp and kp not in candidate_presets:
+                candidate_presets.append(kp)
+    if active_preset and active_preset not in candidate_presets:
+        candidate_presets.append(active_preset)
+    if isinstance(models_by_preset, dict):
+        for k in models_by_preset.keys():
+            kp = str(k or "").strip().lower()
+            if kp and kp not in candidate_presets:
+                candidate_presets.append(kp)
+    if isinstance(saved_models, list):
+        for item in saved_models:
+            if isinstance(item, dict):
+                kp = str(item.get("preset") or "").strip().lower()
+                if kp and kp not in candidate_presets:
+                    candidate_presets.append(kp)
+
+    configured_presets: List[str] = []
+    for pid in candidate_presets:
+        requires_key = bool(CLOUD_PROVIDER_METADATA.get(pid, {}).get("requires_key", True))
+        if requires_key:
+            if get_cloud_key_for_preset(cloud_cfg, pid):
+                configured_presets.append(pid)
+        else:
+            has_custom_url = bool(
+                (pid == active_preset and str(cloud_cfg.get("base_url") or "").strip())
+                or any(
+                    isinstance(it, dict)
+                    and str(it.get("preset") or "").strip().lower() == pid
+                    and str(it.get("base_url") or "").strip()
+                    for it in (saved_models or [])
+                )
+            )
+            if has_custom_url:
+                configured_presets.append(pid)
+
+    configured_set = set(configured_presets)
+    allowed_by_preset: Dict[str, List[str]] = {}
+    allowed_sets: Dict[str, Set[str]] = {}
+    has_live_map = isinstance(models_by_preset, dict)
+
+    def _extract_entry_mid(entry: Any) -> str:
+        if isinstance(entry, dict):
+            return str(entry.get("model_id") or "").strip()
+        return str(entry or "").strip()
+
+    for pid in configured_presets:
+        ids: List[str] = []
+        seen_ids: Set[str] = set()
+        if has_live_map and pid in models_by_preset and isinstance(models_by_preset.get(pid), list):
+            for entry in models_by_preset[pid]:
+                mid = _extract_entry_mid(entry)
+                if mid and is_likely_chat_cloud_model(mid) and mid not in seen_ids:
+                    seen_ids.add(mid)
+                    ids.append(mid)
+        else:
+            if pid == active_preset and active_mid and is_likely_chat_cloud_model(active_mid):
+                seen_ids.add(active_mid)
+                ids.append(active_mid)
+            for item in (saved_models or []):
+                if not isinstance(item, dict):
+                    continue
+                item_p = str(item.get("preset") or active_preset or "openrouter").strip().lower()
+                if item_p != pid:
+                    continue
+                mid = str(item.get("model_id") or "").strip()
+                if mid and is_likely_chat_cloud_model(mid) and mid not in seen_ids:
+                    seen_ids.add(mid)
+                    ids.append(mid)
+            if pid == active_preset:
+                for cm in (cloud_cfg.get("cached_models") or []):
+                    mid = str(cm or "").strip()
+                    if mid and is_likely_chat_cloud_model(mid) and mid not in seen_ids:
+                        seen_ids.add(mid)
+                        ids.append(mid)
+        allowed_by_preset[pid] = ids
+        allowed_sets[pid] = seen_ids
+
+    refs: List[str] = []
+    seen_refs: Set[str] = set()
+
+    def _add_ref(pid: str, mid: str) -> None:
+        if pid in configured_set and mid in allowed_sets.get(pid, ()):
+            ref = make_cloud_model_ref(pid, mid)
+            if ref and ref not in seen_refs:
+                seen_refs.add(ref)
+                refs.append(ref)
+
+    if active_mid:
+        _add_ref(active_preset, active_mid)
+    for item in (saved_models or []):
+        if not isinstance(item, dict):
+            continue
+        item_p = str(item.get("preset") or active_preset or "openrouter").strip().lower()
+        mid = str(item.get("model_id") or "").strip()
+        if item_p and mid:
+            _add_ref(item_p, mid)
+    ordered_pids = ([active_preset] if active_preset in configured_set else []) + [
+        p for p in configured_presets if p != active_preset
+    ]
+    for pid in ordered_pids:
+        for mid in allowed_by_preset.get(pid, []):
+            _add_ref(pid, mid)
+
+    if prune:
+        if isinstance(models_by_preset, dict):
+            cleaned_mbp: Dict[str, List[Any]] = {}
+            for pid in list(models_by_preset.keys()):
+                kp = str(pid or "").strip().lower()
+                if kp not in configured_set:
+                    continue
+                ok_set = allowed_sets.get(kp, set())
+                kept = []
+                seen_k: Set[str] = set()
+                for entry in (models_by_preset.get(pid) or []):
+                    mid = _extract_entry_mid(entry)
+                    if mid and mid in ok_set and mid not in seen_k:
+                        seen_k.add(mid)
+                        kept.append(entry)
+                cleaned_mbp[kp] = kept
+            cloud_cfg["models_by_preset"] = cleaned_mbp
+
+        if isinstance(saved_models, list):
+            cleaned_saved = []
+            seen_s_refs: Set[str] = set()
+            for item in saved_models:
+                if not isinstance(item, dict):
+                    continue
+                item_p = str(item.get("preset") or active_preset or "openrouter").strip().lower()
+                mid = str(item.get("model_id") or "").strip()
+                if not mid or item_p not in configured_set or mid not in allowed_sets.get(item_p, set()):
+                    continue
+                canon_ref = make_cloud_model_ref(item_p, mid)
+                if canon_ref not in seen_s_refs:
+                    seen_s_refs.add(canon_ref)
+                    item_copy = dict(item)
+                    item_copy["ref"] = canon_ref
+                    item_copy["preset"] = item_p
+                    cleaned_saved.append(item_copy)
+            cloud_cfg["saved_models"] = cleaned_saved
+
+        if active_preset in configured_set:
+            if has_live_map and active_preset in (cloud_cfg.get("models_by_preset") or {}):
+                cloud_cfg["cached_models"] = list(allowed_by_preset.get(active_preset, []))[:200]
+            else:
+                cloud_cfg["cached_models"] = [
+                    str(m).strip()
+                    for m in (cloud_cfg.get("cached_models") or [])
+                    if str(m).strip() and is_likely_chat_cloud_model(str(m).strip())
+                ][:200]
+        else:
+            cloud_cfg["cached_models"] = []
+
+        active_ok = bool(
+            active_preset in configured_set
+            and active_mid
+            and active_mid in allowed_sets.get(active_preset, set())
+        )
+        if not active_ok:
+            fallback_ref = ""
+            if active_preset in configured_set and allowed_by_preset.get(active_preset):
+                fallback_ref = make_cloud_model_ref(active_preset, allowed_by_preset[active_preset][0])
+            elif refs:
+                fallback_ref = refs[0]
+            if fallback_ref:
+                fb_parsed = parse_cloud_model_ref(fallback_ref)
+                if fb_parsed:
+                    fb_p, fb_m = fb_parsed
+                    cloud_cfg["preset"] = fb_p
+                    if CLOUD_PRESET_BASE_URLS.get(fb_p):
+                        cloud_cfg["base_url"] = CLOUD_PRESET_BASE_URLS[fb_p]
+                    fb_key = get_cloud_key_for_preset(cloud_cfg, fb_p)
+                    if fb_key:
+                        keys_m = cloud_cfg.get("api_keys_by_preset")
+                        if isinstance(keys_m, dict) and keys_m.get(fb_p):
+                            cloud_cfg["api_key"] = str(keys_m[fb_p])
+                    cloud_cfg["model_id"] = fb_m
+                    cloud_cfg["active_model"] = fallback_ref
+                    cloud_cfg["model_display_name"] = get_cloud_model_display_name(fallback_ref, data)
+            else:
+                cloud_cfg["model_id"] = ""
+                cloud_cfg["active_model"] = ""
+                cloud_cfg["model_display_name"] = ""
+
+        fallback_mode_ref = str(cloud_cfg.get("active_model") or "").strip() or (refs[0] if refs else "")
+        for m_key in (
+            "active_model",
+            "assistant_model_name",
+            "rp_model_name",
+            "roleplay_model_name",
+            "engineer_model_name",
+            "engineer_model",
+        ):
+            cur_val = str(data.get(m_key) or "").strip()
+            if is_cloud_model_ref(cur_val) and cur_val not in seen_refs:
+                data[m_key] = fallback_mode_ref
+
+    return refs
+
+
+def sync_cloud_models_from_keys(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    verify_remote: bool = False,
+    timeout: float = 6.0,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """
+    Синхронизирует models_by_preset / saved_models / cached_models с фактическими ключами API.
+    При verify_remote=True опрашивает /models для каждого настроенного ключа и очищает недоступные.
+    """
+    data = copy.deepcopy(cfg) if isinstance(cfg, dict) else ConfigManager.load_config()
+    if not isinstance(data, dict):
+        data = {}
+    cloud_cfg = dict(data.get("cloud_api") or {})
+    preserve_legacy_cloud_key(cloud_cfg)
+    data["cloud_api"] = cloud_cfg
+
+    if verify_remote:
+        active_preset = str(cloud_cfg.get("preset") or "").strip().lower()
+        models_by_preset = dict(cloud_cfg.get("models_by_preset") or {})
+        keys_map = cloud_cfg.get("api_keys_by_preset") if isinstance(cloud_cfg.get("api_keys_by_preset"), dict) else {}
+
+        presets_to_check: List[str] = []
+        for k in keys_map.keys():
+            kp = str(k or "").strip().lower()
+            if kp and kp not in presets_to_check:
+                presets_to_check.append(kp)
+        if active_preset and active_preset not in presets_to_check:
+            presets_to_check.append(active_preset)
+
+        for pid in presets_to_check:
+            plain_key = get_cloud_key_for_preset(cloud_cfg, pid)
+            requires_key = bool(CLOUD_PROVIDER_METADATA.get(pid, {}).get("requires_key", True))
+            if requires_key and not plain_key:
+                models_by_preset.pop(pid, None)
+                continue
+            base_url = str(
+                CLOUD_PRESET_BASE_URLS.get(pid)
+                or (cloud_cfg.get("base_url") if pid == active_preset else "")
+                or ""
+            ).strip().rstrip("/")
+            if not base_url:
+                continue
+            ok, models, fetched_meta, _msg = fetch_cloud_models_from_endpoint(
+                base_url=base_url,
+                api_key=plain_key,
+                preset=pid,
+                timeout=timeout,
+            )
+            if ok:
+                preset_entries = []
+                for mid in models[:150]:
+                    meta = fetched_meta.get(mid, {})
+                    ctx_v = int(meta.get("context_length") or 0) or infer_cloud_model_context(mid, fallback=65536)
+                    preset_entries.append({
+                        "model_id": mid,
+                        "display_name": str(meta.get("display_name") or mid).strip() or mid,
+                        "context_length": ctx_v,
+                        "preset": pid,
+                        "base_url": base_url,
+                    })
+                models_by_preset[pid] = preset_entries
+            else:
+                models_by_preset[pid] = []
+
+        cloud_cfg["models_by_preset"] = models_by_preset
+
+    refs = get_available_cloud_model_refs(data, prune=True)
+    return data, refs
 
 _INITIAL_CONFIG_PATH = getattr(config, "CONFIG_PATH", getattr(config, "BASE_DIR", Path(".")) / "config.json")
 CONFIG_PATH = _INITIAL_CONFIG_PATH
@@ -993,8 +1425,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "base_url": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run",
         "api_key": "",
         "api_keys_by_preset": {},
-        "model_id": "@cf/leonardo/lucid-origin",
-        "model_display_name": "Cloudflare: Leonardo Lucid Origin (по умолчанию)",
+        "model_id": "@cf/black-forest-labs/flux-1-schnell",
+        "model_display_name": "Cloudflare: FLUX.1 Schnell (по умолчанию, только 1:1)",
         "default_aspect_ratio": "auto",
         "cached_models": [],
         "models_by_preset": {},
