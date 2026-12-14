@@ -114,7 +114,7 @@ class RPGChoicesWidget(QFrame):
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
-        hdr = QLabel("🧭 ВАРИАНТЫ ДЕЙСТВИЙ (нажмите для выбора):", self)
+        hdr = QLabel("ВАРИАНТЫ ДЕЙСТВИЙ (нажмите для выбора):", self)
         hdr.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold; background: transparent;")
         layout.addWidget(hdr)
 

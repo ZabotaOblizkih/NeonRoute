@@ -119,7 +119,7 @@ def test_parse_readme_sections_handles_details_and_images():
     )
     sections = parse_readme_sections(sample)
     titles = [s.title for s in sections]
-    assert "🚀 О проекте NeonRoute" in titles
+    assert "О проекте NeonRoute" in titles
     assert "Скриншоты интерфейса" not in titles
     assert "Быстрый старт" in titles
     assert "Дополнительно" in titles

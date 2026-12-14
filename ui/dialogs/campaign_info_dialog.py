@@ -261,7 +261,7 @@ class CampaignInfoDialog(QDialog):
         focus_comp_name = cast_data.get("focus_companion") or c_name or "Спутница"
         self._current_focus_name = focus_comp_name
         if hasattr(self, "lbl_c_title"):
-            self.lbl_c_title.setText(f"🩺 СОСТОЯНИЕ ({focus_comp_name}):")
+            self.lbl_c_title.setText(f"СОСТОЯНИЕ ({focus_comp_name}):")
 
         if hasattr(self, "combo_focus_comp"):
             if len(party) > 1 and not is_env:
@@ -404,8 +404,11 @@ class CampaignInfoDialog(QDialog):
         """)
         row_q = QHBoxLayout(card_q)
         row_q.setContentsMargins(12, 6, 12, 6)
-        row_q.setSpacing(10)
-        row_q.addWidget(QLabel("🎯 ТЕКУЩАЯ ЦЕЛЬ:", card_q))
+        row_q.setSpacing(8)
+        icon_q = IconWidget(FIF.FLAG, card_q)
+        icon_q.setFixedSize(16, 16)
+        row_q.addWidget(icon_q, 0, Qt.AlignmentFlag.AlignVCenter)
+        row_q.addWidget(QLabel("ТЕКУЩАЯ ЦЕЛЬ:", card_q), 0, Qt.AlignmentFlag.AlignVCenter)
         self.lbl_q_status = QLabel(" [СВОБОДНО]", card_q)
         self.lbl_q_status.setStyleSheet("color: #38BDF8; font-weight: 700;")
         row_q.addWidget(self.lbl_q_status, 1)
@@ -431,8 +434,11 @@ class CampaignInfoDialog(QDialog):
         """)
         row_p = QHBoxLayout(card_p)
         row_p.setContentsMargins(12, 6, 12, 6)
-        row_p.setSpacing(10)
-        row_p.addWidget(QLabel("🛡️ СОСТОЯНИЕ ГЕРОЯ:", card_p))
+        row_p.setSpacing(8)
+        icon_p = IconWidget(FIF.CERTIFICATE, card_p)
+        icon_p.setFixedSize(16, 16)
+        row_p.addWidget(icon_p, 0, Qt.AlignmentFlag.AlignVCenter)
+        row_p.addWidget(QLabel("СОСТОЯНИЕ ГЕРОЯ:", card_p), 0, Qt.AlignmentFlag.AlignVCenter)
         self.lbl_p_status = QLabel("", card_p)
         self.lbl_p_status.setStyleSheet("color: #E2E8F0; font-size: 11px;")
         row_p.addWidget(self.lbl_p_status, 1)
@@ -454,11 +460,14 @@ class CampaignInfoDialog(QDialog):
         """)
         row_focus = QHBoxLayout(self.row_focus_widget)
         row_focus.setContentsMargins(12, 6, 12, 6)
-        row_focus.setSpacing(10)
+        row_focus.setSpacing(8)
 
-        self.lbl_focus_comp = QLabel("👥 АКТИВНЫЙ СПУТНИК В ФОКУСЕ:", self.row_focus_widget)
+        icon_focus = IconWidget(FIF.PEOPLE, self.row_focus_widget)
+        icon_focus.setFixedSize(16, 16)
+        row_focus.addWidget(icon_focus, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_focus_comp = QLabel("АКТИВНЫЙ СПУТНИК В ФОКУСЕ:", self.row_focus_widget)
         self.lbl_focus_comp.setStyleSheet("color: #38BDF8; font-weight: 700;")
-        row_focus.addWidget(self.lbl_focus_comp)
+        row_focus.addWidget(self.lbl_focus_comp, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.combo_focus_comp = ComboBox(self.row_focus_widget)
         self.combo_focus_comp.currentIndexChanged.connect(self._on_focus_companion_changed)
@@ -481,10 +490,13 @@ class CampaignInfoDialog(QDialog):
         """)
         row_c = QHBoxLayout(self.row_c_widget)
         row_c.setContentsMargins(12, 6, 12, 6)
-        row_c.setSpacing(10)
+        row_c.setSpacing(8)
 
-        self.lbl_c_title = QLabel(f"🩺 СОСТОЯНИЕ ({comp_name}):", self.row_c_widget)
-        row_c.addWidget(self.lbl_c_title)
+        icon_c = IconWidget(FIF.HEART, self.row_c_widget)
+        icon_c.setFixedSize(16, 16)
+        row_c.addWidget(icon_c, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_c_title = QLabel(f"СОСТОЯНИЕ ({comp_name}):", self.row_c_widget)
+        row_c.addWidget(self.lbl_c_title, 0, Qt.AlignmentFlag.AlignVCenter)
         self.lbl_c_status = QLabel("", self.row_c_widget)
         self.lbl_c_status.setStyleSheet("color: #E2E8F0; font-size: 11px;")
         row_c.addWidget(self.lbl_c_status, 1)
@@ -498,7 +510,7 @@ class CampaignInfoDialog(QDialog):
             self.row_c_widget.setVisible(False)
 
         # Milestones
-        v.addWidget(QLabel("💖 ВЕХИ БЛИЗОСТИ И ОТНОШЕНИЙ (<IntimacyMilestones>):", w))
+        v.addWidget(QLabel("ВЕХИ БЛИЗОСТИ И ОТНОШЕНИЙ (<IntimacyMilestones>):", w))
         self.list_milestones = QListWidget(w)
         self.list_milestones.setFixedHeight(70)
         v.addWidget(self.list_milestones)
@@ -514,7 +526,7 @@ class CampaignInfoDialog(QDialog):
         v.addLayout(row_ms_btn)
 
         # World State
-        v.addWidget(QLabel("🌍 ПРАВИЛА И ОПАСНОСТИ МИРА (<WorldState>):", w))
+        v.addWidget(QLabel("ПРАВИЛА И ОПАСНОСТИ МИРА (<WorldState>):", w))
         self.list_world_state = QListWidget(w)
         self.list_world_state.setFixedHeight(70)
         v.addWidget(self.list_world_state)
@@ -530,7 +542,7 @@ class CampaignInfoDialog(QDialog):
         v.addLayout(row_ws_btn)
 
         # Stats
-        v.addWidget(QLabel("📊 ШКАЛЫ СОСТОЯНИЯ И ПАРАМЕТРОВ (<Stats>):", w))
+        v.addWidget(QLabel("ШКАЛЫ СОСТОЯНИЯ И ПАРАМЕТРОВ (<Stats>):", w))
         self.list_stats = QListWidget(w)
         self.list_stats.setFixedHeight(65)
         v.addWidget(self.list_stats)
@@ -712,7 +724,7 @@ class CampaignInfoDialog(QDialog):
 
         self.inventory_items = []
 
-        layout.addWidget(QLabel("🎒 ПРЕДМЕТЫ ИНВЕНТАРЯ ОТРЯДА (<Inventory>):", w))
+        layout.addWidget(QLabel("ПРЕДМЕТЫ ИНВЕНТАРЯ ОТРЯДА (<Inventory>):", w))
         self.list_inventory = QListWidget(w)
         layout.addWidget(self.list_inventory, 1)
 
@@ -955,7 +967,7 @@ class CampaignInfoDialog(QDialog):
         layout.setContentsMargins(4, 8, 4, 8)
         layout.setSpacing(10)
 
-        layout.addWidget(QLabel("📍 НАЗВАНИЕ ТЕКУЩЕЙ ЛОКАЦИИ:"))
+        layout.addWidget(QLabel("НАЗВАНИЕ ТЕКУЩЕЙ ЛОКАЦИИ:"))
         self.loc_name_input = LineEdit(w)
         self.loc_name_input.setPlaceholderText("Например: Заброшенный склеп, Таверна 'Пьяный Дракон'...")
         layout.addWidget(self.loc_name_input)
@@ -964,17 +976,17 @@ class CampaignInfoDialog(QDialog):
         self.cb_is_enclosed.setToolTip("Если включено, в сценах и артах подавляется естественный дневной свет и открытое небо.")
         layout.addWidget(self.cb_is_enclosed)
 
-        layout.addWidget(QLabel("🕯️ СВЕТ И АТМОСФЕРА СЦЕНЫ (Сенсорный срез момента):"))
+        layout.addWidget(QLabel("СВЕТ И АТМОСФЕРА СЦЕНЫ (Сенсорный срез момента):"))
         self.loc_ambience_input = LineEdit(w)
         self.loc_ambience_input.setPlaceholderText("Например: Затхлый полумрак, дрожащий свет факела, сырой камень...")
         layout.addWidget(self.loc_ambience_input)
 
-        layout.addWidget(QLabel("🪐 БАЗОВЫЙ КУПОЛ МИРА (Глобальный сеттинг):"))
+        layout.addWidget(QLabel("БАЗОВЫЙ КУПОЛ МИРА (Глобальный сеттинг):"))
         self.world_baseline_input = LineEdit(w)
         self.world_baseline_input.setPlaceholderText("По умолчанию: Земной мир, естественное освещение")
         layout.addWidget(self.world_baseline_input)
 
-        layout.addWidget(QLabel("🎨 ПОСЛЕДНИЙ ВИЗУАЛЬНЫЙ КАДР / АРТ-ПРОМПТ (SD FORGE TAGS):"))
+        layout.addWidget(QLabel("ПОСЛЕДНИЙ ВИЗУАЛЬНЫЙ КАДР / АРТ-ПРОМПТ (SD FORGE TAGS):"))
         self.loc_visual_input = TextEdit(w)
         self.loc_visual_input.setFixedHeight(75)
         self.loc_visual_input.setPlaceholderText("Например: ancient crypt, stone sarcophagus, torchlight, volumetric dust...")

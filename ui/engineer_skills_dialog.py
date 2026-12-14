@@ -30,6 +30,7 @@ from qfluentwidgets import (
     TableWidget,
     SmoothScrollDelegate,
     FluentIcon as FIF,
+    IconWidget,
     InfoBar,
     InfoBarPosition
 )
@@ -408,11 +409,15 @@ class EngineerSkillsDialog(FramelessDialog):
 
         # 1. Верхний заголовок
         header_row = QHBoxLayout()
-        header_row.setSpacing(10)
+        header_row.setSpacing(8)
 
-        title_lbl = QLabel("🧠 Центр управления знаниями инженера", self)
+        title_icon = IconWidget(FIF.CODE, self)
+        title_icon.setFixedSize(20, 20)
+        header_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        title_lbl = QLabel("Центр управления знаниями инженера", self)
         title_lbl.setStyleSheet("font-size: 18px; font-weight: 700; color: #FFFFFF;")
-        header_row.addWidget(title_lbl)
+        header_row.addWidget(title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         header_row.addStretch()
 
@@ -594,7 +599,7 @@ class EngineerSkillsDialog(FramelessDialog):
         test_layout.setContentsMargins(0, 8, 0, 0)
         test_layout.setSpacing(8)
 
-        lbl_test_title = QLabel("⚡ Тестовый стенд роутинга (FastEmbed CPU Matcher):", test_panel)
+        lbl_test_title = QLabel("Тестовый стенд роутинга (FastEmbed CPU Matcher):", test_panel)
         lbl_test_title.setStyleSheet("font-weight: 700; font-size: 12px; color: #00F0FF;")
         test_layout.addWidget(lbl_test_title)
 

@@ -269,7 +269,7 @@ class RoleplayControllerMixin:
                                 setattr(self.active_character, greet_field, getattr(card, greet_field))
 
                         if hasattr(self, "char_name_lbl") and self.char_name_lbl:
-                            self.char_name_lbl.setText(f"🎭 {card_name}")
+                            self.char_name_lbl.setText(card_name)
                 if hasattr(self, "_save_current_session"):
                     self._save_current_session()
                 try:

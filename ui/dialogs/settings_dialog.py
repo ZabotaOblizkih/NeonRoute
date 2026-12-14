@@ -2469,10 +2469,8 @@ class SettingsDialog(FramelessDialog):
         hdr_icon.setFixedSize(22, 22)
         hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         hdr = SubtitleLabel("Настройка облачных моделей", container)
-        hdr.setWordWrap(True)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
-        hdr_row.addWidget(hdr, 0, Qt.AlignmentFlag.AlignVCenter)
-        hdr_row.addStretch(1)
+        hdr_row.addWidget(hdr, 1, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(hdr_row)
 
         desc = CaptionLabel(
@@ -2733,10 +2731,17 @@ class SettingsDialog(FramelessDialog):
         quick_lay.setContentsMargins(12, 10, 12, 10)
         quick_lay.setSpacing(6)
 
-        quick_hdr = BodyLabel("🔑 Бесплатные провайдеры без карты — ссылка на ключ и быстрая активация", quick_box)
+        quick_hdr_row = QHBoxLayout()
+        quick_hdr_row.setContentsMargins(0, 0, 0, 0)
+        quick_hdr_row.setSpacing(6)
+        quick_icon = IconWidget(FIF.FINGERPRINT, quick_box)
+        quick_icon.setFixedSize(16, 16)
+        quick_hdr_row.addWidget(quick_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        quick_hdr = BodyLabel("Бесплатные провайдеры без карты — ссылка на ключ и быстрая активация", quick_box)
         quick_hdr.setWordWrap(True)
         quick_hdr.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 12px;")
-        quick_lay.addWidget(quick_hdr)
+        quick_hdr_row.addWidget(quick_hdr, 1, Qt.AlignmentFlag.AlignVCenter)
+        quick_lay.addLayout(quick_hdr_row)
 
         self._build_quick_key_rows_into(
             quick_box,
@@ -3867,10 +3872,8 @@ class SettingsDialog(FramelessDialog):
         hdr_icon.setFixedSize(22, 22)
         hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         hdr = SubtitleLabel("Облачные модели генерации изображения", container)
-        hdr.setWordWrap(True)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
-        hdr_row.addWidget(hdr, 0, Qt.AlignmentFlag.AlignVCenter)
-        hdr_row.addStretch(1)
+        hdr_row.addWidget(hdr, 1, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(hdr_row)
 
         desc = CaptionLabel(
@@ -4192,10 +4195,17 @@ class SettingsDialog(FramelessDialog):
         quick_lay = QVBoxLayout(quick_box)
         quick_lay.setContentsMargins(12, 10, 12, 10)
         quick_lay.setSpacing(6)
-        quick_hdr = BodyLabel("🔑 Быстрая настройка ключей для бесплатных image-моделей", quick_box)
+        quick_hdr_row = QHBoxLayout()
+        quick_hdr_row.setContentsMargins(0, 0, 0, 0)
+        quick_hdr_row.setSpacing(6)
+        quick_icon = IconWidget(FIF.FINGERPRINT, quick_box)
+        quick_icon.setFixedSize(16, 16)
+        quick_hdr_row.addWidget(quick_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        quick_hdr = BodyLabel("Быстрая настройка ключей для бесплатных image-моделей", quick_box)
         quick_hdr.setWordWrap(True)
         quick_hdr.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 12px;")
-        quick_lay.addWidget(quick_hdr)
+        quick_hdr_row.addWidget(quick_hdr, 1, Qt.AlignmentFlag.AlignVCenter)
+        quick_lay.addLayout(quick_hdr_row)
 
         self._build_quick_key_rows_into(
             quick_box,

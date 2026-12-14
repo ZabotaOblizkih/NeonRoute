@@ -794,7 +794,7 @@ class UserSettingsDialog(IsolatedFramelessDialog):
         scroll_layout.addWidget(self.rp_inventory_input)
 
         # 5. Visual DNA for SD Forge
-        lbl_dna = QLabel("🎨 VISUAL DNA (АНГЛИЙСКИЕ ТЕГИ ВНЕШНОСТИ ДЛЯ SD FORGE):", scroll_content)
+        lbl_dna = QLabel("VISUAL DNA (АНГЛИЙСКИЕ ТЕГИ ВНЕШНОСТИ ДЛЯ SD FORGE):", scroll_content)
         lbl_dna.setProperty("class", "field_label_accent")
         scroll_layout.addWidget(lbl_dna)
 
@@ -812,7 +812,7 @@ class UserSettingsDialog(IsolatedFramelessDialog):
         scroll_layout.addWidget(self.rp_visual_dna_input)
 
         # 6. SD Outfit
-        lbl_outfit = QLabel("👗 СТАРТОВАЯ ОДЕЖДА ДЛЯ АРТОВ (SD OUTFIT):", scroll_content)
+        lbl_outfit = QLabel("СТАРТОВАЯ ОДЕЖДА ДЛЯ АРТОВ (SD OUTFIT):", scroll_content)
         lbl_outfit.setProperty("class", "field_label_accent")
         scroll_layout.addWidget(lbl_outfit)
 

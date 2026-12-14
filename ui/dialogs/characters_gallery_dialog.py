@@ -974,7 +974,7 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
         add_bar_layout = QHBoxLayout(self.add_sections_bar)
         add_bar_layout.setContentsMargins(0, 6, 0, 2)
         add_bar_layout.setSpacing(6)
-        lbl_add_title = QLabel("➕ Добавить секцию:")
+        lbl_add_title = QLabel("Добавить секцию:")
         lbl_add_title.setStyleSheet("color: #64748B; font-size: 11px; font-weight: bold;")
         add_bar_layout.addWidget(lbl_add_title)
 

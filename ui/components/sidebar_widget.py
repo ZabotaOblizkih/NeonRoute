@@ -20,6 +20,7 @@ from qfluentwidgets import (
     PushButton,
     TransparentToolButton,
     FluentIcon as FIF,
+    IconWidget,
     ToolTipFilter,
     ToolTipPosition,
 )
@@ -61,9 +62,16 @@ class SidebarWidget(QFrame):
         char_layout.setContentsMargins(8, 8, 8, 8)
         char_layout.setSpacing(8)
 
-        self.char_name_lbl = QLabel("Персонаж не выбран", self)
+        char_hdr_row = QHBoxLayout()
+        char_hdr_row.setContentsMargins(0, 0, 0, 0)
+        char_hdr_row.setSpacing(6)
+        char_icon = IconWidget(FIF.PEOPLE, self.char_card_widget)
+        char_icon.setFixedSize(16, 16)
+        char_hdr_row.addWidget(char_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.char_name_lbl = QLabel("Персонаж не выбран", self.char_card_widget)
         self.char_name_lbl.setStyleSheet("color: #FF007F; font-weight: bold; font-size: 13px;")
-        char_layout.addWidget(self.char_name_lbl)
+        char_hdr_row.addWidget(self.char_name_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        char_layout.addLayout(char_hdr_row)
 
         self.btn_campaign_info = PushButton("📜 Правила мира и Лор ↗", self.char_card_widget)
         self.btn_campaign_info.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -245,7 +253,7 @@ class SidebarWidget(QFrame):
 
         if active_character:
             char_name = getattr(active_character, "name", "Компаньон")
-            self.char_name_lbl.setText(f"🎭 {char_name}")
+            self.char_name_lbl.setText(char_name)
             self.btn_campaign_info.setEnabled(True)
             self.btn_campaign_info.setText("📜 Правила мира и Лор ↗")
             self.btn_campaign_info.setToolTip("Просмотреть лор, правила мира и системный контекст")
