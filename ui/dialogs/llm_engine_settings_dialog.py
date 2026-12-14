@@ -678,7 +678,7 @@ class LLMEngineSettingsDialog(FramelessDialog):
         mtp_text_layout.addWidget(mtp_title)
 
         mtp_desc = CaptionLabel(
-            "Включает встроенные головы предсказания (--spec-type draft-mtp) для совместимых GGUF. "
+            "Включает головы предсказания (--spec-type draft-mtp) для совместимых GGUF и внешних mtp-*.gguf. "
             "В RP при высокой температуре и DRY/XTC ускорение минимально.",
             self.mtp_frame,
         )
@@ -875,6 +875,8 @@ class LLMEngineSettingsDialog(FramelessDialog):
             if kv_changed or fa_changed or mtp_changed:
                 parent_win = self._parent_ref or self.parent()
                 pm = getattr(parent_win, "process_manager", None)
+                if pm and mtp_changed and hasattr(pm, "_mtp_disabled_fallback_model"):
+                    pm._mtp_disabled_fallback_model = None
                 if pm and hasattr(pm, "restart_llama_server_async"):
                     if pm.is_lm_studio_running():
                         pm.restart_llama_server_async()

@@ -24,7 +24,46 @@ logger = logging.getLogger("NeonRoute.ServerConfig")
 
 _MMAP_ARGS_CACHE: Dict[str, List[str]] = {}
 _MTP_SUPPORT_CACHE: Dict[str, bool] = {}
+_MTP_DRAFT_MODEL_SUPPORT_CACHE: Dict[str, bool] = {}
 _CHECKPOINT_MIN_STEP_SUPPORT_CACHE: Dict[str, bool] = {}
+
+
+def is_external_mtp_filename(filename: str) -> bool:
+    """Returns True if filename follows external MTP draft adapter naming (mtp-*.gguf / mtp_*.gguf)."""
+    low = str(filename or "").strip().lower()
+    return low.endswith(".gguf") and "mmproj" not in low and low.startswith(("mtp-", "mtp_"))
+
+
+def is_external_mtp_file(path: Path) -> bool:
+    """
+    Returns True when a GGUF file is an external MTP/assistant adapter rather than a standalone LLM.
+    Checks filename prefix (mtp- / mtp_) and verifies either a sibling base GGUF exists in the same folder
+    or the GGUF architecture itself is an *-assistant draft head.
+    """
+    if not path or not is_external_mtp_filename(path.name):
+        return False
+    try:
+        resolved = path.resolve()
+        parent = resolved.parent
+        if parent.is_dir():
+            for sibling in parent.glob("*.gguf"):
+                if sibling.is_file() and sibling.resolve() != resolved:
+                    sib_low = sibling.name.lower()
+                    if "mmproj" not in sib_low and not is_external_mtp_filename(sibling.name):
+                        return True
+    except OSError:
+        pass
+
+    try:
+        from services.layer_budgeter import LayerBudgeter
+        meta = LayerBudgeter.parse_gguf_metadata(path)
+        arch = str(meta.get("architecture") or "").lower()
+        if arch.endswith("-assistant"):
+            return True
+    except Exception:
+        pass
+
+    return False
 
 
 def _normalize_kv_type(val: Optional[str], default: str = "q8_0") -> str:
@@ -442,8 +481,8 @@ class ServerConfigResolver:
                 for gguf in root.rglob("*.gguf"):
                     if not gguf.is_file():
                         continue
-                    # Skip multimodal projection adapters
-                    if "mmproj" in gguf.name.lower():
+                    # Skip multimodal projection adapters and external MTP draft adapters
+                    if "mmproj" in gguf.name.lower() or is_external_mtp_file(gguf):
                         continue
 
                     # Construct model key compatible with existing format
@@ -621,7 +660,9 @@ class ServerConfigResolver:
 
         base_models = [
             f.resolve() for f in model_folder.glob("*.gguf")
-            if f.is_file() and "mmproj" not in f.name.lower()
+            if f.is_file()
+            and "mmproj" not in f.name.lower()
+            and not is_external_mtp_filename(f.name)
         ]
 
         vision_keywords = ("vl", "vision", "llava", "pixtral", "minicpm", "internvl", "cogvlm", "moondream", "clip", "ocr")
@@ -639,6 +680,95 @@ class ServerConfigResolver:
             for kw in vision_keywords:
                 if (kw in model_name_lower or kw in norm_model) and kw in norm_cand:
                     return cand
+
+        return None
+
+    @staticmethod
+    def resolve_mtp_draft_for_model(model_path: Path) -> Optional[Path]:
+        """
+        Locates an external MTP draft/assistant adapter (mtp-*.gguf / mtp_*.gguf) strictly beside model_path.
+        Verifies GGUF architecture family compatibility when metadata is available.
+        """
+        if not model_path or not model_path.exists():
+            return None
+        if is_external_mtp_filename(model_path.name):
+            return None
+
+        model_folder = model_path.parent
+        if not model_folder.exists() or not model_folder.is_dir():
+            return None
+
+        try:
+            resolved_model = model_path.resolve()
+            candidates = [
+                f.resolve()
+                for f in model_folder.glob("*.gguf")
+                if f.is_file()
+                and f.resolve() != resolved_model
+                and is_external_mtp_filename(f.name)
+            ]
+        except OSError:
+            return None
+
+        if not candidates:
+            return None
+
+        main_arch = ""
+        try:
+            from services.layer_budgeter import LayerBudgeter
+            main_meta = LayerBudgeter.parse_gguf_metadata(resolved_model)
+            main_arch = str(main_meta.get("architecture") or "").lower()
+        except Exception:
+            main_meta = {}
+
+        valid_candidates: List[Path] = []
+        for cand in candidates:
+            cand_arch = ""
+            cand_has_mtp = False
+            try:
+                from services.layer_budgeter import LayerBudgeter
+                cand_meta = LayerBudgeter.parse_gguf_metadata(cand)
+                cand_arch = str(cand_meta.get("architecture") or "").lower()
+                cand_has_mtp = bool(cand_meta.get("has_mtp", False))
+            except Exception:
+                cand_meta = {}
+
+            # If candidate parsed as a non-MTP full model (e.g. generic llama without assistant/nextn), skip
+            if cand_arch not in ("", "unknown") and not cand_has_mtp and not cand_arch.endswith("-assistant"):
+                continue
+
+            # Verify architecture family compatibility when both architectures are known
+            if main_arch not in ("", "unknown") and cand_arch not in ("", "unknown"):
+                if not (
+                    cand_arch == main_arch
+                    or cand_arch.startswith(f"{main_arch}-")
+                    or cand_arch.startswith(main_arch)
+                    or main_arch in cand_arch
+                ):
+                    continue
+
+            valid_candidates.append(cand)
+
+        if not valid_candidates:
+            return None
+
+        norm_model = re.sub(r"[^a-z0-9]", "", model_path.stem.lower())
+        norm_folder = re.sub(r"[^a-z0-9]", "", model_folder.name.lower())
+        best_cand: Optional[Path] = None
+        best_score = -1
+        for cand in valid_candidates:
+            norm_cand = re.sub(r"[^a-z0-9]", "", cand.stem.lower())
+            cand_slug = re.sub(r"^mtp", "", norm_cand)
+            if cand_slug and (cand_slug in norm_model or cand_slug in norm_folder):
+                if len(cand_slug) > best_score:
+                    best_score = len(cand_slug)
+                    best_cand = cand
+
+        if best_cand is not None:
+            return best_cand
+
+        if len(valid_candidates) == 1:
+            return valid_candidates[0]
 
         return None
 
@@ -728,10 +858,13 @@ class ServerConfigResolver:
         server_exe: Optional[Path | str] = None,
         cuda_dir: Optional[Path | str] = None,
         draft_max: int = 3,
+        draft_model_path: Optional[Path | str] = None,
     ) -> List[str]:
         """
         Probes llama-server --help for native MTP speculative decoding support
-        (--spec-type draft-mtp and --spec-draft-n-max). Returns CLI args or [] if unsupported.
+        (--spec-type draft-mtp and --spec-draft-n-max), and when draft_model_path is given,
+        verifies support for external draft model (-md / --spec-draft-model / --model-draft).
+        Returns CLI args or [] if unsupported.
         """
         if not server_exe:
             return []
@@ -743,23 +876,44 @@ class ServerConfigResolver:
             norm_key = str(exe_path).lower()
 
         supported = _MTP_SUPPORT_CACHE.get(norm_key)
-        if supported is None:
+        need_draft = draft_model_path is not None
+        draft_supported = _MTP_DRAFT_MODEL_SUPPORT_CACHE.get(norm_key) if need_draft else True
+
+        if supported is None or (need_draft and draft_supported is None):
             norm_key, help_text = ServerConfigResolver._probe_server_help(server_exe, cuda_dir)
             if not help_text.strip():
                 return []
-            supported = ("--spec-type" in help_text and "draft-mtp" in help_text)
-            _MTP_SUPPORT_CACHE[norm_key] = supported
-            if not supported:
-                logger.warning(
-                    f"[MTP] Бинарник '{exe_path.name}' не поддерживает '--spec-type draft-mtp'. "
-                    f"Обновите llama-server через Настройки движка LLM."
+            if supported is None:
+                supported = ("--spec-type" in help_text and "draft-mtp" in help_text)
+                _MTP_SUPPORT_CACHE[norm_key] = supported
+                if not supported:
+                    logger.warning(
+                        f"[MTP] Бинарник '{exe_path.name}' не поддерживает '--spec-type draft-mtp'. "
+                        f"Обновите llama-server через Настройки движка LLM."
+                    )
+            if need_draft and draft_supported is None:
+                draft_supported = (
+                    "--spec-draft-model" in help_text
+                    or "--model-draft" in help_text
+                    or "-md," in help_text
+                    or "-md " in help_text
                 )
+                _MTP_DRAFT_MODEL_SUPPORT_CACHE[norm_key] = draft_supported
+                if not draft_supported:
+                    logger.warning(
+                        f"[MTP] Бинарник '{exe_path.name}' не поддерживает '-md' / '--spec-draft-model' "
+                        f"для внешнего файла MTP. Обновите llama-server через Настройки движка LLM."
+                    )
 
-        if not supported:
+        if not supported or (need_draft and not draft_supported):
             return []
 
         eff_draft = max(1, min(8, int(draft_max or 3)))
-        return ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(eff_draft)]
+        args: List[str] = []
+        if draft_model_path is not None:
+            args.extend(["-md", str(Path(draft_model_path))])
+        args.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(eff_draft)])
+        return args
 
     @staticmethod
     def resolve_swa_checkpoint_args(

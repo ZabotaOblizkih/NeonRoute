@@ -18,7 +18,12 @@ import pytest
 
 from services.layer_budgeter import LayerBudgeter
 from services.process_manager import ProcessManager
-from services.server_config import ServerConfigResolver, _MTP_SUPPORT_CACHE
+from services.server_config import (
+    ServerConfigResolver,
+    _MTP_DRAFT_MODEL_SUPPORT_CACHE,
+    _MTP_SUPPORT_CACHE,
+    is_external_mtp_file,
+)
 from utils.config_manager import ConfigManager
 
 
@@ -325,3 +330,175 @@ class TestMTPPipelineSmoke:
             out = client.chat_completion([{"role": "user", "content": "hi"}], stream=False, emit_signal=False)
         assert out == "OK"
         assert "MTP: 7/10 (70%)" in caplog.text
+
+    def test_external_mtp_draft_discovery_mmproj_budget_and_cmd(self, isolated_env, monkeypatch):
+        mb = 1024 * 1024
+        models_root = isolated_env / "models"
+        model_dir = models_root / "gemma-4-12b-vision-it-uncensored"
+        model_dir.mkdir(parents=True, exist_ok=True)
+
+        main_file = model_dir / "gemma-4-12b-it-uncensored-Q4_K_S.gguf"
+        main_file.write_bytes(_build_mtp_gguf(
+            kv_items=[
+                ("general.architecture", 8, "gemma4"),
+                ("gemma4.block_count", 4, 48),
+                ("gemma4.attention.head_count_kv", 4, 8),
+                ("gemma4.attention.key_length", 4, 256),
+                ("gemma4.attention.value_length", 4, 256),
+                ("gemma4.vocab_size", 4, 262144),
+            ],
+            tensors=[
+                ("token_embd.weight", 0, 0),
+                ("blk.0.attn_q.weight", 0, 12 * mb),
+            ],
+            data_size=40 * mb,
+        ))
+
+        mtp_file = model_dir / "mtp-gemma-4-12b-it-uncensored.gguf"
+        mtp_file.write_bytes(_build_mtp_gguf(
+            kv_items=[
+                ("general.architecture", 8, "gemma4-assistant"),
+                ("gemma4-assistant.block_count", 4, 4),
+                ("gemma4-assistant.nextn_predict_layers", 4, 4),
+            ],
+            tensors=[
+                ("token_embd.weight", 0, 0),
+                ("blk.0.attn_q.weight", 0, 4 * mb),
+                ("nextn.shared_head_head", 0, 8 * mb),
+            ],
+            data_size=12 * mb,
+        ))
+
+        mmproj_file = model_dir / "mmproj-gemma-4-12B-it-bf16.gguf"
+        mmproj_file.write_bytes(b"GGUF" + b"\x00" * 64)
+
+        wrong_arch_dir = models_root / "qwen35-mismatch"
+        wrong_arch_dir.mkdir(parents=True, exist_ok=True)
+        qwen_main = wrong_arch_dir / "qwen3.5-9b-Q4_K_M.gguf"
+        qwen_main.write_bytes(_build_mtp_gguf(
+            kv_items=[("general.architecture", 8, "qwen35"), ("qwen35.block_count", 4, 32)],
+            tensors=[("token_embd.weight", 0, 0), ("blk.0.attn_q.weight", 0, 4 * mb)],
+            data_size=8 * mb,
+        ))
+        wrong_mtp = wrong_arch_dir / "mtp-gemma-4-12b-it-uncensored.gguf"
+        wrong_mtp.write_bytes(mtp_file.read_bytes())
+
+        # 1. Изоляция внешнего mtp-*.gguf от списка моделей и сохранение совместимости mmproj
+        assert is_external_mtp_file(main_file) is False
+        assert is_external_mtp_file(mtp_file) is True
+        assert ServerConfigResolver.resolve_mmproj_for_model(main_file) == mmproj_file.resolve()
+        assert ServerConfigResolver.resolve_mtp_draft_for_model(main_file) == mtp_file.resolve()
+        assert ServerConfigResolver.resolve_mtp_draft_for_model(qwen_main) is None
+
+        monkeypatch.setattr("services.server_config.config.LOCAL_MODELS_DIR", models_root)
+        monkeypatch.setattr(ServerConfigResolver, "load_ini", staticmethod(lambda: {"models_dir": ""}))
+        discovered = ServerConfigResolver.discover_gguf_models(include_lmstudio=False)
+        discovered_paths = {p.resolve() for p in discovered.values()}
+        assert main_file.resolve() in discovered_paths
+        assert mtp_file.resolve() not in discovered_paths
+        assert mmproj_file.resolve() not in discovered_paths
+
+        # 2. Проверка CLI-аргументов с -md / --spec-type draft-mtp / --spec-draft-n-max
+        fake_exe = isolated_env / "llama-server.exe"
+        fake_exe.write_text("exe")
+        norm_key = str(fake_exe.resolve()).lower()
+        _MTP_SUPPORT_CACHE.pop(norm_key, None)
+        _MTP_DRAFT_MODEL_SUPPORT_CACHE.pop(norm_key, None)
+        monkeypatch.setattr(
+            ServerConfigResolver, "_probe_server_help",
+            staticmethod(lambda exe, cuda=None: (
+                norm_key,
+                "--spec-draft-model, -md, --model-draft FNAME\n--spec-type draft-mtp\n--spec-draft-n-max N",
+            )),
+        )
+        assert ServerConfigResolver.resolve_mtp_args(
+            fake_exe, draft_max=4, draft_model_path=mtp_file
+        ) == ["-md", str(mtp_file), "--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]
+
+        _MTP_SUPPORT_CACHE.pop(norm_key, None)
+        _MTP_DRAFT_MODEL_SUPPORT_CACHE.pop(norm_key, None)
+        monkeypatch.setattr(
+            ServerConfigResolver, "_probe_server_help",
+            staticmethod(lambda exe, cuda=None: (norm_key, "--spec-type draft-mtp\n--spec-draft-n-max N")),
+        )
+        assert ServerConfigResolver.resolve_mtp_args(
+            fake_exe, draft_max=4, draft_model_path=mtp_file
+        ) == []
+
+        # 3. Учёт веса внешнего mtp-*.gguf в LayerBudgeter
+        with patch.object(LayerBudgeter, "detect_gpu_topology", return_value=(True, 150)):
+            _, _, _, audit_off = LayerBudgeter.calculate_layer_offload(
+                model_path=main_file, target_context=4096, total_vram_mb=8192,
+                is_arbiter_managed=True, current_used_vram_mb=200.0,
+                available_ram_mb=16384.0, mtp_enabled=False,
+            )
+            _, _, _, audit_on = LayerBudgeter.calculate_layer_offload(
+                model_path=main_file, target_context=4096, total_vram_mb=8192,
+                is_arbiter_managed=True, current_used_vram_mb=200.0,
+                available_ram_mb=16384.0, mtp_enabled=True, mtp_draft_max=4,
+            )
+        assert audit_off["has_mtp"] is True
+        assert audit_off["mtp_active"] is False
+        assert audit_on["mtp_active"] is True
+        assert audit_on["nextn_predict_layers"] == 4
+        assert audit_on["base_overhead_mb"] > audit_off["base_overhead_mb"]
+
+        # 4. Запуск ProcessManager: включение, глубина, идемпотентность и выключение
+        _MTP_SUPPORT_CACHE.pop(norm_key, None)
+        _MTP_DRAFT_MODEL_SUPPORT_CACHE.pop(norm_key, None)
+        monkeypatch.setattr(
+            ServerConfigResolver, "_probe_server_help",
+            staticmethod(lambda exe, cuda=None: (
+                norm_key,
+                "--spec-draft-model, -md, --model-draft FNAME\n--spec-type draft-mtp\n--spec-draft-n-max N",
+            )),
+        )
+        monkeypatch.setattr(ServerConfigResolver, "resolve_model_path", staticmethod(lambda _: main_file))
+        monkeypatch.setattr(ServerConfigResolver, "resolve_server_profile_for_model", staticmethod(lambda _: "standard"))
+        monkeypatch.setattr(ServerConfigResolver, "resolve_server_exe", staticmethod(lambda **kw: fake_exe))
+        monkeypatch.setattr(ServerConfigResolver, "resolve_cuda_dir", staticmethod(lambda _: None))
+        monkeypatch.setattr(ServerConfigResolver, "resolve_mmap_disable_args", staticmethod(lambda *a, **kw: ["--load-mode", "none"]))
+        monkeypatch.setattr(LayerBudgeter, "detect_gpu_topology", classmethod(lambda cls, silent=False: (True, 150)))
+        monkeypatch.setattr(LayerBudgeter, "get_current_used_vram_mb", classmethod(lambda cls: 200.0))
+
+        captured_cmds = []
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = None
+        mock_proc.stdout = iter([])
+        mock_proc.pid = 23456
+
+        def fake_popen(cmd, **kw):
+            captured_cmds.append(list(cmd))
+            return mock_proc
+
+        pm = ProcessManager()
+        monkeypatch.setattr(pm, "inspect_port_occupant", lambda port: (False, None, None))
+        monkeypatch.setattr(pm, "_wait_for_server_ready", lambda **kw: True)
+        monkeypatch.setattr(pm, "_kill_llama_server_instance", lambda *a, **kw: None)
+        monkeypatch.setattr("services.process_manager.subprocess.Popen", fake_popen)
+
+        ConfigManager.save_config({
+            "kv_cache_type": "q8_0",
+            "flash_attention_enabled": True,
+            "mtp_enabled": True,
+            "mtp_draft_max": 4,
+        })
+        assert pm.start_llama_server_sync(model_identifier=str(main_file), context_length=4096) is True
+        cmd_on = captured_cmds[-1]
+        assert "-md" in cmd_on
+        assert cmd_on[cmd_on.index("-md") + 1] == str(mtp_file.resolve())
+        assert "--spec-type" in cmd_on and "draft-mtp" in cmd_on
+        assert cmd_on[cmd_on.index("--spec-draft-n-max") + 1] == "4"
+        assert pm._is_same_llama_server_running(model_identifier=str(main_file), context_length=4096) is True
+
+        # Изменение глубины (4 -> 2) должно инвалидировать идемпотентность
+        ConfigManager.update_setting("mtp_draft_max", 2)
+        assert pm._is_same_llama_server_running(model_identifier=str(main_file), context_length=4096) is False
+
+        # Выключение тумблера MTP должно убрать -md и --spec-type draft-mtp
+        ConfigManager.update_setting("mtp_enabled", False)
+        assert pm._is_same_llama_server_running(model_identifier=str(main_file), context_length=4096) is False
+        assert pm.start_llama_server_sync(model_identifier=str(main_file), context_length=4096) is True
+        cmd_off = captured_cmds[-1]
+        assert "-md" not in cmd_off
+        assert "draft-mtp" not in cmd_off

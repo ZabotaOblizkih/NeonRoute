@@ -199,6 +199,7 @@ class ProcessManager(QObject):
         self._current_running_fa: Optional[str] = None
         self._current_running_mtp: bool = False
         self._current_running_mtp_draft_max: int = 0
+        self._current_running_mtp_draft_path: Optional[str] = None
         self._current_running_port: Optional[int] = None
 
         # Зачистка остатков KV-слотов после аварийного закрытия
@@ -1015,7 +1016,16 @@ class ProcessManager(QObject):
             or any(marker in ln.lower() for ln in lines)
             for marker in ("invalid ggml type", "unknown tensor type", "failed to read tensor info")
         )
-        mtp_err_markers = ("draft-mtp", "--spec-type", "--spec-draft-n-max", "speculative decoding")
+        mtp_err_markers = (
+            "draft-mtp",
+            "--spec-type",
+            "--spec-draft-n-max",
+            "--spec-draft-model",
+            "--model-draft",
+            "speculative decoding",
+            "gemma4assistant",
+            "embd_state",
+        )
         if any(
             m in (parsed_message or "").lower() or any(m in ln.lower() for ln in lines)
             for m in mtp_err_markers
@@ -1195,7 +1205,9 @@ class ProcessManager(QObject):
                 mtp_draft_max = max(1, min(8, int(app_cfg.get("mtp_draft_max", 3) or 3)))
             except (ValueError, TypeError):
                 mtp_draft_max = 3
-            has_mtp_model = bool(gguf_meta.get("has_mtp", False))
+            has_builtin_mtp = bool(gguf_meta.get("has_mtp", False))
+            mtp_draft_path = None if has_builtin_mtp else ServerConfigResolver.resolve_mtp_draft_for_model(model_path)
+            has_mtp_model = bool(has_builtin_mtp or mtp_draft_path is not None)
             mtp_fallback_disabled = (getattr(self, "_mtp_disabled_fallback_model", None) == str(model_path))
             expected_mtp = False
             if has_mtp_model and mtp_cfg_enabled and not mtp_fallback_disabled:
@@ -1203,11 +1215,21 @@ class ProcessManager(QObject):
                 server_exe = ServerConfigResolver.resolve_server_exe(model_path=model_path, server_profile=server_profile)
                 if server_exe:
                     cuda_dir = ServerConfigResolver.resolve_cuda_dir(server_exe)
-                    expected_mtp = bool(ServerConfigResolver.resolve_mtp_args(server_exe, cuda_dir, draft_max=mtp_draft_max))
+                    expected_mtp = bool(
+                        ServerConfigResolver.resolve_mtp_args(
+                            server_exe,
+                            cuda_dir,
+                            draft_max=mtp_draft_max,
+                            draft_model_path=mtp_draft_path,
+                        )
+                    )
 
             if bool(getattr(self, "_current_running_mtp", False)) != expected_mtp:
                 return False
             if expected_mtp and int(getattr(self, "_current_running_mtp_draft_max", 0) or 0) != int(mtp_draft_max):
+                return False
+            expected_draft_str = str(mtp_draft_path) if (expected_mtp and mtp_draft_path) else None
+            if getattr(self, "_current_running_mtp_draft_path", None) != expected_draft_str:
                 return False
 
             if getattr(self, "lm_client", None):
@@ -1349,6 +1371,8 @@ class ProcessManager(QObject):
             self.required_server_profile = None
             self._last_attempted_ngl = None
             self._last_attempted_mtp = False
+            if force_restart:
+                self._mtp_disabled_fallback_model = None
 
             if (
                 not is_restore
@@ -1535,19 +1559,36 @@ class ProcessManager(QObject):
                 except (ValueError, TypeError):
                     mtp_draft_max = 3
 
-                has_mtp_model = bool(gguf_meta.get("has_mtp", False))
+                has_builtin_mtp = bool(gguf_meta.get("has_mtp", False))
+                mtp_draft_path = None if has_builtin_mtp else ServerConfigResolver.resolve_mtp_draft_for_model(model_path)
+                has_mtp_model = bool(has_builtin_mtp or mtp_draft_path is not None)
                 mtp_fallback_disabled = (getattr(self, "_mtp_disabled_fallback_model", None) == str(model_path))
                 mtp_args: List[str] = []
                 mtp_active = False
                 if has_mtp_model and mtp_cfg_enabled and not mtp_fallback_disabled:
-                    mtp_args = ServerConfigResolver.resolve_mtp_args(server_exe, cuda_dir, draft_max=mtp_draft_max)
+                    mtp_args = ServerConfigResolver.resolve_mtp_args(
+                        server_exe,
+                        cuda_dir,
+                        draft_max=mtp_draft_max,
+                        draft_model_path=mtp_draft_path,
+                    )
                     if mtp_args:
                         mtp_active = True
-                        logger.info(
-                            f"[MTP] Активирован draft-mtp для '{Path(model_path).name}' "
-                            f"(nextn={gguf_meta.get('nextn_predict_layers', 0)}, draft_n_max={mtp_draft_max}, "
-                            f"KV={ctk}/{ctv}, FA={fa_str})."
-                        )
+                        if mtp_draft_path is not None:
+                            try:
+                                draft_nextn = LayerBudgeter.parse_gguf_metadata(mtp_draft_path).get("nextn_predict_layers", 0)
+                            except Exception:
+                                draft_nextn = 0
+                            logger.info(
+                                f"[MTP] Активирован внешний draft-mtp '{mtp_draft_path.name}' для '{Path(model_path).name}' "
+                                f"(nextn={draft_nextn}, draft_n_max={mtp_draft_max}, KV={ctk}/{ctv}, FA={fa_str})."
+                            )
+                        else:
+                            logger.info(
+                                f"[MTP] Активирован draft-mtp для '{Path(model_path).name}' "
+                                f"(nextn={gguf_meta.get('nextn_predict_layers', 0)}, draft_n_max={mtp_draft_max}, "
+                                f"KV={ctk}/{ctv}, FA={fa_str})."
+                            )
                         if int(gguf_meta.get("full_attention_interval") or 0) > 1 and ("q4_0" in (ctk, ctv)):
                             logger.warning(
                                 f"[MTP] Гибридная архитектура (full_attention_interval={gguf_meta.get('full_attention_interval')}) "
@@ -1644,6 +1685,7 @@ class ProcessManager(QObject):
                         ubatch_size=ubatch_size,
                         mtp_enabled=mtp_active,
                         mtp_draft_max=mtp_draft_max,
+                        mtp_draft_path=mtp_draft_path,
                     )
 
                     if not can_run:
@@ -1692,6 +1734,8 @@ class ProcessManager(QObject):
 
                 if mtp_active and mtp_args:
                     cmd.extend(mtp_args)
+                    if mtp_draft_path is not None and effective_ngl == 0:
+                        cmd.extend(["-ngld", "0"])
 
                 is_swa_model = bool(
                     gguf_meta.get("is_swa")
@@ -1853,6 +1897,7 @@ class ProcessManager(QObject):
                     self._current_running_fa = str(fa_str)
                     self._current_running_mtp = bool(mtp_active)
                     self._current_running_mtp_draft_max = int(mtp_draft_max) if mtp_active else 0
+                    self._current_running_mtp_draft_path = str(mtp_draft_path) if (mtp_active and mtp_draft_path) else None
                     self._current_running_port = int(port)
                     self.last_error = None
 
@@ -1906,8 +1951,11 @@ class ProcessManager(QObject):
 
     def restart_llama_server_async(self):
         """Kills running llama-server and starts it afresh with current settings."""
+        self._mtp_disabled_fallback_model = None
         def _run():
             target_model = getattr(self.lm_client, "_last_loaded_model_id", None)
+            if not target_model:
+                target_model = getattr(self, "_current_running_model_path", None)
             if not target_model:
                 try:
                     from utils.config_manager import ConfigManager
@@ -2173,8 +2221,9 @@ class ProcessManager(QObject):
         for root in scan_roots:
             if root.exists() and root.is_dir():
                 try:
+                    from services.server_config import is_external_mtp_file
                     for gguf in root.rglob("*.gguf"):
-                        if gguf.name.lower().startswith("mmproj"):
+                        if gguf.name.lower().startswith("mmproj") or is_external_mtp_file(gguf):
                             continue
                         rel = gguf.relative_to(root)
                         key = rel.parent.name if rel.parent.name else gguf.stem

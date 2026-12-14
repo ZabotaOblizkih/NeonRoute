@@ -240,3 +240,117 @@ def test_chat_input_panel_scaffold_preserves_input_box_and_does_not_mutate_confi
     finally:
         win.close()
         win.deleteLater()
+
+
+def test_chat_model_popover_source_filter_local_and_cloud(qapp):
+    win = _DummyChatWindow()
+    win.resize(700, 500)
+    panel = ChatInputPanel(window=win, parent=win)
+    win.show()
+    qapp.processEvents()
+
+    def _collect_row_titles(pop):
+        titles = []
+        for idx in range(pop._models_list_lay.count()):
+            w = pop._models_list_lay.itemAt(idx).widget()
+            if w is not None and hasattr(w, "_raw_title"):
+                titles.append(w._raw_title)
+        return titles
+
+    try:
+        state = ChatModelViewState(
+            default_model_id="Qwen3-8B-Instruct-Q4_K_M.gguf",
+            default_model_label="Qwen3-8B-Instruct-Q4_K_M",
+            selected_model_id="",
+            thinking_mode="auto",
+            available_models=[
+                ChatModelOption(
+                    model_id="Qwen3-8B-Instruct-Q4_K_M.gguf",
+                    display_name="Qwen3-8B-Instruct-Q4_K_M",
+                    is_cloud=False,
+                    is_thinking=True,
+                ),
+                ChatModelOption(
+                    model_id="cloud::google::gemini-2.5-flash",
+                    display_name="Gemini 2.5 Flash",
+                    is_cloud=True,
+                    is_thinking=True,
+                ),
+                ChatModelOption(
+                    model_id="cloud::openrouter::gpt-oss-20b",
+                    display_name="GPT OSS 20B",
+                    is_cloud=True,
+                    is_thinking=False,
+                ),
+            ],
+        )
+        panel.set_chat_model_view_state(state)
+        panel._toggle_model_popover()
+        qapp.processEvents()
+
+        pop = panel._model_popover
+        assert pop is not None
+        pop._row_model.click()
+        qapp.processEvents()
+        assert pop._stack.currentIndex() == ChatModelPopover.PAGE_MODELS
+
+        # 1. По умолчанию фильтр «Все» — видны дефолт, локальная и обе облачные модели
+        assert pop.source_filter() == ChatModelPopover.SOURCE_FILTER_ALL
+        titles_all = _collect_row_titles(pop)
+        assert "По умолчанию режима" in titles_all
+        assert "Qwen3-8B-Instruct-Q4_K_M" in titles_all
+        assert "Gemini 2.5 Flash" in titles_all
+        assert "GPT OSS 20B" in titles_all
+
+        # 2. Фильтр «Локальные» — скрывает облачные, оставляет локальные и локальный дефолт
+        pop._filter_buttons[ChatModelPopover.SOURCE_FILTER_LOCAL].click()
+        qapp.processEvents()
+        assert pop.source_filter() == ChatModelPopover.SOURCE_FILTER_LOCAL
+        titles_local = _collect_row_titles(pop)
+        assert "По умолчанию режима" in titles_local
+        assert "Qwen3-8B-Instruct-Q4_K_M" in titles_local
+        assert "Gemini 2.5 Flash" not in titles_local
+        assert "GPT OSS 20B" not in titles_local
+
+        # 3. Фильтр «Облачные» — показывает только облачные (локальный дефолт скрыт)
+        pop._filter_buttons[ChatModelPopover.SOURCE_FILTER_CLOUD].click()
+        qapp.processEvents()
+        assert pop.source_filter() == ChatModelPopover.SOURCE_FILTER_CLOUD
+        titles_cloud = _collect_row_titles(pop)
+        assert "По умолчанию режима" not in titles_cloud
+        assert "Qwen3-8B-Instruct-Q4_K_M" not in titles_cloud
+        assert titles_cloud == ["Gemini 2.5 Flash", "GPT OSS 20B"]
+
+        # Клик по облачной модели в отфильтрованном списке выбирает именно её
+        pop._models_list_lay.itemAt(1).widget().click()  # GPT OSS 20B
+        qapp.processEvents()
+        assert panel._chat_model_state.selected_model_id == "cloud::openrouter::gpt-oss-20b"
+
+        # 4. Пустое состояние фильтра «Облачные», если облачных моделей нет
+        panel.set_chat_model_view_state(
+            ChatModelViewState(
+                default_model_id="Qwen3-8B-Instruct-Q4_K_M.gguf",
+                default_model_label="Qwen3-8B-Instruct-Q4_K_M",
+                available_models=[
+                    ChatModelOption(
+                        model_id="Qwen3-8B-Instruct-Q4_K_M.gguf",
+                        display_name="Qwen3-8B-Instruct-Q4_K_M",
+                        is_cloud=False,
+                        is_thinking=True,
+                    ),
+                ],
+            )
+        )
+        panel._toggle_model_popover()
+        qapp.processEvents()
+        pop._row_model.click()
+        qapp.processEvents()
+        assert _collect_row_titles(pop) == []
+        empty_w = pop._models_list_lay.itemAt(0).widget()
+        assert empty_w is not None and empty_w.objectName() == "PopoverEmptyLabel"
+        assert "облач" in empty_w.text().lower()
+    finally:
+        if panel._model_popover is not None:
+            panel._model_popover.close()
+        win.close()
+        win.deleteLater()

@@ -544,6 +544,10 @@ class ChatModelPopover(QFrame):
     PAGE_MODELS = 1
     PAGE_THINKING = 2
 
+    SOURCE_FILTER_ALL = "all"
+    SOURCE_FILTER_LOCAL = "local"
+    SOURCE_FILTER_CLOUD = "cloud"
+
     def __init__(
         self,
         window: Optional[QWidget] = None,
@@ -554,6 +558,8 @@ class ChatModelPopover(QFrame):
         self._window_ref = window
         self._target_input = target_input
         self._state: ChatModelViewState = ChatModelViewState()
+        self._source_filter: str = self.SOURCE_FILTER_ALL
+        self._filter_buttons: Dict[str, QPushButton] = {}
         self._current_palette: Dict[str, str] = {}
         self._should_restore_focus: bool = True
 
@@ -592,6 +598,10 @@ class ChatModelPopover(QFrame):
         row_hover = _hex_to_rgba(palette["card_hover"], 0.66)
         row_selected = _hex_to_rgba(palette["accent"], 0.20)
         row_selected_hover = _hex_to_rgba(palette["accent"], 0.30)
+        filter_bar_bg = _hex_to_rgba(palette["card"], 0.38)
+        filter_hover_bg = _hex_to_rgba(palette["card_hover"], 0.50)
+        filter_active_bg = _hex_to_rgba(palette["accent"], 0.26)
+        filter_active_hover_bg = _hex_to_rgba(palette["accent"], 0.34)
         back_hover = _hex_to_rgba(palette["card_hover"], 0.55)
         text_primary = palette["text_primary"]
         text_secondary = palette["text_secondary"]
@@ -643,6 +653,43 @@ class ChatModelPopover(QFrame):
             QWidget#PopoverPage {{
                 background: transparent;
                 border: none;
+            }}
+            QFrame#PopoverSourceFilterBar {{
+                background-color: {filter_bar_bg};
+                border: none;
+                border-radius: 9px;
+            }}
+            QPushButton.PopoverFilterBtn {{
+                background-color: transparent;
+                border: none;
+                border-radius: 7px;
+                color: {text_secondary};
+                font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+                font-size: 11px;
+                font-weight: 500;
+                padding: 4px 8px;
+            }}
+            QPushButton.PopoverFilterBtn:hover {{
+                background-color: {filter_hover_bg};
+                color: {text_primary};
+            }}
+            QPushButton.PopoverFilterBtn[active="true"] {{
+                background-color: {filter_active_bg};
+                color: {text_primary};
+                font-weight: 600;
+            }}
+            QPushButton.PopoverFilterBtn[active="true"]:hover {{
+                background-color: {filter_active_hover_bg};
+                color: {text_primary};
+            }}
+            QLabel#PopoverEmptyLabel {{
+                background-color: {row_bg};
+                border: none;
+                border-radius: 8px;
+                color: {text_secondary};
+                font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+                font-size: 11.5px;
+                padding: 12px 10px;
             }}
             QWidget#PopoverModelsViewport,
             QWidget#PopoverModelsList {{
@@ -777,14 +824,38 @@ class ChatModelPopover(QFrame):
         self._page_models.setObjectName("PopoverPage")
         models_lay = QVBoxLayout(self._page_models)
         models_lay.setContentsMargins(0, 0, 0, 0)
-        models_lay.setSpacing(4)
+        models_lay.setSpacing(5)
+
+        self._filter_bar = QFrame(self._page_models)
+        self._filter_bar.setObjectName("PopoverSourceFilterBar")
+        filter_lay = QHBoxLayout(self._filter_bar)
+        filter_lay.setContentsMargins(3, 3, 3, 3)
+        filter_lay.setSpacing(3)
+
+        filter_defs = (
+            (self.SOURCE_FILTER_ALL, "Все", "Показать все доступные модели"),
+            (self.SOURCE_FILTER_LOCAL, "Локальные", "Показать только локальные модели на ПК"),
+            (self.SOURCE_FILTER_CLOUD, "Облачные", "Показать только облачные API-модели"),
+        )
+        for key, label, tip in filter_defs:
+            btn = QPushButton(label, self._filter_bar)
+            btn.setProperty("class", "PopoverFilterBtn")
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _=False, k=key: self.set_source_filter(k))
+            filter_lay.addWidget(btn, stretch=1)
+            self._filter_buttons[key] = btn
+
+        self._update_filter_buttons_style()
+        models_lay.addWidget(self._filter_bar, stretch=0)
 
         self._models_scroll = QScrollArea(self._page_models)
         self._models_scroll.setObjectName("PopoverModelsScroll")
         self._models_scroll.setWidgetResizable(True)
         self._models_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._models_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._models_scroll.setMaximumHeight(320)
+        self._models_scroll.setMaximumHeight(290)
         self._models_scroll.viewport().setObjectName("PopoverModelsViewport")
 
         self._models_list_w = QWidget(self._models_scroll)
@@ -850,27 +921,71 @@ class ChatModelPopover(QFrame):
         self._row_thinking.clicked.connect(lambda: self._switch_page(self.PAGE_THINKING))
         self._main_lay.addWidget(self._row_thinking)
 
+    def source_filter(self) -> str:
+        return self._source_filter
+
+    def set_source_filter(self, source_filter: str) -> None:
+        norm = str(source_filter or self.SOURCE_FILTER_ALL).strip().lower()
+        if norm not in (self.SOURCE_FILTER_ALL, self.SOURCE_FILTER_LOCAL, self.SOURCE_FILTER_CLOUD):
+            norm = self.SOURCE_FILTER_ALL
+        if norm == self._source_filter:
+            return
+        self._source_filter = norm
+        self._update_filter_buttons_style()
+        self._rebuild_models_page()
+        self._adjust_popover_height()
+        if self.isVisible():
+            self._reposition_to_anchor()
+
+    def _update_filter_buttons_style(self) -> None:
+        for key, btn in self._filter_buttons.items():
+            is_active = (key == self._source_filter)
+            btn.setProperty("active", is_active)
+            style = btn.style()
+            if style is not None:
+                style.unpolish(btn)
+                style.polish(btn)
+            btn.update()
+
     def _rebuild_models_page(self) -> None:
         self._clear_layout(self._models_list_lay)
 
-        is_default_active = not bool(self._state.selected_model_id)
-        row_def = _PopoverOptionRow(
-            title="По умолчанию режима",
-            subtitle=self._state.default_model_label if self._state.default_model_id else "",
-            is_selected=is_default_active,
-            parent=self._models_list_w,
+        default_id = str(self._state.default_model_id or "").strip()
+        default_is_cloud = (
+            any(opt.model_id == default_id and opt.is_cloud for opt in self._state.available_models)
+            or default_id.startswith("cloud::")
         )
-        row_def.set_title_elided(200)
-        row_def.clicked.connect(lambda: self._select_model(""))
-        self._models_list_lay.addWidget(row_def)
+        show_default_row = (
+            self._source_filter == self.SOURCE_FILTER_ALL
+            or (self._source_filter == self.SOURCE_FILTER_CLOUD and default_is_cloud)
+            or (self._source_filter == self.SOURCE_FILTER_LOCAL and bool(default_id) and not default_is_cloud)
+        )
 
-        for opt in self._state.available_models:
+        if show_default_row:
+            is_default_active = not bool(self._state.selected_model_id)
+            row_def = _PopoverOptionRow(
+                title="По умолчанию режима",
+                subtitle=self._state.default_model_label if default_id else "",
+                is_selected=is_default_active,
+                parent=self._models_list_w,
+            )
+            row_def.set_title_elided(200)
+            row_def.clicked.connect(lambda: self._select_model(""))
+            self._models_list_lay.addWidget(row_def)
+
+        if self._source_filter == self.SOURCE_FILTER_LOCAL:
+            filtered_opts = [opt for opt in self._state.available_models if not opt.is_cloud]
+        elif self._source_filter == self.SOURCE_FILTER_CLOUD:
+            filtered_opts = [opt for opt in self._state.available_models if opt.is_cloud]
+        else:
+            filtered_opts = list(self._state.available_models)
+
+        for opt in filtered_opts:
             tags: List[str] = []
             if opt.is_thinking:
                 tags.append("думающая")
-            if opt.is_cloud:
-                tags.append("облако")
-            sub = " • ".join(tags) if tags else ""
+            tags.append("облако" if opt.is_cloud else "локальная")
+            sub = " • ".join(tags)
             row = _PopoverOptionRow(
                 title=opt.display_name,
                 subtitle=sub,
@@ -881,6 +996,19 @@ class ChatModelPopover(QFrame):
             row.set_title_elided(200)
             row.clicked.connect(lambda _=False, mid=opt.model_id: self._select_model(mid))
             self._models_list_lay.addWidget(row)
+
+        if not filtered_opts:
+            if self._source_filter == self.SOURCE_FILTER_LOCAL:
+                empty_text = "Локальные модели на ПК не найдены"
+            elif self._source_filter == self.SOURCE_FILTER_CLOUD:
+                empty_text = "Облачные модели не настроены"
+            else:
+                empty_text = "Доступные модели не найдены"
+            empty_lbl = QLabel(empty_text, self._models_list_w)
+            empty_lbl.setObjectName("PopoverEmptyLabel")
+            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_lbl.setWordWrap(True)
+            self._models_list_lay.addWidget(empty_lbl)
 
         self._models_list_lay.addStretch(1)
 
@@ -936,7 +1064,7 @@ class ChatModelPopover(QFrame):
             self._models_list_lay.activate()
             self._models_list_w.adjustSize()
             content_h = max(self._models_list_w.sizeHint().height(), items_h)
-            self._models_scroll.setFixedHeight(max(68, min(320, content_h + 12)))
+            self._models_scroll.setFixedHeight(max(68, min(290, content_h + 12)))
         self._stack.updateGeometry()
         if self._surface.layout() is not None:
             self._surface.layout().activate()

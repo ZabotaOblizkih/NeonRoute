@@ -342,3 +342,76 @@ def test_thinking_mode_syncs_with_parent_app_config_and_shutdown(qapp, dummy_win
     dialog.deleteLater()
 
 
+def test_mtp_toggle_and_depth_save_and_restart(qapp, dummy_window):
+    """Проверяет тумблер ВКЛ/ВЫКЛ и выбор глубины MTP (шаг 2/3/4) в LLMEngineSettingsDialog."""
+    from ui.dialogs.llm_engine_settings_dialog import LLMEngineSettingsDialog
+
+    dummy_window.app_config["mtp_enabled"] = False
+    dummy_window.app_config["mtp_draft_max"] = 3
+    dummy_window.process_manager._mtp_disabled_fallback_model = "C:/models/gemma-4.gguf"
+    dummy_window.process_manager.restart_llama_server_async.reset_mock()
+
+    saved_config = dict(dummy_window.app_config)
+
+    def mock_save(cfg):
+        saved_config.clear()
+        saved_config.update(cfg)
+
+    def mock_load():
+        return dict(saved_config)
+
+    with patch("utils.config_manager.ConfigManager.load_config", side_effect=mock_load), \
+         patch("utils.config_manager.ConfigManager.save_config", side_effect=mock_save):
+        dialog = LLMEngineSettingsDialog(parent=dummy_window)
+        assert dialog.switch_mtp.isChecked() is False
+        assert dialog.combo_mtp_draft.isEnabled() is False
+
+        # Включаем MTP и выбираем глубину Шаг 4
+        dialog.switch_mtp.setChecked(True)
+        assert dialog.combo_mtp_draft.isEnabled() is True
+        idx_4 = next(
+            i for i in range(dialog.combo_mtp_draft.count())
+            if dialog.combo_mtp_draft.itemData(i) == 4
+        )
+        dialog.combo_mtp_draft.setCurrentIndex(idx_4)
+
+        dialog.btn_save.click()
+
+        assert saved_config.get("mtp_enabled") is True
+        assert saved_config.get("mtp_draft_max") == 4
+        assert dummy_window.app_config.get("mtp_enabled") is True
+        assert dummy_window.app_config.get("mtp_draft_max") == 4
+        assert dummy_window.process_manager._mtp_disabled_fallback_model is None
+        assert dummy_window.process_manager.restart_llama_server_async.call_count == 1
+        dialog.deleteLater()
+
+        # Повторное открытие: меняем глубину на Шаг 2 и сохраняем -> перезапуск сервера
+        dummy_window.process_manager.restart_llama_server_async.reset_mock()
+        dialog2 = LLMEngineSettingsDialog(parent=dummy_window)
+        assert dialog2.switch_mtp.isChecked() is True
+        assert dialog2.combo_mtp_draft.currentData() == 4
+        idx_2 = next(
+            i for i in range(dialog2.combo_mtp_draft.count())
+            if dialog2.combo_mtp_draft.itemData(i) == 2
+        )
+        dialog2.combo_mtp_draft.setCurrentIndex(idx_2)
+        dialog2.btn_save.click()
+
+        assert saved_config.get("mtp_draft_max") == 2
+        assert dummy_window.app_config.get("mtp_draft_max") == 2
+        assert dummy_window.process_manager.restart_llama_server_async.call_count == 1
+        dialog2.deleteLater()
+
+        # Выключаем MTP -> сохраняется mtp_enabled=False и вызывается перезапуск сервера
+        dummy_window.process_manager.restart_llama_server_async.reset_mock()
+        dialog3 = LLMEngineSettingsDialog(parent=dummy_window)
+        dialog3.switch_mtp.setChecked(False)
+        assert dialog3.combo_mtp_draft.isEnabled() is False
+        dialog3.btn_save.click()
+
+        assert saved_config.get("mtp_enabled") is False
+        assert dummy_window.app_config.get("mtp_enabled") is False
+        assert dummy_window.process_manager.restart_llama_server_async.call_count == 1
+        dialog3.deleteLater()
+
+

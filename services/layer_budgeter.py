@@ -1241,6 +1241,7 @@ class LayerBudgeter:
         silent: bool = False,
         mtp_enabled: Optional[bool] = None,
         mtp_draft_max: Optional[int] = None,
+        mtp_draft_path: Optional[Union[str, Path]] = None,
     ) -> Tuple[int, bool, str, Dict[str, Any]]:
         """
         1) Опрашивает detect_gpu_topology() и берет Total_VRAM из system_monitor (или NVML).
@@ -1332,6 +1333,21 @@ class LayerBudgeter:
         has_mtp = bool(meta.get("has_mtp", False))
         mtp_weight_mb = float(meta.get("mtp_weight_mb") or 0.0)
         nextn_predict_layers = int(meta.get("nextn_predict_layers") or 0)
+        if not has_mtp:
+            resolved_draft = Path(mtp_draft_path) if mtp_draft_path else None
+            if resolved_draft is None:
+                try:
+                    from services.server_config import ServerConfigResolver
+                    resolved_draft = ServerConfigResolver.resolve_mtp_draft_for_model(p)
+                except Exception:
+                    resolved_draft = None
+            if resolved_draft is not None and resolved_draft.is_file():
+                draft_meta = cls.parse_gguf_metadata(resolved_draft)
+                has_mtp = True
+                mtp_weight_mb = float(draft_meta.get("model_size_mb") or 0.0)
+                nextn_predict_layers = int(
+                    draft_meta.get("nextn_predict_layers") or draft_meta.get("total_layers") or 1
+                )
         effective_mtp = bool(mtp_enabled and has_mtp)
         eff_draft_max = max(1, int(mtp_draft_max or 3))
 
