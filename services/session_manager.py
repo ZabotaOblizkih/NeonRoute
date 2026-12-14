@@ -303,6 +303,8 @@ class SessionManager:
         title: Optional[str] = None,
         model_id: str = "",
         is_model_locked: bool = False,
+        is_custom_model: bool = False,
+        thinking_enabled: Optional[bool] = None,
         user_persona_id: Optional[str] = None,
         background_image: Optional[str] = None,
         custom_system_prompt: Optional[str] = None,
@@ -361,8 +363,7 @@ class SessionManager:
             cfg = ConfigManager.load_config()
             if is_cloud_api_enabled(cfg):
                 global_cloud_ref = resolve_global_cloud_active_model_ref(cfg)
-                if global_cloud_ref:
-                    model_id = global_cloud_ref
+                model_id = global_cloud_ref or ""
             elif model_id and is_cloud_model_ref(model_id) and resolve_cloud_config_for_ref(model_id, cfg) is None:
                 model_id = ""
         except Exception:
@@ -388,6 +389,8 @@ class SessionManager:
             "background_image": background_image,
             "model_id": model_id,
             "is_model_locked": is_model_locked,
+            "is_custom_model": bool(is_custom_model),
+            "thinking_enabled": (None if thinking_enabled is None else bool(thinking_enabled)),
             "user_persona_id": user_persona_id,
             "created_at": now_iso,
             "updated_at": now_iso,
@@ -910,6 +913,10 @@ class SessionManager:
                 if "background_image" not in data:
                     data["background_image"] = None
 
+                data["is_custom_model"] = bool(data.get("is_custom_model", False))
+                raw_thinking = data.get("thinking_enabled", None)
+                data["thinking_enabled"] = None if raw_thinking is None else bool(raw_thinking)
+
                 char_data = data.get("character_data")
                 if char_data and isinstance(char_data, dict):
                     # Санация ложных _ru полей в сохраненных данных сессии
@@ -1053,6 +1060,10 @@ class SessionManager:
                     "assistant_avatar_path": data.get("assistant_avatar_path"),
                     "model_id": data.get("model_id", ""),
                     "is_model_locked": data.get("is_model_locked", False),
+                    "is_custom_model": bool(data.get("is_custom_model", False)),
+                    "thinking_enabled": (
+                        None if data.get("thinking_enabled", None) is None else bool(data.get("thinking_enabled"))
+                    ),
                     "user_persona_id": data.get("user_persona_id"),
                     "background_image": data.get("background_image"),
                     "updated_at": data.get("updated_at", ""),

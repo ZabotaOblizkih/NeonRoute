@@ -5,6 +5,7 @@ hardware telemetry, model discovery/switching, VRAM memory juggling,
 and Forge art generation tasks.
 """
 
+import copy
 import os
 import re
 import time
@@ -650,33 +651,50 @@ class HardwareEngineMixin:
         from utils.config_manager import (
             is_cloud_api_enabled,
             is_cloud_model_ref,
+            make_cloud_model_ref,
             parse_cloud_model_ref,
             resolve_cloud_config_for_ref,
+            sync_cloud_active_model_to_modes,
         )
 
         if is_cloud_model_ref(model_name):
             parsed = parse_cloud_model_ref(model_name)
             resolved = resolve_cloud_config_for_ref(model_name, getattr(self, "app_config", None))
-            if is_cloud_api_enabled(getattr(self, "app_config", None)) and parsed:
-                c_preset, c_mid = parsed
-                cfg_now = ConfigManager.load_config()
-                cloud_cfg = dict(cfg_now.get("cloud_api") or {})
-                if c_preset:
-                    cloud_cfg["preset"] = c_preset
-                cloud_cfg["model_id"] = c_mid
-                if resolved:
-                    cloud_cfg["base_url"] = resolved["base_url"]
-                    cloud_cfg["model_display_name"] = resolved["model_display_name"]
-                    cloud_cfg["context_length"] = resolved["context_length"]
-                    from utils.config_manager import get_cloud_key_for_preset, dpapi_encrypt
-                    keys_map = cloud_cfg.get("api_keys_by_preset") if isinstance(cloud_cfg.get("api_keys_by_preset"), dict) else {}
-                    if keys_map.get(c_preset):
-                        cloud_cfg["api_key"] = str(keys_map[c_preset])
-                    elif get_cloud_key_for_preset(cloud_cfg, c_preset):
-                        cloud_cfg["api_key"] = dpapi_encrypt(get_cloud_key_for_preset(cloud_cfg, c_preset))
-                ConfigManager.update_setting("cloud_api", cloud_cfg)
-                if isinstance(getattr(self, "app_config", None), dict):
-                    self.app_config["cloud_api"] = dict(cloud_cfg)
+            cfg_now = ConfigManager.load_config()
+            if is_cloud_api_enabled(cfg_now) or is_cloud_api_enabled(getattr(self, "app_config", None)):
+                if parsed:
+                    c_preset, c_mid = parsed
+                    cloud_cfg = dict(cfg_now.get("cloud_api") or {})
+                    if c_preset:
+                        cloud_cfg["preset"] = c_preset
+                    cloud_cfg["model_id"] = c_mid
+                    canonical_ref = make_cloud_model_ref(c_preset or str(cloud_cfg.get("preset") or "custom"), c_mid)
+                    cloud_cfg["active_model"] = canonical_ref
+                    if resolved:
+                        cloud_cfg["base_url"] = resolved["base_url"]
+                        cloud_cfg["model_display_name"] = resolved["model_display_name"]
+                        cloud_cfg["context_length"] = resolved["context_length"]
+                        from utils.config_manager import get_cloud_key_for_preset, dpapi_encrypt
+                        keys_map = cloud_cfg.get("api_keys_by_preset") if isinstance(cloud_cfg.get("api_keys_by_preset"), dict) else {}
+                        if keys_map.get(c_preset):
+                            cloud_cfg["api_key"] = str(keys_map[c_preset])
+                        elif get_cloud_key_for_preset(cloud_cfg, c_preset):
+                            cloud_cfg["api_key"] = dpapi_encrypt(get_cloud_key_for_preset(cloud_cfg, c_preset))
+                    cfg_now["cloud_api"] = cloud_cfg
+                    sync_cloud_active_model_to_modes(cfg_now, canonical_ref, sync_modes=True)
+                    ConfigManager.save_config(cfg_now)
+                    if isinstance(getattr(self, "app_config", None), dict):
+                        for k in (
+                            "cloud_api",
+                            "active_model",
+                            "assistant_model_name",
+                            "rp_model_name",
+                            "roleplay_model_name",
+                            "engineer_model_name",
+                            "engineer_model",
+                        ):
+                            if k in cfg_now:
+                                self.app_config[k] = copy.deepcopy(cfg_now[k]) if isinstance(cfg_now[k], dict) else cfg_now[k]
                 if hasattr(self, "statusBar") and self.statusBar() and hasattr(self.statusBar(), "refresh_llm_cloud_status"):
                     self.statusBar().refresh_llm_cloud_status(self.app_config)
 

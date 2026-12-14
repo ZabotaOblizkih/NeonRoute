@@ -432,12 +432,24 @@ class TaskLifecycleMixin:
         is_silent = bool(task and (task.metadata.get("silent", False) or getattr(task, "task_type", None) == "memory"))
         if is_silent or name == "Возврат LLM в VRAM" or task_type == "memory":
             return
+        self._active_task_id = task_id
+        task_meta = getattr(task, "metadata", None) if task else None
+        task_sess_id = task_meta.get("session_id") if isinstance(task_meta, dict) else None
+        if not task_sess_id and getattr(self, "current_session", None):
+            task_sess_id = self.current_session.get("id")
+        self._active_task_session_id = task_sess_id
         self.is_busy = True
-        self.input_box.set_busy(True)
+        if hasattr(self, "input_panel") and self.input_panel:
+            self.input_panel.set_busy(True)
+        elif hasattr(self, "input_box") and self.input_box:
+            self.input_box.set_busy(True)
         self.statusBar().showMessage(f"Выполняется: {name}...")
 
         # Remove any existing typing loader
         self._remove_typing_loader()
+
+        if hasattr(self, "_is_task_for_current_session") and not self._is_task_for_current_session(task=task):
+            return
 
         # Determine adaptive roleplay / assistant name
         if self.current_mode == "roleplay":

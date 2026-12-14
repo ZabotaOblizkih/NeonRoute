@@ -5,10 +5,12 @@ and autonomous Engineer Mode, with background hot-swap capabilities.
 Redesigned to Windows 11 Fluent Design (FramelessDialog, FluentTitleBar, Adaptive Palette).
 """
 
+import json
 import logging
+import os
 from typing import Optional, List, Dict
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLabel, QWidget, QFrame
@@ -63,12 +65,15 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
             self.titleBar.closeBtn.clicked.connect(self.reject)
 
         self._current_palette: Dict[str, str] = {}
+        self._cloud_sync_worker: Optional[QThread] = None
 
         self._setup_ui()
         self.update_adaptive_palette()
 
         # Начальная загрузка настроек
         self._load_models_and_settings()
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._start_live_cloud_sync()
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         """Ищет активные обои в иерархии родительских окон для адаптивной палитры."""
@@ -207,6 +212,14 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
     def showEvent(self, event):
         super().showEvent(event)
         self.update_adaptive_palette()
+
+    def done(self, result: int) -> None:
+        self._stop_live_cloud_sync()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._stop_live_cloud_sync()
+        super().closeEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -373,11 +386,10 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         root_layout.addWidget(self.body_widget)
 
     def _get_available_models(self) -> List[str]:
-        """Получает список доступных .gguf моделей и сохранённых облачных моделей."""
+        """Получает список доступных .gguf моделей и синхронизированных облачных моделей."""
         from utils.config_manager import (
-            get_cloud_key_for_preset,
+            get_available_cloud_model_refs,
             is_cloud_api_enabled,
-            make_cloud_model_ref,
         )
 
         models: List[str] = []
@@ -413,50 +425,30 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
 
         cloud_cfg = cfg.get("cloud_api") if isinstance(cfg, dict) else {}
         if isinstance(cloud_cfg, dict):
-            active_mid = str(cloud_cfg.get("model_id") or "").strip()
-            active_preset = str(cloud_cfg.get("preset") or "openrouter").strip().lower()
-            if active_mid:
-                active_ref = make_cloud_model_ref(active_preset, active_mid)
-                if active_ref and active_ref not in models:
-                    models.append(active_ref)
-
-            for item in (cloud_cfg.get("saved_models") or []):
-                if not isinstance(item, dict):
-                    continue
-                mid = str(item.get("model_id") or "").strip()
-                preset = str(item.get("preset") or active_preset or "openrouter").strip().lower()
-                ref = str(item.get("ref") or (make_cloud_model_ref(preset, mid) if mid else "")).strip()
-                if ref and ref not in models:
-                    models.append(ref)
-
-            # Подтягиваем все модели, загруженные по API-ключам провайдеров (/models)
-            models_by_preset = cloud_cfg.get("models_by_preset")
-            if isinstance(models_by_preset, dict):
-                for p_id, entries in models_by_preset.items():
-                    pid = str(p_id or "").strip().lower()
-                    if not pid:
-                        continue
-                    has_key = bool(get_cloud_key_for_preset(cloud_cfg, pid))
-                    if not has_key and pid != active_preset:
-                        continue
-                    for item in (entries or []):
-                        mid = (
-                            str(item.get("model_id") or "").strip()
-                            if isinstance(item, dict)
-                            else str(item or "").strip()
-                        )
-                        if mid:
-                            ref = make_cloud_model_ref(pid, mid)
-                            if ref and ref not in models:
-                                models.append(ref)
-
-            if active_preset and get_cloud_key_for_preset(cloud_cfg, active_preset):
-                for cached_mid in (cloud_cfg.get("cached_models") or []):
-                    cm = str(cached_mid or "").strip()
-                    if cm:
-                        ref = make_cloud_model_ref(active_preset, cm)
-                        if ref and ref not in models:
-                            models.append(ref)
+            tracked_keys = (
+                "cloud_api",
+                "active_model",
+                "assistant_model_name",
+                "rp_model_name",
+                "roleplay_model_name",
+                "engineer_model_name",
+                "engineer_model",
+            )
+            before_snap = json.dumps({k: cfg.get(k) for k in tracked_keys}, sort_keys=True, ensure_ascii=False)
+            cloud_refs = get_available_cloud_model_refs(cfg, prune=True)
+            after_snap = json.dumps({k: cfg.get(k) for k in tracked_keys}, sort_keys=True, ensure_ascii=False)
+            if after_snap != before_snap:
+                try:
+                    ConfigManager.save_config(cfg)
+                except Exception as e:
+                    logger.debug(f"Ошибка сохранения очищенного cloud_api: {e}")
+                if parent_win and hasattr(parent_win, "app_config") and isinstance(parent_win.app_config, dict):
+                    for k in tracked_keys:
+                        if k in cfg:
+                            parent_win.app_config[k] = cfg[k]
+            for cref in cloud_refs:
+                if cref not in models:
+                    models.append(cref)
 
         return models
 
@@ -476,6 +468,8 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         return combo.currentText().strip()
 
     def _populate_combo(self, combo: ComboBox, current_val: str, models: List[str]) -> None:
+        from utils.config_manager import is_cloud_model_ref
+
         cfg = ConfigManager.load_config()
         combo.blockSignals(True)
         combo.clear()
@@ -484,14 +478,16 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
             combo.addItem(label, userData=m)
         if current_val:
             idx = combo.findData(current_val)
-            if idx < 0:
+            if idx < 0 and not is_cloud_model_ref(current_val):
                 idx = combo.findText(current_val)
             if idx >= 0:
                 combo.setCurrentIndex(idx)
-            else:
+            elif not is_cloud_model_ref(current_val):
                 label = self._format_model_display_label(current_val, cfg)
                 combo.addItem(label, userData=current_val)
                 combo.setCurrentIndex(combo.count() - 1)
+            elif combo.count() > 0:
+                combo.setCurrentIndex(0)
         elif combo.count() > 0:
             combo.setCurrentIndex(0)
         combo.blockSignals(False)
@@ -500,6 +496,7 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         """Считывает сохранённые модели из config.json и заполняет комбобоксы."""
         from utils.config_manager import is_cloud_api_enabled, make_cloud_model_ref
 
+        models = self._get_available_models()
         cfg = ConfigManager.load_config()
         cloud_enabled = is_cloud_api_enabled(cfg)
         if hasattr(self, "lbl_cloud_banner"):
@@ -519,8 +516,6 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
                 rp_model = active_ref
                 eng_model = active_ref
 
-        models = self._get_available_models()
-
         self._populate_combo(self.combo_assistant, asst_model, models)
         self._populate_combo(self.combo_rp, rp_model, models)
         self._populate_combo(self.combo_engineer, eng_model, models)
@@ -531,6 +526,81 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         dlg = GGUFCatalogDialog(parent=self, on_models_changed=self._on_refresh_clicked)
         dlg.exec()
         self._on_refresh_clicked()
+
+    def _stop_live_cloud_sync(self) -> None:
+        worker = getattr(self, "_cloud_sync_worker", None)
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    worker.requestInterruption()
+                    worker.wait(2000)
+            except Exception:
+                pass
+            self._cloud_sync_worker = None
+
+    def _start_live_cloud_sync(self) -> None:
+        if getattr(self, "_cloud_sync_worker", None) and self._cloud_sync_worker.isRunning():
+            return
+
+        from utils.config_manager import sync_cloud_models_from_keys
+
+        dlg_ref = self
+
+        class _LiveSyncThread(QThread):
+            synced = pyqtSignal(dict)
+
+            def run(self_t):
+                if self_t.isInterruptionRequested():
+                    return
+                try:
+                    synced_cfg, _refs = sync_cloud_models_from_keys(verify_remote=True, timeout=6.0)
+                    if not self_t.isInterruptionRequested():
+                        self_t.synced.emit(synced_cfg)
+                except Exception as exc:
+                    logger.debug(f"[ModeModelSettingsDialog] Live cloud sync error: {exc}")
+
+        worker = _LiveSyncThread(parent=None)
+        worker.synced.connect(dlg_ref._on_live_cloud_synced)
+        self._cloud_sync_worker = worker
+        worker.start()
+
+    def _on_live_cloud_synced(self, synced_cfg: Dict) -> None:
+        worker = getattr(self, "_cloud_sync_worker", None)
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
+            self._cloud_sync_worker = None
+
+        if not isinstance(synced_cfg, dict):
+            return
+        try:
+            ConfigManager.save_config(synced_cfg)
+        except Exception as e:
+            logger.debug(f"Ошибка сохранения результатов живой синхронизации cloud_api: {e}")
+
+        parent_win = getattr(self, "_parent_ref", None) or self.parent()
+        if parent_win and hasattr(parent_win, "app_config") and isinstance(parent_win.app_config, dict):
+            for k in (
+                "cloud_api",
+                "active_model",
+                "assistant_model_name",
+                "rp_model_name",
+                "roleplay_model_name",
+                "engineer_model_name",
+                "engineer_model",
+            ):
+                if k in synced_cfg:
+                    parent_win.app_config[k] = synced_cfg[k]
+
+        asst_sel = self._get_combo_model_value(self.combo_assistant)
+        rp_sel = self._get_combo_model_value(self.combo_rp)
+        eng_sel = self._get_combo_model_value(self.combo_engineer)
+        models = self._get_available_models()
+        self._populate_combo(self.combo_assistant, asst_sel, models)
+        self._populate_combo(self.combo_rp, rp_sel, models)
+        self._populate_combo(self.combo_engineer, eng_sel, models)
 
     def _on_refresh_clicked(self) -> None:
         """Обновляет список моделей при нажатии на кнопку обновления."""
@@ -543,6 +613,8 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         self._populate_combo(self.combo_assistant, asst_sel, models)
         self._populate_combo(self.combo_rp, rp_sel, models)
         self._populate_combo(self.combo_engineer, eng_sel, models)
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._start_live_cloud_sync()
 
     def _on_save_clicked(self) -> None:
         """
@@ -716,7 +788,7 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
             current_loaded = getattr(getattr(parent_win, "lm_client", None), "_last_loaded_model_id", None) or getattr(parent_win, "active_lms_model", "")
             if target_model:
                 parent_win.active_lms_model = target_model
-                if current_sess and isinstance(current_sess, dict) and not current_sess.get("is_model_locked", False):
+                if current_sess and isinstance(current_sess, dict):
                     current_sess["model_id"] = target_model
                     if hasattr(parent_win, "_save_current_session"):
                         try:

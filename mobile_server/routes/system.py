@@ -16,6 +16,9 @@ from mobile_server.schemas import (
     LLMModelsResponse,
     SetLLMModelRequest,
     SetLLMModelResponse,
+    CloudApiSyncPayload,
+    CloudImageApiSyncPayload,
+    CloudSyncResponse,
 )
 from mobile_server.dependencies import (
     get_health_checker,
@@ -32,7 +35,15 @@ from services.lm_studio import LMStudioClient
 from services.mode_coordinator import AppMode
 from services.task_queue import InferenceTask, PRIORITY_NORMAL, TaskQueueWorker
 from services.vram_arbiter import VRAMArbiter
-from utils.config_manager import ConfigManager
+from utils.config_manager import (
+    CLOUD_IMAGE_PROVIDER_METADATA,
+    CLOUD_PROVIDER_METADATA,
+    ConfigManager,
+    extract_cloudflare_account_id,
+    get_cloud_image_key_for_preset,
+    get_cloud_key_for_preset,
+    make_cloud_model_ref,
+)
 
 logger = logging.getLogger("NeonRoute.MobileServer.System")
 router = APIRouter()
@@ -236,3 +247,119 @@ async def set_llm_model(
         mode=eff_mode,
         message=f"Активная LLM-модель установлена: {model_id}",
     )
+
+
+def _build_compact_memory_summary(max_facts: int = 30) -> str:
+    """Формирует компактную выжимку знаний о пользователе из MemoryDB (досье + до 30 фактов)."""
+    from services.memory_db import memory_db
+
+    summary_text = ""
+    try:
+        summary_text = (memory_db.get_editable_knowledge_summary() or "").strip()
+    except Exception as exc:
+        logger.debug(f"[MobileSystem] Failed to read editable knowledge summary: {exc}")
+
+    facts: List[dict] = []
+    try:
+        facts = memory_db.get_all_facts() or []
+    except Exception as exc:
+        logger.debug(f"[MobileSystem] Failed to read user facts: {exc}")
+
+    recent_facts = [
+        str(f.get("fact") or "").strip()
+        for f in facts[-max_facts:]
+        if isinstance(f, dict) and str(f.get("fact") or "").strip()
+    ]
+    if not recent_facts:
+        return summary_text
+
+    existing_low = summary_text.lower()
+    extra_lines = [f"- {ft}" for ft in recent_facts if ft.lower() not in existing_low]
+    if not extra_lines:
+        return summary_text
+    if summary_text:
+        return f"{summary_text}\n\nАктуальные факты:\n" + "\n".join(extra_lines)
+    return "Актуальные факты о пользователе:\n" + "\n".join(extra_lines)
+
+
+@router.get("/cloud-sync", response_model=CloudSyncResponse)
+async def get_cloud_sync() -> CloudSyncResponse:
+    """
+    Возвращает расшифрованную облачную конфигурацию (LLM + Image API) и выжимку памяти
+    из MemoryDB для синхронизации мобильного клиента.
+    """
+    def _build_sync() -> CloudSyncResponse:
+        cfg = ConfigManager.load_config() or {}
+        raw_cloud = cfg.get("cloud_api") if isinstance(cfg.get("cloud_api"), dict) else {}
+        cloud_preset = str(raw_cloud.get("preset") or "openrouter").strip().lower() or "openrouter"
+        cloud_presets_to_check = set(CLOUD_PROVIDER_METADATA.keys()) | set(
+            (raw_cloud.get("api_keys_by_preset") or {}).keys()
+            if isinstance(raw_cloud.get("api_keys_by_preset"), dict)
+            else ()
+        ) | {cloud_preset}
+        decrypted_llm_keys: dict = {}
+        for pid in sorted(p for p in cloud_presets_to_check if p):
+            k = get_cloud_key_for_preset(raw_cloud, pid)
+            if k:
+                decrypted_llm_keys[pid] = k
+
+        cloud_mid = str(raw_cloud.get("model_id") or "").strip()
+        cloud_active = str(raw_cloud.get("active_model") or "").strip()
+        if not cloud_active and cloud_mid:
+            cloud_active = make_cloud_model_ref(cloud_preset, cloud_mid)
+
+        try:
+            ctx_len = max(4096, int(raw_cloud.get("context_length") or 65536))
+        except (ValueError, TypeError):
+            ctx_len = 65536
+
+        cloud_api_payload = CloudApiSyncPayload(
+            enabled=bool(raw_cloud.get("enabled", False)),
+            preset=cloud_preset,
+            base_url=str(raw_cloud.get("base_url") or CLOUD_PROVIDER_METADATA.get(cloud_preset, {}).get("base_url") or "").strip(),
+            model_id=cloud_mid,
+            active_model=cloud_active,
+            model_display_name=str(raw_cloud.get("model_display_name") or "").strip(),
+            api_keys_by_preset=decrypted_llm_keys,
+            saved_models=list(raw_cloud.get("saved_models") or []),
+            context_length=ctx_len,
+        )
+
+        raw_img = cfg.get("cloud_image_api") if isinstance(cfg.get("cloud_image_api"), dict) else {}
+        img_preset = str(raw_img.get("preset") or "cloudflare").strip().lower() or "cloudflare"
+        img_meta = CLOUD_IMAGE_PROVIDER_METADATA.get(img_preset, {})
+        img_protocol = str(raw_img.get("protocol") or img_meta.get("protocol") or "cloudflare_workers_ai").strip().lower()
+        img_base_url = str(raw_img.get("base_url") or img_meta.get("base_url") or "").strip()
+        img_presets_to_check = set(CLOUD_IMAGE_PROVIDER_METADATA.keys()) | set(
+            (raw_img.get("api_keys_by_preset") or {}).keys()
+            if isinstance(raw_img.get("api_keys_by_preset"), dict)
+            else ()
+        ) | {img_preset}
+        decrypted_img_keys: dict = {}
+        for pid in sorted(p for p in img_presets_to_check if p):
+            k = get_cloud_image_key_for_preset(raw_img, pid)
+            if k:
+                decrypted_img_keys[pid] = k
+
+        cf_account_id = extract_cloudflare_account_id(img_base_url) or ""
+        cloud_image_payload = CloudImageApiSyncPayload(
+            enabled=bool(raw_img.get("enabled", False)),
+            preset=img_preset,
+            protocol=img_protocol,
+            base_url=img_base_url,
+            account_id=cf_account_id,
+            api_keys_by_preset=decrypted_img_keys,
+            model_id=str(raw_img.get("model_id") or "@cf/black-forest-labs/flux-1-schnell").strip(),
+            model_display_name=str(raw_img.get("model_display_name") or "").strip(),
+            default_aspect_ratio=str(raw_img.get("default_aspect_ratio") or "auto").strip().lower() or "auto",
+            saved_models=list(raw_img.get("saved_models") or []),
+        )
+
+        memory_summary = _build_compact_memory_summary(max_facts=30)
+        return CloudSyncResponse(
+            cloud_api=cloud_api_payload,
+            cloud_image_api=cloud_image_payload,
+            memory_summary=memory_summary,
+        )
+
+    return await asyncio.to_thread(_build_sync)

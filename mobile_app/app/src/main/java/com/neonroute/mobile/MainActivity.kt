@@ -134,7 +134,13 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
         QrConnectScreen(
             isVerifying = state.isVerifyingQr,
             authError = state.authError,
+            syncCloudFromServer = state.cloudSettings.syncCloudFromServer,
+            onToggleSyncCloud = vm::setSyncCloudFromServer,
             onQrScanned = { vm.pairWithQr(it) },
+            onEnterAutonomousCloud = {
+                vm.enterAutonomousCloudMode()
+                currentTab = AppTab.SYSTEM
+            },
         )
         return
     }
@@ -191,6 +197,8 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                     onSelectSession = vm::openSession,
                     onCreateAssistantSession = { vm.createNewSession(mode = "assistant") },
                     onGenerateSceneArt = vm::generateSceneArtForMessage,
+                    onGenerateArtDirect = { prompt -> vm.generateArtDirect(prompt) },
+                    onSelectAspectRatio = vm::selectAspectRatio,
                     onGenerateSceneBackground = vm::generateSceneBackground,
                     onRefreshArtModels = { vm.refreshArtModels() },
                     onSelectArtModel = { vm.selectArtModel(it) },
@@ -245,6 +253,11 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                     AppTab.SYSTEM -> GallerySystemScreen(
                         systemStatus = state.systemStatus,
                         connectionConfig = state.connectionConfig,
+                        cloudSettings = state.cloudSettings,
+                        isPcOnline = state.isPcOnline,
+                        isSyncingCloud = state.isSyncingCloud,
+                        isFetchingCloudModels = state.isFetchingCloudModels,
+                        syncStatusText = state.syncStatusText,
                         artModels = state.artModels,
                         activeArtModelId = state.activeArtModelId,
                         isSwitchingArtModel = state.isSwitchingArtModel,
@@ -257,6 +270,11 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                         onUnloadVram = vm::unloadVram,
                         onSaveConnectionSettings = vm::updateConnectionSettings,
                         onResetQr = vm::disconnectToQr,
+                        onSetRoutingMode = vm::setRoutingMode,
+                        onToggleSyncFromServer = vm::setSyncCloudFromServer,
+                        onSyncNow = vm::syncNow,
+                        onSaveCloudSettings = vm::saveCloudSettings,
+                        onFetchCloudModels = vm::fetchCloudLlmModels,
                     )
                 }
             }

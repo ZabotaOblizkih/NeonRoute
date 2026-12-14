@@ -1,5 +1,84 @@
 # История изменений и релизов NeonRoute
 
+## Обновление (2026-12-14)
+
+> **Ключевое обновление:** переключение LLM-модели и режима рассуждений («думать» Авто / Вкл. / Выкл.) «на лету» строго в рамках конкретного чата через компактную кнопку-пилл в поле ввода и адаптивный полупрозрачный поповер, изоляция стриминга и фона при переключении диалогов во время генерации, а также исправление обрезки текста в окне «Настройки».
+
+### Что изменилось
+
+#### Per-chat выбор модели и рассуждений «на лету» (без утечки в глобальные настройки)
+
+- **Компактный пилл в строке ввода и адаптивный поповер:** внутри поля ввода слева от кнопки отправки размещена полупрозрачная кнопка с коротким именем модели (`ElideRight`), индикатором активных рассуждений (`Вкл.` / `Выкл.`) и шевроном. По нажатию над ней открывается компактный поповер **«Только для этого чата»**, палитра которого при каждом открытии автоматически подстраивается под текущие обои окна; поповер закрывается по клику вне меню и клавише `Esc` с возвратом фокуса в поле ввода.
+- **Строгая изоляция по `chat_id`:** выбор модели и режима рассуждений сохраняется только в текущей сессии и не затрагивает другие диалоги и глобальные настройки режимов (`config.json`). Пункт **«Рассуждения»** отображается только для моделей с поддержкой reasoning; при переключении на обычную модель ручной флаг рассуждений сбрасывается и `enable_thinking=True` не отправляется.
+- **Поддержка во всех режимах и сохранение выбора инженера:** локальные overrides чата применяются в режимах Ассистента (включая корректировку `xtc_probability` и `max_tokens` под итоговый флаг рассуждений), Ролевого чата, общего потока/пост-инструментального синтеза и эпического/инженерного воркера, а переключение тумблера «Инженер / Диалог» больше не затирает модель, явно выбранную для чата.
+
+#### Защита от гонок при генерации и исправления интерфейса настроек
+
+- **Блокировка смены модели и изоляция чанков при переключении чатов:** пока активна генерация (`is_busy`), пилл переключения модели и смена режима рассуждений блокируются с подсказкой, поповер автоматически закрывается, а фоновая предзагрузка локальной модели (`ModelSwitchWorker`) при переходе между диалогами не запускается. В коллбэках стриминга проверяется соответствие `session_id` задачи открытому чату, чтобы токены старого ответа не отрисовывались в другом диалоге.
+- **Читаемость текста в окне «Настройки»:** исправлена высота карточек настроек с многострочными описаниями (`SettingCard`), авто-подстройка высоты страниц в `SettingsDialog` и ширина бокового меню, чтобы длинные подсказки и названия пунктов больше не обрезались.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **UI-компоненты селектора модели и рассуждений (`ui/components/chat_model_selector.py`, `ui/components/input_box.py`, `ui/components/chat_input_panel.py`, `ui/main_window.py`):**
+  - Реализованы `ChatModelOption`, `ChatModelViewState`, `ChatModelPillButton` (ограничение ширины `205px`, `ElideRight`, индикатор рассуждений, состояние `set_busy()`) и `ChatModelPopover` (`Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint`, `QFrame`-строки, 3 экрана, пересчёт `extract_adaptive_palette()` при открытии).
+  - В `ChatInputBox` встроен `self.model_pill` слева от `action_btn` с динамическими `setViewportMargins`; в `ChatInputPanel` добавлены сигналы `chat_model_override_changed`, `chat_thinking_override_changed` и метод `set_busy()`, подключённые к `MainWindow._create_main_content()`.
+- **Модель сессии и единые резолверы (`services/session_manager.py`, `utils/config_manager.py`):**
+  - В `SessionManager.create_session()`, `load_session()` и `list_sessions()` (JSON и SQLite `header_json`) добавлены поля `is_custom_model: bool = False` и `thinking_enabled: Optional[bool] = None`.
+  - В `utils/config_manager.py` добавлены функции `resolve_session_model()` и `resolve_session_thinking_override()` с защитой от включения thinking на не-думающих моделях и без мутации `config.json`.
+- **Контроллеры потоков, сессий и жизненного цикла задач (`ui/controllers/assistant_flow_controller.py`, `services/roleplay_flow_controller.py`, `ui/controllers/chat_flow_controller.py`, `ui/controllers/engineer_controller.py`, `ui/controllers/session_controller.py`, `ui/controllers/task_lifecycle_controller.py`):**
+  - Резолверы `resolve_session_model()` и `resolve_session_thinking_override()` подключены в `_enqueue_assistant_llm_task()`, `build_roleplay_sampling_params()`, `_enqueue_roleplay_llm_task()`, `_enqueue_llm_task()` и `_dispatch_ephemeral_doc_worker()`; расчёт `xtc_prob` и `effective_max_tokens` в `_enqueue_assistant_llm_task()` перенесён после итогового `resolve_effective_thinking()`.
+  - В `EngineerControllerMixin._on_engine_mode_toggled()` добавлена защита `current_session["model_id"]` от перезаписи при `is_custom_model == True`.
+  - В `SessionControllerMixin` добавлены `_build_chat_model_view_state()`, `_sync_chat_model_selector_ui()`, `_on_chat_model_override_selected()`, `_on_chat_thinking_override_selected()`, `_is_generation_busy()` и защита от запуска `ensure_model_loaded()` во время занятой очереди; в `ChatFlowControllerMixin` и `TaskLifecycleMixin` добавлена изоляция стриминга по `_is_task_for_current_session()`.
+- **Исправление вёрстки настроек и тесты (`ui/dialogs/settings_dialog.py`, `tests/ui/test_chat_model_selector.py`, `tests/unit/test_per_chat_model_and_thinking.py`):**
+  - Устранена обрезка многострочных `SettingCard`, обновлены `_AutoHeightStackedWidget` и ширина навигации в `SettingsDialog`.
+  - Добавлены UI- и модульные тесты на per-chat изоляцию моделей и рассуждений, отсутствие записи в глобальный `config.json`, блокировку при `is_busy` и изоляцию чанков при переключении чатов.
+
+## v1.0.1.1-beta (2026-12-13)
+
+> **Примечание:** облачные LLM-провайдеры, облачная генерация изображений и гибридный облачный режим в Android-приложении работают в **альфа-режиме** и продолжают активно дорабатываться.
+>
+> **Ключевое обновление:** сквозная поддержка облачных OpenAI-compatible LLM-провайдеров и облачной генерации изображений по API (включая **Cloudflare Workers AI** с бесплатным лимитом, живой каталог `hf-inference`, Google Gemini, OpenRouter, Groq, DeepSeek и др.) без выгрузки локальных моделей из VRAM, единый источник правды выбора моделей по режимам («на лету»), защищённое хранение ключей через Windows DPAPI, а также гибридный облачный режим, шифрованное хранилище (`EncryptedSharedPreferences`), оффлайн-кэш и двусторонняя синхронизация с ПК в **NeonRoute Mobile (Android APK)**.
+
+### Что изменилось
+
+#### Облачные LLM-провайдеры по API и переключение моделей «на лету» (Desktop)
+
+- **Прямой транспорт без локального `llama-server`:** при включении глобального облачного режима или выборе облачной модели для конкретного режима запросы направляются напрямую в OpenRouter, OpenAI, Google Gemini (AI Studio), Groq, DeepSeek, Hugging Face или любой OpenAI-compatible URL без запуска локальных весов и без выгрузки SD Forge из VRAM. Фоновая консолидация памяти в простое продолжает работать и в облачном режиме.
+- **Раздельное DPAPI-шифрование ключей и синхронизация каталога:** API-ключ каждого провайдера шифруется средствами Windows DPAPI и хранится независимо от других сервисов, а список доступных облачных моделей в окне **«Выбор моделей по режимам»** (`☁️ [Cloud]`) автоматически синхронизируется с реально заданными и рабочими ключами.
+- **Единый источник правды (SSOT) во всех режимах:** меню «Выбор моделей по режимам» теперь мгновенно определяет активную модель при каждом сообщении в режимах Ассистента, Инженера и Ролевого чата; при выключении облачного тумблера открытая сессия сразу переводится на локальную модель.
+
+#### Облачная генерация изображений и Cloudflare Workers AI
+
+- **Новый раздел «Облачные модели генерации изображения» (`Cloud Art`):** добавлена отдельная вкладка в настройках, пункт в меню шестерёнки и индикатор `Cloud Art` в статусной строке. Поддержаны **Cloudflare Workers AI** (до 10 000 Neurons/день бесплатно без карты), **Hugging Face** (`hf-inference`), **Google Gemini / Nano Banana**, **OpenRouter**, **Pollinations.ai**, **Together AI**, **OpenAI** и Custom URL — при включённой облачной генерации картинок локальная LLM остаётся в VRAM без выгрузки.
+- **Умный конвейер Cloudflare Workers AI и удобный вход:** для новых пользователей по умолчанию выбрана экономная модель `@cf/black-forest-labs/flux-1-schnell` (с сохранением ручного выбора любой другой модели), поддержаны штатные габариты из `ArtDirector` (`@cf/leonardo/*` по JSON и `flux-2-*` по `multipart/form-data`), упрощён вход по 32-символьному `Account ID` или ссылке из браузера с автоочисткой префикса `Bearer `, а в «Инфо генерации» скрыты фиктивные параметры локального SD Forge.
+- **Каталог бесплатных моделей и честные сообщения об ошибках:** реализована динамическая загрузка актуальных моделей `hf-inference` и Cloudflare (исключающая устаревшие модели `HTTP 410`), карточки моделей получили бейджи (`FREE`, `БИЛЛИНГ / КВОТА`, `ЛИЦЕНЗИЯ HF`), при `HTTP 429` выводится точная причина квоты от провайдера, а папка `exports/` исключена из релизной сборки.
+
+#### Гибридный облачный режим и оффлайн-синхронизация в NeonRoute Mobile (Android APK)
+
+- **Шифрованное хранилище секретов и 3 режима маршрутизации (`EncryptedSharedPreferences`):** токен доступа к ПК, ключи облачных провайдеров и `Cloudflare Account ID` перенесены в `EncryptedSharedPreferences` (`AES256_SIV` / `AES256_GCM`); добавлены режимы маршрутизации **Гибридный авто** (`AUTO_HYBRID`), **Только ПК** (`SERVER_ONLY`) и **Напрямую в облако** (`DIRECT_CLOUD`) с автономным входом со стартового экрана даже без подключения к ПК.
+- **Прямой облачный контур, оффлайн-кэш и двусторонняя синхронизация с ПК:** в Android-приложение добавлены прямая работа с облачными LLM и Cloudflare Workers AI, компактный выбор соотношения сторон генерации арта в строке ввода, локальное кэширование сессий, оффлайн-сообщений и картинок, а также автоматическая двусторонняя синхронизация с ПК при восстановлении соединения.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Единый DPAPI-слой и конфигурация облачных провайдеров (`utils/config_manager.py`, `ui/dialogs/civitai_catalog_dialog.py`):**
+  - Вынесены общие функции `dpapi_encrypt()` и `dpapi_decrypt()` (Windows `crypt32.dll`, префикс `dpapi:`) и переведены на них вызовы в `civitai_catalog_dialog.py`.
+  - В `DEFAULT_SETTINGS` добавлены блоки `"cloud_api"` и `"cloud_image_api"` (`api_keys_by_preset`, `models_by_preset`, `saved_models`), метаданные `CLOUD_IMAGE_PROVIDER_METADATA`, `CLOUDFLARE_VERIFIED_IMAGE_MODELS` (с `flux-1-schnell` по умолчанию), `extract_cloudflare_account_id()`, `get_mode_model_from_config()`, `fetch_cloud_models_from_endpoint()`, `get_available_cloud_model_refs()`, `sync_cloud_models_from_keys()` и защита `_model_override_targets()` от префикса `cloud::...`.
+- **Транспорт LLM, облачный конвейер изображений и арбитраж VRAM (`services/lm_studio.py`, `services/forge_client.py`, `services/art_director/director.py`, `services/vram_arbiter.py`, `services/memory_consolidator.py`, `services/layer_budgeter.py`):**
+  - В `LMStudioClient` реализована маршрутизация облачных LLM-запросов с очисткой `llama.cpp`-полей и резолвом цели через `get_mode_model_from_config`; в `MemoryConsolidator` разрешена фоновая консолидация в облачном режиме.
+  - В `ForgeClient._run_cloud_image_pipeline()` реализованы протоколы `cloudflare_workers_ai` (JSON для `@cf/leonardo/*`, `multipart/form-data` для `flux-2-*`, минимальный `{"prompt"}` для `flux-1-schnell`), `hf_inference`, `gemini_native`, `openrouter_chat` и `openai_images`, выравнивание размеров `_snap_cloud_dimension()`, очистка `<lora:...>` и фильтрация `last_generation_info` под фактически отправленные поля (с поддержкой в `GenerationInfoAccordionWidget`).
+  - В `VRAMArbiter` отключена выгрузка локальной LLM при активной облачной генерации изображений и выгрузка SD Forge при облачной LLM-генерации.
+- **UI настроек, статусы, санитизация и сборка релиза (`ui/dialogs/settings_dialog.py`, `engineer_settings_dialog.py`, `ui/components/status_bar_widget.py`, `services/bug_report_service.py`, `scripts/build_release.py`, `services/integrity_service.py`):**
+  - В `SettingsDialog` добавлены вкладки `ROUTE_CLOUD` (`"cloud"`) и `ROUTE_CLOUD_IMAGE` (`"cloud_image"`), фоновые воркеры загрузки моделей (`fetch_huggingface_live_image_models()`, `fetch_cloudflare_live_image_models()`, `FreeCloudImageModelsWorker`, `_CloudImageModelsFetchWorker`), поле `Cloudflare Account ID`, спойлер Base URL, очистка `Bearer ` и автосброс `current_session["model_id"]` при выключении облачного режима.
+  - В `MainStatusBar` добавлены `refresh_llm_cloud_status()` и `refresh_forge_cloud_status()`; в `bug_report_service.py` расширено маскирование ключей и строк `dpapi:...`; каталог `exports/` исключён из релизного архива (`build_release.py`, `integrity_service.py`).
+- **NeonRoute Mobile — гибридный облачный режим и синхронизация (`mobile_app/`):**
+  - В `ConnectionStore.kt` и `build.gradle.kts` подключена `androidx.security:security-crypto` (`EncryptedSharedPreferences`) для хранения токенов и ключей; добавлены `RoutingMode` (`AUTO_HYBRID`, `SERVER_ONLY`, `DIRECT_CLOUD`) и `CloudSettingsConfig`.
+  - Реализованы `CloudConfigHelpers.kt`, `CloudDirectClient.kt` (автоопределение провайдера по префиксу ключа, прямые вызовы облачных LLM и Cloudflare Workers AI), `LocalSessionCache.kt` (локальные сессии, `pendingSync`, `filesDir/offline_images/`) и двусторонняя синхронизация с `/api/system/cloud-sync` и `/api/sessions/{id}/sync` в `AppViewModel.kt` / `NeonRouteApi.kt`.
+  - Обновлены `QrConnectScreen.kt` (синхронизация ключей и автономный вход через Cloud API), `GallerySystemScreen.kt` (карточка облачных моделей и синхронизации) и `ChatInputBar.kt` (селектор соотношения сторон генерации арта).
+
 ## v1.0.1.0-beta (2026-12-11)
 
 > **Ключевое обновление:** выход нативного Android-клиента **NeonRoute Mobile** (`Kotlin + Jetpack Compose`, `com.neonroute.mobile`) с QR-сопряжением, потоковым чатом и событиями сессии, поддержкой режимов РП и Ассистента, голосовым вводом/выводом, GFM Markdown, действиями с изображениями и тремя режимами сетевого подключения (`Авто`, `Локальный`, `VPN`), а также комплексная модернизация мобильного шлюза `mobile_server` с защитой токеном доступа, устойчивым к обрывам SSE-стримингом и единым SSOT-парсером РП-тегов.

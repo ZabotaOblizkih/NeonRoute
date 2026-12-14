@@ -1997,7 +1997,8 @@ class ForgeClient(QObject):
             "3:2": 1.5,
             "2:3": 2 / 3,
         }
-        if ar_cfg and ar_cfg != "auto":
+        has_explicit_dims = bool(width and height and int(width) > 0 and int(height) > 0)
+        if not has_explicit_dims and ar_cfg and ar_cfg not in ("auto", "none", "null"):
             geo = resolve_aspect_ratio_geometry(ar_cfg, model_key="sdxl")
             out_w = cls._snap_cloud_dimension(geo.get("width"), 1024)
             out_h = cls._snap_cloud_dimension(geo.get("height"), 1024)
@@ -2005,7 +2006,7 @@ class ForgeClient(QObject):
             out_w = cls._snap_cloud_dimension(width, 1024)
             out_h = cls._snap_cloud_dimension(height, 1024)
 
-        if ar_cfg in allowed_ratios:
+        if not has_explicit_dims and ar_cfg in allowed_ratios:
             ar = ar_cfg
         else:
             try:
@@ -2128,9 +2129,15 @@ class ForgeClient(QObject):
         ar, size_str, req_w, req_h = self._resolve_cloud_aspect_and_size(
             width, height, cloud_cfg.get("default_aspect_ratio", "auto"), model_id
         )
+        log_ar, log_dim = ar, size_str
+        if protocol == "cloudflare_workers_ai":
+            if "flux-1-schnell" in model_id.lower():
+                log_ar, log_dim = "1:1", "1024x1024"
+            else:
+                log_dim = f"{req_w}x{req_h}"
 
         logger.info(
-            f"[CloudImage] Генерация ({tab}) через '{preset}' [{protocol}] | model='{model_id}' | ar={ar} ({size_str})"
+            f"[CloudImage] Генерация ({tab}) через '{preset}' [{protocol}] | model='{model_id}' | ar={log_ar} ({log_dim})"
         )
         try:
             self.generation_progress.emit(f"☁️ Генерация ({cloud_cfg['model_display_name']})...", 25)

@@ -169,11 +169,20 @@ class EngineerControllerMixin:
         else:
             self._apply_engine_mode_styling(checked)
 
+        curr_sess = getattr(self, "current_session", None)
+        has_custom_model = (
+            isinstance(curr_sess, dict)
+            and bool(curr_sess.get("is_custom_model"))
+            and bool(str(curr_sess.get("model_id") or "").strip())
+        )
+
         if checked:
             eng_model = (
                 getattr(self, "app_config", {}).get("engineer_model_name")
                 or getattr(self, "app_config", {}).get("engineer_model", "")
             ).strip()
+            if has_custom_model:
+                eng_model = str(curr_sess.get("model_id") or "").strip()
             if eng_model:
                 if hasattr(self, "lm_combo") and self.lm_combo:
                     self.lm_combo.blockSignals(True)
@@ -185,7 +194,7 @@ class EngineerControllerMixin:
                         self.lm_combo.setCurrentIndex(self.lm_combo.count() - 1)
                     self.lm_combo.blockSignals(False)
                 self.active_lms_model = eng_model
-                if getattr(self, "current_session", None) and isinstance(self.current_session, dict):
+                if not has_custom_model and getattr(self, "current_session", None) and isinstance(self.current_session, dict):
                     self.current_session["model_id"] = eng_model
                     if hasattr(self, "_save_current_session"):
                         self._save_current_session()
@@ -194,12 +203,17 @@ class EngineerControllerMixin:
                 getattr(self, "app_config", {}).get("assistant_model_name")
                 or getattr(self, "app_config", {}).get("active_model", "")
             ).strip()
+            if has_custom_model:
+                asst_model = str(curr_sess.get("model_id") or "").strip()
             if asst_model:
                 self.active_lms_model = asst_model
-                if getattr(self, "current_session", None) and isinstance(self.current_session, dict):
+                if not has_custom_model and getattr(self, "current_session", None) and isinstance(self.current_session, dict):
                     self.current_session["model_id"] = asst_model
                     if hasattr(self, "_save_current_session"):
                         self._save_current_session()
+
+        if hasattr(self, "_sync_chat_model_selector_ui"):
+            self._sync_chat_model_selector_ui()
 
 
     def _execute_workspace_script(self, script_path: str):
@@ -419,7 +433,9 @@ class EngineerControllerMixin:
             is_analysis: bool = False,
             image_path: Optional[str] = None,
             session_history: Optional[List[Dict[str, str]]] = None,
-            session_id: Optional[str] = None
+            session_id: Optional[str] = None,
+            model_id: Optional[str] = None,
+            enable_thinking: Optional[bool] = None,
         ) -> dict:
             from services.sandbox_manager import SandboxManager
             target_sid = session_id or (self.current_session.get("id") if getattr(self, "current_session", None) else None)
@@ -443,6 +459,8 @@ class EngineerControllerMixin:
                         context_hint=hint,
                         is_analysis=is_analysis,
                         image_path=image_path,
+                        model_id=model_id,
+                        enable_thinking=enable_thinking,
                         session_history=session_history,
                         on_message_callback=on_msg_cb,
                         on_status_callback=on_status_cb,
@@ -462,11 +480,22 @@ class EngineerControllerMixin:
 
         abort_cb = getattr(self.lm_client, "abort", None) if hasattr(self, "lm_client") and self.lm_client else None
 
-        from utils.config_manager import is_cloud_model_ref
-        eng_model = (
-            getattr(self, "app_config", {}).get("engineer_model_name")
-            or getattr(self, "app_config", {}).get("engineer_model", "")
-        ).strip()
+        from utils.config_manager import (
+            ConfigManager,
+            is_cloud_model_ref,
+            resolve_session_model,
+            resolve_session_thinking_override,
+        )
+        _cfg_m = getattr(self, "app_config", None)
+        _live_cfg = ConfigManager.load_config() or (_cfg_m if isinstance(_cfg_m, dict) else {})
+        curr_sess = getattr(self, "current_session", None)
+        eng_model = resolve_session_model(
+            curr_sess,
+            mode="engineer",
+            cfg=_live_cfg,
+            fallback_model=getattr(self, "active_lms_model", "") or "",
+        )
+        eng_thinking = resolve_session_thinking_override(curr_sess, eng_model)
         task = InferenceTask(
             name=action_name,
             task_type="file",
@@ -477,7 +506,9 @@ class EngineerControllerMixin:
                 "is_analysis": is_analysis,
                 "image_path": image_path,
                 "session_history": session_history,
-                "session_id": active_sid
+                "session_id": active_sid,
+                "model_id": eng_model or None,
+                "enable_thinking": eng_thinking,
             },
             abort_fn=abort_cb,
             metadata={

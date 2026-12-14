@@ -194,6 +194,9 @@ def build_roleplay_sampling_params(
         if isinstance(request_overrides, dict)
         else None
     )
+    if explicit_thinking is None:
+        from utils.config_manager import resolve_session_thinking_override
+        explicit_thinking = resolve_session_thinking_override(session, model_name or "")
     enable_thinking = resolve_effective_thinking(
         mode="roleplay",
         model_name=model_name,
@@ -488,7 +491,9 @@ def generate_ephemeral_rp_art_prompt(
         {"role": "user", "content": user_payload},
     ]
 
-    eff_model = (getattr(lm_client, "_last_loaded_model_id", None) if lm_client else None) or active_model
+    from utils.config_manager import ConfigManager, get_mode_model_from_config
+    _mode_rp_model = get_mode_model_from_config(ConfigManager.load_config(), "roleplay")
+    eff_model = _mode_rp_model or (getattr(lm_client, "_last_loaded_model_id", None) if lm_client else None) or active_model
     active_ctx = (getattr(lm_client, "_current_loaded_ctx", 24576) if lm_client else 24576) or 24576
 
     logger.info(
@@ -874,20 +879,30 @@ class RoleplayFlowControllerMixin:
         art_guidance: Optional[str] = None
     ):
         """Формирует метаданные ролевой задачи и передаёт задачу в TaskQueue с отложенной сборкой (Deferred RAG)."""
-        model_name = None
-        if hasattr(self, "lm_combo") and self.lm_combo:
-            model_name = self.lm_combo.currentText().strip()
-        if not model_name:
-            _cfg_m = getattr(self, "app_config", {}) if isinstance(getattr(self, "app_config", None), dict) else {}
-            _char_d = (self.current_session.get("character_data") or {}) if isinstance(getattr(self, "current_session", None), dict) else {}
-            model_name = (
-                (_char_d.get("character_model") if isinstance(_char_d, dict) else getattr(_char_d, "character_model", None))
-                or (self.current_session.get("model_id") if getattr(self, "current_session", None) else "")
-                or str(_cfg_m.get("rp_model_name") or "").strip()
-                or getattr(self, "active_lms_model", "")
-                or getattr(self.lm_client, "_last_loaded_model_id", None)
-                or ""
-            )
+        from utils.config_manager import ConfigManager, resolve_session_model
+
+        _cfg_m = getattr(self, "app_config", None)
+        _live_cfg = ConfigManager.load_config() or (_cfg_m if isinstance(_cfg_m, dict) else {})
+        _curr_sess_obj = getattr(self, "current_session", None)
+        _char_d = (_curr_sess_obj.get("character_data") or {}) if isinstance(_curr_sess_obj, dict) else {}
+        _char_model = (
+            _char_d.get("character_model") if isinstance(_char_d, dict)
+            else getattr(_char_d, "character_model", None)
+        )
+        _fallback_model = (
+            (self.lm_combo.currentText().strip() if hasattr(self, "lm_combo") and self.lm_combo else "")
+            or _char_model
+            or (_curr_sess_obj.get("model_id") if isinstance(_curr_sess_obj, dict) else "")
+            or getattr(self, "active_lms_model", "")
+            or (getattr(self.lm_client, "_last_loaded_model_id", None) if getattr(self, "lm_client", None) else None)
+            or ""
+        )
+        model_name = resolve_session_model(
+            _curr_sess_obj,
+            mode="roleplay",
+            cfg=_live_cfg,
+            fallback_model=_fallback_model,
+        )
         if model_name.startswith("default"):
             model_name = None
 

@@ -702,6 +702,20 @@ class ArtDirector:
         return True, eff_cfg, cloud_ref
 
     @staticmethod
+    def _resolve_cloud_plan_identity(
+        cloud_img_cfg: Optional[Dict[str, Any]],
+        cloud_ckpt_ref: Optional[str],
+        fallback_ckpt: str = "",
+    ) -> Tuple[str, str]:
+        """Возвращает (plan_model_id, plan_model_title) для активной облачной модели генерации."""
+        cfg = cloud_img_cfg if isinstance(cloud_img_cfg, dict) else {}
+        model_id = str(cfg.get("model_id") or "").strip()
+        display_name = str(cfg.get("model_display_name") or "").strip()
+        plan_id = str(cloud_ckpt_ref or fallback_ckpt or model_id or "cloud").strip()
+        plan_title = display_name or model_id or plan_id
+        return plan_id, plan_title
+
+    @staticmethod
     def _filter_available_models_for_mode(
         available_models: Optional[List[Any]],
         cloud_enabled: bool,
@@ -975,47 +989,54 @@ class ArtDirector:
 
         # 1. Разрешение модели (SSOT)
         chosen_style = None
-        if preferred_style and not preferred_style.startswith("✨") and preferred_style.lower() not in ("default", "none", "auto"):
-            chosen_style = preferred_style
-        elif intent.suggested_model and str(intent.suggested_model).lower() not in ("auto", "none", "default"):
-            chosen_style = intent.suggested_model
-        else:
-            base_p = (intent.prompt or "").strip()
-            best_id, score = self.router.match_prompt(base_p)
-            logger.info(f"[ArtDirector] Router match: '{base_p[:60]}' -> winner='{best_id}' (score: {score:.4f})")
-            chosen_style = best_id
-
-        # Определение чекпоинта и профиля
         router_profile = None
-        if chosen_style and hasattr(self, "router") and self.router:
-            # 1. Сначала точное совпадение по name == chosen_style или id == chosen_style
-            if hasattr(self.router, "profiles"):
-                cs_clean = str(chosen_style).strip().lower()
-                for p in self.router.profiles:
-                    p_name = str(p.get("name", "")).strip().lower()
-                    p_id = str(p.get("id", "")).strip().lower()
-                    if cs_clean and (cs_clean == p_name or cs_clean == p_id):
-                        router_profile = p
-                        break
-
-            # 2. Если не найдено — поиск через get_profile
-            if not router_profile and hasattr(self.router, "get_profile"):
-                prof = self.router.get_profile(chosen_style)
-                if isinstance(prof, dict):
-                    router_profile = prof
-
-        actual_model_ckpt = router_profile.get("checkpoint") if router_profile else None
-        if not actual_model_ckpt and chosen_style and hasattr(self, "router") and self.router:
-            actual_model_ckpt = self.router.get_checkpoint_for_model(chosen_style)
-
-        if chosen_style and chosen_style.lower() in MODEL_REGISTRY:
-            selected_profile = MODEL_REGISTRY[chosen_style.lower()]
+        actual_model_ckpt = None
+        if cloud_img_enabled:
+            chosen_style = cloud_ckpt_ref
+            selected_profile = MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
+            canon = selected_profile.canon
+            target_ckpt = cloud_ckpt_ref or selected_profile.canonical_filename
         else:
-            style_id = detect_style_from_checkpoint(actual_model_ckpt or chosen_style or "")
-            selected_profile = MODEL_REGISTRY.get(style_id) or MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
+            if preferred_style and not preferred_style.startswith("✨") and preferred_style.lower() not in ("default", "none", "auto"):
+                chosen_style = preferred_style
+            elif intent.suggested_model and str(intent.suggested_model).lower() not in ("auto", "none", "default"):
+                chosen_style = intent.suggested_model
+            else:
+                base_p = (intent.prompt or "").strip()
+                best_id, score = self.router.match_prompt(base_p)
+                logger.info(f"[ArtDirector] Router match: '{base_p[:60]}' -> winner='{best_id}' (score: {score:.4f})")
+                chosen_style = best_id
 
-        canon = selected_profile.canon
-        target_ckpt = actual_model_ckpt or (preferred_style if preferred_style and preferred_style.endswith(".safetensors") else selected_profile.canonical_filename)
+            # Определение чекпоинта и профиля
+            if chosen_style and hasattr(self, "router") and self.router:
+                # 1. Сначала точное совпадение по name == chosen_style или id == chosen_style
+                if hasattr(self.router, "profiles"):
+                    cs_clean = str(chosen_style).strip().lower()
+                    for p in self.router.profiles:
+                        p_name = str(p.get("name", "")).strip().lower()
+                        p_id = str(p.get("id", "")).strip().lower()
+                        if cs_clean and (cs_clean == p_name or cs_clean == p_id):
+                            router_profile = p
+                            break
+
+                # 2. Если не найдено — поиск через get_profile
+                if not router_profile and hasattr(self.router, "get_profile"):
+                    prof = self.router.get_profile(chosen_style)
+                    if isinstance(prof, dict):
+                        router_profile = prof
+
+            actual_model_ckpt = router_profile.get("checkpoint") if router_profile else None
+            if not actual_model_ckpt and chosen_style and hasattr(self, "router") and self.router:
+                actual_model_ckpt = self.router.get_checkpoint_for_model(chosen_style)
+
+            if chosen_style and chosen_style.lower() in MODEL_REGISTRY:
+                selected_profile = MODEL_REGISTRY[chosen_style.lower()]
+            else:
+                style_id = detect_style_from_checkpoint(actual_model_ckpt or chosen_style or "")
+                selected_profile = MODEL_REGISTRY.get(style_id) or MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
+
+            canon = selected_profile.canon
+            target_ckpt = actual_model_ckpt or (preferred_style if preferred_style and preferred_style.endswith(".safetensors") else selected_profile.canonical_filename)
 
         if available_models and target_ckpt and not cloud_img_enabled:
             def _ckpt_exists_in_available(ckpt_name: Optional[str]) -> bool:
@@ -1303,12 +1324,15 @@ class ArtDirector:
             cfg_scale = float(model_pipeline.get("cfg_scale", canon.default_cfg))
             clip_skip = int(model_pipeline.get("clip_skip", canon.clip_skip))
 
-        # Разрешение пропорций и архетипа: прямое подчинение флагу --ar и облачному переопределению
+        # Разрешение пропорций и архетипа: приоритет явного --ar над default_aspect_ratio
         ar_override = intent.aspect_ratio or extracted_ar_flag
-        if is_cloud_target and cloud_img_cfg:
-            cloud_default_ar = str(cloud_img_cfg.get("default_aspect_ratio") or "auto").strip().lower()
-            if cloud_default_ar and cloud_default_ar != "auto":
-                ar_override = cloud_default_ar
+        ar_explicit = str(ar_override or "").strip().lower()
+        if ar_explicit in ("", "auto", "none", "null"):
+            ar_override = None
+            if is_cloud_target and cloud_img_cfg:
+                cloud_default_ar = str(cloud_img_cfg.get("default_aspect_ratio") or "auto").strip().lower()
+                if cloud_default_ar and cloud_default_ar not in ("auto", "none", "null"):
+                    ar_override = cloud_default_ar
         ar_clean = str(ar_override).strip().lower() if ar_override else None
 
         if is_cloud_target:
@@ -1606,8 +1630,17 @@ class ArtDirector:
                 hands_source = "fix_hands_fallback"
                 resolved_hands_prompt = final_positive or "detailed hands, natural fingers, anatomically correct hands"
 
-        plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
-        plan_model_title = router_profile.get("name", selected_profile.title) if router_profile else selected_profile.title
+        if is_cloud_target:
+            plan_model_id, plan_model_title = self._resolve_cloud_plan_identity(
+                cloud_img_cfg, cloud_ckpt_ref or target_ckpt, fallback_ckpt=target_ckpt
+            )
+            plan_reasoning = f"Облачная модель: {plan_model_title} ({plan_model_id})"
+            plan_style_badge = f"☁️ {plan_model_title}"
+        else:
+            plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
+            plan_model_title = router_profile.get("name", selected_profile.title) if router_profile else selected_profile.title
+            plan_reasoning = f"Стиль: {plan_model_title} ({plan_model_id})"
+            plan_style_badge = f"✨ {plan_model_title}"
 
         plan = GenerationPlan(
             style=plan_model_id,
@@ -1637,8 +1670,8 @@ class ArtDirector:
             seed=effective_seed,
             hires_upscaler=hr_upscaler,
             hires_denoise=denoising_strength,
-            reasoning=f"Стиль: {plan_model_title} ({plan_model_id})",
-            style_badge=f"✨ {plan_model_title}",
+            reasoning=plan_reasoning,
+            style_badge=plan_style_badge,
             adetailer_face_model=ad_cfg["face_model"],
             adetailer_face_confidence=ad_cfg["face_confidence"],
             adetailer_face_denoise=ad_cfg["face_denoise"],
@@ -1822,58 +1855,64 @@ class ArtDirector:
 
         # 2. Определение профиля модели
         selected_profile: Optional[ModelProfile] = None
-
-        if preferred_style and not preferred_style.startswith("✨") and preferred_style.lower() not in ("default", "none", "auto"):
-            pref_key = preferred_style.lower()
-            if pref_key in MODEL_REGISTRY:
-                selected_profile = MODEL_REGISTRY[pref_key]
-            else:
-                style_id = detect_style_from_checkpoint(preferred_style)
-                selected_profile = MODEL_REGISTRY.get(style_id)
-
-        router_profile_pref = None
-        if preferred_style and hasattr(self, "router") and self.router and hasattr(self.router, "profiles"):
-            ps_clean = str(preferred_style).strip().lower()
-            for p in self.router.profiles:
-                p_name = str(p.get("name", "")).strip().lower()
-                p_id = str(p.get("id", "")).strip().lower()
-                if ps_clean and (ps_clean == p_name or ps_clean == p_id):
-                    router_profile_pref = p
-                    break
-
-        actual_model_ckpt = router_profile_pref.get("checkpoint") if router_profile_pref else None
-        if not actual_model_ckpt and preferred_style and hasattr(self, "router") and self.router:
-            actual_model_ckpt = self.router.get_checkpoint_for_model(preferred_style)
-
+        actual_model_ckpt = None
         best_model_id = None
-        if not selected_profile:
-            best_model_id, score = self.router.match_prompt(clean_prompt)
-            logger.info(f"[ArtDirector] Vector routing match: prompt='{clean_prompt}' -> winner='{best_model_id}' (score: {score:.4f})")
-
-            actual_model_ckpt = self.router.get_checkpoint_for_model(best_model_id)
-
-            if best_model_id in MODEL_REGISTRY:
-                selected_profile = MODEL_REGISTRY[best_model_id]
-            else:
-                ckpt = actual_model_ckpt or best_model_id
-                style_id = detect_style_from_checkpoint(ckpt)
-                selected_profile = MODEL_REGISTRY.get(style_id) or MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
-
-        canon = selected_profile.canon
-
-        # 3. Выбор целевого чекпоинта
-        if actual_model_ckpt:
-            target_ckpt = actual_model_ckpt
-        elif preferred_style and preferred_style.endswith(".safetensors"):
-            target_ckpt = preferred_style
+        if cloud_img_enabled:
+            selected_profile = MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
+            canon = selected_profile.canon
+            target_ckpt = cloud_ckpt_ref or selected_profile.canonical_filename
+            router_profile = None
         else:
-            target_ckpt = selected_profile.canonical_filename
-            if available_models and not cloud_img_enabled:
-                matched = find_checkpoint_for_style(selected_profile.id, available_models)
-                if matched:
-                    target_ckpt = matched
+            if preferred_style and not preferred_style.startswith("✨") and preferred_style.lower() not in ("default", "none", "auto"):
+                pref_key = preferred_style.lower()
+                if pref_key in MODEL_REGISTRY:
+                    selected_profile = MODEL_REGISTRY[pref_key]
+                else:
+                    style_id = detect_style_from_checkpoint(preferred_style)
+                    selected_profile = MODEL_REGISTRY.get(style_id)
 
-        router_profile = self.router.get_profile(preferred_style or best_model_id or actual_model_ckpt or selected_profile.id) if (hasattr(self, "router") and self.router and not cloud_img_enabled) else None
+            router_profile_pref = None
+            if preferred_style and hasattr(self, "router") and self.router and hasattr(self.router, "profiles"):
+                ps_clean = str(preferred_style).strip().lower()
+                for p in self.router.profiles:
+                    p_name = str(p.get("name", "")).strip().lower()
+                    p_id = str(p.get("id", "")).strip().lower()
+                    if ps_clean and (ps_clean == p_name or ps_clean == p_id):
+                        router_profile_pref = p
+                        break
+
+            actual_model_ckpt = router_profile_pref.get("checkpoint") if router_profile_pref else None
+            if not actual_model_ckpt and preferred_style and hasattr(self, "router") and self.router:
+                actual_model_ckpt = self.router.get_checkpoint_for_model(preferred_style)
+
+            if not selected_profile:
+                best_model_id, score = self.router.match_prompt(clean_prompt)
+                logger.info(f"[ArtDirector] Vector routing match: prompt='{clean_prompt}' -> winner='{best_model_id}' (score: {score:.4f})")
+
+                actual_model_ckpt = self.router.get_checkpoint_for_model(best_model_id)
+
+                if best_model_id in MODEL_REGISTRY:
+                    selected_profile = MODEL_REGISTRY[best_model_id]
+                else:
+                    ckpt = actual_model_ckpt or best_model_id
+                    style_id = detect_style_from_checkpoint(ckpt)
+                    selected_profile = MODEL_REGISTRY.get(style_id) or MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
+
+            canon = selected_profile.canon
+
+            # 3. Выбор целевого чекпоинта
+            if actual_model_ckpt:
+                target_ckpt = actual_model_ckpt
+            elif preferred_style and preferred_style.endswith(".safetensors"):
+                target_ckpt = preferred_style
+            else:
+                target_ckpt = selected_profile.canonical_filename
+                if available_models and not cloud_img_enabled:
+                    matched = find_checkpoint_for_style(selected_profile.id, available_models)
+                    if matched:
+                        target_ckpt = matched
+
+            router_profile = self.router.get_profile(preferred_style or best_model_id or actual_model_ckpt or selected_profile.id) if (hasattr(self, "router") and self.router) else None
         if cloud_img_enabled and cloud_ckpt_ref:
             target_ckpt = cloud_ckpt_ref
         elif not cloud_img_enabled and is_cloud_model_ref(target_ckpt):
@@ -2027,12 +2066,15 @@ class ArtDirector:
             unique_loras = []
             final_positive = assembled_body
 
-        # 5. Разрешение геометрии: прямое подчинение флагу --ar и облачному переопределению
+        # 5. Разрешение геометрии: приоритет явного --ar над default_aspect_ratio
         eff_ar_override = ar_override
-        if is_cloud_target and cloud_img_cfg:
-            cloud_default_ar = str(cloud_img_cfg.get("default_aspect_ratio") or "auto").strip().lower()
-            if cloud_default_ar and cloud_default_ar != "auto":
-                eff_ar_override = cloud_default_ar
+        ar_explicit = str(eff_ar_override or "").strip().lower()
+        if ar_explicit in ("", "auto", "none", "null"):
+            eff_ar_override = None
+            if is_cloud_target and cloud_img_cfg:
+                cloud_default_ar = str(cloud_img_cfg.get("default_aspect_ratio") or "auto").strip().lower()
+                if cloud_default_ar and cloud_default_ar not in ("auto", "none", "null"):
+                    eff_ar_override = cloud_default_ar
         ar_clean = str(eff_ar_override).strip().lower() if eff_ar_override else None
 
         # 6. Конфигурация пайплайна модели
@@ -2114,10 +2156,21 @@ class ArtDirector:
             final_negative = plan_negative
 
         is_bg = bool(is_scene_background)
-        plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
-        plan_model_title = router_profile.get("name", selected_profile.title) if router_profile else selected_profile.title
-        _is_xl_p = ("xl" in str(plan_model_id).lower() or "xl" in str(target_ckpt).lower() or is_sdxl_checkpoint(target_ckpt))
-        _is_xl_v = _is_xl_p
+        if is_cloud_target:
+            plan_model_id, plan_model_title = self._resolve_cloud_plan_identity(
+                cloud_img_cfg, cloud_ckpt_ref or target_ckpt, fallback_ckpt=target_ckpt
+            )
+            plan_reasoning = f"Облачная модель: {plan_model_title} ({plan_model_id})"
+            plan_style_badge = f"☁️ {plan_model_title}"
+            _is_xl_p = True
+            _is_xl_v = True
+        else:
+            plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
+            plan_model_title = router_profile.get("name", selected_profile.title) if router_profile else selected_profile.title
+            plan_reasoning = f"Стиль: {plan_model_title} ({plan_model_id})"
+            plan_style_badge = f"✨ {plan_model_title}"
+            _is_xl_p = ("xl" in str(plan_model_id).lower() or "xl" in str(target_ckpt).lower() or is_sdxl_checkpoint(target_ckpt))
+            _is_xl_v = _is_xl_p
 
         # Единый резолвинг ADetailer и Hires.fix (в облачном режиме пропускается)
         default_upscaler = "R-ESRGAN 4x+"
@@ -2245,8 +2298,8 @@ class ArtDirector:
             seed=effective_seed,
             hires_upscaler=hr_upscaler,
             hires_denoise=hr_denoise,
-            reasoning=f"Стиль: {plan_model_title} ({plan_model_id})",
-            style_badge=f"✨ {plan_model_title}",
+            reasoning=plan_reasoning,
+            style_badge=plan_style_badge,
             adetailer_face_model=ad_cfg["face_model"],
             adetailer_face_confidence=ad_cfg["face_confidence"],
             adetailer_face_denoise=ad_cfg["face_denoise"],
@@ -2352,62 +2405,68 @@ class ArtDirector:
         best_model_id: Optional[str] = None
         has_router = hasattr(self, "router") and self.router is not None
 
-        if chosen_style and not str(chosen_style).startswith("✨") and str(chosen_style).lower() not in ("default", "none", "auto"):
-            if has_router:
-                router_profile = self.router.get_profile(chosen_style)
-                actual_model_ckpt = (
-                    router_profile.get("checkpoint")
-                    if router_profile
-                    else self.router.get_checkpoint_for_model(chosen_style)
-                )
-            if not actual_model_ckpt and str(chosen_style).lower().endswith(".safetensors"):
-                actual_model_ckpt = str(chosen_style)
-            if not router_profile and actual_model_ckpt and has_router:
-                router_profile = self.router.get_profile(actual_model_ckpt)
+        if cloud_img_enabled:
+            selected_profile = MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
+            canon = selected_profile.canon
+            final_positive = sanitize_prompt(pos_raw)
+            target_ckpt = cloud_ckpt_ref or selected_profile.canonical_filename
+        else:
+            if chosen_style and not str(chosen_style).startswith("✨") and str(chosen_style).lower() not in ("default", "none", "auto"):
+                if has_router:
+                    router_profile = self.router.get_profile(chosen_style)
+                    actual_model_ckpt = (
+                        router_profile.get("checkpoint")
+                        if router_profile
+                        else self.router.get_checkpoint_for_model(chosen_style)
+                    )
+                if not actual_model_ckpt and str(chosen_style).lower().endswith(".safetensors"):
+                    actual_model_ckpt = str(chosen_style)
+                if not router_profile and actual_model_ckpt and has_router:
+                    router_profile = self.router.get_profile(actual_model_ckpt)
 
-            chosen_key = str(chosen_style).lower()
-            if chosen_key in MODEL_REGISTRY:
-                selected_profile = MODEL_REGISTRY[chosen_key]
-            else:
-                style_id = detect_style_from_checkpoint(actual_model_ckpt or str(chosen_style))
-                selected_profile = MODEL_REGISTRY.get(style_id)
+                chosen_key = str(chosen_style).lower()
+                if chosen_key in MODEL_REGISTRY:
+                    selected_profile = MODEL_REGISTRY[chosen_key]
+                else:
+                    style_id = detect_style_from_checkpoint(actual_model_ckpt or str(chosen_style))
+                    selected_profile = MODEL_REGISTRY.get(style_id)
 
-        if not router_profile and not selected_profile:
-            if has_router:
-                best_model_id, _ = self.router.match_prompt(pos_raw)
-                router_profile = self.router.get_profile(best_model_id)
-                actual_model_ckpt = (
-                    router_profile.get("checkpoint")
-                    if router_profile
-                    else self.router.get_checkpoint_for_model(best_model_id)
-                )
-            if best_model_id and best_model_id in MODEL_REGISTRY:
-                selected_profile = MODEL_REGISTRY[best_model_id]
-            else:
-                ckpt = actual_model_ckpt or best_model_id or ""
-                style_id = detect_style_from_checkpoint(ckpt)
+            if not router_profile and not selected_profile:
+                if has_router:
+                    best_model_id, _ = self.router.match_prompt(pos_raw)
+                    router_profile = self.router.get_profile(best_model_id)
+                    actual_model_ckpt = (
+                        router_profile.get("checkpoint")
+                        if router_profile
+                        else self.router.get_checkpoint_for_model(best_model_id)
+                    )
+                if best_model_id and best_model_id in MODEL_REGISTRY:
+                    selected_profile = MODEL_REGISTRY[best_model_id]
+                else:
+                    ckpt = actual_model_ckpt or best_model_id or ""
+                    style_id = detect_style_from_checkpoint(ckpt)
+                    selected_profile = MODEL_REGISTRY.get(style_id) or MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
+
+            if not selected_profile:
+                ckpt_hint = actual_model_ckpt or (router_profile.get("checkpoint") if router_profile else "") or ""
+                style_id = detect_style_from_checkpoint(ckpt_hint)
                 selected_profile = MODEL_REGISTRY.get(style_id) or MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
 
-        if not selected_profile:
-            ckpt_hint = actual_model_ckpt or (router_profile.get("checkpoint") if router_profile else "") or ""
-            style_id = detect_style_from_checkpoint(ckpt_hint)
-            selected_profile = MODEL_REGISTRY.get(style_id) or MODEL_REGISTRY.get("realistic", list(MODEL_REGISTRY.values())[0])
+            canon = selected_profile.canon
+            final_positive = sanitize_prompt(pos_raw)
 
-        canon = selected_profile.canon
-        final_positive = sanitize_prompt(pos_raw)
-
-        if actual_model_ckpt:
-            target_ckpt = actual_model_ckpt
-        elif router_profile and router_profile.get("checkpoint"):
-            target_ckpt = router_profile["checkpoint"]
-        elif chosen_style and str(chosen_style).lower().endswith(".safetensors"):
-            target_ckpt = str(chosen_style)
-        else:
-            target_ckpt = selected_profile.canonical_filename
-            if available_models and not cloud_img_enabled:
-                matched = find_checkpoint_for_style(selected_profile.id, available_models)
-                if matched:
-                    target_ckpt = matched
+            if actual_model_ckpt:
+                target_ckpt = actual_model_ckpt
+            elif router_profile and router_profile.get("checkpoint"):
+                target_ckpt = router_profile["checkpoint"]
+            elif chosen_style and str(chosen_style).lower().endswith(".safetensors"):
+                target_ckpt = str(chosen_style)
+            else:
+                target_ckpt = selected_profile.canonical_filename
+                if available_models and not cloud_img_enabled:
+                    matched = find_checkpoint_for_style(selected_profile.id, available_models)
+                    if matched:
+                        target_ckpt = matched
 
         if cloud_img_enabled and cloud_ckpt_ref:
             target_ckpt = cloud_ckpt_ref
@@ -2420,9 +2479,18 @@ class ArtDirector:
         if not router_profile and not is_cloud_target and has_router and target_ckpt:
             router_profile = self.router.get_profile(target_ckpt)
 
-        model_pipeline = (router_profile.get("pipeline") or {}) if isinstance(router_profile, dict) else {}
-        plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
-        plan_model_title = router_profile.get("name", selected_profile.title) if router_profile else selected_profile.title
+        model_pipeline = (router_profile.get("pipeline") or {}) if (isinstance(router_profile, dict) and not is_cloud_target) else {}
+        if is_cloud_target:
+            plan_model_id, plan_model_title = self._resolve_cloud_plan_identity(
+                cloud_img_cfg, cloud_ckpt_ref or target_ckpt, fallback_ckpt=target_ckpt
+            )
+            direct_reasoning = f"Прямой облачный инференс (!арт): {plan_model_title}"
+            direct_badge = f"☁️ {plan_model_title}"
+        else:
+            plan_model_id = router_profile.get("id", selected_profile.id) if router_profile else selected_profile.id
+            plan_model_title = router_profile.get("name", selected_profile.title) if router_profile else selected_profile.title
+            direct_reasoning = "Прямой ручной инференс (!арт)"
+            direct_badge = "⚡ Директ-арт"
 
         # Негативный промпт (для облака только явный --neg, для Forge из профиля JSON/CLI)
         if is_cloud_target:
@@ -2523,19 +2591,19 @@ class ArtDirector:
             }
             cloud_default_ar = str((cloud_img_cfg or {}).get("default_aspect_ratio") or "auto").strip().lower()
             has_explicit_dim = bool(re.search(r"--(?:size|w|h)\s+\d+", clean_raw, re.IGNORECASE))
-            if cloud_default_ar and cloud_default_ar != "auto" and not has_explicit_dim:
-                geo = resolve_aspect_ratio_geometry(cloud_default_ar, model_key="sdxl")
-                width, height = geo["width"], geo["height"]
-            elif not has_explicit_dim:
-                m_direct_ar = re.search(r"--ar\s+([a-zA-Z0-9:]+)", clean_raw, re.IGNORECASE)
-                if m_direct_ar:
-                    geo = resolve_aspect_ratio_geometry(m_direct_ar.group(1), model_key="sdxl")
-                    width, height = geo["width"], geo["height"]
-                else:
-                    width, height = 1024, 1024
-            else:
+            m_direct_ar = re.search(r"--ar\s+([a-zA-Z0-9:]+)", clean_raw, re.IGNORECASE)
+            explicit_ar_val = m_direct_ar.group(1).strip().lower() if m_direct_ar else ""
+            if has_explicit_dim:
                 width = int(user_params.get("width", 1024))
                 height = int(user_params.get("height", 1024))
+            elif explicit_ar_val and explicit_ar_val not in ("auto", "none", "null"):
+                geo = resolve_aspect_ratio_geometry(explicit_ar_val, model_key="sdxl")
+                width, height = geo["width"], geo["height"]
+            elif cloud_default_ar and cloud_default_ar not in ("auto", "none", "null"):
+                geo = resolve_aspect_ratio_geometry(cloud_default_ar, model_key="sdxl")
+                width, height = geo["width"], geo["height"]
+            else:
+                width, height = 1024, 1024
         else:
             if "enable_hr" in user_params:
                 enable_hr = bool(user_params["enable_hr"])
@@ -2608,8 +2676,8 @@ class ArtDirector:
             seed=effective_seed,
             hires_upscaler=hr_upscaler,
             hires_denoise=hr_denoise,
-            reasoning="Прямой ручной инференс (!арт)",
-            style_badge="⚡ Директ-арт",
+            reasoning=direct_reasoning,
+            style_badge=direct_badge,
             adetailer_face_model=ad_cfg["face_model"],
             adetailer_face_confidence=ad_cfg["face_confidence"],
             adetailer_face_denoise=ad_cfg["face_denoise"],

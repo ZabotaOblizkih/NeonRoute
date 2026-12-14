@@ -79,6 +79,27 @@ class MemoryExtractor:
         return has_self_marker
 
     @staticmethod
+    def _is_extractable_user_text(user_text: str) -> bool:
+        clean = (user_text or "").strip()
+        if not clean:
+            return False
+        art_cmd_prefixes = (
+            "нарисуй", "покажи", "изобрази", "визуализируй",
+            "сгенерируй", "сделай арт", "сделай картинку", "!art", "!арт",
+        )
+        if any(clean.lower().startswith(p) for p in art_cmd_prefixes):
+            logger.debug(f"[MemoryExtractor] Пропуск: арт-команда '{clean[:40]}'.")
+            return False
+        from services.memory_db import handle_memory_command
+        if handle_memory_command(clean)[0]:
+            logger.debug(f"[MemoryExtractor] Пропуск: сервисная команда памяти '{clean[:40]}'.")
+            return False
+        if not MemoryExtractor._has_user_fact_potential(clean):
+            logger.debug(f"[MemoryExtractor] Пропуск: реплика не содержит маркеров фактов о пользователе: '{clean[:40]}'.")
+            return False
+        return True
+
+    @staticmethod
     def extract_facts_async(
         messages_history: List[Dict[str, Any]], 
         lm_client: Optional[Any] = None,
@@ -123,20 +144,7 @@ class MemoryExtractor:
         if not last_user_text:
             return
 
-        # Игнорируем команды генерации арта — они не содержат фундаментальных фактов о пользователе
-        art_cmd_prefixes = ("нарисуй", "покажи", "изобрази", "визуализируй", "сгенерируй", "сделай арт", "сделай картинку", "!art", "!арт")
-        if any(last_user_text.lower().startswith(p) for p in art_cmd_prefixes):
-            logger.debug(f"[MemoryExtractor] Пропуск: арт-команда '{last_user_text[:40]}'.")
-            return
-
-        # Игнорируем сервисные команды управления памятью (Забудь, Запомни, Очисти память и т.д.)
-        from services.memory_db import handle_memory_command
-        if handle_memory_command(last_user_text)[0]:
-            logger.debug(f"[MemoryExtractor] Пропуск: сервисная команда памяти '{last_user_text[:40]}'.")
-            return
-
-        if not MemoryExtractor._has_user_fact_potential(last_user_text):
-            logger.debug(f"[MemoryExtractor] Пропуск: реплика не содержит маркеров фактов о пользователе: '{last_user_text[:40]}'.")
+        if not MemoryExtractor._is_extractable_user_text(last_user_text):
             return
 
         turn_sig = f"{len(messages_history)}:{last_user_text[:80]}"
@@ -374,6 +382,71 @@ class MemoryExtractor:
         finally:
             with MemoryExtractor._lock:
                 MemoryExtractor._is_running = False
+
+    @staticmethod
+    def extract_facts_batch_async(
+        turns: List[List[Dict[str, Any]]],
+        lm_client: Optional[Any] = None,
+    ) -> int:
+        """
+        Запускает фоновое извлечение фактов для списка новых оффлайн-раундов (user -> assistant)
+        в обход 8-секундного дебаунса, чтобы не потерять факты при пакетной синхронизации.
+        Возвращает число раундов, поставленных в обработку.
+        """
+        eligible_turns: List[List[Dict[str, Any]]] = []
+        for turn in (turns or []):
+            if not isinstance(turn, list) or not turn:
+                continue
+            user_texts = [
+                str(m.get("content") or m.get("text") or "").strip()
+                for m in turn
+                if isinstance(m, dict) and (m.get("is_user") or m.get("role") == "user")
+            ]
+            if not any(MemoryExtractor._is_extractable_user_text(ut) for ut in user_texts):
+                continue
+            sig_seed = "|".join(
+                f"{m.get('id') or ''}:{(m.get('content') or '')[:60]}"
+                for m in turn
+                if isinstance(m, dict)
+            )
+            turn_sig = f"sync:{sig_seed}"
+            with MemoryExtractor._lock:
+                if turn_sig in MemoryExtractor._processed_signatures:
+                    continue
+                MemoryExtractor._processed_signatures.add(turn_sig)
+                if len(MemoryExtractor._processed_signatures) > 200:
+                    MemoryExtractor._processed_signatures.clear()
+                    MemoryExtractor._processed_signatures.add(turn_sig)
+            eligible_turns.append(turn)
+
+        if not eligible_turns:
+            return 0
+
+        def _run_batch(abort_event: Optional[threading.Event] = None):
+            for turn_msgs in eligible_turns:
+                if abort_event is not None and abort_event.is_set():
+                    break
+                MemoryExtractor._run_extraction(turn_msgs, lm_client, abort_event=abort_event)
+
+        from services.task_queue import get_task_queue, InferenceTask, PRIORITY_LOW
+        tq = get_task_queue()
+        if tq:
+            task = InferenceTask(
+                name="🧠 Пакетное извлечение фактов (Sync)",
+                task_type="memory",
+                func=_run_batch,
+                priority=PRIORITY_LOW,
+                metadata={"silent": True, "source": "mobile_sync"},
+            )
+            task.kwargs["abort_event"] = task.is_aborted
+            tq.enqueue(task)
+        else:
+            threading.Thread(
+                target=_run_batch,
+                daemon=True,
+                name="FactExtractorSyncBatchThread",
+            ).start()
+        return len(eligible_turns)
 
 
 _TECH_STYLE_RE = re.compile(

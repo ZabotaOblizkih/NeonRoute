@@ -362,3 +362,76 @@ class SetLLMModelResponse(BaseModel):
     mode: str
     message: str
 
+
+class CloudApiSyncPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    preset: str = "openrouter"
+    base_url: str = "https://openrouter.ai/api/v1"
+    model_id: str = ""
+    active_model: str = ""
+    model_display_name: str = ""
+    api_keys_by_preset: Dict[str, str] = Field(default_factory=dict)
+    saved_models: List[Dict[str, Any]] = Field(default_factory=list)
+    context_length: int = 65536
+
+
+class CloudImageApiSyncPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    preset: str = "cloudflare"
+    protocol: str = "cloudflare_workers_ai"
+    base_url: str = ""
+    account_id: str = ""
+    api_keys_by_preset: Dict[str, str] = Field(default_factory=dict)
+    model_id: str = "@cf/black-forest-labs/flux-1-schnell"
+    model_display_name: str = ""
+    default_aspect_ratio: str = "auto"
+    saved_models: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class CloudSyncResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    cloud_api: CloudApiSyncPayload = Field(default_factory=CloudApiSyncPayload)
+    cloud_image_api: CloudImageApiSyncPayload = Field(default_factory=CloudImageApiSyncPayload)
+    memory_summary: str = ""
+
+
+class SyncSessionMessageItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    role: str
+    content: str = ""
+    timestamp: Optional[str] = None
+    request_id: Optional[str] = None
+    thought: Optional[str] = None
+    image_base64: Optional[str] = None
+    image_filename: Optional[str] = None
+    generation_params: Optional[Dict[str, Any]] = None
+
+
+class SyncSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: Optional[str] = None
+    mode: str = "assistant"
+    model_id: Optional[str] = None
+    updated_at: Optional[str] = None
+    character_id: Optional[str] = None
+    messages: List[SyncSessionMessageItem] = Field(default_factory=list)
+
+
+class SyncSessionResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    success: bool = True
+    session_id: str
+    merged_count: int = 0
+    added_count: int = 0
+    message: str = ""
+    messages: List[Dict[str, Any]] = Field(default_factory=list)
+

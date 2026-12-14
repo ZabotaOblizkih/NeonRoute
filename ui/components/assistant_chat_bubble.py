@@ -60,7 +60,11 @@ class CyberpunkArtPlaceholderWidget(QWidget):
         - Детекцию архетипа через detect_scene_archetype(prompt)
         - Защиту от обрезания HUD: min_w=280, max_w=480, min_h=190, max_h=420.
         """
-        clean_ar = str(aspect_ratio).strip().lower() if aspect_ratio and str(aspect_ratio).strip().lower() not in ("none", "null", "") else None
+        clean_ar = (
+            str(aspect_ratio).strip().lower()
+            if aspect_ratio and str(aspect_ratio).strip().lower() not in ("none", "null", "auto", "")
+            else None
+        )
         clean_prompt = prompt.strip() if prompt else ""
 
         if clean_prompt:
@@ -73,16 +77,17 @@ class CyberpunkArtPlaceholderWidget(QWidget):
             except Exception as e:
                 logger.debug(f"Failed to parse prompt flags: {e}")
 
-        try:
-            from utils.config_manager import ConfigManager, is_cloud_image_enabled
-            cfg = ConfigManager.load_config()
-            if is_cloud_image_enabled(cfg):
-                cloud_img = cfg.get("cloud_image_api") or {}
-                cfg_ar = str(cloud_img.get("default_aspect_ratio") or "auto").strip().lower()
-                if cfg_ar and cfg_ar != "auto":
-                    clean_ar = cfg_ar
-        except Exception:
-            pass
+        if not clean_ar:
+            try:
+                from utils.config_manager import ConfigManager, is_cloud_image_enabled
+                cfg = ConfigManager.load_config()
+                if is_cloud_image_enabled(cfg):
+                    cloud_img = cfg.get("cloud_image_api") or {}
+                    cfg_ar = str(cloud_img.get("default_aspect_ratio") or "auto").strip().lower()
+                    if cfg_ar and cfg_ar not in ("auto", "none", "null"):
+                        clean_ar = cfg_ar
+            except Exception:
+                pass
 
         geo = resolve_aspect_ratio_geometry(clean_ar, model_key="sdxl", fallback_archetype="cinematic") if clean_ar else {"matched": False}
         if geo.get("matched"):

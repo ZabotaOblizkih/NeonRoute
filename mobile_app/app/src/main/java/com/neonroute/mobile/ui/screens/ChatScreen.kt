@@ -72,7 +72,10 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import coil3.compose.AsyncImage
 import com.neonroute.mobile.MainUiState
+import com.neonroute.mobile.data.ArtModelItemDto
 import com.neonroute.mobile.data.ChatMessageDto
+import com.neonroute.mobile.data.CloudConfigHelpers
+import com.neonroute.mobile.data.RoutingMode
 import com.neonroute.mobile.ui.components.ChatInputBar
 import com.neonroute.mobile.ui.components.MessageBubble
 import com.neonroute.mobile.ui.components.SessionAvatar
@@ -96,6 +99,8 @@ fun ChatScreen(
     onSelectSession: (String) -> Unit,
     onCreateAssistantSession: () -> Unit,
     onGenerateSceneArt: (ChatMessageDto) -> Unit,
+    onGenerateArtDirect: (String) -> Unit = {},
+    onSelectAspectRatio: (String) -> Unit = {},
     onGenerateSceneBackground: () -> Unit,
     onRefreshArtModels: () -> Unit,
     onSelectArtModel: (String) -> Unit,
@@ -118,8 +123,22 @@ fun ChatScreen(
     val imeVisible = WindowInsets.isImeVisible
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-    val hapticTap = rememberHapticTap()
+    val isCloudActive = !state.isPcOnline || state.cloudSettings.routingMode == RoutingMode.DIRECT_CLOUD
+    val isFlux1Schnell = isCloudActive && CloudConfigHelpers.isFlux1Schnell(state.cloudSettings.cloudImageModelId)
+    val drawerArtModels: List<ArtModelItemDto> = if (!isCloudActive && state.artModels.isNotEmpty()) {
+        state.artModels
+    } else {
+        CloudConfigHelpers.CLOUDFLARE_VERIFIED_IMAGE_MODELS.map { m ->
+            ArtModelItemDto(
+                id = m.modelId,
+                name = m.displayName,
+                description = m.tierNote,
+                isActive = state.cloudSettings.cloudImageModelId == m.modelId,
+            )
+        }
+    }
 
+    val hapticTap = rememberHapticTap()
     val docPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -246,7 +265,11 @@ fun ChatScreen(
                                         color = NeonPalette.TextPrimary,
                                     )
                                     Text(
-                                        text = sessionModeLabel(session?.mode),
+                                        text = if (isCloudActive) {
+                                            "${sessionModeLabel(session?.mode)} • ☁️ Cloud"
+                                        } else {
+                                            sessionModeLabel(session?.mode)
+                                        },
                                         color = sessionModeColor(session?.mode),
                                         style = MaterialTheme.typography.labelSmall,
                                         maxLines = 1,
@@ -338,6 +361,13 @@ fun ChatScreen(
                 asrStatusText = state.asrStatusText,
                 attachedDocuments = state.attachedDocuments,
                 isUploadingDocument = state.isUploadingDocument,
+                selectedAspectRatio = state.selectedAspectRatio,
+                isFlux1SchnellActive = isFlux1Schnell,
+                onSelectAspectRatio = onSelectAspectRatio,
+                onGenerateArtDirect = { prompt ->
+                    if (prompt.isNotBlank()) inputText = ""
+                    onGenerateArtDirect(prompt)
+                },
                 onSend = {
                     val toSend = inputText
                     inputText = ""
@@ -406,15 +436,19 @@ fun ChatScreen(
                                 }
                             }
                             Spacer(Modifier.height(8.dp))
-                            if (state.artModels.isEmpty()) {
+                            if (drawerArtModels.isEmpty()) {
                                 Text(
                                     text = "Список арт-моделей пуст (проверьте /api/art/models).",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = NeonPalette.TextSecondary,
                                 )
                             } else {
-                                state.artModels.forEach { item ->
-                                    val isActive = item.isActive || item.id == state.activeArtModelId
+                                drawerArtModels.forEach { item ->
+                                    val isActive = if (isCloudActive) {
+                                        item.id == state.cloudSettings.cloudImageModelId
+                                    } else {
+                                        item.isActive || item.id == state.activeArtModelId
+                                    }
                                     NavigationDrawerItem(
                                         label = {
                                             Column {

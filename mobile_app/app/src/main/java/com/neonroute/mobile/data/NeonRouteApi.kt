@@ -114,6 +114,9 @@ class NeonRouteApi(
     fun resolveMediaUrl(relativeOrAbsolute: String?): String? {
         val raw = relativeOrAbsolute?.trim().orEmpty()
         if (raw.isEmpty()) return null
+        if (raw.startsWith("file://") || raw.startsWith("content://") || raw.startsWith("/data/") || raw.startsWith("/storage/")) {
+            return raw
+        }
         val cfg = connectionStore.config.value ?: return raw
         val full = if (raw.startsWith("http://") || raw.startsWith("https://")) {
             raw
@@ -227,6 +230,20 @@ class NeonRouteApi(
 
     suspend fun getSystemStatus(): SystemStatusResponse {
         val req = Request.Builder().url("${requireBaseUrl()}/api/system/status").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun getCloudSync(): CloudSyncResponse {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/system/cloud-sync").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun syncSession(sessionId: String, payload: SyncSessionRequest): SyncSessionResponse {
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder()
+            .url("${requireBaseUrl()}/api/sessions/$sessionId/sync")
+            .post(body)
+            .build()
         return executeJson(req)
     }
 

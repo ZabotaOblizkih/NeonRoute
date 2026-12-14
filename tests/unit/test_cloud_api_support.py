@@ -1760,14 +1760,25 @@ def test_cloud_image_default_aspect_ratio_overrides_art_director_and_placeholder
     ConfigManager.save_config(cfg)
 
     director = ArtDirector()
+    # Без явного --ar применяется default_aspect_ratio из cloud_image_api (16:9 -> 1344x768)
+    plan_default = director.plan_generation(raw_prompt="1girl, neon cyberpunk street")
+    assert (plan_default.width, plan_default.height) == (1344, 768)
+
+    ph_def_w, ph_def_h = CyberpunkArtPlaceholderWidget.calculate_target_size(
+        aspect_ratio="auto",
+        prompt="1girl, neon cyberpunk street",
+    )
+    assert (ph_def_w, ph_def_h) == (480, 274)
+
+    # Явный --ar из запроса сохраняет приоритет над default_aspect_ratio
     plan = director.plan_generation(raw_prompt="1girl, portrait close-up --ar portrait")
-    assert (plan.width, plan.height) == (1344, 768)
+    assert (plan.width, plan.height) == (896, 1152)
 
     ph_w, ph_h = CyberpunkArtPlaceholderWidget.calculate_target_size(
         aspect_ratio="portrait",
         prompt="1girl --ar portrait",
     )
-    assert (ph_w, ph_h) == (480, 274)
+    assert (ph_w, ph_h) == (327, 420)
 
 
 def test_settings_dialog_cloudflare_account_extraction_spoiler_and_bearer_strip(isolated_config, qapp):

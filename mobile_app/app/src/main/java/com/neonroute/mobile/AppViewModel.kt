@@ -4,27 +4,35 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.neonroute.mobile.data.ApiHttpException
 import com.neonroute.mobile.data.ArtGalleryItemDto
 import com.neonroute.mobile.data.ArtModelItemDto
 import com.neonroute.mobile.data.ArtProgressResponse
-import com.neonroute.mobile.data.ImageActions
 import com.neonroute.mobile.data.CharacterSummaryDto
 import com.neonroute.mobile.data.ChatMessageDto
+import com.neonroute.mobile.data.CloudConfigHelpers
+import com.neonroute.mobile.data.CloudDirectClient
+import com.neonroute.mobile.data.CloudSettingsConfig
 import com.neonroute.mobile.data.ConnectionConfig
 import com.neonroute.mobile.data.ConnectionMode
 import com.neonroute.mobile.data.ConnectionStore
 import com.neonroute.mobile.data.DocumentUploadResponse
 import com.neonroute.mobile.data.GenerateArtRequest
+import com.neonroute.mobile.data.ImageActions
+import com.neonroute.mobile.data.LocalSessionCache
 import com.neonroute.mobile.data.NeonRouteApi
 import com.neonroute.mobile.data.RegenerateRequest
+import com.neonroute.mobile.data.RoutingMode
 import com.neonroute.mobile.data.RpgParsedPayload
 import com.neonroute.mobile.data.SendMessageRequest
 import com.neonroute.mobile.data.SessionDetailResponse
 import com.neonroute.mobile.data.SessionSummaryDto
 import com.neonroute.mobile.data.SseChatEvent
+import com.neonroute.mobile.data.SyncSessionMessageDto
+import com.neonroute.mobile.data.SyncSessionRequest
 import com.neonroute.mobile.data.SystemStatusResponse
 import com.neonroute.mobile.data.UnauthorizedException
 import com.neonroute.mobile.data.VoiceAudioManager
@@ -39,11 +47,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
+import java.io.IOException
+import java.time.Instant
 import java.util.UUID
 
 data class MainUiState(
     val isConnected: Boolean = false,
     val connectionConfig: ConnectionConfig? = null,
+    val cloudSettings: CloudSettingsConfig = CloudSettingsConfig(),
+    val isPcOnline: Boolean = false,
+    val isSyncingCloud: Boolean = false,
+    val syncStatusText: String = "Ожидание подключения",
+    val pendingSyncCount: Int = 0,
+    val isFetchingCloudModels: Boolean = false,
+    val selectedAspectRatio: String = "auto",
     val authError: String? = null,
     val isVerifyingQr: Boolean = false,
     val sessions: List<SessionSummaryDto> = emptyList(),
@@ -75,19 +93,35 @@ data class MainUiState(
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     val connectionStore = ConnectionStore(application)
+    val sessionCache = LocalSessionCache(application)
     val voiceManager = VoiceAudioManager(application)
+    val cloudClient = CloudDirectClient()
+
+    private val initialCloud = connectionStore.cloudSettings.value
+    private val initialConfig = connectionStore.config.value
+    private val initialCachedSnapshot = sessionCache.getSnapshot()
 
     private val _uiState = MutableStateFlow(
         MainUiState(
-            isConnected = connectionStore.config.value != null,
-            connectionConfig = connectionStore.config.value,
+            isConnected = initialConfig != null || initialCloud.autonomousEntered,
+            connectionConfig = initialConfig,
+            cloudSettings = initialCloud,
+            selectedAspectRatio = initialCloud.cloudImageAspectRatio.ifBlank { "auto" },
+            sessions = initialCachedSnapshot.sessions,
+            pendingSyncCount = sessionCache.getPendingSyncEntries().size,
+            syncStatusText = when {
+                initialCloud.routingMode == RoutingMode.DIRECT_CLOUD -> "Автономный облачный режим"
+                initialConfig != null -> "Проверка связи с ПК..."
+                initialCloud.autonomousEntered -> "Автономный облачный режим"
+                else -> "Не подключено"
+            },
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     val api: NeonRouteApi = NeonRouteApi(
         connectionStore = connectionStore,
-        onUnauthorized = { handleUnauthorized() },
+        onUnauthorized = { handlePcUnauthorized() },
     )
 
     val imageLoader = api.createImageLoader(application)
@@ -103,21 +137,146 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(connectionConfig = cfg) }
             }
         }
-        if (connectionStore.config.value != null) {
-            bootstrapConnectedSession()
+        viewModelScope.launch {
+            connectionStore.cloudSettings.collect { cloud ->
+                _uiState.update { state ->
+                    state.copy(
+                        cloudSettings = cloud,
+                        selectedAspectRatio = state.selectedAspectRatio.ifBlank { cloud.cloudImageAspectRatio },
+                    )
+                }
+            }
+        }
+        if (_uiState.value.isConnected) {
+            bootstrapSessionRuntime()
         }
     }
 
-    private fun handleUnauthorized() {
-        streamJob?.cancel()
+    private fun handlePcUnauthorized() {
         eventsJob?.cancel()
         artProgressJob?.cancel()
-        connectionStore.clear()
+        connectionStore.clearPcConnectionOnly()
+        val cloud = connectionStore.cloudSettings.value
+        val canStayOffline = cloud.autonomousEntered ||
+            cloud.hasConfiguredCloudLlm ||
+            cloud.routingMode == RoutingMode.DIRECT_CLOUD
+        _uiState.update { state ->
+            if (canStayOffline) {
+                state.copy(
+                    isPcOnline = false,
+                    syncStatusText = "Токен ПК отклонён (401) • Работаем автономно",
+                    snackbarMessage = "Сессия ПК недействительна (401). Локальный кэш и облачные ключи сохранены.",
+                )
+            } else {
+                streamJob?.cancel()
+                state.copy(
+                    isConnected = false,
+                    isPcOnline = false,
+                    authError = "Сессия авторизации недействительна (401). Отсканируйте QR-код повторно или войдите через Cloud API.",
+                )
+            }
+        }
+    }
+
+    private fun shouldUsePcServer(): Boolean {
+        val state = _uiState.value
+        if (state.cloudSettings.routingMode == RoutingMode.DIRECT_CLOUD) return false
+        if (state.connectionConfig == null) return false
+        return state.isPcOnline
+    }
+
+    private fun canUseDirectCloudFallback(): Boolean {
+        val routing = _uiState.value.cloudSettings.routingMode
+        return routing != RoutingMode.SERVER_ONLY
+    }
+
+    fun setSyncCloudFromServer(enabled: Boolean) {
+        connectionStore.setSyncCloudFromServer(enabled)
+    }
+
+    fun enterAutonomousCloudMode() {
+        connectionStore.enterAutonomousCloudMode()
+        val snap = sessionCache.getSnapshot()
         _uiState.update {
-            MainUiState(
-                isConnected = false,
-                authError = "Сессия авторизации недействительна (401). Отсканируйте QR-код повторно.",
+            it.copy(
+                isConnected = true,
+                isPcOnline = false,
+                authError = null,
+                sessions = snap.sessions,
+                pendingSyncCount = sessionCache.getPendingSyncEntries().size,
+                syncStatusText = "Автономный облачный режим (без ПК)",
             )
+        }
+    }
+
+    fun setRoutingMode(mode: RoutingMode) {
+        val next = connectionStore.cloudSettings.value.copy(routingMode = mode)
+        connectionStore.saveCloudSettings(next)
+        viewModelScope.launch {
+            if (mode == RoutingMode.DIRECT_CLOUD) {
+                eventsJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        isPcOnline = false,
+                        syncStatusText = "Только Облако (ПК отключён)",
+                    )
+                }
+            } else {
+                bootstrapSessionRuntime()
+            }
+        }
+    }
+
+    fun saveCloudSettings(next: CloudSettingsConfig) {
+        connectionStore.saveCloudSettings(next)
+        _uiState.update {
+            it.copy(
+                selectedAspectRatio = next.cloudImageAspectRatio.ifBlank { it.selectedAspectRatio },
+                snackbarMessage = "Настройки облачных моделей сохранены",
+            )
+        }
+    }
+
+    fun selectAspectRatio(ar: String) {
+        val clean = ar.trim().lowercase().ifBlank { "auto" }
+        _uiState.update { it.copy(selectedAspectRatio = clean) }
+        val cur = connectionStore.cloudSettings.value
+        if (cur.cloudImageAspectRatio != clean) {
+            connectionStore.saveCloudSettings(cur.copy(cloudImageAspectRatio = clean))
+        }
+    }
+
+    fun fetchCloudLlmModels() {
+        val cloud = connectionStore.cloudSettings.value
+        viewModelScope.launch {
+            _uiState.update { it.copy(isFetchingCloudModels = true) }
+            try {
+                val models = cloudClient.fetchModels(
+                    preset = cloud.cloudLlmPreset,
+                    baseUrl = cloud.cloudLlmBaseUrl,
+                    apiKey = cloud.activeLlmApiKey,
+                )
+                val nextModelId = cloud.cloudLlmModelId.ifBlank { models.firstOrNull().orEmpty() }
+                connectionStore.saveCloudSettings(
+                    cloud.copy(
+                        cloudLlmModelId = nextModelId,
+                        cloudLlmCachedModels = models,
+                    )
+                )
+                _uiState.update {
+                    it.copy(
+                        isFetchingCloudModels = false,
+                        snackbarMessage = "Загружено облачных моделей: ${models.size}",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isFetchingCloudModels = false,
+                        snackbarMessage = e.message ?: "Ошибка загрузки списка моделей",
+                    )
+                }
+            }
         }
     }
 
@@ -136,17 +295,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isConnected = true,
+                        isPcOnline = true,
                         isVerifyingQr = false,
                         authError = null,
                         systemStatus = status,
+                        syncStatusText = "Подключено к ПК: ${extractHostLabel(parsed.baseUrl)}",
                     )
                 }
-                bootstrapConnectedSession()
+                bootstrapSessionRuntime()
             } catch (e: UnauthorizedException) {
-                connectionStore.clear()
+                connectionStore.clearPcConnectionOnly()
                 _uiState.update {
                     it.copy(
                         isConnected = false,
+                        isPcOnline = false,
                         isVerifyingQr = false,
                         authError = e.message ?: "Ошибка авторизации (401)",
                     )
@@ -168,16 +330,67 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         artProgressJob?.cancel()
         voiceManager.stopPlayback()
         connectionStore.clear()
-        _uiState.value = MainUiState(isConnected = false)
+        _uiState.update {
+            it.copy(
+                isConnected = false,
+                isPcOnline = false,
+                authError = null,
+            )
+        }
     }
 
     fun clearSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
-    private fun bootstrapConnectedSession() {
+    private fun bootstrapSessionRuntime() {
         viewModelScope.launch {
-            api.resolveAndVerifyActiveUrl()
+            val cached = sessionCache.getSnapshot()
+            _uiState.update {
+                it.copy(
+                    sessions = if (it.sessions.isEmpty()) cached.sessions else it.sessions,
+                    pendingSyncCount = sessionCache.getPendingSyncEntries().size,
+                )
+            }
+
+            val cloud = connectionStore.cloudSettings.value
+            if (cloud.routingMode == RoutingMode.DIRECT_CLOUD || connectionStore.config.value == null) {
+                _uiState.update {
+                    it.copy(
+                        isPcOnline = false,
+                        syncStatusText = if (cloud.routingMode == RoutingMode.DIRECT_CLOUD) {
+                            "Только Облако • Ожидают синка: ${sessionCache.getPendingSyncEntries().size}"
+                        } else {
+                            "Автономный облачный режим"
+                        },
+                    )
+                }
+                return@launch
+            }
+
+            val resolvedUrl = api.resolveAndVerifyActiveUrl()
+            if (resolvedUrl == null) {
+                _uiState.update {
+                    it.copy(
+                        isPcOnline = false,
+                        syncStatusText = if (cloud.routingMode == RoutingMode.AUTO_HYBRID) {
+                            "ПК недоступен • Автономный облачный режим"
+                        } else {
+                            "ПК недоступен (режим «Только ПК»)"
+                        },
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update {
+                it.copy(
+                    isPcOnline = true,
+                    syncStatusText = "Подключено к ПК: ${extractHostLabel(resolvedUrl)}",
+                )
+            }
+
+            syncPendingSessionsAndCloudInternal(resolvedUrl)
             refreshSystemStatus()
             refreshVoiceStatus()
             refreshLlmModels()
@@ -188,33 +401,180 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun syncNow() {
+        viewModelScope.launch {
+            val cfg = connectionStore.config.value
+            if (cfg == null) {
+                _uiState.update { it.copy(snackbarMessage = "ПК не привязан. Сначала отсканируйте QR-код.") }
+                return@launch
+            }
+            _uiState.update { it.copy(isSyncingCloud = true) }
+            val resolvedUrl = api.resolveAndVerifyActiveUrl()
+            if (resolvedUrl == null) {
+                _uiState.update {
+                    it.copy(
+                        isPcOnline = false,
+                        isSyncingCloud = false,
+                        syncStatusText = "ПК недоступен",
+                        snackbarMessage = "Сервер ПК не отвечает",
+                    )
+                }
+                return@launch
+            }
+            _uiState.update { it.copy(isPcOnline = true) }
+            syncPendingSessionsAndCloudInternal(resolvedUrl)
+            refreshSessions(autoSelectFirst = false)
+            _uiState.update {
+                it.copy(
+                    isSyncingCloud = false,
+                    snackbarMessage = "Синхронизация с ПК выполнена",
+                )
+            }
+        }
+    }
+
+    private suspend fun syncPendingSessionsAndCloudInternal(resolvedUrl: String) {
+        _uiState.update { it.copy(isSyncingCloud = true) }
+        val hostLabel = extractHostLabel(resolvedUrl)
+
+        val pendingEntries = sessionCache.getPendingSyncEntries()
+        var syncedOkCount = 0
+        for (entry in pendingEntries) {
+            runCatching {
+                val payloadMsgs = withContext(Dispatchers.IO) {
+                    entry.messages.map { m ->
+                        val b64 = encodeLocalImageIfNeeded(m.imageUrl)
+                        SyncSessionMessageDto(
+                            id = m.id.ifBlank { UUID.randomUUID().toString() },
+                            role = m.role,
+                            content = m.content,
+                            timestamp = m.timestamp,
+                            requestId = m.requestId,
+                            thought = m.thought,
+                            imageBase64 = b64?.first,
+                            imageFilename = b64?.second,
+                            generationParams = m.generationParams,
+                        )
+                    }
+                }
+                val resp = api.syncSession(
+                    sessionId = entry.id,
+                    payload = SyncSessionRequest(
+                        title = entry.title,
+                        mode = entry.mode,
+                        modelId = entry.modelId.takeIf { it.isNotBlank() },
+                        updatedAt = entry.updatedAt.takeIf { it.isNotBlank() },
+                        characterId = entry.characterId,
+                        messages = payloadMsgs,
+                    ),
+                )
+                if (resp.success) {
+                    sessionCache.markSessionSynced(entry.id, resp.messages)
+                    if (_uiState.value.activeSession?.id == entry.id) {
+                        _uiState.update { st ->
+                            st.copy(
+                                messages = resp.messages,
+                                activeSession = st.activeSession?.copy(messages = resp.messages),
+                            )
+                        }
+                    }
+                    syncedOkCount++
+                }
+            }
+        }
+
+        var memorySynced = false
+        if (connectionStore.cloudSettings.value.syncCloudFromServer) {
+            runCatching {
+                val cloudSync = api.getCloudSync()
+                connectionStore.applyServerCloudSync(cloudSync)
+                sessionCache.saveMemorySummary(cloudSync.memorySummary)
+                memorySynced = true
+            }
+        }
+
+        val leftPending = sessionCache.getPendingSyncEntries().size
+        val statusParts = mutableListOf("Подключено к ПК: $hostLabel")
+        if (memorySynced) statusParts.add("Память обновлена")
+        if (syncedOkCount > 0) statusParts.add("Синхр. чатов: $syncedOkCount")
+        if (leftPending > 0) statusParts.add("В очереди: $leftPending")
+
+        _uiState.update {
+            it.copy(
+                isSyncingCloud = false,
+                pendingSyncCount = leftPending,
+                syncStatusText = statusParts.joinToString(" • "),
+            )
+        }
+    }
+
+    private fun encodeLocalImageIfNeeded(imageUrl: String?): Pair<String, String>? {
+        val raw = imageUrl?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val path = when {
+            raw.startsWith("file://") -> Uri.parse(raw).path.orEmpty()
+            raw.startsWith("/data/") || raw.startsWith("/storage/") -> raw
+            else -> return null
+        }
+        val file = File(path)
+        if (!file.isFile || file.length() <= 0L) return null
+        val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+        return b64 to file.name
+    }
+
+    private fun extractHostLabel(url: String): String {
+        return runCatching { Uri.parse(url).host.orEmpty().ifBlank { url } }.getOrDefault(url)
+    }
+
     fun updateConnectionSettings(mode: ConnectionMode, localUrl: String, vpnUrl: String) {
         connectionStore.updateModeAndUrls(mode, localUrl, vpnUrl)
         viewModelScope.launch {
             val resolved = api.resolveAndVerifyActiveUrl()
             if (resolved != null) {
+                _uiState.update {
+                    it.copy(
+                        isPcOnline = true,
+                        syncStatusText = "Подключено к ПК: ${extractHostLabel(resolved)}",
+                    )
+                }
+                syncPendingSessionsAndCloudInternal(resolved)
                 refreshSystemStatus()
                 _uiState.value.activeSession?.id?.let { sid ->
                     runCatching { api.getSession(sid) }.getOrNull()?.let { detail ->
+                        sessionCache.saveSessionDetail(detail, markPendingSync = false)
                         _uiState.update { it.copy(activeSession = detail, messages = detail.messages) }
                     }
                     subscribeToSessionEvents(sid)
                 }
                 _uiState.update { it.copy(snackbarMessage = "Подключено (${mode.label}): $resolved") }
             } else {
-                _uiState.update { it.copy(snackbarMessage = "Сервер недоступен в режиме «${mode.label}»") }
+                _uiState.update {
+                    it.copy(
+                        isPcOnline = false,
+                        syncStatusText = "ПК недоступен (${mode.label})",
+                        snackbarMessage = "Сервер недоступен в режиме «${mode.label}»",
+                    )
+                }
             }
         }
     }
 
     private suspend fun tryFailoverAndSync(sessionId: String?): Boolean {
+        if (_uiState.value.cloudSettings.routingMode == RoutingMode.DIRECT_CLOUD) return false
         if (connectionStore.config.value?.mode != ConnectionMode.AUTO) return false
         val newUrl = api.resolveAndVerifyActiveUrl() ?: return false
+        _uiState.update {
+            it.copy(
+                isPcOnline = true,
+                syncStatusText = "Подключено к ПК: ${extractHostLabel(newUrl)}",
+            )
+        }
         runCatching { api.getSystemStatus() }.getOrNull()?.let { st ->
             _uiState.update { it.copy(systemStatus = st) }
         }
         if (!sessionId.isNullOrBlank()) {
             runCatching { api.getSession(sessionId) }.getOrNull()?.let { detail ->
+                sessionCache.saveSessionDetail(detail, markPendingSync = false)
                 if (_uiState.value.activeSession?.id == sessionId) {
                     _uiState.update { it.copy(activeSession = detail, messages = detail.messages) }
                 }
@@ -226,11 +586,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshSessions(autoSelectFirst: Boolean = false) {
         viewModelScope.launch {
+            if (!shouldUsePcServer()) {
+                val cached = sessionCache.getSnapshot().sessions
+                _uiState.update { it.copy(sessions = cached) }
+                return@launch
+            }
             try {
                 val list = api.listSessions()
-                _uiState.update { it.copy(sessions = list) }
+                val merged = sessionCache.mergeServerSessionSummaries(list)
+                _uiState.update { it.copy(sessions = merged) }
                 if (autoSelectFirst && _uiState.value.activeSession == null) {
-                    val firstId = list.firstOrNull()?.id
+                    val firstId = merged.firstOrNull()?.id
                     if (firstId != null) {
                         openSession(firstId)
                     } else {
@@ -239,16 +605,48 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (_: UnauthorizedException) {
             } catch (e: Exception) {
-                _uiState.update { it.copy(snackbarMessage = "Ошибка загрузки сессий: ${e.message}") }
+                val cached = sessionCache.getSnapshot().sessions
+                _uiState.update {
+                    it.copy(
+                        sessions = cached,
+                        isPcOnline = false,
+                        snackbarMessage = "ПК недоступен; показан локальный кэш (${e.message})",
+                    )
+                }
             }
         }
     }
 
     fun openSession(sessionId: String) {
         viewModelScope.launch {
+            stopArtProgressPolling()
+            val cached = sessionCache.getCachedSessionDetail(sessionId)
+            if (cached != null) {
+                _uiState.update {
+                    it.copy(
+                        activeSession = cached,
+                        messages = cached.messages,
+                        sceneBackgroundUrl = if (cached.mode == "roleplay") cached.sceneBackgroundUrl else null,
+                        artStatusBanner = null,
+                        artProgress = null,
+                        attachedDocuments = emptyList(),
+                    )
+                }
+            }
+            if (!shouldUsePcServer()) {
+                if (cached == null) {
+                    _uiState.update { it.copy(snackbarMessage = "Чат не найден в локальном кэше") }
+                }
+                return@launch
+            }
             try {
+                val isPendingLocal = sessionCache.getPendingSyncEntries().any { it.id == sessionId }
+                if (isPendingLocal) {
+                    val resolved = connectionStore.config.value?.activeBaseUrl.orEmpty()
+                    if (resolved.isNotEmpty()) syncPendingSessionsAndCloudInternal(resolved)
+                }
                 val detail = api.getSession(sessionId)
-                stopArtProgressPolling()
+                sessionCache.saveSessionDetail(detail, markPendingSync = false)
                 val bgUrl = if (detail.mode == "roleplay") detail.sceneBackgroundUrl else null
                 _uiState.update {
                     it.copy(
@@ -267,22 +665,65 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 subscribeToSessionEvents(sessionId)
             } catch (_: UnauthorizedException) {
             } catch (e: Exception) {
-                _uiState.update { it.copy(snackbarMessage = "Ошибка открытия сессии: ${e.message}") }
+                if (cached == null) {
+                    _uiState.update { it.copy(snackbarMessage = "Ошибка открытия сессии: ${e.message}") }
+                } else {
+                    _uiState.update { it.copy(isPcOnline = false) }
+                }
             }
         }
     }
 
     fun createNewSession(mode: String = "assistant", characterId: String? = null, title: String? = null) {
         viewModelScope.launch {
-            try {
-                val created = api.createSession(mode = mode, title = title, characterId = characterId)
-                if (created.success && created.sessionId.isNotBlank()) {
-                    refreshSessions(autoSelectFirst = false)
-                    openSession(created.sessionId)
+            if (shouldUsePcServer()) {
+                try {
+                    val created = api.createSession(mode = mode, title = title, characterId = characterId)
+                    if (created.success && created.sessionId.isNotBlank()) {
+                        refreshSessions(autoSelectFirst = false)
+                        openSession(created.sessionId)
+                        return@launch
+                    }
+                } catch (_: UnauthorizedException) {
+                    if (!canUseDirectCloudFallback()) return@launch
+                } catch (_: Exception) {
+                    if (!canUseDirectCloudFallback()) {
+                        _uiState.update { it.copy(snackbarMessage = "Ошибка создания сессии: сервер недоступен") }
+                        return@launch
+                    }
+                    _uiState.update { it.copy(isPcOnline = false) }
                 }
-            } catch (_: UnauthorizedException) {
-            } catch (e: Exception) {
-                _uiState.update { it.copy(snackbarMessage = "Ошибка создания сессии: ${e.message}") }
+            } else if (!canUseDirectCloudFallback()) {
+                _uiState.update { it.copy(snackbarMessage = "ПК недоступен в режиме «Только ПК»") }
+                return@launch
+            }
+
+            val offlineId = UUID.randomUUID().toString()
+            val effTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: "Новый диалог"
+            val cloudRef = connectionStore.cloudSettings.value.cloudLlmActiveRef
+            val detail = SessionDetailResponse(
+                id = offlineId,
+                title = effTitle,
+                mode = mode,
+                messages = emptyList(),
+            )
+            sessionCache.saveSessionDetail(
+                detail = detail,
+                markPendingSync = true,
+                modelId = cloudRef,
+                characterId = characterId,
+            )
+            _uiState.update {
+                it.copy(
+                    activeSession = detail,
+                    messages = emptyList(),
+                    sessions = sessionCache.getSnapshot().sessions,
+                    pendingSyncCount = sessionCache.getPendingSyncEntries().size,
+                    sceneBackgroundUrl = null,
+                    artStatusBanner = null,
+                    artProgress = null,
+                    attachedDocuments = emptyList(),
+                )
             }
         }
     }
@@ -290,8 +731,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun subscribeToSessionEvents(sessionId: String) {
         eventsJob?.cancel()
         lastEventId = null
+        if (!shouldUsePcServer()) return
         eventsJob = viewModelScope.launch {
-            while (true) {
+            while (shouldUsePcServer()) {
                 try {
                     api.subscribeSessionEvents(sessionId, lastEventId).collect { ev ->
                         if (!ev.id.isNullOrBlank()) {
@@ -301,6 +743,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             "chat_completed" -> {
                                 val refreshed = runCatching { api.getSession(sessionId) }.getOrNull()
                                 if (refreshed != null && _uiState.value.activeSession?.id == sessionId) {
+                                    sessionCache.saveSessionDetail(refreshed, markPendingSync = false)
                                     _uiState.update {
                                         it.copy(activeSession = refreshed, messages = refreshed.messages)
                                     }
@@ -315,15 +758,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 val imgUrl = payloadObj?.get("image_url")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                                 if (msgId != null && imgUrl != null && _uiState.value.activeSession?.id == sessionId) {
                                     _uiState.update { state ->
-                                        state.copy(
-                                            messages = state.messages.map { m ->
-                                                if (m.id == msgId) m.copy(imageUrl = imgUrl) else m
-                                            }
-                                        )
+                                        val nextMsgs = state.messages.map { m ->
+                                            if (m.id == msgId) m.copy(imageUrl = imgUrl) else m
+                                        }
+                                        state.activeSession?.let { sess ->
+                                            sessionCache.saveSessionDetail(sess.copy(messages = nextMsgs), markPendingSync = false)
+                                        }
+                                        state.copy(messages = nextMsgs)
                                     }
                                 } else {
                                     val refreshed = runCatching { api.getSession(sessionId) }.getOrNull()
                                     if (refreshed != null && _uiState.value.activeSession?.id == sessionId) {
+                                        sessionCache.saveSessionDetail(refreshed, markPendingSync = false)
                                         _uiState.update {
                                             it.copy(activeSession = refreshed, messages = refreshed.messages)
                                         }
@@ -339,26 +785,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 if (bgUrl != null && _uiState.value.activeSession?.id == sessionId) {
                                     _uiState.update { state ->
                                         val isRp = state.activeSession?.mode == "roleplay"
+                                        val nextSess = state.activeSession?.copy(sceneBackgroundUrl = bgUrl)
+                                        if (nextSess != null) sessionCache.saveSessionDetail(nextSess, markPendingSync = false)
                                         state.copy(
                                             sceneBackgroundUrl = if (isRp) bgUrl else null,
-                                            activeSession = state.activeSession?.copy(sceneBackgroundUrl = bgUrl),
+                                            activeSession = nextSess,
                                         )
                                     }
                                 }
                                 refreshGallery()
                             }
                             "art_failed", "chat_failed" -> {
-                                if (ev.event == "art_failed") {
-                                    stopArtProgressPolling()
-                                }
+                                if (ev.event == "art_failed") stopArtProgressPolling()
                                 val err = runCatching {
                                     api.json.parseToJsonElement(ev.data).jsonObject["error"]?.jsonPrimitive?.content
                                 }.getOrNull() ?: "Ошибка фоновой задачи"
                                 _uiState.update { it.copy(snackbarMessage = err) }
                             }
-                            "art_interrupted" -> {
-                                stopArtProgressPolling()
-                            }
+                            "art_interrupted" -> stopArtProgressPolling()
                             "tts_ready" -> {
                                 val audioUrl = runCatching {
                                     api.json.parseToJsonElement(ev.data).jsonObject["audio_url"]?.jsonPrimitive?.content
@@ -373,7 +817,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (_: UnauthorizedException) {
                     break
                 } catch (_: Exception) {
-                    tryFailoverAndSync(sessionId)
+                    if (!tryFailoverAndSync(sessionId)) {
+                        _uiState.update { it.copy(isPcOnline = false) }
+                        break
+                    }
                     delay(2000)
                 }
             }
@@ -394,6 +841,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun attachDocument(context: Context, uri: Uri) {
+        if (!shouldUsePcServer()) {
+            _uiState.update { it.copy(snackbarMessage = "Прикрепление документов доступно при подключении к ПК") }
+            return
+        }
         val sid = _uiState.value.activeSession?.id
         viewModelScope.launch {
             _uiState.update { it.copy(isUploadingDocument = true) }
@@ -412,7 +863,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         snackbarMessage = "Прикреплён: ${uploaded.filename} (${uploaded.summary})",
                     )
                 }
-            } catch (e: UnauthorizedException) {
+            } catch (_: UnauthorizedException) {
                 _uiState.update { it.copy(isUploadingDocument = false) }
             } catch (e: Exception) {
                 _uiState.update {
@@ -437,7 +888,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val attachedDocs = _uiState.value.attachedDocuments
         if ((clean.isEmpty() && attachedDocs.isEmpty()) || _uiState.value.isStreaming) return
 
+        // Прямая арт-команда !арт / !art в автономном режиме через Cloudflare
+        val isDirectArtCmd = clean.lowercase().let {
+            it.startsWith("!art ") || it.startsWith("!арт ") || it.startsWith("!img ")
+        }
+        if (isDirectArtCmd && !shouldUsePcServer()) {
+            val artPrompt = clean.replaceFirst(Regex("^(?:!art|!арт|!img)\\s*", RegexOption.IGNORE_CASE), "").trim()
+            generateArtDirect(artPrompt, userDisplayText = clean)
+            return
+        }
+
         val reqId = UUID.randomUUID().toString()
+        val nowIso = Instant.now().toString()
         val displayUserText = buildString {
             if (clean.isNotEmpty()) append(clean)
             if (attachedDocs.isNotEmpty()) {
@@ -445,19 +907,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 append(attachedDocs.joinToString("\n") { "📎 ${it.filename} (${it.summary})" })
             }
         }
-        val userMsg = ChatMessageDto(id = UUID.randomUUID().toString(), role = "user", content = displayUserText)
+        val useServer = shouldUsePcServer()
+        val userMsg = ChatMessageDto(
+            id = UUID.randomUUID().toString(),
+            role = "user",
+            content = displayUserText,
+            timestamp = nowIso,
+            requestId = reqId,
+            pendingSync = !useServer,
+        )
         val placeholderId = UUID.randomUUID().toString()
         val assistantPlaceholder = ChatMessageDto(
             id = placeholderId,
             role = "assistant",
             content = "",
             thought = "",
+            timestamp = Instant.now().toString(),
             requestId = reqId,
+            pendingSync = !useServer,
         )
+
+        val nextTitle = if (sess.title == "Новый диалог" && clean.isNotBlank()) {
+            clean.take(42)
+        } else {
+            sess.title
+        }
+        val updatedSession = sess.copy(title = nextTitle, messages = _uiState.value.messages + userMsg + assistantPlaceholder)
 
         _uiState.update {
             it.copy(
-                messages = it.messages + userMsg + assistantPlaceholder,
+                activeSession = updatedSession,
+                messages = updatedSession.messages,
                 isStreaming = true,
                 isThinking = false,
                 activeRequestId = reqId,
@@ -465,16 +945,50 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        val req = SendMessageRequest(
-            sessionId = sess.id,
-            text = clean,
-            mode = sess.mode,
-            clientSource = "mobile",
-            requestId = reqId,
-            voiceMode = false,
-            documentIds = attachedDocs.map { it.documentId }.takeIf { it.isNotEmpty() },
+        if (useServer) {
+            val req = SendMessageRequest(
+                sessionId = sess.id,
+                text = clean,
+                mode = sess.mode,
+                clientSource = "mobile",
+                requestId = reqId,
+                voiceMode = false,
+                documentIds = attachedDocs.map { it.documentId }.takeIf { it.isNotEmpty() },
+            )
+            collectChatStream(sess.id, placeholderId, api.streamChat(req), isCloudDirect = false, historyBeforeReply = updatedSession.messages.dropLast(1))
+        } else {
+            launchDirectCloudStream(sess.id, sess.mode, placeholderId, updatedSession.messages.dropLast(1))
+        }
+    }
+
+    private fun launchDirectCloudStream(
+        sessionId: String,
+        mode: String,
+        placeholderId: String,
+        historyIncludingUser: List<ChatMessageDto>,
+    ) {
+        if (!canUseDirectCloudFallback()) {
+            _uiState.update {
+                it.copy(
+                    isStreaming = false,
+                    isThinking = false,
+                    activeRequestId = null,
+                    snackbarMessage = "ПК недоступен, а режим «Только ПК» запрещает прямое облако.",
+                )
+            }
+            return
+        }
+        val cloud = connectionStore.cloudSettings.value
+        val flow = cloudClient.streamChat(
+            history = historyIncludingUser,
+            mode = mode,
+            memorySummary = sessionCache.getMemorySummary(),
+            preset = cloud.cloudLlmPreset,
+            baseUrl = cloud.cloudLlmBaseUrl,
+            apiKey = cloud.activeLlmApiKey,
+            modelId = cloud.cloudLlmModelId,
         )
-        collectChatStream(sess.id, placeholderId, api.streamChat(req))
+        collectChatStream(sessionId, placeholderId, flow, isCloudDirect = true, historyBeforeReply = historyIncludingUser)
     }
 
     fun regenerateLast() {
@@ -486,29 +1000,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _uiState.value.messages
         }
+        val useServer = shouldUsePcServer()
         val placeholderId = UUID.randomUUID().toString()
+        val placeholder = ChatMessageDto(
+            id = placeholderId,
+            role = "assistant",
+            content = "",
+            timestamp = Instant.now().toString(),
+            requestId = reqId,
+            pendingSync = !useServer,
+        )
         _uiState.update {
             it.copy(
-                messages = trimmed + ChatMessageDto(id = placeholderId, role = "assistant", content = "", requestId = reqId),
+                messages = trimmed + placeholder,
                 isStreaming = true,
                 isThinking = false,
                 activeRequestId = reqId,
             )
         }
-        val req = RegenerateRequest(
-            sessionId = sess.id,
-            mode = sess.mode,
-            clientSource = "mobile",
-            requestId = reqId,
-            voiceMode = false,
-        )
-        collectChatStream(sess.id, placeholderId, api.regenerateChat(req))
+        if (useServer) {
+            val req = RegenerateRequest(
+                sessionId = sess.id,
+                mode = sess.mode,
+                clientSource = "mobile",
+                requestId = reqId,
+                voiceMode = false,
+            )
+            collectChatStream(sess.id, placeholderId, api.regenerateChat(req), isCloudDirect = false, historyBeforeReply = trimmed)
+        } else {
+            launchDirectCloudStream(sess.id, sess.mode, placeholderId, trimmed)
+        }
     }
 
     private fun collectChatStream(
         sessionId: String,
         placeholderId: String,
         flow: kotlinx.coroutines.flow.Flow<SseChatEvent>,
+        isCloudDirect: Boolean,
+        historyBeforeReply: List<ChatMessageDto>,
     ) {
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
@@ -520,41 +1049,59 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 state.copy(
                                     isThinking = true,
                                     messages = state.messages.map { m ->
-                                        if (m.id == placeholderId) {
-                                            m.copy(thought = (m.thought.orEmpty()) + ev.chunk)
-                                        } else m
+                                        if (m.id == placeholderId) m.copy(thought = (m.thought.orEmpty()) + ev.chunk)
+                                        else m
                                     },
                                 )
                             }
                         }
-                        SseChatEvent.ThoughtEnd -> {
-                            _uiState.update { it.copy(isThinking = false) }
-                        }
+                        SseChatEvent.ThoughtEnd -> _uiState.update { it.copy(isThinking = false) }
                         is SseChatEvent.Token -> {
                             _uiState.update { state ->
                                 state.copy(
                                     messages = state.messages.map { m ->
-                                        if (m.id == placeholderId) {
-                                            m.copy(content = m.content + ev.chunk)
-                                        } else m
+                                        if (m.id == placeholderId) m.copy(content = m.content + ev.chunk)
+                                        else m
                                     },
                                 )
                             }
                         }
                         is SseChatEvent.Done -> {
                             _uiState.update { state ->
+                                val finalMessages = state.messages.map { m ->
+                                    if (m.id == placeholderId) {
+                                        m.copy(
+                                            content = ev.text.ifEmpty { m.content },
+                                            timestamp = Instant.now().toString(),
+                                            pendingSync = isCloudDirect,
+                                        )
+                                    } else {
+                                        if (isCloudDirect && historyBeforeReply.any { it.id == m.id && it.pendingSync }) {
+                                            m.copy(pendingSync = true)
+                                        } else m
+                                    }
+                                }
+                                val sess = state.activeSession?.copy(messages = finalMessages)
+                                if (sess != null) {
+                                    sessionCache.saveSessionDetail(
+                                        detail = sess,
+                                        markPendingSync = isCloudDirect,
+                                        modelId = if (isCloudDirect) connectionStore.cloudSettings.value.cloudLlmActiveRef else "",
+                                    )
+                                }
                                 state.copy(
                                     isStreaming = false,
                                     isThinking = false,
                                     activeRequestId = null,
-                                    messages = state.messages.map { m ->
-                                        if (m.id == placeholderId && ev.text.isNotEmpty()) {
-                                            m.copy(content = ev.text)
-                                        } else m
-                                    },
+                                    activeSession = sess ?: state.activeSession,
+                                    messages = finalMessages,
+                                    sessions = sessionCache.getSnapshot().sessions,
+                                    pendingSyncCount = sessionCache.getPendingSyncEntries().size,
                                 )
                             }
-                            refreshSessions(autoSelectFirst = false)
+                            if (!isCloudDirect) {
+                                refreshSessions(autoSelectFirst = false)
+                            }
                         }
                         is SseChatEvent.RpgParsed -> {
                             val parsed = runCatching {
@@ -578,9 +1125,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                         }
-                        is SseChatEvent.ArtStarted -> {
-                            startArtProgressPolling("Генерация иллюстрации в SD Forge...")
-                        }
+                        is SseChatEvent.ArtStarted -> startArtProgressPolling("Генерация иллюстрации в SD Forge...")
                         is SseChatEvent.ArtError -> {
                             stopArtProgressPolling()
                             val msg = runCatching {
@@ -608,24 +1153,52 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } catch (_: UnauthorizedException) {
+                // Изоляция 401 от ПК: локальный кэш и облако сохраняются
+                _uiState.update {
+                    it.copy(isStreaming = false, isThinking = false, activeRequestId = null)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val recovered = tryFailoverAndSync(sessionId)
-                _uiState.update {
-                    it.copy(
-                        isStreaming = false,
-                        isThinking = false,
-                        activeRequestId = null,
-                        snackbarMessage = if (recovered) {
-                            "Соединение восстановлено; состояние сессии синхронизировано"
-                        } else {
-                            "Связь прервана: задача завершится на сервере (${e.message})"
-                        },
-                    )
-                }
-                if (recovered) {
-                    subscribeToSessionEvents(sessionId)
+                if (!isCloudDirect) {
+                    val recovered = tryFailoverAndSync(sessionId)
+                    if (!recovered && canUseDirectCloudFallback() && connectionStore.cloudSettings.value.hasConfiguredCloudLlm) {
+                        _uiState.update {
+                            it.copy(
+                                isPcOnline = false,
+                                syncStatusText = "ПК недоступен • Переключено на Облако",
+                                snackbarMessage = "ПК недоступен, продолжаем через Cloud API",
+                            )
+                        }
+                        val sessMode = _uiState.value.activeSession?.mode ?: "assistant"
+                        launchDirectCloudStream(sessionId, sessMode, placeholderId, historyBeforeReply)
+                        return@launch
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isStreaming = false,
+                            isThinking = false,
+                            activeRequestId = null,
+                            isPcOnline = recovered,
+                            snackbarMessage = if (recovered) {
+                                "Соединение восстановлено; состояние сессии синхронизировано"
+                            } else {
+                                "Связь прервана (${e.message})"
+                            },
+                        )
+                    }
+                    if (recovered) {
+                        subscribeToSessionEvents(sessionId)
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isStreaming = false,
+                            isThinking = false,
+                            activeRequestId = null,
+                            snackbarMessage = "Ошибка Cloud API: ${e.message}",
+                        )
+                    }
                 }
             }
         }
@@ -635,26 +1208,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val sid = _uiState.value.activeSession?.id
         val rid = _uiState.value.activeRequestId
         viewModelScope.launch {
-            try {
-                api.abortChat(sid, rid)
-            } catch (_: Exception) {
-            } finally {
-                streamJob?.cancel()
-                _uiState.update {
-                    it.copy(isStreaming = false, isThinking = false, activeRequestId = null)
-                }
+            if (shouldUsePcServer()) {
+                runCatching { api.abortChat(sid, rid) }
+            }
+            streamJob?.cancel()
+            _uiState.update {
+                it.copy(isStreaming = false, isThinking = false, activeRequestId = null)
             }
         }
     }
 
     fun deleteLastMessage() {
-        val sid = _uiState.value.activeSession?.id ?: return
+        val sess = _uiState.value.activeSession ?: return
         viewModelScope.launch {
-            try {
-                api.deleteLastMessage(sid)
-                openSession(sid)
-            } catch (e: Exception) {
-                _uiState.update { it.copy(snackbarMessage = "Не удалось удалить: ${e.message}") }
+            if (shouldUsePcServer()) {
+                try {
+                    api.deleteLastMessage(sess.id)
+                    openSession(sess.id)
+                    return@launch
+                } catch (e: Exception) {
+                    _uiState.update { it.copy(snackbarMessage = "Не удалось удалить: ${e.message}") }
+                    return@launch
+                }
+            }
+            val nextMsgs = if (_uiState.value.messages.isNotEmpty()) _uiState.value.messages.dropLast(1) else emptyList()
+            val nextSess = sess.copy(messages = nextMsgs)
+            sessionCache.saveSessionDetail(nextSess, markPendingSync = true)
+            _uiState.update {
+                it.copy(
+                    activeSession = nextSess,
+                    messages = nextMsgs,
+                    sessions = sessionCache.getSnapshot().sessions,
+                )
             }
         }
     }
@@ -687,6 +1272,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun generateSceneArtForMessage(message: ChatMessageDto) {
         val sess = _uiState.value.activeSession ?: return
+        val ar = _uiState.value.selectedAspectRatio.ifBlank { "portrait" }
+        if (!shouldUsePcServer()) {
+            generateOfflineCloudflareArt(
+                session = sess,
+                prompt = message.content,
+                targetMessageId = message.id.takeIf { it.isNotBlank() },
+                aspectRatio = ar,
+            )
+            return
+        }
         viewModelScope.launch {
             startArtProgressPolling("Постановка арта сцены в очередь...")
             try {
@@ -694,6 +1289,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     GenerateArtRequest(
                         sessionId = sess.id,
                         text = message.content,
+                        aspectRatio = if (ar == "auto") "portrait" else ar,
                         asyncMode = true,
                         requestId = UUID.randomUUID().toString(),
                         messageId = message.id.takeIf { it.isNotBlank() },
@@ -705,17 +1301,160 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(snackbarMessage = resp.error ?: "Ошибка запуска арта")
                     }
                 } else {
-                    _uiState.update { it.copy(artStatusBanner = "Рендер сцены в SD Forge...") }
+                    _uiState.update { it.copy(artStatusBanner = "Рендер сцены...") }
                 }
             } catch (e: Exception) {
                 stopArtProgressPolling()
-                _uiState.update { it.copy(snackbarMessage = "Ошибка арта: ${e.message}") }
+                if (canUseDirectCloudFallback() && connectionStore.cloudSettings.value.hasConfiguredCloudImage) {
+                    _uiState.update { it.copy(isPcOnline = false) }
+                    generateOfflineCloudflareArt(
+                        session = sess,
+                        prompt = message.content,
+                        targetMessageId = message.id.takeIf { it.isNotBlank() },
+                        aspectRatio = ar,
+                    )
+                } else {
+                    _uiState.update { it.copy(snackbarMessage = "Ошибка арта: ${e.message}") }
+                }
+            }
+        }
+    }
+
+    fun generateArtDirect(prompt: String, userDisplayText: String? = null) {
+        val sess = _uiState.value.activeSession ?: return
+        val cleanPrompt = prompt.trim().ifBlank {
+            _uiState.value.messages.lastOrNull { it.content.isNotBlank() }?.content
+                ?: "cyberpunk neon portrait, cinematic lighting"
+        }
+        val ar = _uiState.value.selectedAspectRatio.ifBlank { "auto" }
+
+        if (shouldUsePcServer()) {
+            viewModelScope.launch {
+                startArtProgressPolling("Генерация арта на ПК...")
+                try {
+                    val resp = api.generateArt(
+                        GenerateArtRequest(
+                            sessionId = sess.id,
+                            prompt = cleanPrompt,
+                            aspectRatio = if (ar == "auto") "portrait" else ar,
+                            asyncMode = true,
+                            requestId = UUID.randomUUID().toString(),
+                        )
+                    )
+                    if (!resp.success) {
+                        stopArtProgressPolling()
+                        _uiState.update { it.copy(snackbarMessage = resp.error ?: "Ошибка генерации") }
+                    }
+                } catch (e: Exception) {
+                    stopArtProgressPolling()
+                    _uiState.update { it.copy(snackbarMessage = "Ошибка арта: ${e.message}") }
+                }
+            }
+            return
+        }
+
+        val addedUser = if (!userDisplayText.isNullOrBlank()) {
+            ChatMessageDto(
+                id = UUID.randomUUID().toString(),
+                role = "user",
+                content = userDisplayText,
+                timestamp = Instant.now().toString(),
+                pendingSync = true,
+            )
+        } else null
+
+        if (addedUser != null) {
+            val nextSess = sess.copy(messages = _uiState.value.messages + addedUser)
+            sessionCache.saveSessionDetail(nextSess, markPendingSync = true)
+            _uiState.update { it.copy(activeSession = nextSess, messages = nextSess.messages) }
+        }
+
+        generateOfflineCloudflareArt(
+            session = _uiState.value.activeSession ?: sess,
+            prompt = cleanPrompt,
+            targetMessageId = null,
+            aspectRatio = ar,
+        )
+    }
+
+    private fun generateOfflineCloudflareArt(
+        session: SessionDetailResponse,
+        prompt: String,
+        targetMessageId: String?,
+        aspectRatio: String,
+    ) {
+        if (!canUseDirectCloudFallback()) {
+            _uiState.update { it.copy(snackbarMessage = "Генерация арта недоступна: ПК оффлайн в режиме «Только ПК».") }
+            return
+        }
+        val cloud = connectionStore.cloudSettings.value
+        if (!cloud.hasConfiguredCloudImage) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Настройте Cloudflare Account ID и Workers AI Token в разделе «Система».")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(artStatusBanner = "☁️ Cloudflare: ${cloud.cloudImageModelId}...") }
+            try {
+                val outDir = File(getApplication<Application>().filesDir, "offline_images")
+                val file = cloudClient.generateCloudflareImage(
+                    accountIdOrUrl = cloud.cloudImageAccountId,
+                    apiKey = cloud.activeCloudflareToken,
+                    modelId = cloud.cloudImageModelId,
+                    prompt = prompt,
+                    aspectRatio = aspectRatio,
+                    outputDir = outDir,
+                )
+                val fileUri = "file://${file.absolutePath}"
+                _uiState.update { state ->
+                    val baseMessages = state.messages
+                    val nextMessages = if (targetMessageId != null && baseMessages.any { it.id == targetMessageId }) {
+                        baseMessages.map { m ->
+                            if (m.id == targetMessageId) {
+                                m.copy(imageUrl = fileUri, imagePath = file.absolutePath, pendingSync = true)
+                            } else m
+                        }
+                    } else {
+                        baseMessages + ChatMessageDto(
+                            id = UUID.randomUUID().toString(),
+                            role = "assistant",
+                            content = "☁️ Сгенерировано в Cloudflare (${cloud.cloudImageModelId})",
+                            timestamp = Instant.now().toString(),
+                            imageUrl = fileUri,
+                            imagePath = file.absolutePath,
+                            pendingSync = true,
+                        )
+                    }
+                    val nextSess = (state.activeSession ?: session).copy(messages = nextMessages)
+                    sessionCache.saveSessionDetail(nextSess, markPendingSync = true)
+                    state.copy(
+                        artStatusBanner = null,
+                        artProgress = null,
+                        activeSession = nextSess,
+                        messages = nextMessages,
+                        sessions = sessionCache.getSnapshot().sessions,
+                        pendingSyncCount = sessionCache.getPendingSyncEntries().size,
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        artStatusBanner = null,
+                        artProgress = null,
+                        snackbarMessage = e.message ?: "Ошибка Cloudflare Workers AI",
+                    )
+                }
             }
         }
     }
 
     fun generateSceneBackground() {
         val sess = _uiState.value.activeSession ?: return
+        if (!shouldUsePcServer()) {
+            _uiState.update { it.copy(snackbarMessage = "Генерация фона сцены доступна при подключении к ПК") }
+            return
+        }
         viewModelScope.launch {
             startArtProgressPolling("Генерация фона сцены...")
             try {
@@ -743,8 +1482,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshVoiceStatus() {
+        if (!shouldUsePcServer()) return
         viewModelScope.launch {
-            try {
+            runCatching {
                 val status = api.getVoiceStatus()
                 _uiState.update {
                     it.copy(
@@ -752,15 +1492,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         asrStatusText = status.asr.status.takeIf { s -> s.isNotBlank() },
                     )
                 }
-            } catch (_: Exception) {
             }
         }
     }
 
     fun refreshArtModels(sessionId: String? = null) {
+        if (!shouldUsePcServer()) return
         val sid = sessionId ?: _uiState.value.activeSession?.id
         viewModelScope.launch {
-            try {
+            runCatching {
                 val res = api.getArtModels(sid)
                 _uiState.update {
                     it.copy(
@@ -768,12 +1508,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         activeArtModelId = res.activeModelId.ifBlank { "auto" },
                     )
                 }
-            } catch (_: Exception) {
             }
         }
     }
 
     fun selectArtModel(modelId: String) {
+        if (!shouldUsePcServer()) {
+            val next = connectionStore.cloudSettings.value.copy(cloudImageModelId = modelId)
+            connectionStore.saveCloudSettings(next)
+            _uiState.update { it.copy(snackbarMessage = "Облачная модель: $modelId") }
+            return
+        }
         val sid = _uiState.value.activeSession?.id
         viewModelScope.launch {
             _uiState.update { it.copy(isSwitchingArtModel = true) }
@@ -801,9 +1546,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshLlmModels(mode: String? = null) {
+        if (!shouldUsePcServer()) return
         val targetMode = mode ?: _uiState.value.activeSession?.mode ?: "assistant"
         viewModelScope.launch {
-            try {
+            runCatching {
                 val res = api.getLlmModels(targetMode)
                 _uiState.update {
                     it.copy(
@@ -812,12 +1558,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         loadedLlmModel = res.loadedModel,
                     )
                 }
-            } catch (_: Exception) {
             }
         }
     }
 
     fun selectLlmModel(modelId: String, loadNow: Boolean = true) {
+        if (!shouldUsePcServer()) return
         val targetMode = _uiState.value.activeSession?.mode ?: "assistant"
         viewModelScope.launch {
             _uiState.update { it.copy(isSwitchingLlmModel = true) }
@@ -843,12 +1589,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleVoiceRecording(onTranscribed: (String) -> Unit) {
+        if (!shouldUsePcServer()) {
+            _uiState.update { it.copy(snackbarMessage = "Голосовой ввод работает при подключении к ПК") }
+            return
+        }
         if (!_uiState.value.isRecording) {
             if (!_uiState.value.asrReady) {
                 _uiState.update {
-                    it.copy(
-                        snackbarMessage = it.asrStatusText ?: "Голосовой ввод недоступен на сервере",
-                    )
+                    it.copy(snackbarMessage = it.asrStatusText ?: "Голосовой ввод недоступен на сервере")
                 }
                 return
             }
@@ -889,36 +1637,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshCharacters() {
+        if (!shouldUsePcServer()) return
         viewModelScope.launch {
-            try {
+            runCatching {
                 val list = api.listCharacters()
                 _uiState.update { it.copy(characters = list) }
-            } catch (_: Exception) {
             }
         }
     }
 
     fun refreshGallery() {
+        if (!shouldUsePcServer()) return
         viewModelScope.launch {
-            try {
+            runCatching {
                 val res = api.getArtGallery()
                 _uiState.update { it.copy(galleryItems = res.items) }
-            } catch (_: Exception) {
             }
         }
     }
 
     fun refreshSystemStatus() {
+        if (!shouldUsePcServer()) return
         viewModelScope.launch {
-            try {
+            runCatching {
                 val status = api.getSystemStatus()
                 _uiState.update { it.copy(systemStatus = status) }
-            } catch (_: Exception) {
             }
         }
     }
 
     fun unloadVram() {
+        if (!shouldUsePcServer()) return
         viewModelScope.launch {
             try {
                 val res = api.unloadVram()
@@ -941,7 +1690,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun shareImage(context: android.content.Context, url: String) {
+    fun shareImage(context: Context, url: String) {
         viewModelScope.launch {
             try {
                 ImageActions.shareImage(context, api.httpClient, url)

@@ -861,6 +861,76 @@ def get_mode_model_from_config(cfg: Optional[Dict[str, Any]], mode: Optional[str
     return val
 
 
+def resolve_session_model(
+    session: Optional[Dict[str, Any]],
+    mode: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    fallback_model: str = "",
+) -> str:
+    """
+    Единый резолвер итоговой LLM для конкретного чата (без мутации глобального config.json):
+    1. Если в сессии включён явный выбор для этого чата (is_custom_model=True) и задан model_id -> возвращает его.
+    2. Иначе берёт модель по умолчанию для режима через get_mode_model_from_config(cfg, mode).
+    3. Fallback: модель карточки персонажа (для roleplay), model_id сессии, fallback_model, active_model.
+    """
+    data = cfg if isinstance(cfg, dict) else ConfigManager.load_config()
+    if not isinstance(data, dict):
+        data = {}
+    sess = session if isinstance(session, dict) else {}
+
+    def _clean(val: Any) -> str:
+        s = str(val or "").strip()
+        return "" if s.lower().startswith("default") else s
+
+    sess_mid = _clean(sess.get("model_id"))
+    if bool(sess.get("is_custom_model", False)) and sess_mid:
+        if is_cloud_model_ref(sess_mid) and resolve_cloud_config_for_ref(sess_mid, data) is None:
+            pass
+        else:
+            return sess_mid
+
+    mode_default = get_mode_model_from_config(data, mode)
+    if mode_default:
+        return mode_default
+
+    mode_key = str(mode or sess.get("mode") or "assistant").strip().lower()
+    if mode_key in ("roleplay", "rp", "tavern"):
+        char_data = sess.get("character_data")
+        char_model = ""
+        if isinstance(char_data, dict):
+            char_model = _clean(char_data.get("character_model") or char_data.get("model_id"))
+        elif char_data is not None:
+            char_model = _clean(
+                getattr(char_data, "character_model", None) or getattr(char_data, "model_id", None)
+            )
+        if char_model:
+            return char_model
+
+    return sess_mid or _clean(fallback_model) or _clean(data.get("active_model"))
+
+
+def resolve_session_thinking_override(
+    session: Optional[Dict[str, Any]],
+    model_name: str = "",
+) -> Optional[bool]:
+    """
+    Возвращает per-chat override рассуждений из session['thinking_enabled'] (True/False/None).
+    Если передан model_name и модель не поддерживает рассуждения, никогда не возвращает True.
+    """
+    if not isinstance(session, dict):
+        return None
+    raw = session.get("thinking_enabled", None)
+    if raw is None:
+        return None
+    val = bool(raw)
+    if val and model_name:
+        from config import THINKING_MODEL_KEYWORDS
+        low = str(model_name).lower()
+        if not any(k in low for k in THINKING_MODEL_KEYWORDS):
+            return None
+    return val
+
+
 def sync_cloud_active_model_to_modes(
     cfg: Dict[str, Any],
     active_ref: str,

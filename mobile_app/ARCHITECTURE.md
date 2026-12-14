@@ -6,13 +6,13 @@
 
 ## 0. Системные инварианты и ограничения тонкого клиента
 
-1. **Строгий Thin-Client (Zero Business-Logic Duplication):**
-   - APK является тонким клиентом поверх `mobile_server/` (REST + SSE + `/media/*`).
-   - В `mobile_app/` **запрещено** дублировать серверную логику: сборку промптов (`<TurnContext>`, `<PassiveMemory>`, `<RecalledLore>`), RAG/память, сэмплинг, `ArtDirector`, парсинг РП-тегов регулярными выражениями (`RPGContentParser` работает на сервере в `services/rpg_parser.py`) или управление очередями/VRAM.
-2. **Безопасность и авторизация:**
-   - Авторизация выполняется через `Authorization: Bearer <token>` (в `OkHttpClient` interceptor) и `?token=<encoded>` для медиа-URL (`resolveMediaUrl`).
-   - При получении `HTTP 401` (`UnauthorizedException`) клиент сбрасывает авторизованное состояние и возвращает пользователя на экран QR-сканера (`QrConnectScreen`).
-   - Секреты (токен) хранятся только в приватном `SharedPreferences` (`neonroute_connection`, `MODE_PRIVATE`) и никогда не хардкодятся.
+1. **Гибридная архитектура (Thin-Client + Автономный облачный контур):**
+   - При подключённом ПК (`AUTO_HYBRID` с доступным сервером или `SERVER_ONLY`) APK остаётся строгим тонким клиентом поверх `mobile_server/` (REST + SSE + `/media/*`) и **не** дублирует тяжёлые серверные подсистемы: RAG/LanceDB, векторный матчинг `ArtDirector`, локальный `ADetailer`, `RPGContentParser` и управление очередями/VRAM.
+   - При недоступности ПК (`AUTO_HYBRID` в оффлайне) или выборе `DIRECT_CLOUD` разрешён автономный облачный контур (`CloudDirectClient`): прямой SSE-стриминг OpenAI-compatible LLM с подстановкой кэшированной с ПК выжимки памяти (`memorySummary`), прямая генерация изображений через Cloudflare Workers AI (`@cf/leonardo/*`, `@cf/black-forest-labs/flux-2-*`, `flux-1-schnell`) и сохранение диалогов в локальный кэш (`LocalSessionCache`) с последующим двусторонним слиянием через `POST /api/sessions/{session_id}/sync`.
+2. **Безопасность, авторизация и изоляция `401`:**
+   - Авторизация на сервере ПК выполняется через `Authorization: Bearer <token>` и `?token=<encoded>` для медиа-URL (`resolveMediaUrl`).
+   - Все секреты (`authToken`, `cloudApiKeysByPreset`, `cloudImageApiKeysByPreset`, `cloudflareAccountId`) шифруются в `EncryptedSharedPreferences` (`AES256_SIV` / `AES256_GCM`, `neonroute_secure_prefs`) с автоматической миграцией из legacy `neonroute_connection`.
+   - Получение `HTTP 401` от `mobile_server` изолировано от облачного контура: оно сбрасывает только ПК-токен и **не** удаляет `LocalSessionCache` и облачные ключи (если настроен Cloud API, клиент продолжает работать автономно). Ошибки `401/403` от `CloudDirectClient` не сбрасывают привязку к ПК.
 3. **Устойчивость к обрывам сети и переключению интерфейсов:**
    - При обрыве SSE-потока чата клиент **не** пытается повторно отправлять запрос; финальные события (`chat_completed`, `chat_failed`, `art_started`, `art_completed`, `art_failed`, `scene_background_updated`, `rpg_parsed`) дочитываются через фоновый поток событий сессии `/api/sessions/{id}/events` (`Last-Event-ID`) или синхронизацию деталей сессии.
    - В режиме подключения `ConnectionMode.AUTO` сетевые сбои/таймауты инициируют проверку и переключение между `localUrl` (LAN) и `vpnUrl` (Tailscale) через `resolveAndVerifyActiveUrl()`.
@@ -25,7 +25,7 @@
 
 - **Язык и платформа:** Kotlin, Android `compileSdk = 35`, `targetSdk = 35`, `minSdk = 26`, JVM 17.
 - **UI:** Jetpack Compose (`compose-bom:2024.10.01`), Material 3, `material-icons-extended`, Navigation Compose (`2.8.4`), Lifecycle ViewModel/Runtime Compose (`2.8.7`).
-- **Сеть и сериализация:** OkHttp (`4.12.0`), OkHttp SSE (`okhttp-sse:4.12.0`), `kotlinx-serialization-json` (`1.7.3`), Kotlin Coroutines Android (`1.9.0`).
+- **Сеть, безопасность и сериализация:** OkHttp (`4.12.0`), OkHttp SSE (`okhttp-sse:4.12.0`), `kotlinx-serialization-json` (`1.7.3`), Kotlin Coroutines Android (`1.9.0`), `androidx.security:security-crypto:1.1.0-alpha06` (`EncryptedSharedPreferences`).
 - **Изображения и медиа:** Coil 3 (`coil-compose:3.0.4`, `coil-network-okhttp:3.0.4`), Media3 ExoPlayer (`media3-exoplayer:1.4.1`), `AudioRecord` (16 кГц PCM WAV для голосового ввода).
 - **QR-сканирование:** CameraX (`1.4.0`: `camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view`) + ML Kit Barcode Scanning (`17.3.0`).
 - **Markdown:** `com.mikepenz:multiplatform-markdown-renderer-m3:0.27.0` (таблицы GFM, заголовки, списки, ссылки).
@@ -52,9 +52,12 @@ mobile_app/
             ├── MainActivity.kt                    # Edge-to-edge хост, навигация вкладок, полноэкранный просмотрщик изображений, IME insets
             ├── AppViewModel.kt                    # Единое реактивное состояние MainUiState и оркестрация API/SSE/поллинга
             ├── data/
-            │   ├── ConnectionStore.kt             # Хранилище (SharedPreferences), ConnectionMode (AUTO/MANUAL_LOCAL/MANUAL_VPN), parseQrUri
-            │   ├── Models.kt                      # @Serializable DTO под контракты mobile_server/schemas.py и роутеров
-            │   ├── NeonRouteApi.kt                # HTTP/SSE клиент, authInterceptor, probeUrl/resolveAndVerifyActiveUrl, error detail parser
+            │   ├── CloudConfigHelpers.kt          # Портированные SSOT-хелперы (sanitizeApiKeyInput, extractCloudflareAccountId, пресеты, геометрия)
+            │   ├── CloudDirectClient.kt           # Прямой облачный LLM SSE и Cloudflare Workers AI Image клиент
+            │   ├── ConnectionStore.kt             # EncryptedSharedPreferences (AES256-GCM), ConnectionMode, RoutingMode, CloudSettingsConfig
+            │   ├── LocalSessionCache.kt           # Персистентный JSON-кэш сессий, сообщений (pendingSync) и memorySummary
+            │   ├── Models.kt                      # @Serializable DTO (REST/SSE + /api/system/cloud-sync + /api/sessions/{id}/sync)
+            │   ├── NeonRouteApi.kt                # HTTP/SSE клиент ПК-шлюза, authInterceptor, cloud-sync и session sync
             │   ├── ImageActions.kt                # Скачивание в MediaStore Pictures/NeonRoute и шаринг через FileProvider
             │   └── VoiceAudioManager.kt           # Запись 16kHz PCM -> WAV для STT и воспроизведение TTS через ExoPlayer
             └── ui/

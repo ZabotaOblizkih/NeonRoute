@@ -28,6 +28,7 @@ from qfluentwidgets import (
 )
 
 from config import OUTPUTS_DIR
+from ui.components.chat_model_selector import ChatModelPillButton
 
 
 def _create_stop_square_icon(color: str = "#FF007F", size: int = 32) -> QIcon:
@@ -132,6 +133,10 @@ class ChatInputBox(QTextEdit):
         self._icon_purple = FIF.SEND.colored(QColor("#C084FC"), QColor("#C084FC"))
         self._icon_stop = _create_stop_square_icon("#FF007F", 32)
 
+        # Compact per-chat model & thinking selector pill positioned inside input box left of send button
+        self.model_pill = ChatModelPillButton(parent=self)
+        self.model_pill.size_changed.connect(self._update_button_position)
+
         self._update_action_button_style()
         self._update_button_position()
 
@@ -181,6 +186,31 @@ class ChatInputBox(QTextEdit):
                 by = max(0, self.height() - self.action_btn.height() - 4)
             bx = self.width() - self.action_btn.width() - pad_right
             self.action_btn.move(max(0, bx), max(0, by))
+            self.action_btn.raise_()
+
+            right_margin = pad_right + self.action_btn.width() + 5
+            pill = getattr(self, "model_pill", None)
+            if pill is not None and not pill.isHidden():
+                pill_gap = 6
+                text_guard = 8
+                avail_for_pill = max(84, self.width() - self.action_btn.width() - pad_right - pill_gap - 140)
+                max_pill_w = min(205, avail_for_pill)
+                hint_w = pill.sizeHint().width()
+                pill_w = max(min(pill.minimumWidth(), max_pill_w), min(max_pill_w, hint_w))
+                if pill.width() != pill_w:
+                    pill.resize(pill_w, pill.height())
+                px = bx - pill_gap - pill_w
+                if self.height() <= self.min_height + 4:
+                    py = max(0, (self.height() - pill.height()) // 2)
+                else:
+                    py = max(0, self.height() - pill.height() - 7)
+                pill.move(max(0, px), max(0, py))
+                pill.raise_()
+                right_margin = pad_right + self.action_btn.width() + pill_gap + pill_w + text_guard
+
+            cur_m = self.viewportMargins()
+            if cur_m.right() != right_margin:
+                self.setViewportMargins(12, 0, right_margin, 0)
 
     def _update_action_button_style(self):
         if not hasattr(self, "action_btn") or not self.action_btn:
@@ -276,6 +306,8 @@ class ChatInputBox(QTextEdit):
     def set_busy(self, is_busy: bool):
         self.is_busy = is_busy
         self._update_action_button_style()
+        if hasattr(self, "model_pill") and self.model_pill is not None:
+            self.model_pill.set_busy(is_busy)
 
     def set_has_attachments(self, has_attachments: bool):
         self.has_attachments = has_attachments

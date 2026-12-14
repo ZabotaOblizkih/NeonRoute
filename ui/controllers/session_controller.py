@@ -319,13 +319,20 @@ class SessionControllerMixin:
         if self.current_session and not is_initial:
             self._save_current_session()
 
-        from utils.config_manager import ConfigManager, resolve_global_cloud_active_model_ref
-        global_cloud_ref = resolve_global_cloud_active_model_ref(
-            self.app_config if isinstance(getattr(self, "app_config", None), dict) and self.app_config.get("cloud_api") else ConfigManager.load_config()
+        from utils.config_manager import (
+            ConfigManager,
+            is_cloud_api_enabled,
+            resolve_global_cloud_active_model_ref,
         )
+        live_cfg = ConfigManager.load_config() or (
+            self.app_config if isinstance(getattr(self, "app_config", None), dict) else {}
+        )
+        if isinstance(getattr(self, "app_config", None), dict) and isinstance(live_cfg, dict):
+            self.app_config.update(live_cfg)
+        global_cloud_ref = resolve_global_cloud_active_model_ref(live_cfg)
         mode_str = str(mode).lower()
-        if global_cloud_ref:
-            current_model = global_cloud_ref
+        if is_cloud_api_enabled(live_cfg):
+            current_model = global_cloud_ref or ""
         elif mode_str in ("rp", "roleplay"):
             char_model = None
             if isinstance(character_card, dict):
@@ -335,20 +342,20 @@ class SessionControllerMixin:
 
             current_model = (
                 char_model
-                or self.app_config.get("rp_model_name")
-                or self.app_config.get("roleplay_model_name")
-                or self.app_config.get("active_model", "")
+                or live_cfg.get("rp_model_name")
+                or live_cfg.get("roleplay_model_name")
+                or live_cfg.get("active_model", "")
             )
         elif mode_str in ("engineer", "engineering"):
             current_model = (
-                self.app_config.get("engineer_model_name")
-                or self.app_config.get("engineer_model")
-                or self.app_config.get("active_model", "")
+                live_cfg.get("engineer_model_name")
+                or live_cfg.get("engineer_model")
+                or live_cfg.get("active_model", "")
             )
         else:
             current_model = (
-                self.app_config.get("assistant_model_name")
-                or self.app_config.get("active_model", "")
+                live_cfg.get("assistant_model_name")
+                or live_cfg.get("active_model", "")
             )
 
         if current_model and current_model.startswith("default"):
@@ -398,6 +405,7 @@ class SessionControllerMixin:
         self._update_mode_ui()
         self._unlock_mode_selector()
         self._apply_chat_background()
+        self._sync_chat_model_selector_ui()
 
         # Unlock model selector for a fresh dialog
         if hasattr(self, "lm_combo") and self.lm_combo:
@@ -673,6 +681,11 @@ class SessionControllerMixin:
         # 1. Total context isolation: wipe in-memory history and existing widgets immediately
         self._turn_bubble = None
         self._current_streaming_widget = None
+        self._stream_token_buffer = ""
+        if hasattr(self, "_stream_flush_timer") and self._stream_flush_timer is not None:
+            self._stream_flush_timer.stop()
+        if hasattr(self, "_stream_art_filter") and self._stream_art_filter is not None:
+            self._stream_art_filter.reset()
         self.chat_history.clear()
         self._clear_chat_widgets()
 
@@ -769,8 +782,18 @@ class SessionControllerMixin:
 
             self._update_header_for_current_state()
 
-            # Restore model and lock status for this session WITHOUT triggering async weight reloads
-            sess_model = session_data.get("model_id")
+            # Restore model and lock status for this session WITHOUT mutating session_data["model_id"]
+            from utils.config_manager import ConfigManager, resolve_session_model
+            _sw_cfg = ConfigManager.load_config() or (
+                dict(getattr(self, "app_config", None)) if isinstance(getattr(self, "app_config", None), dict) else {}
+            )
+            _sw_mode = self._resolve_session_mode_str(session_data)
+            sess_model = resolve_session_model(
+                session_data,
+                mode=_sw_mode,
+                cfg=_sw_cfg,
+                fallback_model=session_data.get("model_id") or "",
+            )
             if hasattr(self, "lm_combo") and self.lm_combo:
                 self.lm_combo.blockSignals(True)
                 try:
@@ -928,6 +951,262 @@ class SessionControllerMixin:
         finally:
             self._is_switching_session = False
 
+    def _is_generation_busy(self) -> bool:
+        if getattr(self, "is_busy", False):
+            return True
+        tq = getattr(self, "task_queue", None)
+        if tq is not None:
+            if getattr(tq, "current_task", None) is not None:
+                return True
+            if hasattr(tq, "has_pending_tasks"):
+                try:
+                    return bool(tq.has_pending_tasks())
+                except Exception:
+                    pass
+        return False
+
+    def _resolve_session_mode_str(self, session: Optional[Dict[str, Any]] = None) -> str:
+        sess = session if isinstance(session, dict) else getattr(self, "current_session", None)
+        if not isinstance(sess, dict):
+            mode_fn = getattr(self, "get_effective_mode", None)
+            if callable(mode_fn):
+                return str(mode_fn() or "assistant").strip().lower()
+            return str(getattr(self, "current_mode", "assistant") or "assistant").strip().lower()
+        raw_mode = str(sess.get("mode") or "assistant").lower()
+        raw_type = str(sess.get("type") or "").lower()
+        if raw_type == "engineering" or raw_mode in ("engineer", "engineering"):
+            return "engineer"
+        if raw_mode in ("rp", "roleplay"):
+            return "roleplay"
+        return "assistant"
+
+    def _build_chat_model_view_state(self):
+        from ui.components.chat_model_selector import (
+            ChatModelOption,
+            ChatModelViewState,
+            format_short_model_name,
+            is_chat_model_thinking_capable,
+        )
+        from utils.config_manager import (
+            ConfigManager,
+            get_available_cloud_model_refs,
+            get_cloud_model_display_name,
+            get_mode_model_from_config,
+            is_cloud_model_ref,
+        )
+
+        app_cfg = getattr(self, "app_config", None)
+        live_cfg = ConfigManager.load_config() or (dict(app_cfg) if isinstance(app_cfg, dict) else {})
+        if not isinstance(live_cfg, dict):
+            live_cfg = {}
+
+        sess = getattr(self, "current_session", None)
+        mode = self._resolve_session_mode_str(sess)
+        default_id = str(get_mode_model_from_config(live_cfg, mode) or "").strip()
+        if not default_id and mode == "roleplay" and isinstance(sess, dict):
+            char_data = sess.get("character_data") or {}
+            default_id = str(
+                (char_data.get("character_model") if isinstance(char_data, dict) else getattr(char_data, "character_model", ""))
+                or ""
+            ).strip()
+        if not default_id:
+            default_id = str(getattr(self, "active_lms_model", "") or "").strip()
+
+        selected_id = ""
+        thinking_mode = "auto"
+        if isinstance(sess, dict):
+            if sess.get("is_custom_model") and str(sess.get("model_id") or "").strip():
+                selected_id = str(sess.get("model_id") or "").strip()
+            t_ov = sess.get("thinking_enabled")
+            if t_ov is True:
+                thinking_mode = "on"
+            elif t_ov is False:
+                thinking_mode = "off"
+            else:
+                thinking_mode = "auto"
+
+        options = []
+        seen_ids = set()
+
+        def _append_opt(mid: str, disp: Optional[str] = None, is_cloud: bool = False) -> None:
+            clean_id = str(mid or "").strip()
+            if not clean_id or clean_id in seen_ids:
+                return
+            seen_ids.add(clean_id)
+            label = (disp or "").strip() or format_short_model_name(clean_id)
+            options.append(
+                ChatModelOption(
+                    model_id=clean_id,
+                    display_name=label,
+                    is_cloud=is_cloud,
+                    is_thinking=is_chat_model_thinking_capable(clean_id),
+                )
+            )
+
+        for cref in get_available_cloud_model_refs(live_cfg, prune=False):
+            _append_opt(cref, get_cloud_model_display_name(cref, live_cfg), is_cloud=True)
+
+        try:
+            from services.server_config import ServerConfigResolver
+            discovered = ServerConfigResolver.discover_gguf_models()
+            if isinstance(discovered, dict):
+                for m_key in discovered.keys():
+                    _append_opt(str(m_key), format_short_model_name(str(m_key)), is_cloud=False)
+        except Exception:
+            pass
+
+        lm_combo = getattr(self, "lm_combo", None)
+        if lm_combo is not None:
+            try:
+                for idx in range(lm_combo.count()):
+                    txt = str(lm_combo.itemText(idx) or "").strip()
+                    if txt and not txt.startswith("default"):
+                        is_cl = is_cloud_model_ref(txt)
+                        _append_opt(
+                            txt,
+                            get_cloud_model_display_name(txt, live_cfg) if is_cl else format_short_model_name(txt),
+                            is_cloud=is_cl,
+                        )
+            except Exception:
+                pass
+
+        for extra_id in (default_id, selected_id):
+            if extra_id and extra_id not in seen_ids:
+                is_cl = is_cloud_model_ref(extra_id)
+                _append_opt(
+                    extra_id,
+                    get_cloud_model_display_name(extra_id, live_cfg) if is_cl else format_short_model_name(extra_id),
+                    is_cloud=is_cl,
+                )
+
+        default_label = (
+            get_cloud_model_display_name(default_id, live_cfg)
+            if is_cloud_model_ref(default_id)
+            else (format_short_model_name(default_id) if default_id else "По умолчанию режима")
+        )
+        return ChatModelViewState(
+            default_model_id=default_id,
+            default_model_label=default_label,
+            selected_model_id=selected_id,
+            thinking_mode=thinking_mode,
+            available_models=options,
+        )
+
+    def _sync_chat_model_selector_ui(self) -> None:
+        panel = getattr(self, "input_panel", None)
+        if panel is None or not hasattr(panel, "set_chat_model_view_state"):
+            return
+        try:
+            state = self._build_chat_model_view_state()
+            panel.set_chat_model_view_state(state)
+            if hasattr(panel, "set_busy"):
+                panel.set_busy(self._is_generation_busy())
+        except Exception as exc:
+            logger.debug(f"[ChatModelSelector] Ошибка синхронизации UI: {exc}")
+
+    def _on_chat_model_override_selected(self, model_id: str) -> None:
+        if self._is_generation_busy():
+            if hasattr(self, "statusBar") and self.statusBar():
+                self.statusBar().showMessage("Смена модели недоступна во время генерации.", 3000)
+            self._sync_chat_model_selector_ui()
+            return
+
+        sess = getattr(self, "current_session", None)
+        if not isinstance(sess, dict):
+            return
+
+        from utils.config_manager import (
+            ConfigManager,
+            is_cloud_model_ref,
+            resolve_session_model,
+        )
+        from ui.components.chat_model_selector import is_chat_model_thinking_capable
+
+        clean_id = str(model_id or "").strip()
+        mode = self._resolve_session_mode_str(sess)
+        live_cfg = ConfigManager.load_config() or (
+            dict(getattr(self, "app_config", None)) if isinstance(getattr(self, "app_config", None), dict) else {}
+        )
+
+        if clean_id:
+            sess["is_custom_model"] = True
+            sess["model_id"] = clean_id
+        else:
+            sess["is_custom_model"] = False
+            sess["model_id"] = resolve_session_model(
+                sess,
+                mode=mode,
+                cfg=live_cfg,
+                fallback_model=getattr(self, "active_lms_model", "") or "",
+            )
+
+        effective_model = resolve_session_model(
+            sess,
+            mode=mode,
+            cfg=live_cfg,
+            fallback_model=getattr(self, "active_lms_model", "") or "",
+        )
+
+        # Смена на не-думающую модель сбрасывает ручной override рассуждений
+        if not is_chat_model_thinking_capable(effective_model):
+            sess["thinking_enabled"] = None
+
+        if hasattr(self, "_save_current_session"):
+            self._save_current_session()
+
+        self._sync_chat_model_selector_ui()
+
+        if effective_model and not is_cloud_model_ref(effective_model):
+            self.active_lms_model = effective_model
+            current_loaded = getattr(getattr(self, "lm_client", None), "_last_loaded_model_id", None)
+            if (
+                current_loaded != effective_model
+                and hasattr(self, "_model_switch_timer")
+                and self._model_switch_timer is not None
+            ):
+                self._pending_switch_model = effective_model
+                self._pending_switch_mode = mode
+                self._model_switch_timer.start()
+
+    def _on_chat_thinking_override_selected(self, thinking_mode: str) -> None:
+        if self._is_generation_busy():
+            if hasattr(self, "statusBar") and self.statusBar():
+                self.statusBar().showMessage("Изменение режима рассуждений недоступно во время генерации.", 3000)
+            self._sync_chat_model_selector_ui()
+            return
+
+        sess = getattr(self, "current_session", None)
+        if not isinstance(sess, dict):
+            return
+
+        norm = str(thinking_mode or "auto").strip().lower()
+        from utils.config_manager import ConfigManager, resolve_session_model
+        from ui.components.chat_model_selector import is_chat_model_thinking_capable
+
+        mode = self._resolve_session_mode_str(sess)
+        live_cfg = ConfigManager.load_config() or (
+            dict(getattr(self, "app_config", None)) if isinstance(getattr(self, "app_config", None), dict) else {}
+        )
+        effective_model = resolve_session_model(
+            sess,
+            mode=mode,
+            cfg=live_cfg,
+            fallback_model=getattr(self, "active_lms_model", "") or "",
+        )
+        if not is_chat_model_thinking_capable(effective_model):
+            sess["thinking_enabled"] = None
+        elif norm == "on":
+            sess["thinking_enabled"] = True
+        elif norm == "off":
+            sess["thinking_enabled"] = False
+        else:
+            sess["thinking_enabled"] = None
+
+        if hasattr(self, "_save_current_session"):
+            self._save_current_session()
+
+        self._sync_chat_model_selector_ui()
+
     def on_active_chat_changed(self, chat_id: str):
         chat = (
             self.current_session
@@ -950,40 +1229,62 @@ class SessionControllerMixin:
         if hasattr(self, "input_box") and self.input_box:
             self.input_box.set_engineer_mode(self._engineering_mode_active)
 
-        if target_mode == "engineer":
-            target_model = self.app_config.get("engineer_model_name") or self.app_config.get("engineer_model")
-        elif target_mode == "rp":
-            char_data = chat.get("character_data") or {}
-            char_model = (
-                char_data.get("character_model") if isinstance(char_data, dict)
-                else getattr(char_data, "character_model", None)
-            )
-            target_model = (
-                char_model
-                or self.app_config.get("rp_model_name")
-                or chat.get("model_id")
-                or self.app_config.get("active_model")
-            )
-        elif target_mode == "assistant":
-            target_model = self.app_config.get("assistant_model_name") or self.app_config.get("active_model")
-        else:
-            target_model = None
+        from utils.config_manager import (
+            ConfigManager,
+            is_cloud_api_enabled,
+            is_cloud_model_ref,
+            resolve_session_model,
+        )
+        live_cfg = ConfigManager.load_config() or (
+            dict(getattr(self, "app_config", None)) if isinstance(getattr(self, "app_config", None), dict) else {}
+        )
+        char_data = chat.get("character_data") or {}
+        char_model = (
+            char_data.get("character_model") if isinstance(char_data, dict)
+            else getattr(char_data, "character_model", None)
+        )
+        fallback_model = (
+            (char_model if target_mode == "rp" else "")
+            or chat.get("model_id")
+            or live_cfg.get("active_model")
+            or ""
+        )
+        target_model = resolve_session_model(
+            chat,
+            mode=("roleplay" if target_mode == "rp" else target_mode),
+            cfg=live_cfg,
+            fallback_model=fallback_model,
+        )
 
-        current_model = getattr(self.lm_client, "_last_loaded_model_id", None) or getattr(self, "active_lms_model", "")
-        from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
-        if is_cloud_api_enabled(getattr(self, "app_config", None)) or is_cloud_model_ref(target_model):
+        self._sync_chat_model_selector_ui()
+
+        if self._is_generation_busy():
+            if hasattr(self, "_model_switch_timer") and self._model_switch_timer is not None:
+                self._model_switch_timer.stop()
+            self._pending_switch_model = None
+            self._pending_switch_mode = None
+            return
+
+        current_model = (
+            (getattr(self.lm_client, "_last_loaded_model_id", None) if getattr(self, "lm_client", None) else None)
+            or getattr(self, "active_lms_model", "")
+        )
+        if is_cloud_api_enabled(live_cfg) or is_cloud_model_ref(target_model):
             return
         if target_model and current_model != target_model:
             self.active_lms_model = target_model
             logger.info(f"[ModeSwitch] Запланировано переключение модели для '{target_mode}': '{current_model}' -> '{target_model}' (debounce 400ms)")
             self._pending_switch_model = target_model
             self._pending_switch_mode = target_mode
-            self._model_switch_timer.start()
+            if hasattr(self, "_model_switch_timer") and self._model_switch_timer is not None:
+                self._model_switch_timer.start()
 
     def _execute_debounced_model_switch(self):
         """Выполняет переключение модели только после стабилизации выбора пользователя."""
-        target_model = self._pending_switch_model
-        target_mode = self._pending_switch_mode
+        if self._is_generation_busy():
+            return
+        target_model = getattr(self, "_pending_switch_model", None)
+        target_mode = getattr(self, "_pending_switch_mode", None)
         if not target_model:
             return
         from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref

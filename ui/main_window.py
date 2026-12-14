@@ -575,11 +575,15 @@ class MainWindow(
         self.btn_mic = self.input_panel.btn_mic
         self.btn_emoji = self.input_panel.btn_emoji
         self.input_box = self.input_panel.input_box
+        self.model_selector_btn = self.input_panel.model_selector_btn
         self.btn_send = self.input_panel.input_box.action_btn
         self.btn_stop = self.input_panel.input_box.action_btn
         self.attachments_container = self.input_panel.attachments_container
         self.attachments_layout = self.input_panel.attachments_layout
         self.attached_files = self.input_panel.attached_files
+
+        self.input_panel.chat_model_override_changed.connect(self._on_chat_model_override_selected)
+        self.input_panel.chat_thinking_override_changed.connect(self._on_chat_thinking_override_selected)
 
         return container
 

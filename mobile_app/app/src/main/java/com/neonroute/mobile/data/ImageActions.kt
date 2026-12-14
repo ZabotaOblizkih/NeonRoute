@@ -3,6 +3,7 @@ package com.neonroute.mobile.data
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -17,6 +18,18 @@ import java.io.IOException
 object ImageActions {
     private suspend fun fetchBytes(httpClient: OkHttpClient, url: String): Pair<ByteArray, String> =
         withContext(Dispatchers.IO) {
+            if (url.startsWith("file://") || url.startsWith("/")) {
+                val path = if (url.startsWith("file://")) Uri.parse(url).path.orEmpty() else url
+                val f = File(path)
+                if (!f.isFile) throw IOException("Файл изображения не найден")
+                val ext = f.extension.lowercase()
+                val mime = when (ext) {
+                    "jpg", "jpeg" -> "image/jpeg"
+                    "webp" -> "image/webp"
+                    else -> "image/png"
+                }
+                return@withContext f.readBytes() to mime
+            }
             val req = Request.Builder().url(url).get().build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")

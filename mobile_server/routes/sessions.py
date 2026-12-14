@@ -2,16 +2,19 @@
 Session management routes: CRUD operations over chat sessions via SessionManager.
 """
 
+import base64
 import json
 import logging
+import re
 import uuid
 import asyncio
+from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
-from config import HISTORY_DIR
+from config import HISTORY_DIR, OUTPUTS_DIR
 from services.mode_coordinator import AppMode
 from services.rpg_parser import RPGContentParser
 from services.session_manager import SessionManager, get_default_sampling_params
@@ -23,6 +26,8 @@ from mobile_server.schemas import (
     CreateSessionRequest,
     UpdateSessionRequest,
     SessionMutationResponse,
+    SyncSessionRequest,
+    SyncSessionResponse,
 )
 from mobile_server.dependencies import get_session_manager
 from mobile_server.services.art_service import build_media_image_url
@@ -401,4 +406,285 @@ async def session_events_stream(
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+def _parse_iso_ts_epoch(raw_ts: Optional[str], fallback: float) -> float:
+    val = str(raw_ts or "").strip()
+    if not val:
+        return fallback
+    try:
+        clean = val[:-1] + "+00:00" if val.endswith("Z") else val
+        dt = datetime.fromisoformat(clean)
+        return dt.timestamp()
+    except Exception:
+        return fallback
+
+
+def _save_synced_image_base64(
+    session_id: str,
+    msg_id: str,
+    raw_b64: str,
+    filename_hint: Optional[str] = None,
+) -> Optional[Path]:
+    data_str = str(raw_b64 or "").strip()
+    if not data_str:
+        return None
+    ext_from_mime = ".png"
+    if data_str.startswith("data:") and ";base64," in data_str:
+        header, data_str = data_str.split(";base64,", 1)
+        low_hdr = header.lower()
+        if "jpeg" in low_hdr or "jpg" in low_hdr:
+            ext_from_mime = ".jpg"
+        elif "webp" in low_hdr:
+            ext_from_mime = ".webp"
+    try:
+        raw_bytes = base64.b64decode(data_str.strip(), validate=False)
+    except Exception:
+        return None
+    if not raw_bytes or len(raw_bytes) < 16:
+        return None
+
+    clean_hint = Path(str(filename_hint or "").strip()).name
+    clean_hint = re.sub(r"[^a-zA-Z0-9._-]", "_", clean_hint) if clean_hint else ""
+    allowed_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    if clean_hint and Path(clean_hint).suffix.lower() in allowed_exts:
+        target_name = clean_hint
+    else:
+        short_id = re.sub(r"[^a-zA-Z0-9_-]", "", msg_id)[:12] or uuid.uuid4().hex[:8]
+        target_name = f"offline_{short_id}{ext_from_mime}"
+
+    images_dir = SessionManager.get_session_images_dir(session_id)
+    images_dir.mkdir(parents=True, exist_ok=True)
+    target_path = images_dir / target_name
+    if target_path.exists():
+        stem = target_path.stem
+        suf = target_path.suffix
+        target_path = images_dir / f"{stem}_{uuid.uuid4().hex[:6]}{suf}"
+    with open(target_path, "wb") as f:
+        f.write(raw_bytes)
+    return target_path
+
+
+@router.post("/{session_id}/sync", response_model=SyncSessionResponse)
+async def sync_offline_session(
+    session_id: str,
+    req: SyncSessionRequest,
+    _manager: SessionManager = Depends(get_session_manager),
+) -> SyncSessionResponse:
+    """
+    Двустороннее слияние оффлайн-сессии и сообщений с мобильного клиента под session_guard:
+    - создаёт сессию с сохранённым session_id, если её ещё нет на ПК;
+    - дедуплицирует сообщения по id и (request_id, role);
+    - объединяет в хронологическом порядке с сохранением пар user -> assistant;
+    - сохраняет оффлайн-картинки из image_base64 в outputs/sessions/{session_id}/images/;
+    - пересобирает chat_history и запускает MemoryExtractor для новых пользовательских реплик.
+    """
+    clean_sid = (session_id or "").strip()
+    if not clean_sid or "/" in clean_sid or "\\" in clean_sid or ".." in clean_sid:
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+
+    def _merge_and_save() -> Tuple[int, int, List[Dict[str, Any]], AppMode, List[List[Dict[str, Any]]]]:
+        with VoiceSessionCoordinator.get_instance().session_guard(clean_sid):
+            sess = SessionManager.load_session(clean_sid)
+            is_new_session = sess is None
+            if sess is None:
+                card_obj: Optional[CharacterCard] = None
+                if req.character_id:
+                    card_path = SessionManager.resolve_character_card_path(identifier=req.character_id)
+                    if card_path:
+                        try:
+                            card_obj = TavernParser.parse_file(card_path)
+                        except Exception:
+                            card_obj = None
+                raw_mode = (req.mode or "assistant").strip().lower()
+                is_engineer = raw_mode in ("engineer", "engineering")
+                mode_val = "assistant" if is_engineer else (raw_mode if raw_mode in ("assistant", "roleplay") else "assistant")
+                sess = SessionManager.create_session(
+                    mode=mode_val,
+                    character_card=card_obj,
+                    title=req.title,
+                    model_id=req.model_id or "",
+                    append_greeting=False,
+                )
+                sess["id"] = clean_sid
+                if is_engineer:
+                    sess["type"] = "engineering"
+                    sess["mode"] = "assistant"
+            else:
+                req_title = (req.title or "").strip()
+                if (
+                    req_title
+                    and not sess.get("is_custom_titled")
+                    and sess.get("title") in ("Новый диалог", "Диалог", "", None)
+                    and req_title not in ("Новый диалог", "Диалог")
+                ):
+                    sess["title"] = req_title
+
+            eff_mode = AppMode.from_session(sess)
+            existing_msgs = list(sess.get("messages") or [])
+            seen_ids = {
+                str(m.get("id")).strip()
+                for m in existing_msgs
+                if isinstance(m, dict) and m.get("id")
+            }
+            seen_req_roles = {
+                (str(m.get("request_id")).strip(), str(m.get("role") or "assistant").strip())
+                for m in existing_msgs
+                if isinstance(m, dict) and m.get("request_id")
+            }
+
+            server_ts_by_id: Dict[str, float] = {}
+            server_ts_by_req_role: Dict[Tuple[str, str], float] = {}
+            server_timeline: List[Tuple[float, int, int, Dict[str, Any]]] = []
+            prev_srv_ts = 0.0
+            for idx, m in enumerate(existing_msgs):
+                if not isinstance(m, dict):
+                    continue
+                msg_copy = dict(m)
+                if not msg_copy.get("id"):
+                    msg_copy["id"] = str(uuid.uuid4())
+                ts_val = _parse_iso_ts_epoch(msg_copy.get("timestamp"), prev_srv_ts + 0.001)
+                if ts_val < prev_srv_ts:
+                    ts_val = prev_srv_ts
+                prev_srv_ts = ts_val
+                srv_id = str(msg_copy["id"]).strip()
+                server_ts_by_id[srv_id] = ts_val
+                srv_rid = str(msg_copy.get("request_id") or "").strip()
+                if srv_rid:
+                    srv_role = str(msg_copy.get("role") or "assistant").strip().lower()
+                    server_ts_by_req_role[(srv_rid, srv_role)] = ts_val
+                server_timeline.append((ts_val, 0, idx, msg_copy))
+
+            incoming_timeline: List[Tuple[float, int, int, Dict[str, Any]]] = []
+            added_msgs: List[Dict[str, Any]] = []
+            prev_inc_ts = 0.0
+            for idx, item in enumerate(req.messages):
+                mid = (item.id or "").strip() or str(uuid.uuid4())
+                role = (item.role or "user").strip().lower()
+                if role not in ("user", "assistant", "system"):
+                    role = "user"
+                rid = (item.request_id or "").strip()
+                if mid in seen_ids or (rid and (rid, role) in seen_req_roles):
+                    matched_ts = server_ts_by_id.get(mid, 0.0)
+                    if not matched_ts and rid:
+                        matched_ts = server_ts_by_req_role.get((rid, role), 0.0)
+                    if matched_ts > prev_inc_ts:
+                        prev_inc_ts = matched_ts
+                    continue
+                seen_ids.add(mid)
+                if rid:
+                    seen_req_roles.add((rid, role))
+
+                msg_dict: Dict[str, Any] = {
+                    "id": mid,
+                    "role": role,
+                    "content": item.content or "",
+                    "timestamp": (item.timestamp or "").strip() or datetime.now().isoformat(),
+                }
+                if rid:
+                    msg_dict["request_id"] = rid
+                if item.thought and item.thought.strip():
+                    msg_dict["thought"] = item.thought
+                if item.generation_params:
+                    msg_dict["generation_params"] = dict(item.generation_params)
+
+                if item.image_base64:
+                    saved_img = _save_synced_image_base64(
+                        clean_sid, mid, item.image_base64, item.image_filename
+                    )
+                    if saved_img is not None:
+                        msg_dict["image_path"] = str(saved_img)
+                        msg_dict["image_url"] = build_media_image_url(saved_img)
+
+                ts_val = _parse_iso_ts_epoch(item.timestamp, prev_inc_ts + 0.001)
+                # Гарантируем монотонность внутри пары user -> assistant даже при сбое/округлении часов
+                if ts_val < prev_inc_ts:
+                    ts_val = prev_inc_ts
+                prev_inc_ts = ts_val
+
+                incoming_timeline.append((ts_val, 1, idx, msg_dict))
+                added_msgs.append(msg_dict)
+
+            if added_msgs or is_new_session:
+                combined = server_timeline + incoming_timeline
+                combined.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+                merged_messages = [entry[3] for entry in combined]
+
+                if (
+                    not sess.get("is_custom_titled")
+                    and sess.get("title") in ("Новый диалог", "Диалог", "", None)
+                ):
+                    first_user = next(
+                        (
+                            m.get("content", "")
+                            for m in merged_messages
+                            if m.get("role") == "user" and str(m.get("content") or "").strip()
+                        ),
+                        "",
+                    )
+                    if first_user:
+                        char_name = (sess.get("character_data") or {}).get("name", "")
+                        sess["title"] = SessionManager.generate_smart_title(
+                            first_user,
+                            mode=eff_mode.value,
+                            character_name=char_name,
+                        )
+
+                sess["messages"] = merged_messages
+                sess["chat_history"] = [
+                    {
+                        "role": str(m.get("role") or "user"),
+                        "content": str(m.get("content") or ""),
+                    }
+                    for m in merged_messages
+                    if m.get("role") in ("user", "assistant")
+                ]
+                SessionManager.save_session(sess)
+            else:
+                merged_messages = [entry[3] for entry in server_timeline]
+
+            new_turns: List[List[Dict[str, Any]]] = []
+            if eff_mode == AppMode.ASSISTANT and added_msgs:
+                i = 0
+                while i < len(added_msgs):
+                    cur = added_msgs[i]
+                    if cur.get("role") == "user":
+                        if i + 1 < len(added_msgs) and added_msgs[i + 1].get("role") == "assistant":
+                            new_turns.append([cur, added_msgs[i + 1]])
+                            i += 2
+                            continue
+                        new_turns.append([cur])
+                    i += 1
+
+            normalized = _normalize_messages(
+                merged_messages, is_roleplay=(eff_mode == AppMode.ROLEPLAY)
+            )
+            return len(merged_messages), len(added_msgs), normalized, eff_mode, new_turns
+
+    try:
+        merged_count, added_count, normalized, eff_mode, new_turns = await asyncio.to_thread(_merge_and_save)
+    except Exception as exc:
+        logger.error(f"[MobileSessions] /sync failed for session={clean_sid}: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to sync session: {exc}")
+
+    if eff_mode == AppMode.ASSISTANT and new_turns:
+        try:
+            from services.memory_extractor import MemoryExtractor
+            from mobile_server.dependencies import get_lm_studio_client
+            lm_client = get_lm_studio_client()
+            MemoryExtractor.extract_facts_batch_async(new_turns, lm_client=lm_client)
+        except Exception as exc:
+            logger.warning(f"[MobileSessions] Ошибка запуска MemoryExtractor после /sync: {exc}")
+
+    logger.info(
+        f"[MobileSessions] Synced session={clean_sid}: added={added_count}, total={merged_count}"
+    )
+    return SyncSessionResponse(
+        success=True,
+        session_id=clean_sid,
+        merged_count=merged_count,
+        added_count=added_count,
+        message=f"Синхронизировано сообщений: +{added_count} (всего {merged_count})",
+        messages=normalized,
     )

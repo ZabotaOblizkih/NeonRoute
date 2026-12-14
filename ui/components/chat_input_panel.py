@@ -6,8 +6,8 @@ Modernized with QFluentWidgets components under Agentrules.md.
 """
 
 from pathlib import Path
-from typing import List, TYPE_CHECKING
-from PyQt6.QtCore import Qt
+from typing import List, Optional, TYPE_CHECKING
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QCursor, QColor
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel,
@@ -20,16 +20,25 @@ from qfluentwidgets import (
     ToolTipPosition,
 )
 from ui.components.input_box import ChatInputBox
+from ui.components.chat_model_selector import (
+    ChatModelPopover,
+    ChatModelViewState,
+)
 
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
 
 
 class ChatInputPanel(QFrame):
+    chat_model_override_changed = pyqtSignal(str)
+    chat_thinking_override_changed = pyqtSignal(str)
+
     def __init__(self, window: 'MainWindow', parent=None):
         super().__init__(parent or window)
         self.window = window
         self.attached_files: List[Path] = []
+        self._model_popover: Optional[ChatModelPopover] = None
+        self._chat_model_state: ChatModelViewState = ChatModelViewState.build_preview_state(window)
         self.setObjectName("InputAreaContainer")
         self._setup_style()
         self._setup_ui()
@@ -146,7 +155,71 @@ class ChatInputPanel(QFrame):
         self.input_box.files_dropped.connect(self.window._on_files_dropped)
         edit_row.addWidget(self.input_box, stretch=1)
 
+        # Per-chat model & thinking selector pill inside input box left of send button
+        self.model_selector_btn = self.input_box.model_pill
+        self.model_selector_btn.set_state(self._chat_model_state)
+        self.model_selector_btn.clicked.connect(self._toggle_model_popover)
+
         layout.addLayout(edit_row)
+
+    # --- Per-Chat Model & Thinking Selector Scaffold ---
+    def set_busy(self, is_busy: bool) -> None:
+        busy = bool(is_busy)
+        self.input_box.set_busy(busy)
+        if busy and self._model_popover is not None and self._model_popover.isVisible():
+            self._model_popover.close()
+
+    def set_chat_model_view_state(self, state: ChatModelViewState) -> None:
+        self._chat_model_state = state
+        self.model_selector_btn.set_state(state)
+        if self._model_popover is not None and self._model_popover.isVisible():
+            self._model_popover.set_state(state)
+
+    def _ensure_model_popover(self) -> ChatModelPopover:
+        if self._model_popover is None:
+            pop = ChatModelPopover(
+                window=self.window,
+                target_input=self.input_box,
+                parent=self,
+            )
+            pop.model_selected.connect(self._on_popover_model_selected)
+            pop.thinking_mode_selected.connect(self._on_popover_thinking_selected)
+            pop.closed.connect(self._on_popover_closed)
+            self._model_popover = pop
+        return self._model_popover
+
+    def _toggle_model_popover(self) -> None:
+        if getattr(self.input_box, "is_busy", False) or not self.model_selector_btn.isEnabled():
+            return
+        pop = self._ensure_model_popover()
+        if pop.isVisible():
+            pop.close()
+            return
+        if self.window is not None and hasattr(self.window, "_build_chat_model_view_state"):
+            try:
+                self._chat_model_state = self.window._build_chat_model_view_state()
+                self.model_selector_btn.set_state(self._chat_model_state)
+            except Exception:
+                pass
+        pop.set_state(self._chat_model_state)
+        self.model_selector_btn.set_open(True)
+        pop.show_above_widget(self.model_selector_btn, align_widget=self.model_selector_btn)
+
+    def _on_popover_model_selected(self, model_id: str) -> None:
+        self._chat_model_state.selected_model_id = str(model_id or "").strip()
+        self.model_selector_btn.set_state(self._chat_model_state)
+        self.chat_model_override_changed.emit(self._chat_model_state.selected_model_id)
+
+    def _on_popover_thinking_selected(self, mode: str) -> None:
+        norm = str(mode or "auto").strip().lower()
+        if norm not in ("auto", "on", "off"):
+            norm = "auto"
+        self._chat_model_state.thinking_mode = norm
+        self.model_selector_btn.set_state(self._chat_model_state)
+        self.chat_thinking_override_changed.emit(norm)
+
+    def _on_popover_closed(self) -> None:
+        self.model_selector_btn.set_open(False)
 
     # --- Attachment Management ---
     def add_attachment(self, file_path: Path):

@@ -177,8 +177,13 @@ class ChatFlowControllerMixin:
 
             # 2. Сбрасываем флаг занятости контроллера
             self.is_busy = False
+            if task_id is None or task_id == getattr(self, "_active_task_id", None):
+                self._active_task_id = None
+                self._active_task_session_id = None
 
             # 3. Разблокируем компонент ввода
+            if hasattr(self, "input_panel") and self.input_panel:
+                self.input_panel.set_busy(False)
             if hasattr(self, "input_box") and self.input_box:
                 self.input_box.set_busy(False)
                 if hasattr(self.input_box, "setEnabled"):
@@ -738,20 +743,32 @@ class ChatFlowControllerMixin:
             art_guidance = getattr(self, "_pre_routed_art_guidance", None)
 
 
-        model_name = None
-        if hasattr(self, "lm_combo") and self.lm_combo:
-            model_name = self.lm_combo.currentText().strip()
-        if not model_name:
-            model_name = (
-                getattr(self, "active_lms_model", "")
-                or (self.current_session.get("model_id") if getattr(self, "current_session", None) else "")
-                or getattr(self.lm_client, "_last_loaded_model_id", None)
-                or ""
-            )
+        is_eng = self.is_engineer_mode_active() if hasattr(self, "is_engineer_mode_active") else False
+        active_mode = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
+
+        from utils.config_manager import (
+            ConfigManager,
+            resolve_session_model,
+            resolve_session_thinking_override,
+        )
+        _cfg_m = getattr(self, "app_config", None)
+        _live_cfg = ConfigManager.load_config() or (_cfg_m if isinstance(_cfg_m, dict) else {})
+        _curr_sess_obj = getattr(self, "current_session", None)
+        _fallback_model = (
+            (self.lm_combo.currentText().strip() if hasattr(self, "lm_combo") and self.lm_combo else "")
+            or getattr(self, "active_lms_model", "")
+            or (_curr_sess_obj.get("model_id") if isinstance(_curr_sess_obj, dict) else "")
+            or (getattr(self.lm_client, "_last_loaded_model_id", None) if getattr(self, "lm_client", None) else None)
+            or ""
+        )
+        model_name = resolve_session_model(
+            _curr_sess_obj,
+            mode=active_mode,
+            cfg=_live_cfg,
+            fallback_model=_fallback_model,
+        )
         if model_name.startswith("default"):
             model_name = None
-
-        is_eng = self.is_engineer_mode_active() if hasattr(self, "is_engineer_mode_active") else False
 
         # ── ПРОВЕРКА ТРИГГЕРА АРТА ДО СБОРКИ КОНТЕКСТА ──
         _req = getattr(self, "_current_user_request", "")
@@ -764,7 +781,6 @@ class ChatFlowControllerMixin:
         from ui.controllers.assistant_flow_controller import AssistantFlowControllerMixin
         _should_art = (not is_roleplay and not is_eng and not vision_content and AssistantFlowControllerMixin._should_trigger_assistant_art(_req))
 
-        active_mode = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
         from services.session_manager import get_mode_profile
         from services.token_budget_manager import TokenBudgetManager
         from services.assistant_prompt_builder import AssistantPromptBuilder
@@ -903,11 +919,15 @@ class ChatFlowControllerMixin:
 
         from services.assistant_flow import resolve_effective_thinking
         mode_str = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
+        sess_thinking_override = resolve_session_thinking_override(
+            getattr(self, "current_session", None),
+            model_name or "",
+        )
         enable_thinking = resolve_effective_thinking(
             mode=mode_str,
             model_name=model_name,
             active_skill=None,
-            explicit_override=None
+            explicit_override=sess_thinking_override,
         )
 
         llm_kwargs = {
@@ -1034,6 +1054,30 @@ class ChatFlowControllerMixin:
                 self._turn_bubble = None
                 self._current_streaming_widget = None
 
+    def _get_active_task_session_id(self, task: Optional[Any] = None) -> Optional[str]:
+        if task is not None and isinstance(getattr(task, "metadata", None), dict):
+            sid = task.metadata.get("session_id")
+            if sid:
+                return str(sid)
+        tq = getattr(self, "task_queue", None)
+        cur_task = getattr(tq, "current_task", None) if tq is not None else None
+        if cur_task is not None and isinstance(getattr(cur_task, "metadata", None), dict):
+            sid = cur_task.metadata.get("session_id")
+            if sid:
+                return str(sid)
+        sid = getattr(self, "_active_task_session_id", None)
+        return str(sid) if sid else None
+
+    def _is_task_for_current_session(self, task: Optional[Any] = None) -> bool:
+        task_sid = self._get_active_task_session_id(task=task)
+        if not task_sid:
+            return True
+        curr_sess = getattr(self, "current_session", None)
+        curr_sid = curr_sess.get("id") if isinstance(curr_sess, dict) else None
+        if not curr_sid:
+            return True
+        return str(task_sid) == str(curr_sid)
+
     def _on_token_streamed(self, chunk: str):
         """Потоковый прием токенов с неблокирующим буферизированным батчингом."""
         if not chunk:
@@ -1041,6 +1085,8 @@ class ChatFlowControllerMixin:
 
         # Изоляция контекста: сброс в буфер обмена запрещен, если задача отменена или идет смена режима
         if not getattr(self, "is_busy", False) or getattr(self, "_is_switching_session", False):
+            return
+        if not self._is_task_for_current_session():
             return
 
         # Защита от Use-After-Free, если бабл был удален в C++
@@ -1227,16 +1273,41 @@ class ChatFlowControllerMixin:
         self._remove_typing_loader()
         if hasattr(self, "_stream_flush_timer") and self._stream_flush_timer is not None:
             self._stream_flush_timer.stop()
-        self._flush_stream_buffer(force=True)
-        self.statusBar().showMessage("Задача успешно завершена.", 4000)
-        self._update_header_for_current_state()
 
         task = self._active_tasks.get(task_id) if hasattr(self, "_active_tasks") and isinstance(self._active_tasks, dict) else None
         is_background = bool(task and (task.metadata.get("silent", False) or getattr(task, "task_type", None) == "memory"))
+        task_sess_id = self._get_active_task_session_id(task=task)
+        same_session = self._is_task_for_current_session(task=task)
+
+        if same_session:
+            self._flush_stream_buffer(force=True)
+        else:
+            self._stream_token_buffer = ""
+            if hasattr(self, "_stream_art_filter") and self._stream_art_filter is not None:
+                self._stream_art_filter.reset()
+            self._turn_bubble = None
+            self._current_streaming_widget = None
+
+        self.statusBar().showMessage("Задача успешно завершена.", 4000)
+        self._update_header_for_current_state()
+
         if not is_background:
             self._force_reset_busy_state(task_id)
         elif task_id and hasattr(self, "_active_tasks") and isinstance(self._active_tasks, dict):
             self._active_tasks.pop(task_id, None)
+
+        # 4. Фон сцены (Scene Background) допускает фоновое сохранение в целевую неактивную сессию
+        is_scene_bg = bool(
+            (task and task.metadata and task.metadata.get("is_scene_background"))
+            or (isinstance(result, dict) and result.get("is_scene_background"))
+        )
+        if not same_session and not is_background and not is_scene_bg:
+            curr_sid = self.current_session.get("id") if getattr(self, "current_session", None) else None
+            logger.info(
+                f"[ContextIsolation] Пропущен UI-рендер результата задачи для сессии '{task_sess_id}' "
+                f"(текущая активная сессия: '{curr_sid}')"
+            )
+            return
 
         # 0. Ambiguity Gate: образ не распознан
         if isinstance(result, dict) and result.get("is_ambiguous"):
@@ -1551,6 +1622,13 @@ class ChatFlowControllerMixin:
         Детерминированно направляет поток в целевой контроллер режима без hasattr и теневого кода.
         """
         if getattr(self, "_is_switching_session", False):
+            return
+        if not self._is_task_for_current_session():
+            self._stream_token_buffer = ""
+            if hasattr(self, "_stream_art_filter") and self._stream_art_filter is not None:
+                self._stream_art_filter.reset()
+            self._turn_bubble = None
+            self._current_streaming_widget = None
             return
 
         if hasattr(self, "_stream_flush_timer") and self._stream_flush_timer is not None:

@@ -170,20 +170,6 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         if cloud_enabled:
             active_cfg = get_active_cloud_config(cfg)
             if active_cfg is not None:
-                if explicit_cloud and requested_model:
-                    parsed = parse_cloud_model_ref(requested_model)
-                    req_preset, req_mid = parsed if parsed else ("", "")
-                    if req_preset == active_cfg["preset"] and req_mid:
-                        resolved_same = resolve_cloud_config_for_ref(requested_model, cfg)
-                        if resolved_same is not None:
-                            return resolved_same
-                        active_copy = dict(active_cfg)
-                        active_copy["model_id"] = req_mid
-                        return active_copy
-                    if req_preset and get_cloud_key_for_preset(raw_cloud, req_preset):
-                        resolved_other = resolve_cloud_config_for_ref(requested_model, cfg)
-                        if resolved_other is not None:
-                            return resolved_other
                 return active_cfg
 
         if explicit_cloud and requested_model:

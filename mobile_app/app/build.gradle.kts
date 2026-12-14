@@ -77,6 +77,11 @@ dependencies {
     // Audio Playback (Media3 ExoPlayer)
     implementation("androidx.media3:media3-exoplayer:1.4.1")
 
+    // Security (EncryptedSharedPreferences AES256-GCM)
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
     // Markdown (GFM tables, headings, lists, links)
     implementation("com.mikepenz:multiplatform-markdown-renderer-m3:0.27.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

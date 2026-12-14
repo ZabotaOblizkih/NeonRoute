@@ -265,18 +265,26 @@ class AssistantFlowControllerMixin:
         if art_guidance is None:
             art_guidance = getattr(self, "_pre_routed_art_guidance", None)
 
-        model_name = None
-        if hasattr(self, "lm_combo") and self.lm_combo:
-            model_name = self.lm_combo.currentText().strip()
-        if not model_name:
-            _cfg_m = getattr(self, "app_config", {}) if isinstance(getattr(self, "app_config", None), dict) else {}
-            model_name = (
-                (self.current_session.get("model_id") if getattr(self, "current_session", None) else "")
-                or str(_cfg_m.get("assistant_model_name") or "").strip()
-                or getattr(self, "active_lms_model", "")
-                or getattr(self.lm_client, "_last_loaded_model_id", None)
-                or ""
-            )
+        from utils.config_manager import (
+            ConfigManager,
+            resolve_session_model,
+            resolve_session_thinking_override,
+        )
+        _cfg_m = getattr(self, "app_config", None)
+        _live_cfg = ConfigManager.load_config() or (_cfg_m if isinstance(_cfg_m, dict) else {})
+        _curr_sess_obj = getattr(self, "current_session", None)
+        _fallback_model = (
+            (self.lm_combo.currentText().strip() if hasattr(self, "lm_combo") and self.lm_combo else "")
+            or getattr(self, "active_lms_model", "")
+            or (getattr(self.lm_client, "_last_loaded_model_id", None) if getattr(self, "lm_client", None) else None)
+            or ""
+        )
+        model_name = resolve_session_model(
+            _curr_sess_obj,
+            mode="assistant",
+            cfg=_live_cfg,
+            fallback_model=_fallback_model,
+        )
         if model_name.startswith("default"):
             model_name = None
 
@@ -347,35 +355,28 @@ class AssistantFlowControllerMixin:
         else:
             source_tag = "Каскадный профиль (model_sampling_overrides / config.json / MODE_PROFILES)"
 
-        _model_lower = str(model_name or "").lower()
-        _is_thinking_model = any(m in _model_lower for m in THINKING_MODEL_KEYWORDS)
-        _thinking_mode = str(_app_cfg.get("thinking_mode", "auto")).lower()
-        _is_thinking_active = _is_thinking_model or (_thinking_mode == "on")
-        if _is_thinking_active and not is_custom:
-            xtc_prob = 0.0
-            if effective_max_tokens == 1024:
-                effective_max_tokens = MASTER_MAX_RESPONSE_TOKENS
-
         # Определение активного скилла для точечного сэмплинга
         sess_meta = curr_sess.get("metadata", {}) if isinstance(curr_sess, dict) else {}
         active_skill = (
             getattr(self, "active_assistant_skill", None)
             or (sess_meta.get("active_assistant_skill") if isinstance(sess_meta, dict) else None)
         )
+        from services.assistant_prompt_builder import AssistantPromptBuilder, IMAGE_GENERATION_SKILLS
         if not active_skill or active_skill == "auto":
-            from services.assistant_prompt_builder import AssistantPromptBuilder, IMAGE_GENERATION_SKILLS
             builder = AssistantPromptBuilder.get_instance()
             if builder and hasattr(builder, "router") and builder.router and _req:
                 routed_skill, _, _ = builder.router.route(_req)
                 if routed_skill:
                     active_skill = routed_skill
 
+        sess_thinking_override = resolve_session_thinking_override(_curr_sess_obj, model_name or "")
+        eff_explicit_thinking = enable_reasoning if enable_reasoning is not None else sess_thinking_override
         from services.assistant_flow import resolve_effective_thinking
         enable_thinking = resolve_effective_thinking(
             mode="assistant",
             model_name=model_name,
             active_skill=active_skill,
-            explicit_override=enable_reasoning
+            explicit_override=eff_explicit_thinking,
         )
 
         # Точечный override строго на время генерации SDXL (gallery / cinematic) в Фазе 1
@@ -385,6 +386,12 @@ class AssistantFlowControllerMixin:
             enable_thinking = False
             from services.assistant_prompt_builder import ART_DIRECTOR_ASSISTANT_JSON_SCHEMA
             art_response_format = ART_DIRECTOR_ASSISTANT_JSON_SCHEMA
+
+        _is_thinking_active = (enable_thinking is True)
+        if _is_thinking_active and not is_custom:
+            xtc_prob = 0.0
+            if effective_max_tokens == 1024:
+                effective_max_tokens = MASTER_MAX_RESPONSE_TOKENS
 
         if _should_art:
             target_max_tokens = 512
@@ -760,8 +767,10 @@ class AssistantFlowControllerMixin:
             messages.append({"role": "assistant", "content": f"[IMAGE_PROMPT: {previous_image_prompt}]"})
         messages.append({"role": "user", "content": full_prompt})
 
-        model_name = None
-        if hasattr(self, "lm_combo") and self.lm_combo:
+        from utils.config_manager import ConfigManager, get_mode_model_from_config
+        _live_cfg = ConfigManager.load_config()
+        model_name = get_mode_model_from_config(_live_cfg, "assistant") or None
+        if not model_name and hasattr(self, "lm_combo") and self.lm_combo:
             model_name = self.lm_combo.currentText().strip()
             if model_name.startswith("default"):
                 model_name = None
