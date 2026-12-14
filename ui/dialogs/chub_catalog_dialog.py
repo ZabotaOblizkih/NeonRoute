@@ -204,7 +204,7 @@ class ChubCatalogDialog(IsolatedFramelessDialog):
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setObjectName("ChubCatalogDialog")
-        self.setWindowTitle("🌐 Каталог Chub.ai — Сетка персонажей")
+        self.setWindowTitle("Каталог Chub.ai — Сетка персонажей")
         self.setModal(True)
 
         title_bar = FluentTitleBar(self)

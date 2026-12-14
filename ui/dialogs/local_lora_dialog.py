@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QPushButton, QDoubleSpinBox,
     QFileDialog,
 )
-from qfluentwidgets import FluentTitleBar
+from qfluentwidgets import FluentTitleBar, FluentIcon as FIF, IconWidget
 
 from config import FORGE_LORA_DIRS, DEFAULT_FORGE_LORA_DIR, LORA_REGISTRY_PATH
 from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
@@ -270,8 +270,16 @@ class LocalLoraDialog(IsolatedFramelessDialog):
         layout.setSpacing(10)
 
         # Header
-        self.lbl_header = QLabel("📁 ЛОКАЛЬНЫЕ LoRA ФАЙЛЫ (SD WebUI Forge)")
-        layout.addWidget(self.lbl_header)
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
+        header_icon = IconWidget(FIF.FOLDER, self)
+        header_icon.setFixedSize(18, 18)
+        header_row.addWidget(header_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_header = QLabel("ЛОКАЛЬНЫЕ LoRA ФАЙЛЫ (SD WebUI Forge)")
+        header_row.addWidget(self.lbl_header, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_row.addStretch(1)
+        layout.addLayout(header_row)
 
         # Search bar
         self.search_input = QLineEdit()

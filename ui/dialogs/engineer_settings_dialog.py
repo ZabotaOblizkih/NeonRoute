@@ -22,6 +22,7 @@ from qfluentwidgets import (
     PushButton,
     PrimaryPushButton,
     FluentIcon as FIF,
+    IconWidget,
 )
 
 from ui.common.palette_utils import extract_adaptive_palette
@@ -242,9 +243,17 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         # Header Title & Subtitle
         header_box = QVBoxLayout()
         header_box.setSpacing(3)
-        self.lbl_title = QLabel("🎯 ВЫБОР МОДЕЛЕЙ ДЛЯ РЕЖИМОВ", self.body_widget)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_icon = IconWidget(FIF.SPEED_MEDIUM, self.body_widget)
+        title_icon.setFixedSize(20, 20)
+        title_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_title = QLabel("ВЫБОР МОДЕЛЕЙ ДЛЯ РЕЖИМОВ", self.body_widget)
         self.lbl_title.setObjectName("header_title")
-        header_box.addWidget(self.lbl_title)
+        title_row.addWidget(self.lbl_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        header_box.addLayout(title_row)
 
         self.lbl_desc = QLabel(
             "Назначьте постоянные модели для каждого рабочего контура",
@@ -286,9 +295,13 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         lay_asst.setSpacing(6)
 
         hdr_asst = QHBoxLayout()
-        lbl_asst_title = QLabel("💬 Ассистент (Элария)", self.card_asst)
+        hdr_asst.setSpacing(8)
+        asst_icon = IconWidget(FIF.CHAT, self.card_asst)
+        asst_icon.setFixedSize(18, 18)
+        hdr_asst.addWidget(asst_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        lbl_asst_title = QLabel("Ассистент (Элария)", self.card_asst)
         lbl_asst_title.setProperty("class", "card_title")
-        hdr_asst.addWidget(lbl_asst_title)
+        hdr_asst.addWidget(lbl_asst_title, 0, Qt.AlignmentFlag.AlignVCenter)
         hdr_asst.addStretch()
         lay_asst.addLayout(hdr_asst)
 
@@ -310,9 +323,13 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         lay_rp.setSpacing(6)
 
         hdr_rp = QHBoxLayout()
-        lbl_rp_title = QLabel("🎭 Ролевой чат (Tavern / RP)", self.card_rp)
+        hdr_rp.setSpacing(8)
+        rp_icon = IconWidget(FIF.MESSAGE, self.card_rp)
+        rp_icon.setFixedSize(18, 18)
+        hdr_rp.addWidget(rp_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        lbl_rp_title = QLabel("Ролевой чат (Tavern / RP)", self.card_rp)
         lbl_rp_title.setProperty("class", "card_title")
-        hdr_rp.addWidget(lbl_rp_title)
+        hdr_rp.addWidget(lbl_rp_title, 0, Qt.AlignmentFlag.AlignVCenter)
         hdr_rp.addStretch()
         lay_rp.addLayout(hdr_rp)
 
@@ -334,9 +351,13 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
         lay_eng.setSpacing(6)
 
         hdr_eng = QHBoxLayout()
-        lbl_eng_title = QLabel("🛠️ Инженер песочницы (Agentic Coding)", self.card_eng)
+        hdr_eng.setSpacing(8)
+        eng_icon = IconWidget(FIF.DEVELOPER_TOOLS, self.card_eng)
+        eng_icon.setFixedSize(18, 18)
+        hdr_eng.addWidget(eng_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        lbl_eng_title = QLabel("Инженер песочницы (Agentic Coding)", self.card_eng)
         lbl_eng_title.setProperty("class", "card_title")
-        hdr_eng.addWidget(lbl_eng_title)
+        hdr_eng.addWidget(lbl_eng_title, 0, Qt.AlignmentFlag.AlignVCenter)
         hdr_eng.addStretch()
         lay_eng.addLayout(hdr_eng)
 

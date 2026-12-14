@@ -1873,16 +1873,24 @@ class SettingsDialog(FramelessDialog):
         layout.setContentsMargins(28, 20, 28, 24)
         layout.setSpacing(16)
 
-        hdr = SubtitleLabel("⚙️ Параметры системы и моделей", container)
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        hdr_icon = IconWidget(FIF.SETTING, container)
+        hdr_icon.setFixedSize(22, 22)
+        hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr = SubtitleLabel("Параметры системы и моделей", container)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
-        layout.addWidget(hdr)
+        hdr_row.addWidget(hdr, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+        layout.addLayout(hdr_row)
 
         desc = CaptionLabel("Управление моделями инференса, профилями пользователей, базой знаний и скиллами", container)
         desc.setStyleSheet("color: #94A3B8; font-size: 13px; margin-bottom: 4px;")
         layout.addWidget(desc)
 
         # Группа 1: Нейросетевые модели и инференс
-        group_models = SettingCardGroup("🧠 Нейросетевые модели и инференс", container)
+        group_models = SettingCardGroup("Нейросетевые модели и инференс", container)
 
         self.card_engineer_settings = PushSettingCard(
             text="Выбрать",
@@ -1955,7 +1963,7 @@ class SettingsDialog(FramelessDialog):
         layout.addWidget(group_models)
 
         # Группа 2: Базы знаний и персонализация
-        group_knowledge = SettingCardGroup("📚 Базы знаний и персонализация", container)
+        group_knowledge = SettingCardGroup("Базы знаний и персонализация", container)
 
         self.card_asst_settings = PushSettingCard(
             text="Настроить",
@@ -2032,9 +2040,17 @@ class SettingsDialog(FramelessDialog):
         layout.setContentsMargins(28, 20, 28, 24)
         layout.setSpacing(16)
 
-        hdr = SubtitleLabel("🎨 Внешний вид и оформление", container)
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        hdr_icon = IconWidget(FIF.PALETTE, container)
+        hdr_icon.setFixedSize(22, 22)
+        hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr = SubtitleLabel("Внешний вид и оформление", container)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
-        layout.addWidget(hdr)
+        hdr_row.addWidget(hdr, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+        layout.addLayout(hdr_row)
 
         desc = CaptionLabel("Настройка фонового изображения, затемнения обоев и масштабирования текста", container)
         desc.setStyleSheet("color: #94A3B8; font-size: 13px; margin-bottom: 4px;")
@@ -2125,9 +2141,17 @@ class SettingsDialog(FramelessDialog):
         layout.setContentsMargins(28, 20, 28, 24)
         layout.setSpacing(16)
 
-        hdr = SubtitleLabel("💬 Диалоги и управление сессиями", container)
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        hdr_icon = IconWidget(FIF.CHAT, container)
+        hdr_icon.setFixedSize(22, 22)
+        hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr = SubtitleLabel("Диалоги и управление сессиями", container)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
-        layout.addWidget(hdr)
+        hdr_row.addWidget(hdr, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+        layout.addLayout(hdr_row)
 
         desc = CaptionLabel("Управление сессиями, глобальными параметрами генерации и медиа архивами", container)
         desc.setStyleSheet("color: #94A3B8; font-size: 13px; margin-bottom: 4px;")
@@ -2247,9 +2271,17 @@ class SettingsDialog(FramelessDialog):
         layout.setContentsMargins(28, 20, 28, 24)
         layout.setSpacing(16)
 
-        hdr = SubtitleLabel("❓ Справка и системная информация", container)
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        hdr_icon = IconWidget(FIF.HELP, container)
+        hdr_icon.setFixedSize(22, 22)
+        hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr = SubtitleLabel("Справка и системная информация", container)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
-        layout.addWidget(hdr)
+        hdr_row.addWidget(hdr, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+        layout.addLayout(hdr_row)
 
         desc = CaptionLabel("Аудит зависимостей окружения, справочник горячих клавиш и сведения о системе", container)
         desc.setStyleSheet("color: #94A3B8; font-size: 13px; margin-bottom: 4px;")
@@ -2430,10 +2462,18 @@ class SettingsDialog(FramelessDialog):
         layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
 
-        hdr = SubtitleLabel("☁️ Настройка облачных моделей", container)
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        hdr_icon = IconWidget(FIF.CLOUD, container)
+        hdr_icon.setFixedSize(22, 22)
+        hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr = SubtitleLabel("Настройка облачных моделей", container)
         hdr.setWordWrap(True)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
-        layout.addWidget(hdr)
+        hdr_row.addWidget(hdr, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+        layout.addLayout(hdr_row)
 
         desc = CaptionLabel(
             "Подключение OpenAI-compatible API (OpenRouter, Gemini AI Studio, Groq, Cerebras, Mistral, Hugging Face, DeepSeek, OpenAI) и бесплатные модели",
@@ -3820,10 +3860,18 @@ class SettingsDialog(FramelessDialog):
         layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
 
-        hdr = SubtitleLabel("🖼️ Облачные модели генерации изображения", container)
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        hdr_icon = IconWidget(FIF.PHOTO, container)
+        hdr_icon.setFixedSize(22, 22)
+        hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr = SubtitleLabel("Облачные модели генерации изображения", container)
         hdr.setWordWrap(True)
         hdr.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 20px;")
-        layout.addWidget(hdr)
+        hdr_row.addWidget(hdr, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+        layout.addLayout(hdr_row)
 
         desc = CaptionLabel(
             "Облачная генерация артов, фонов сцен и иллюстраций (Cloudflare Workers AI, Pollinations, Hugging Face, Gemini Nano Banana, OpenRouter, Together, OpenAI) вместо локального SD WebUI Forge",

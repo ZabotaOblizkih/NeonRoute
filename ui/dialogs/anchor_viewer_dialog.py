@@ -52,7 +52,7 @@ class AnchorViewerDialog(FramelessDialog):
         # Совместимость с кодом, который обращается к self.widget
         self.widget = self
 
-        self.setWindowTitle("⚓ Якорь сцены (Depth-0 Директива)")
+        self.setWindowTitle("Якорь сцены (Depth-0 Директива)")
         self.resize(680, 480)
         self.setMinimumSize(580, 380)
         self.setObjectName("AnchorViewerDialog")

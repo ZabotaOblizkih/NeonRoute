@@ -34,7 +34,7 @@ def test_prompt_viewer_dialog_initialization_and_window_status(qapp):
 
     # Contract: Dialog must be a top-level FramelessDialog window to avoid modal popup deadlock
     assert dialog.isWindow() is True
-    assert dialog.windowTitle() == "📜 Системный промпт карточки"
+    assert dialog.windowTitle() == "Системный промпт карточки"
     assert "Элейна" in dialog.prompt_edit.toPlainText()
     assert dialog.get_configured_prompt() is None  # Matches default -> None
 
@@ -64,7 +64,7 @@ def test_anchor_viewer_dialog_initialization_and_window_status(qapp):
 
     # Contract: Dialog must be a top-level FramelessDialog window
     assert dialog.isWindow() is True
-    assert dialog.windowTitle() == "⚓ Якорь сцены (Depth-0 Директива)"
+    assert dialog.windowTitle() == "Якорь сцены (Depth-0 Директива)"
     assert dialog.get_configured_anchor() is None
 
     # Editing anchor

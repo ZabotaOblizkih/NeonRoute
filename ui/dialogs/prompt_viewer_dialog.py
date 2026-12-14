@@ -88,7 +88,7 @@ class PromptViewerDialog(FramelessDialog):
         # Совместимость с кодом, который обращается к self.widget
         self.widget = self
 
-        self.setWindowTitle("📜 Системный промпт карточки")
+        self.setWindowTitle("Системный промпт карточки")
         self.resize(780, 640)
         self.setMinimumSize(640, 500)
         self.setObjectName("PromptViewerDialog")

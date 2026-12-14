@@ -39,6 +39,7 @@ from qfluentwidgets import (
     ToolTipFilter,
     ToolTipPosition,
     FluentIcon as FIF,
+    IconWidget,
 )
 
 from config import CHARACTERS_DIR
@@ -143,9 +144,9 @@ class CampaignInfoDialog(QDialog):
         header = QHBoxLayout()
         header.setSpacing(10)
         is_env = getattr(self.card, "is_environment", False) if self.card else False
-        self.icon_lbl = QLabel("🌐" if is_env else "📜", self)
-        self.icon_lbl.setStyleSheet("font-size: 20px;")
-        header.addWidget(self.icon_lbl)
+        self.icon_widget = IconWidget(FIF.GLOBE if is_env else FIF.LIBRARY, self)
+        self.icon_widget.setFixedSize(20, 20)
+        header.addWidget(self.icon_widget)
 
         title_prefix = "Сводка окружения и мира" if is_env else "Сводка кампании"
         self.title_lbl = QLabel(f"{title_prefix}: {card_name}", self)
@@ -252,8 +253,8 @@ class CampaignInfoDialog(QDialog):
             card_name = getattr(self.card, "name", "Без имени") or "Без имени"
             title_prefix = "Сводка окружения и мира" if is_env else "Сводка кампании"
             self.title_lbl.setText(f"{title_prefix}: {card_name}")
-        if hasattr(self, "icon_lbl"):
-            self.icon_lbl.setText("🌐" if is_env else "📜")
+        if hasattr(self, "icon_widget"):
+            self.icon_widget.setIcon(FIF.GLOBE if is_env else FIF.LIBRARY)
 
         # Focus companion of the party
         party = RPCastManager.get_party_companions(cast_data)

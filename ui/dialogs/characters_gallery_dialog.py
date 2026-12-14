@@ -40,6 +40,7 @@ from qfluentwidgets import (
     LineEdit,
     CheckBox,
     FluentIcon as FIF,
+    IconWidget,
 )
 
 from config import CHARACTERS_DIR, DATA_DIR
@@ -592,9 +593,17 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
         body_layout.setSpacing(12)
 
         # Header title
-        header_lbl = QLabel("🎴 ГАЛЕРЕЯ ПЕРСОНАЖЕЙ")
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
+        header_icon = IconWidget(FIF.PEOPLE, self.body_widget)
+        header_icon.setFixedSize(20, 20)
+        header_row.addWidget(header_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_lbl = QLabel("ГАЛЕРЕЯ ПЕРСОНАЖЕЙ")
         header_lbl.setObjectName("HeaderTitle")
-        body_layout.addWidget(header_lbl)
+        header_row.addWidget(header_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_row.addStretch(1)
+        body_layout.addLayout(header_row)
 
         # Main splitter (Left: List, Right: Editor)
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -752,7 +761,7 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
         dna_header_layout.setContentsMargins(0, 0, 0, 2)
         dna_header_layout.setSpacing(8)
 
-        self.lbl_dna_title = QLabel("🎨 ВНЕШНОСТЬ И ДЕТАЛИ ОБРАЗА (STABLE DIFFUSION):")
+        self.lbl_dna_title = QLabel("ВНЕШНОСТЬ И ДЕТАЛИ ОБРАЗА (STABLE DIFFUSION):")
         self.lbl_dna_title.setObjectName("DnaTitleLabel")
         dna_header_layout.addWidget(self.lbl_dna_title)
 
@@ -949,9 +958,7 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
         sec_lore_layout = QVBoxLayout(self.sec_lore_entries)
         sec_lore_layout.setContentsMargins(0, 0, 0, 0)
         sec_lore_layout.setSpacing(6)
-        self.lbl_lore_header = QLabel("📚 СТАТЬИ СПРАВОЧНИКА / ЛОРБУКА:")
-        self.lbl_lore_header.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
-        sec_lore_layout.addWidget(self.lbl_lore_header)
+        self.lbl_lore_header = QLabel("СТАТЬИ СПРАВОЧНИКА / ЛОРБУКА:")
         self.lbl_lore_header.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
         sec_lore_layout.addWidget(self.lbl_lore_header)
 
@@ -1450,7 +1457,7 @@ class CharactersGalleryDialog(IsolatedFramelessDialog, GalleryDnaPartyMixin, Gal
                     f"<span style='color:#64748B; font-size:10px;'>[Ключи: {html.escape(keys_str or 'всегда активна')}]</span></div>"
                     f"<div style='color:#94A3B8; margin-top:2px;'>{html.escape(preview)}</div></div>"
                 )
-            self.lbl_lore_header.setText(f"📚 СТАТЬИ СПРАВОЧНИКА / ЛОРБУКА ({len(active_entries)} записей):")
+            self.lbl_lore_header.setText(f"СТАТЬИ СПРАВОЧНИКА / ЛОРБУКА ({len(active_entries)} записей):")
             self.input_lore_preview.setHtml("".join(lore_blocks))
             self.sec_lore_entries.setVisible(True)
         else:

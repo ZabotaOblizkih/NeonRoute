@@ -7,9 +7,9 @@ Modernized with QFluentWidgets components and Soft Card aesthetics under Agentru
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QCursor, QColor
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QPushButton, QFrame, QLabel, QGraphicsDropShadowEffect
+    QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QFrame, QLabel, QGraphicsDropShadowEffect
 )
-from qfluentwidgets import TransparentPushButton
+from qfluentwidgets import TransparentPushButton, FluentIcon as FIF, IconWidget
 
 
 class NewChatDialog(QDialog):
@@ -114,7 +114,8 @@ class NewChatDialog(QDialog):
         btn_rp = self._create_mode_card(
             container=container,
             object_name="ModeCard_rp",
-            title="🎭  РП Чат",
+            title="РП Чат",
+            icon=FIF.MESSAGE,
             subtitle="Погружение в историю и отыгрыш ролей",
             on_click=lambda: self._select_mode("rp")
         )
@@ -124,7 +125,8 @@ class NewChatDialog(QDialog):
         btn_assistant = self._create_mode_card(
             container=container,
             object_name="ModeCard_assistant",
-            title="💬  Ассистент",
+            title="Ассистент",
+            icon=FIF.CHAT,
             subtitle="Умный диалог, генерация и анализ",
             on_click=lambda: self._select_mode("assistant")
         )
@@ -134,7 +136,8 @@ class NewChatDialog(QDialog):
         btn_engineer = self._create_mode_card(
             container=container,
             object_name="ModeCard_engineer",
-            title="🛠️  Инженер",
+            title="Инженер",
+            icon=FIF.DEVELOPER_TOOLS,
             subtitle="Автономный код, запуск и разработка",
             on_click=lambda: self._select_mode("engineer")
         )
@@ -156,7 +159,8 @@ class NewChatDialog(QDialog):
         object_name: str,
         title: str,
         subtitle: str,
-        on_click
+        on_click,
+        icon=None,
     ) -> QPushButton:
         btn = QPushButton(container)
         btn.setObjectName(object_name)
@@ -168,11 +172,21 @@ class NewChatDialog(QDialog):
         card_layout.setContentsMargins(12, 8, 12, 8)
         card_layout.setSpacing(4)
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        if icon is not None:
+            icon_w = IconWidget(icon, btn)
+            icon_w.setFixedSize(16, 16)
+            icon_w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            title_row.addWidget(icon_w, 0, Qt.AlignmentFlag.AlignVCenter)
         title_lbl = QLabel(title, btn)
         title_lbl.setMinimumHeight(20)
         title_lbl.setStyleSheet("color: #F1F5F9; font-family: 'Inter', 'Segoe UI', sans-serif; font-size: 13px; font-weight: 500; background: transparent;")
         title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        card_layout.addWidget(title_lbl)
+        title_row.addWidget(title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        card_layout.addLayout(title_row)
 
         sub_lbl = QLabel(subtitle, btn)
         sub_lbl.setMinimumHeight(16)

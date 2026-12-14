@@ -28,6 +28,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     SmoothScrollDelegate,
     FluentIcon as FIF,
+    IconWidget,
 )
 
 from services.session_manager import get_default_sampling_params
@@ -154,7 +155,7 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self._context_changed_by_autofill = False
         self._init_context_hardware_info()
 
-        title_prefix = "🎛️ Глобальные параметры по умолчанию" if is_global_defaults else "⚙️ Настройки модели"
+        title_prefix = "Глобальные параметры по умолчанию" if is_global_defaults else "Настройки модели"
         self.setWindowTitle(f"{title_prefix} — Сэмплинг")
         self.resize(540, 680)
         self.setMinimumSize(480, 560)
@@ -399,11 +400,27 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         header_top_row.setSpacing(8)
         header_box = QVBoxLayout()
         header_box.setSpacing(3)
-        mode_desc = "🎭 Ролевой чат" if self.mode == "roleplay" else ("⚡ Инженер" if self.is_engineer_mode else "💬 Ассистент")
+        if self.mode == "roleplay":
+            mode_desc = "Ролевой чат"
+            mode_icon = FIF.MESSAGE
+        elif self.is_engineer_mode:
+            mode_desc = "Инженер"
+            mode_icon = FIF.DEVELOPER_TOOLS
+        else:
+            mode_desc = "Ассистент"
+            mode_icon = FIF.CHAT
         main_title = f"Параметры по умолчанию ({mode_desc})" if self.is_global_defaults else f"Параметры сэмплинга ({mode_desc})"
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_icon = IconWidget(mode_icon, body_widget)
+        title_icon.setFixedSize(20, 20)
+        title_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         self.lbl_title = QLabel(main_title, body_widget)
         self.lbl_title.setObjectName("header_title")
-        header_box.addWidget(self.lbl_title)
+        title_row.addWidget(self.lbl_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        header_box.addLayout(title_row)
 
         sub_msg = (
             "Будут применяться ко всем новым создаваемым диалогам в этом режиме."

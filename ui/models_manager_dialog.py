@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog, ConfirmDialog as MessageBox
 from qfluentwidgets import (
     FluentTitleBar,
+    IconWidget,
     LineEdit,
     SearchLineEdit,
     ComboBox,
@@ -377,7 +378,13 @@ class ModelsManagerDialog(
         # 1. Header
         hdr_layout = QVBoxLayout()
         hdr_layout.setSpacing(3)
-        title_lbl = QLabel("🎨 МОДЕЛИ ГЕНЕРАЦИИ, ПАРАМЕТРЫ ПАЙПЛАЙНА И РОУТИНГ", self)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_icon = IconWidget(FIF.PALETTE, self)
+        title_icon.setFixedSize(20, 20)
+        title_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_lbl = QLabel("МОДЕЛИ ГЕНЕРАЦИИ, ПАРАМЕТРЫ ПАЙПЛАЙНА И РОУТИНГ", self)
         title_lbl.setStyleSheet("""
             font-size: 15px;
             font-weight: 700;
@@ -385,7 +392,9 @@ class ModelsManagerDialog(
             color: #F8FAFC;
             font-family: 'Segoe UI', -apple-system, sans-serif;
         """)
-        hdr_layout.addWidget(title_lbl)
+        title_row.addWidget(title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        hdr_layout.addLayout(title_row)
 
         sub_lbl = QLabel(
             "Управление моделями Stable Diffusion Forge, точная настройка параметров генерации "
@@ -476,7 +485,7 @@ class ModelsManagerDialog(
         right_layout.setContentsMargins(16, 14, 16, 14)
         right_layout.setSpacing(12)
 
-        lbl_edit_title = QLabel("⚙️ ПАРАМЕТРЫ МОДЕЛИ И ПАЙПЛАЙНА", right_container)
+        lbl_edit_title = QLabel("ПАРАМЕТРЫ МОДЕЛИ И ПАЙПЛАЙНА", right_container)
         lbl_edit_title.setStyleSheet("font-size: 13px; font-weight: 700; color: #FFFFFF;")
         right_layout.addWidget(lbl_edit_title)
 
@@ -554,7 +563,7 @@ class ModelsManagerDialog(
         pipe_layout.setContentsMargins(12, 10, 12, 10)
         pipe_layout.setSpacing(10)
 
-        lbl_pipe_hdr = QLabel("🎛️ ПАРАМЕТРЫ РЕНДЕРА SD WEBUI FORGE", card_pipeline)
+        lbl_pipe_hdr = QLabel("ПАРАМЕТРЫ РЕНДЕРА SD WEBUI FORGE", card_pipeline)
         lbl_pipe_hdr.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {self._current_palette['group_title']}; letter-spacing: 0.8px;")
         pipe_layout.addWidget(lbl_pipe_hdr)
 
@@ -757,7 +766,7 @@ class ModelsManagerDialog(
         rout_layout.setContentsMargins(12, 10, 12, 10)
         rout_layout.setSpacing(8)
 
-        lbl_rout_hdr = QLabel("🧠 СЕМАНТИЧЕСКИЙ РОУТИНГ И ПОДСКАЗКИ ДЛЯ LLM", card_routing)
+        lbl_rout_hdr = QLabel("СЕМАНТИЧЕСКИЙ РОУТИНГ И ПОДСКАЗКИ ДЛЯ LLM", card_routing)
         lbl_rout_hdr.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {self._current_palette['group_title']}; letter-spacing: 0.8px;")
         rout_layout.addWidget(lbl_rout_hdr)
 
@@ -791,7 +800,7 @@ class ModelsManagerDialog(
         test_layout.setContentsMargins(14, 10, 14, 10)
         test_layout.setSpacing(8)
 
-        test_title = QLabel("🧪 ПРОВЕРКА РОУТИНГА FASTEMBED НА CPU (СЕМАНТИЧЕСКИЙ ТЕСТ)", test_panel)
+        test_title = QLabel("ПРОВЕРКА РОУТИНГА FASTEMBED НА CPU (СЕМАНТИЧЕСКИЙ ТЕСТ)", test_panel)
         test_title.setStyleSheet("font-size: 11px; font-weight: 700; color: #A855F7; letter-spacing: 0.8px;")
         test_layout.addWidget(test_title)
 

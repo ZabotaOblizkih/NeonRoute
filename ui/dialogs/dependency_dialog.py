@@ -27,6 +27,7 @@ from qfluentwidgets import (
     ProgressBar,
     CaptionLabel,
     FluentIcon as FIF,
+    IconWidget,
 )
 
 from services.environment_doctor import EnvironmentDoctor, PipInstallWorker
@@ -210,9 +211,17 @@ class DependencyDialog(IsolatedFramelessDialog):
         header_layout = QVBoxLayout()
         header_layout.setSpacing(2)
 
-        h_lbl = QLabel("🛠️ Диагностика окружения и компонентов", body_widget)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_icon = IconWidget(FIF.DEVELOPER_TOOLS, body_widget)
+        title_icon.setFixedSize(20, 20)
+        title_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        h_lbl = QLabel("Диагностика окружения и компонентов", body_widget)
         h_lbl.setStyleSheet("font-size: 18px; font-weight: 700; color: #F8FAFC;")
-        header_layout.addWidget(h_lbl)
+        title_row.addWidget(h_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        header_layout.addLayout(title_row)
 
         sub_lbl = CaptionLabel(
             "Проверка необходимых Python-библиотек и утилит для автономной работы режима «Инженер»",

@@ -310,7 +310,7 @@ class ForgeSettingsDialog(IsolatedFramelessDialog):
         header_icon.setFixedSize(22, 22)
         header_layout.addWidget(header_icon)
 
-        title_label = QLabel("🎨 НАСТРОЙКИ SD FORGE", self.body_widget)
+        title_label = QLabel("НАСТРОЙКИ SD FORGE", self.body_widget)
         title_label.setObjectName("dialogTitle")
         header_layout.addWidget(title_label)
         header_layout.addStretch()

@@ -86,3 +86,5 @@ mobile_app/*.iml
 mobile_app/**/*.iml
 *.apk
 *.aab
+
+_audit_tmp/

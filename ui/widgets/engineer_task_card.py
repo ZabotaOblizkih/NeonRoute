@@ -263,11 +263,11 @@ class EngineerSpoilerWidget(QFrame):
         self.chevron_btn.clicked.connect(self.toggle)
         header_layout.addWidget(self.chevron_btn)
 
-        self.title_lbl = StrongBodyLabel("💭 Архитектура и анализ", self.header_widget)
+        self.title_lbl = StrongBodyLabel("Архитектура и анализ", self.header_widget)
         self.title_lbl.setStyleSheet("color: #CBD5E1; font-size: 12px; font-weight: 600; background: transparent;")
         header_layout.addWidget(self.title_lbl)
 
-        self.status_lbl = CaptionLabel("· 🧠 Формирование плана...", self.header_widget)
+        self.status_lbl = CaptionLabel("· Формирование плана...", self.header_widget)
         self.status_lbl.setStyleSheet("color: #38BDF8; font-size: 11px; background: transparent;")
         header_layout.addWidget(self.status_lbl)
 
@@ -384,7 +384,7 @@ class EngineerSpoilerWidget(QFrame):
         sb = self.text_browser.verticalScrollBar()
         if sb:
             sb.setValue(sb.maximum())
-        self.set_status_text("🧠 Формирование плана...", is_active=True)
+        self.set_status_text("Формирование плана...", is_active=True)
 
         if self._is_collapsed:
             self.set_collapsed(False, animated=False)
@@ -632,7 +632,7 @@ class EngineerTaskCardWidget(QWidget):
         self.files_layout.setSpacing(4)
 
         # Заголовок ленты шагов
-        self.stepper_title = CaptionLabel("📋 Выполнение шагов:", self.files_container)
+        self.stepper_title = CaptionLabel("Выполнение шагов:", self.files_container)
         self.stepper_title.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600; background: transparent;")
         self.files_layout.addWidget(self.stepper_title)
 
@@ -730,7 +730,7 @@ class EngineerTaskCardWidget(QWidget):
 
             self._captured_plan = clean_plan
             self.spoiler.setVisible(True)
-            self.spoiler.set_plan_text(clean_plan, title="💭 Архитектура и анализ")
+            self.spoiler.set_plan_text(clean_plan, title="Архитектура и анализ")
             self.spoiler.set_collapsed(True, status="✅ Архитектурный план утверждён")
 
             m_status = re.search(r'(⏳\s*\*.*?\*)', raw_in)
@@ -751,12 +751,12 @@ class EngineerTaskCardWidget(QWidget):
 
             if think_body:
                 self.spoiler.setVisible(True)
-                self.spoiler.set_plan_text(think_body, title="💭 Архитектура и анализ")
+                self.spoiler.set_plan_text(think_body, title="Архитектура и анализ")
                 if "</think>" in raw_in:
                     self.spoiler.set_collapsed(True, status="✅ Анализ завершён")
                     self.mark_completed()
                 else:
-                    self.spoiler.set_collapsed(False, status="🧠 Формирование плана...")
+                    self.spoiler.set_collapsed(False, status="Формирование плана...")
             else:
                 self.spoiler.setVisible(False)
 
@@ -775,8 +775,8 @@ class EngineerTaskCardWidget(QWidget):
             effective_plan = plan_body or self._captured_plan
             if effective_plan:
                 self.spoiler.setVisible(True)
-                self.spoiler.set_plan_text(effective_plan, title="💭 Архитектура решения")
-                self.spoiler.set_collapsed(True, status="▶ 💭 Архитектура решения · [Развернуть]")
+                self.spoiler.set_plan_text(effective_plan, title="Архитектура решения")
+                self.spoiler.set_collapsed(True, status="▶ Архитектура решения · [Развернуть]")
             else:
                 self.spoiler.setVisible(False)
 
@@ -789,8 +789,8 @@ class EngineerTaskCardWidget(QWidget):
         if self._has_detected_tools or self._captured_plan or self.file_paths:
             if self._captured_plan:
                 self.spoiler.setVisible(True)
-                self.spoiler.set_plan_text(self._captured_plan, title="💭 Архитектура решения")
-                self.spoiler.set_collapsed(True, status="▶ 💭 Архитектура решения · [Развернуть]")
+                self.spoiler.set_plan_text(self._captured_plan, title="Архитектура решения")
+                self.spoiler.set_collapsed(True, status="▶ Архитектура решения · [Развернуть]")
             clean_summary = self._clean_tool_tags(raw_in).strip()
             self._set_summary_text(clean_summary)
             self.mark_completed()
@@ -821,13 +821,13 @@ class EngineerTaskCardWidget(QWidget):
             if m_think:
                 think_body = m_think.group(1).strip()
                 self.spoiler.setVisible(True)
-                self.spoiler.set_plan_text(think_body, title="💭 Архитектура и анализ")
+                self.spoiler.set_plan_text(think_body, title="Архитектура и анализ")
                 if "</think>" in self.raw_text:
                     self.spoiler.set_collapsed(True, status="✅ Анализ завершён")
                     after_think = self.raw_text.split("</think>", 1)[1].strip()
                     self._set_summary_text(after_think)
                 else:
-                    self.spoiler.set_collapsed(False, status="🧠 Формирование плана...")
+                    self.spoiler.set_collapsed(False, status="Формирование плана...")
             return
 
         # Если <think> нет, проверяем маркеры тулов
@@ -838,17 +838,17 @@ class EngineerTaskCardWidget(QWidget):
             if plan_body:
                 self._captured_plan = plan_body
                 self.spoiler.setVisible(True)
-                self.spoiler.set_plan_text(plan_body, title="💭 Архитектура решения")
+                self.spoiler.set_plan_text(plan_body, title="Архитектура решения")
                 if not self.spoiler.is_collapsed:
-                    self.spoiler.set_collapsed(True, status="▶ 💭 Архитектура решения · [Развернуть]")
+                    self.spoiler.set_collapsed(True, status="▶ Архитектура решения · [Развернуть]")
             after_text = self._extract_after_tools_text(self.raw_text, tool_pos)
             self._set_summary_text(after_text)
             return
 
         # До появления первого тула весь стриминг плана держится в открытом спойлере
         self.spoiler.setVisible(True)
-        self.spoiler.set_plan_title("💭 Архитектура и анализ")
-        self.spoiler.set_status_text("🧠 Формирование плана...", is_active=True)
+        self.spoiler.set_plan_title("Архитектура и анализ")
+        self.spoiler.set_status_text("Формирование плана...", is_active=True)
         self.spoiler.append_plan_chunk(chunk)
         self.summary_browser.setVisible(False)
         self._update_bubble_geometry()

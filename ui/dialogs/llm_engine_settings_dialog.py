@@ -74,7 +74,7 @@ class LLMEngineSettingsDialog(FramelessDialog):
 
     HINTS_DATA = {
         "q8_0": {
-            "title": "🟢 Q8_0 — Оптимальный баланс (Рекомендуется)",
+            "title": "Q8_0 — Оптимальный баланс (Рекомендуется)",
             "title_color": "#10B981",
             "border_color": "rgba(16, 185, 129, 0.35)",
             "bg_color": "rgba(16, 185, 129, 0.08)",
@@ -84,7 +84,7 @@ class LLMEngineSettingsDialog(FramelessDialog):
             "side_color": "#10B981",
         },
         "q8_0_q4_0": {
-            "title": "💎 Q8_0 / Q4_0 — Асимметричный баланс (Ключи Q8 / Значения Q4)",
+            "title": "Q8_0 / Q4_0 — Асимметричный баланс (Ключи Q8 / Значения Q4)",
             "title_color": "#06B6D4",
             "border_color": "rgba(6, 182, 212, 0.35)",
             "bg_color": "rgba(6, 182, 212, 0.08)",
@@ -94,7 +94,7 @@ class LLMEngineSettingsDialog(FramelessDialog):
             "side_color": "#06B6D4",
         },
         "q4_0": {
-            "title": "🟡 Q4_0 — Экстремальная экономия памяти",
+            "title": "Q4_0 — Экстремальная экономия памяти",
             "title_color": "#F59E0B",
             "border_color": "rgba(245, 158, 11, 0.35)",
             "bg_color": "rgba(245, 158, 11, 0.08)",
@@ -104,7 +104,7 @@ class LLMEngineSettingsDialog(FramelessDialog):
             "side_color": "#FB923C",
         },
         "f16": {
-            "title": "⚪ FP16 — Без сжатия (Студийная точность)",
+            "title": "FP16 — Без сжатия (Студийная точность)",
             "title_color": "#CBD5E1",
             "border_color": "rgba(148, 163, 184, 0.30)",
             "bg_color": "rgba(148, 163, 184, 0.06)",
@@ -399,7 +399,7 @@ class LLMEngineSettingsDialog(FramelessDialog):
         header_icon.setFixedSize(22, 22)
         header_layout.addWidget(header_icon)
 
-        title_label = QLabel("⚡ НАСТРОЙКИ ДВИЖКА LLM", self.body_widget)
+        title_label = QLabel("НАСТРОЙКИ ДВИЖКА LLM", self.body_widget)
         title_label.setObjectName("dialogTitle")
         header_layout.addWidget(title_label)
         header_layout.addStretch()
@@ -579,9 +579,17 @@ class LLMEngineSettingsDialog(FramelessDialog):
         hint_layout.setContentsMargins(16, 14, 16, 14)
         hint_layout.setSpacing(8)
 
+        hint_title_row = QHBoxLayout()
+        hint_title_row.setContentsMargins(0, 0, 0, 0)
+        hint_title_row.setSpacing(8)
+        self.hint_icon_widget = IconWidget(FIF.SETTING, self.hint_card)
+        self.hint_icon_widget.setFixedSize(18, 18)
+        hint_title_row.addWidget(self.hint_icon_widget, 0, Qt.AlignmentFlag.AlignVCenter)
         self.hint_title_lbl = BodyLabel("", self.hint_card)
         self.hint_title_lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
-        hint_layout.addWidget(self.hint_title_lbl)
+        hint_title_row.addWidget(self.hint_title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        hint_title_row.addStretch(1)
+        hint_layout.addLayout(hint_title_row)
 
         self.hint_budget_lbl = CaptionLabel("", self.hint_card)
         self.hint_budget_lbl.setStyleSheet("color: #00F0FF; font-weight: 600; font-size: 11px;")
@@ -801,6 +809,13 @@ class LLMEngineSettingsDialog(FramelessDialog):
         """Реактивное обновление текстов и цветов карточки-подсказки."""
         data = self.HINTS_DATA.get(kv_key, self.HINTS_DATA["q8_0"])
 
+        hint_icons = {
+            "q8_0": FIF.ACCEPT,
+            "q8_0_q4_0": FIF.SPEED_HIGH,
+            "q4_0": FIF.SAVE,
+            "f16": FIF.FONT,
+        }
+        self.hint_icon_widget.setIcon(hint_icons.get(kv_key, FIF.SETTING))
         self.hint_title_lbl.setText(data["title"])
         self.hint_title_lbl.setStyleSheet(f"font-weight: bold; font-size: 13px; color: {data['title_color']};")
 

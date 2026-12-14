@@ -27,6 +27,8 @@ from qfluentwidgets import (
     PushButton,
     SearchLineEdit,
     CaptionLabel,
+    FluentIcon as FIF,
+    IconWidget,
 )
 
 from config import APP_VERSION, BASE_DIR, WORKSPACE_DIR
@@ -122,11 +124,11 @@ def parse_readme_sections(md_text: str) -> List[ReadmeSection]:
 
     chunks: List[Tuple[str, str]] = []
     if not matches:
-        chunks.append(("📖 Руководство пользователя", body))
+        chunks.append(("Руководство пользователя", body))
     else:
         intro = body[:matches[0].start()].strip()
         if intro:
-            chunks.append(("🚀 О проекте NeonRoute", intro))
+            chunks.append(("О проекте NeonRoute", intro))
         for idx, m in enumerate(matches):
             title = m.group(1).strip()
             start = m.end()
@@ -169,7 +171,7 @@ def _get_fallback_sections() -> List[ReadmeSection]:
     """Резервный встроенный справочник на случай отсутствия или недоступности README.md."""
     raw_items = [
         (
-            "⌨️ Полный справочник горячих клавиш (Шорткаты)",
+            "Полный справочник горячих клавиш (Шорткаты)",
             "- **Ctrl + N** — создать новый диалог с выбором режима.\n"
             "- **Ctrl + F** — быстрый поиск по сообщениям диалога с навигацией (`Enter` / `Shift+Enter`).\n"
             "- **Ctrl + B** — открыть / скрыть правую панель Инспектора песочницы.\n"
@@ -183,25 +185,25 @@ def _get_fallback_sections() -> List[ReadmeSection]:
             "- **Ctrl + Колесо мыши** — плавное интерактивное масштабирование текста.",
         ),
         (
-            "⚡ Режимы работы: «💬 Ассистент», «🎭 Ролевой чат» и «🛠️ Инженер»",
-            "- **«💬 Ассистент»** — свободное общение, поиск идей, генерация текстов и арта, RAG-база знаний и микро-скиллы.\n"
-            "- **«🎭 Ролевой чат»** — сюжетная сессия с компаньоном, выбор персоны протагониста, генерация сцен, лорбук и память мира.\n"
-            "- **«🛠️ Инженер»** — строгий режим разработки с песочницей и авто-верификацией; SD Forge мгновенно выгружает чекпоинт, освобождая VRAM под код и Vision.",
+            "Режимы работы: «Ассистент», «Ролевой чат» и «Инженер»",
+            "- **«Ассистент»** — свободное общение, поиск идей, генерация текстов и арта, RAG-база знаний и микро-скиллы.\n"
+            "- **«Ролевой чат»** — сюжетная сессия с компаньоном, выбор персоны протагониста, генерация сцен, лорбук и память мира.\n"
+            "- **«Инженер»** — строгий режим разработки с песочницей и авто-верификацией; SD Forge мгновенно выгружает чекпоинт, освобождая VRAM под код и Vision.",
         ),
         (
-            f"💻 Песочница {WORKSPACE_DIR} и инспектор кода",
+            f"Песочница {WORKSPACE_DIR} и инспектор кода",
             "- **Создание и правка кода:** файлы создаются и обновляются строго внутри песочницы.\n"
             "- **Запуск скриптов:** кнопка «Запустить» на карточке задачи или `F5` в инспекторе кода.\n"
             "- **Безопасность (Path Guard):** доступ к системным папкам и чувствительным файлам заблокирован.",
         ),
         (
-            "🎨 Генерация изображений и префикс !art",
+            "Генерация изображений и префикс !art",
             "- **Прямой рендер `!art`:** команды `!art`, `!арт`, `!img` обходят текстовую LLM и направляют задачу напрямую в SD WebUI Forge.\n"
             "- **Поддерживаемые CLI-флаги:** `--model`, `--ar`, `--size`, `--steps`, `--cfg`, `--denoise`, `--hires`, `--adetailer`, `--seed`, `--neg`.\n"
             "- **Защита VRAM:** взаимное исключение LLM и Forge через `VRAMArbiter` и адаптивный `Hires.fix`.",
         ),
         (
-            "🔔 Локальные напоминания и долговременная память",
+            "Локальные напоминания и долговременная память",
             "- **Напоминания:** «Напомни сделать бэкап через 15 минут» — перехватывается локально без вызова LLM.\n"
             "- **Векторная память (CPU RAG):** работает на CPU через ONNX Runtime (`0 МБ VRAM`), команды «Запомни: ...», «Что ты обо мне знаешь?», «Забудь ...».",
         ),
@@ -520,9 +522,17 @@ class HelpDialog(IsolatedFramelessDialog):
 
         header_info = QVBoxLayout()
         header_info.setSpacing(2)
-        title_lbl = QLabel(f"📖 Руководство пользователя (v{APP_VERSION})", body_widget)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_icon = IconWidget(FIF.LIBRARY, body_widget)
+        title_icon.setFixedSize(20, 20)
+        title_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_lbl = QLabel(f"Руководство пользователя (v{APP_VERSION})", body_widget)
         title_lbl.setStyleSheet("font-size: 18px; font-weight: 700; color: #F8FAFC;")
-        header_info.addWidget(title_lbl)
+        title_row.addWidget(title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        header_info.addLayout(title_row)
 
         sub_lbl = CaptionLabel("Документация, быстрый старт, настройка моделей и режимы работы", body_widget)
         sub_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")

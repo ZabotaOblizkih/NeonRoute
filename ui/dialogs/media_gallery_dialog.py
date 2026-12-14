@@ -31,6 +31,7 @@ from qfluentwidgets import (
     SubtitleLabel,
     CaptionLabel,
     FluentIcon as FIF,
+    IconWidget,
     RoundMenu,
     Action,
 )
@@ -337,10 +338,13 @@ class ChatMediaGalleryDialog(IsolatedFramelessDialog):
 
         # 1. Header Bar (Title, Badge, Search)
         hdr_layout = QHBoxLayout()
-        header_text = "🖼️ Медиа галерея" if self.session_id == "all_sessions" else "🖼️ Медиафайлы диалога"
+        header_text = "Медиа галерея" if self.session_id == "all_sessions" else "Медиафайлы диалога"
+        header_icon = IconWidget(FIF.PHOTO, self.body_widget)
+        header_icon.setFixedSize(20, 20)
+        hdr_layout.addWidget(header_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         self.title_lbl = SubtitleLabel(header_text, self.body_widget)
         self.title_lbl.setStyleSheet("font-weight: bold; font-size: 16px; color: #F8FAFC;")
-        hdr_layout.addWidget(self.title_lbl)
+        hdr_layout.addWidget(self.title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         hdr_layout.addSpacing(10)
 

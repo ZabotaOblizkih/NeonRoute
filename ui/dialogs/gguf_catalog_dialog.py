@@ -1222,7 +1222,7 @@ class GGUFCatalogDialog(FramelessDialog):
         hdr_icon.setFixedSize(20, 20)
         title_row.addWidget(hdr_icon)
 
-        lbl_title = QLabel("📦 КАТАЛОГ И ЗАГРУЗКА МОДЕЛЕЙ (GGUF)", self.body_widget)
+        lbl_title = QLabel("КАТАЛОГ И ЗАГРУЗКА МОДЕЛЕЙ (GGUF)", self.body_widget)
         lbl_title.setObjectName("catalogTitle")
         title_row.addWidget(lbl_title)
         title_row.addStretch()

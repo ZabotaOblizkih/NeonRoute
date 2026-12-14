@@ -19,7 +19,7 @@ class CardVisualSetupDialog(QDialog):
     def __init__(self, card: CharacterCard, parent=None):
         super().__init__(parent)
         self.card = card
-        self.setWindowTitle(f"🎨 Настройка внешности и LoRA — {card.name}")
+        self.setWindowTitle(f"Настройка внешности и LoRA — {card.name}")
         self.setModal(True)
         self.resize(620, 440)
 
