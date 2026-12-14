@@ -1,5 +1,35 @@
 # История изменений и релизов NeonRoute
 
+### Hotfix (`ui-fluent-redesign` · `fix: Forge --skip-torch-cuda-test по отпечатку драйвера и окружения`)
+
+* **fix(forge): безопасное авто-выставление `--skip-torch-cuda-test` по отпечатку (драйвер + torch + сборка Forge)**
+
+  **Причина:**
+  `--skip-torch-cuda-test` добавлялся безусловно в `resolve_forge_startup_flags()` и дублировался в `FALLBACK_ARGS` `forge_launcher.bat`. Флаг маскировал несовместимость CUDA/PyTorch (например, cu121 + `sm_120` на Blackwell) до первого CUDA-ядра, а при ручном запуске батника был всегда включён.
+
+  **Что изменено:**
+  * `services/art_director/vram_policy.py`:
+    * `--skip-torch-cuda-test` убран из базового списка `resolve_forge_startup_flags()`; добавлен параметр `skip_torch_cuda_test: Optional[bool] = None` (True/False — принудительно, None — по записи кэша). В `meta` добавлены `skip_torch_cuda_test`, `skip_torch_cuda_test_reason`, `cuda_test_fingerprint`, `cuda_test_driver`, `cuda_test_environ_complete`.
+    * `_detect_gpu_driver_version()`: `pynvml.nvmlSystemGetDriverVersion()` → fallback `nvidia-smi --query-gpu=driver_version` (`timeout=1.0`, `CREATE_NO_WINDOW`) → при ошибке `""`.
+    * `compute_forge_cuda_env_fingerprint(forge_root, launcher_path)`: лёгкий отпечаток `driver | environ_side | build_side` без тяжёлых подпроцессов. `environ_side` — нормализованные пути `forge_root`/`python.exe` (`find_forge_python`), `stat` (`mtime_ns`/`size`) `torch/__init__.py` и `torch-*.dist-info` + `METADATA`, строка `Version:` (защита от `pip install` без смены mtime), `torchvision-*.dist-info`. При отсутствии python/torch — `environ_complete=False`. `build_side` — существующий `compute_forge_build_fingerprint()`.
+    * `get_forge_cuda_test_status()` / `set_forge_cuda_test_status()`: запись под top-level ключом `"cuda_test"` в `data/forge_capabilities.json` через `_load/_save_forge_capabilities` (`atomic_write_json`), read-modify-write защищён общим `threading.Lock` (`_CAPABILITIES_LOCK`) вместе с `set_forge_nowebui_status()`. При `driver == ""` статус `verified` понижается до `unverified_no_driver` (консервативно — флаг не включается).
+    * `resolve_forge_cuda_test_decision()`: `--skip-torch-cuda-test` включается только при `status == "verified"`, непустом `driver`, полном `environ_complete` и совпадении `fingerprint`. Если пользовательские `extra_args` содержат флаг, но решение отрицательное — флаг снимается.
+  * `services/forge_downloader.py`: `create_forge_launcher_bat()` — `--skip-torch-cuda-test` убран из `FALLBACK_ARGS` (единый источник правды — `resolve_forge_startup_flags`).
+  * `services/process_manager.py`:
+    * `_run_forge_start(_disable_nowebui_retry=False, _no_skip_cuda_test_retry=False)`; при `_no_skip_cuda_test_retry=True` в `resolve_forge_startup_flags()` передаётся `skip_torch_cuda_test=False`. Решение и причина логируются в блоке стартовых флагов.
+    * После успешного `server_ready` (handshake `/sdapi/v1/options`) `set_forge_cuda_test_status("verified", ...)` сохраняется только при непустом `driver` и полном отпечатке.
+    * При падении до порта / таймауте / исключении с включённым флагом (и если не `_is_shutdown_requested()` и не конфликт чужого порта до Popen) — запись `cuda_test` сбрасывается в `invalid`, логируется причина и хвост `logs/forge.log` первого падения, выполняется **однократный** `_run_forge_start(_no_skip_cuda_test_retry=True)` (защита от двойного старта при не-CUDA сбоях: повтор не делается при shutdown, а на ретрае `used_skip_cuda=False` → рекурсия невозможна).
+    * `_retry_forge_without_skip_cuda_test()` и `_tail_forge_log()` — вспомогательные методы.
+  * `services/forge_client.py`: `_invalidate_cuda_test_if_cuda_error()` — при runtime-ошибке (`CUDA error`, `no kernel image is available`, `invalid device function`, …) в ответе API запись `cuda_test` сбрасывается в `invalid`, чтобы следующий запуск Forge прошёл полную CUDA-проверку.
+  * `tests/unit/test_forge_cuda_test.py`: 30 изолированных тестов (`tmp_path`, monkeypatch `config.DATA_DIR`/`FORGE_ROOT_DIR`, NVML/`nvidia-smi`, `Popen`, handshake) на отпечаток, хранилище, решение, override, снятие флага из `extra_args`, фиксацию `verified`, retry без флага, shutdown-guard и runtime-ошибку CUDA.
+  * `ARCHITECTURE.md`: обновлён пример `FALLBACK_ARGS` и раздел о стартовых флагах.
+
+  **Проверка:**
+  * `tests/unit/test_forge_cuda_test.py` — 30 passed;
+  * смежные `tests/unit` (`-k "forge or vram or process_manager"`) — 310 passed;
+  * `tests/smoke/test_forge_vram_profiles_smoke + test_forge_patcher_and_env_smoke + test_user_personas_journey_smoke + test_readme_user_edge_cases_smoke` — 33 passed, 1 xfailed.
+  * Страховочная точка до правок: коммит `827a238` (`chore: снимок состояния перед авто-выставлением флага проверки CUDA в Forge`) и тег `backup-before-forge-cuda-test-flag`.
+
 ### Hotfix (`ui-fluent-redesign` · `fix: Forge Blackwell sm_120 autodownload`)
 
 * **fix(forge): автоподбор/докачка сборки Forge под Blackwell (`sm_120`, RTX 50xx) с автообновлением PyTorch до cu128**

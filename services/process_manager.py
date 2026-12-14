@@ -2575,9 +2575,89 @@ class ProcessManager(QObject):
             except Exception:
                 pass
             self._forge_log_file = None
+        # Запись cuda_test сброшена в invalid → резервный запуск без --nowebui
+        # получит skip_torch_cuda_test=False автоматически (по решению resolve).
         self._run_forge_start(_disable_nowebui_retry=True)
 
-    def _run_forge_start(self, _disable_nowebui_retry: bool = False):
+    @staticmethod
+    def _tail_forge_log(forge_log_path: Path, max_lines: int = 40) -> str:
+        """Возвращает хвост logs/forge.log для диагностики первого падения запуска."""
+        try:
+            p = Path(forge_log_path)
+            if not p.is_file():
+                return ""
+            text = p.read_text(encoding="utf-8", errors="replace")
+            lines = text.splitlines()
+            return "\n".join(lines[-max_lines:])
+        except Exception:
+            return ""
+
+    def _retry_forge_without_skip_cuda_test(
+        self,
+        reason: str,
+        forge_log_path: Optional[Path] = None,
+        forge_root: Optional[Path] = None,
+        launcher_path: Optional[Path] = None,
+    ) -> None:
+        """Однократный повторный запуск Forge без --skip-torch-cuda-test.
+
+        Вызывается, когда первый запуск с флагом не дошёл до server_ready:
+        сбрасывает запись cuda_test в 'invalid' (чтобы следующий resolve не ставил флаг),
+        логирует причину и хвост лога первого падения, затем запускает
+        _run_forge_start(_no_skip_cuda_test_retry=True).
+        """
+        from services.art_director.vram_policy import set_forge_cuda_test_status
+
+        try:
+            fp, breakdown = ("", {})
+            try:
+                from services.art_director.vram_policy import compute_forge_cuda_env_fingerprint
+                fp, breakdown = compute_forge_cuda_env_fingerprint(
+                    forge_root=forge_root, launcher_path=launcher_path
+                )
+            except Exception:
+                pass
+            set_forge_cuda_test_status(
+                "invalid",
+                reason=reason,
+                fingerprint=fp,
+                driver=str(breakdown.get("driver", "")),
+                environ_complete=bool(breakdown.get("environ_complete", False)),
+                forge_root=forge_root,
+                launcher_path=launcher_path,
+            )
+        except Exception as e:
+            logger.debug(f"[ProcessManager] Не удалось сбросить cuda_test в invalid: {e}")
+
+        tail = self._tail_forge_log(forge_log_path) if forge_log_path else ""
+        logging.getLogger("NeonRoute.ForgeStart").warning(
+            f"Запуск Forge с --skip-torch-cuda-test не прошёл (причина: {reason}). "
+            "Запись cuda_test сброшена в 'invalid'; выполняется однократный перезапуск "
+            "без --skip-torch-cuda-test для реальной CUDA-проверки."
+        )
+        if tail:
+            logging.getLogger("NeonRoute.ForgeStart").warning(
+                f"Хвост logs/forge.log первого запуска:\n{tail}"
+            )
+
+        try:
+            self._run_forge_stop()
+        except Exception:
+            pass
+        self._forge_process = None
+        if self._forge_log_file and not self._forge_log_file.closed:
+            try:
+                self._forge_log_file.close()
+            except Exception:
+                pass
+            self._forge_log_file = None
+        self._run_forge_start(_no_skip_cuda_test_retry=True)
+
+    def _run_forge_start(
+        self,
+        _disable_nowebui_retry: bool = False,
+        _no_skip_cuda_test_retry: bool = False,
+    ):
         if self.is_forge_running():
             logger.info("Forge is already running.")
             self.forge_status_changed.emit(True, "Forge уже запущен.")
@@ -2641,6 +2721,7 @@ class ProcessManager(QObject):
             eff_forge_root = getattr(config, "FORGE_ROOT_DIR", None)
             used_nowebui = False
             nowebui_cached_status: Optional[str] = None
+            used_skip_cuda = False
             try:
                 from config import FORGE_EXTRA_ARGS
                 from services.art_director.vram_policy import (
@@ -2652,15 +2733,19 @@ class ProcessManager(QObject):
                     (self._llama_process is not None and self._llama_process.poll() is None)
                     or self.is_lm_studio_running()
                 )
-                startup_flags, startup_meta = resolve_forge_startup_flags(
-                    llm_active=llm_active,
-                    extra_args=list(FORGE_EXTRA_ARGS) if FORGE_EXTRA_ARGS else None,
-                    launcher_path=launcher_path,
-                    forge_root=eff_forge_root,
-                    allow_nowebui=False if _disable_nowebui_retry else None,
-                )
+                resolve_kwargs: Dict[str, Any] = {
+                    "llm_active": llm_active,
+                    "extra_args": list(FORGE_EXTRA_ARGS) if FORGE_EXTRA_ARGS else None,
+                    "launcher_path": launcher_path,
+                    "forge_root": eff_forge_root,
+                    "allow_nowebui": False if _disable_nowebui_retry else None,
+                }
+                if _no_skip_cuda_test_retry:
+                    resolve_kwargs["skip_torch_cuda_test"] = False
+                startup_flags, startup_meta = resolve_forge_startup_flags(**resolve_kwargs)
                 cmd.extend(startup_flags)
                 used_nowebui = "--nowebui" in startup_flags
+                used_skip_cuda = "--skip-torch-cuda-test" in startup_flags
                 if used_nowebui:
                     nowebui_cached_status = get_forge_nowebui_status(
                         forge_root=eff_forge_root,
@@ -2669,10 +2754,13 @@ class ProcessManager(QObject):
                 ad_no_hf_val = startup_meta.get("ad_no_huggingface", True)
                 skip_inst_val = startup_meta.get("skip_install", False)
                 skip_inst_reason = startup_meta.get("skip_install_reason", "")
+                skip_cuda_val = startup_meta.get("skip_torch_cuda_test", False)
+                skip_cuda_reason = startup_meta.get("skip_torch_cuda_test_reason", "")
                 logger.info(
                     f"[ProcessManager] Стартовые флаги Forge: VRAM={startup_meta['total_vram_gb']:.1f}GB | "
                     f"ad_no_huggingface={ad_no_hf_val} | "
                     f"skip_install={skip_inst_val} ({skip_inst_reason}) | "
+                    f"skip_torch_cuda_test={skip_cuda_val} ({skip_cuda_reason}) | "
                     f"pin_shared_memory={startup_meta['pin_shared_memory']} ({startup_meta['pin_reason']}) | "
                     f"startup_offload={startup_meta['startup_always_offload']}"
                 )
@@ -2789,6 +2877,19 @@ class ProcessManager(QObject):
             while time.time() - start_time < startup_timeout:
                 if self._forge_process and self._forge_process.poll() is not None:
                     exit_code = self._forge_process.poll()
+                    shutdown_requested = bool(self._is_shutdown_requested())
+                    if (
+                        used_skip_cuda
+                        and not _no_skip_cuda_test_retry
+                        and not shutdown_requested
+                    ):
+                        self._retry_forge_without_skip_cuda_test(
+                            f"процесс завершился до открытия порта (код {exit_code})",
+                            forge_log_path=forge_log_path,
+                            forge_root=eff_forge_root,
+                            launcher_path=launcher_path,
+                        )
+                        return
                     if used_nowebui and not _disable_nowebui_retry:
                         self._trigger_nowebui_circuit_breaker(
                             f"процесс завершился до открытия порта (код {exit_code})",
@@ -2830,6 +2931,8 @@ class ProcessManager(QObject):
                         launcher_path=launcher_path,
                     )
                     if not ok_scripts:
+                        # nowebui-перезапуск не делает CUDA-retry, он должен следовать
+                        # всем флагам текущего запуска (включая skip_torch_cuda_test).
                         self._trigger_nowebui_circuit_breaker(
                             verify_reason,
                             forge_root=eff_forge_root,
@@ -2851,11 +2954,55 @@ class ProcessManager(QObject):
                         "Резервный запуск Forge без --nowebui выполнен успешно."
                     )
 
+                # Точная фиксация: успешный handshake /sdapi/v1/options подтверждает,
+                # что Forge прошёл CUDA-проверку (в том числе в режиме ретрая без флага).
+                # verified сохраняется ТОЛЬКО при непустом драйвере и полном отпечатке.
+                try:
+                    from services.art_director.vram_policy import (
+                        set_forge_cuda_test_status,
+                        compute_forge_cuda_env_fingerprint,
+                    )
+                    cuda_fp, cuda_bd = compute_forge_cuda_env_fingerprint(
+                        forge_root=eff_forge_root,
+                        launcher_path=launcher_path,
+                    )
+                    driver = cuda_bd.get("driver", "")
+                    env_complete = bool(cuda_bd.get("environ_complete", False))
+                    if driver and env_complete:
+                        set_forge_cuda_test_status(
+                            "verified",
+                            reason="server_ready: /sdapi/v1/options handshake OK",
+                            fingerprint=cuda_fp,
+                            driver=driver,
+                            environ_complete=env_complete,
+                            forge_root=eff_forge_root,
+                            launcher_path=launcher_path,
+                        )
+                    else:
+                        # Драйвер не определён или отпечаток неполный — verified не
+                        # кэшируем (флаг --skip-torch-cuda-test останется выключенным).
+                        logging.getLogger("NeonRoute.ForgeStart").debug(
+                            f"[ProcessManager] Не фиксирую cuda_test=verified: driver={driver!r}, "
+                            f"environ_complete={env_complete}, reason={cuda_bd.get('incomplete_reason', '')}"
+                        )
+                except Exception as cuda_err:
+                    logging.getLogger("NeonRoute.ForgeStart").debug(
+                        f"[ProcessManager] Не удалось зафиксировать cuda_test=verified: {cuda_err}"
+                    )
+
                 elapsed = int(time.time() - start_time)
                 logger.info(f"Forge server is online and responding on port 7860 (startup took {elapsed}s).")
                 self.forge_status_changed.emit(True, "Forge активен и готов к генерации.")
                 self.action_completed.emit("forge_start", True, f"SD WebUI Forge готов к работе ({elapsed} с).")
             else:
+                if used_skip_cuda and not _no_skip_cuda_test_retry and not self._is_shutdown_requested():
+                    self._retry_forge_without_skip_cuda_test(
+                        f"таймаут ожидания порта ({startup_timeout} с)",
+                        forge_log_path=forge_log_path,
+                        forge_root=eff_forge_root,
+                        launcher_path=launcher_path,
+                    )
+                    return
                 if used_nowebui and not _disable_nowebui_retry:
                     self._trigger_nowebui_circuit_breaker(
                         f"таймаут ожидания порта ({startup_timeout} с)",
@@ -2905,6 +3052,19 @@ class ProcessManager(QObject):
                 self.action_completed.emit("forge_start", False, err_msg)
         except Exception as e:
             logger.error(f"Failed to launch Forge daemon: {e}")
+            # Любая авария запуска с включённым --skip-torch-cuda-test — повод
+            # сбросить verified (кроме ручной остановки/закрытия приложения).
+            try:
+                if locals().get("used_skip_cuda") and not _no_skip_cuda_test_retry and not self._is_shutdown_requested():
+                    from services.art_director.vram_policy import set_forge_cuda_test_status
+                    set_forge_cuda_test_status(
+                        "invalid",
+                        reason=f"исключение запуска Forge: {e}",
+                        forge_root=locals().get("eff_forge_root"),
+                        launcher_path=locals().get("launcher_path"),
+                    )
+            except Exception:
+                pass
             self._forge_process = None
             if self._forge_log_file and not self._forge_log_file.closed:
                 try:

@@ -1662,6 +1662,7 @@ class ForgeClient(QObject):
                     logger.info(f"[SD Forge] Генерация успешно завершена за {elapsed:.2f} с (HTTP 200)")
                 else:
                     logger.warning(f"[SD Forge] Ответ API HTTP {resp.status_code} за {elapsed:.2f} с: {resp.text[:120]}")
+                    self._invalidate_cuda_test_if_cuda_error(resp.text)
                 return resp
 
             resp = None
@@ -1748,6 +1749,7 @@ class ForgeClient(QObject):
                 raise RuntimeError("Не удалось получить ответ от Forge API.")
 
             if resp.status_code != 200:
+                self._invalidate_cuda_test_if_cuda_error(resp.text)
                 raise RuntimeError(f"Forge API error {resp.status_code}: {resp.text[:200]}")
 
             data = resp.json()
@@ -1932,6 +1934,62 @@ class ForgeClient(QObject):
                     logger.warning("[ForgeClient] Выгрузка чекпоинта Forge завершилась с ошибкой, выполнена аварийная очистка кэша.")
             except Exception as _e_clean:
                 logger.debug(f"[ForgeClient] Не удалось выполнить автозачистку VRAM: {_e_clean}")
+
+    # =========================================================================
+    # Сброс кэша CUDA-проверки при runtime-ошибках ядра
+    # =========================================================================
+
+    _CUDA_KERNEL_ERROR_MARKERS = (
+        "cuda error",
+        "no kernel image is available",
+        "cuda error: no kernel image",
+        "invalid device function",
+        "cudaerrornokernelimage",
+        "not compiled with cuda enabled",
+        "torch not compiled with cuda",
+    )
+
+    def _invalidate_cuda_test_if_cuda_error(self, error_text: Any) -> bool:
+        """Сбрасывает запись cuda_test в 'invalid', если ошибка содержит признаки CUDA-ядра.
+
+        Применяется к runtime-ошибкам генерации (например, ``CUDA error: no kernel image
+        is available for execution on the device`` на несовместимой сборке torch), чтобы
+        следующий запуск Forge прошёл полную CUDA-проверку без --skip-torch-cuda-test.
+        """
+        try:
+            text = str(error_text or "").lower()
+        except Exception:
+            return False
+        if not text or not any(m in text for m in self._CUDA_KERNEL_ERROR_MARKERS):
+            return False
+        try:
+            from services.art_director.vram_policy import (
+                set_forge_cuda_test_status,
+                compute_forge_cuda_env_fingerprint,
+            )
+            import config as _cfg
+            forge_root = getattr(_cfg, "FORGE_ROOT_DIR", None)
+            launcher_path = getattr(_cfg, "FORGE_LAUNCHER_PATH", None)
+            fp, bd = compute_forge_cuda_env_fingerprint(
+                forge_root=forge_root, launcher_path=launcher_path
+            )
+            set_forge_cuda_test_status(
+                "invalid",
+                reason=f"runtime CUDA error: {str(error_text)[:200]}",
+                fingerprint=fp,
+                driver=str(bd.get("driver", "")),
+                environ_complete=bool(bd.get("environ_complete", False)),
+                forge_root=forge_root,
+                launcher_path=launcher_path,
+            )
+            logger.warning(
+                "[ForgeClient] Обнаружена runtime-ошибка CUDA-ядра; запись cuda_test сброшена в "
+                "'invalid' — следующий запуск Forge выполнит полную CUDA-проверку."
+            )
+            return True
+        except Exception as e:
+            logger.debug(f"[ForgeClient] Не удалось сбросить cuda_test после CUDA-ошибки: {e}")
+            return False
 
     # =========================================================================
     # Облачный транспорт генерации изображений (OpenAI / OpenRouter / Gemini / HF)

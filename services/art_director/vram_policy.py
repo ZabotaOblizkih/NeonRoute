@@ -10,7 +10,10 @@ import json
 import logging
 import math
 import os
+import re
+import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -703,6 +706,17 @@ def _save_forge_capabilities(cap_path: Path, data: Dict[str, Any]) -> None:
         cap_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+# Защита read-modify-write одного файла capabilities от гонок между записями
+# "--nowebui" (fingerprint-ключи), "cuda_test" и любых будущих записей.
+_CAPABILITIES_LOCK = threading.Lock()
+
+CUDA_TEST_STATUS_KEY = "cuda_test"
+CUDA_TEST_STATUS_VERIFIED = "verified"
+CUDA_TEST_STATUS_UNVERIFIED = "unverified"
+CUDA_TEST_STATUS_UNVERIFIED_NO_DRIVER = "unverified_no_driver"
+CUDA_TEST_STATUS_INVALID = "invalid"
+
+
 def get_forge_nowebui_status(
     forge_root: Optional[Path | str] = None,
     launcher_path: Optional[Path | str] = None,
@@ -725,13 +739,303 @@ def set_forge_nowebui_status(
 ) -> None:
     fp, _ = compute_forge_build_fingerprint(forge_root=forge_root, launcher_path=launcher_path)
     cap_path = _get_forge_capabilities_path(capabilities_path)
-    cache = _load_forge_capabilities(cap_path)
-    cache[fp] = {
+    with _CAPABILITIES_LOCK:
+        cache = _load_forge_capabilities(cap_path)
+        cache[fp] = {
+            "status": status,
+            "reason": reason,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _save_forge_capabilities(cap_path, cache)
+
+
+def _detect_gpu_driver_version() -> str:
+    """Лёгкое определение версии драйвера NVIDIA без тяжёлых подпроцессов.
+
+    1. ``pynvml.nvmlSystemGetDriverVersion()`` (если драйвер и NVML доступны).
+    2. Fallback: ``nvidia-smi --query-gpu=driver_version --format=csv,noheader``
+       с таймаутом <= 1.0 с и CREATE_NO_WINDOW.
+    3. При ошибке/отсутствии возвращает ``""`` (консервативно: без драйвера
+       флаг --skip-torch-cuda-test не включается).
+    """
+    try:
+        import pynvml
+        try:
+            pynvml.nvmlInit()
+            raw = pynvml.nvmlSystemGetDriverVersion()
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="ignore")
+            ver = str(raw or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    try:
+        import shutil
+        exe = shutil.which("nvidia-smi")
+        if exe:
+            kwargs: Dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 1.0,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                [exe, "--query-gpu=driver_version", "--format=csv,noheader"],
+                **kwargs,
+            )
+            if proc.returncode == 0:
+                lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                if lines:
+                    return lines[0]
+    except Exception:
+        pass
+    return ""
+
+
+_DIST_INFO_VERSION_RE = re.compile(r"^\s*version\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def _find_forge_site_packages(python_exe: Path) -> Optional[Path]:
+    """Возвращает каталог site-packages для интерпретатора Forge (без запуска Python)."""
+    try:
+        py_dir = python_exe.parent
+    except Exception:
+        return None
+    for cand in (
+        py_dir / "Lib" / "site-packages",
+        py_dir / "lib" / "site-packages",
+        py_dir.parent / "lib" / "site-packages",
+        py_dir.parent / "Lib" / "site-packages",
+    ):
+        try:
+            if cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _collect_torch_environ_signature(
+    python_exe: Optional[Path],
+    forge_root: Optional[Path],
+) -> Tuple[Optional[str], str]:
+    """Лёгкий (stat-only) отпечаток окружения PyTorch Forge.
+
+    Возвращает (signature, incomplete_reason). signature == None означает, что
+    окружение не определено (нет python.exe или torch не найден) — разбор
+    помечен как неполный и флаг --skip-torch-cuda-test не включается.
+    """
+    if python_exe is None:
+        return None, "forge python not found"
+    site_packages = _find_forge_site_packages(python_exe)
+    if site_packages is None:
+        return None, "site-packages not found"
+
+    parts: List[str] = []
+    incomplete: List[str] = []
+
+    # 1. Пакет torch: stat torch/__init__.py + torch-*.dist-info/METADATA (mtime_ns/size)
+    try:
+        torch_init = site_packages / "torch" / "__init__.py"
+        if torch_init.is_file():
+            st = torch_init.stat()
+            parts.append(f"torch_init:{st.st_mtime_ns}:{st.st_size}")
+        else:
+            incomplete.append("torch package missing")
+    except OSError as e:
+        incomplete.append(f"torch_init stat error: {e}")
+
+    # 2. Версия torch из dist-info/METADATA (защита от pip install без смены mtime файлов)
+    torch_ver = ""
+    try:
+        dist_infos = sorted(
+            d for d in site_packages.iterdir()
+            if d.is_dir() and d.name.lower().startswith("torch-") and d.name.lower().endswith(".dist-info")
+        )
+        for d in dist_infos:
+            st = d.stat()
+            parts.append(f"dist:{d.name}:{st.st_mtime_ns}:{st.st_size}")
+            meta = d / "METADATA"
+            try:
+                if meta.is_file():
+                    st_meta = meta.stat()
+                    parts.append(f"meta:{d.name}:{st_meta.st_mtime_ns}:{st_meta.st_size}")
+                    txt = meta.read_text(encoding="utf-8", errors="ignore")
+                    m = _DIST_INFO_VERSION_RE.search(txt)
+                    if m:
+                        torch_ver = m.group(1).strip()
+            except OSError:
+                pass
+        if not dist_infos:
+            incomplete.append("torch dist-info missing")
+    except OSError as e:
+        incomplete.append(f"torch dist-info scan error: {e}")
+
+    if torch_ver:
+        parts.append(f"torch_version:{torch_ver}")
+
+    # 3. torchvision — частая причина несовместимости ядер
+    try:
+        tv_dist = sorted(
+            d for d in site_packages.iterdir()
+            if d.is_dir() and d.name.lower().startswith("torchvision-") and d.name.lower().endswith(".dist-info")
+        )
+        for d in tv_dist:
+            st = d.stat()
+            parts.append(f"tv:{d.name}:{st.st_mtime_ns}:{st.st_size}")
+    except OSError:
+        pass
+
+    if incomplete:
+        # Неполный разбор: возвращаем как есть, но с причиной (signature None)
+        return None, "; ".join(incomplete)
+
+    norm_site = str(site_packages.resolve()).lower() if sys.platform == "win32" else str(site_packages.resolve())
+    norm_py = str(python_exe.resolve()).lower() if sys.platform == "win32" else str(python_exe.resolve())
+    sig = f"py:{norm_py}|sp:{norm_site}|" + "|".join(parts)
+    return sig, ""
+
+
+def get_forge_cuda_test_status(capabilities_path: Optional[Path | str] = None) -> Optional[Dict[str, Any]]:
+    """Возвращает запись ``cuda_test`` из data/forge_capabilities.json (или None)."""
+    cap_path = _get_forge_capabilities_path(capabilities_path)
+    with _CAPABILITIES_LOCK:
+        cache = _load_forge_capabilities(cap_path)
+    entry = cache.get(CUDA_TEST_STATUS_KEY)
+    return entry if isinstance(entry, dict) else None
+
+
+def set_forge_cuda_test_status(
+    status: str,
+    reason: str = "",
+    fingerprint: str = "",
+    driver: str = "",
+    environ_complete: bool = True,
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+    capabilities_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Пишет запись ``cuda_test`` в data/forge_capabilities.json.
+
+    Консервативная защита: если ``driver == ""`` (NVML и nvidia-smi недоступны),
+    статус ``verified`` не сохраняется — подменяется на ``unverified_no_driver``,
+    чтобы при неизвестном драйвере флаг --skip-torch-cuda-test не включался.
+    """
+    cap_path = _get_forge_capabilities_path(capabilities_path)
+    entry: Dict[str, Any] = {
         "status": status,
         "reason": reason,
         "checked_at": datetime.now(timezone.utc).isoformat(),
+        "fingerprint": fingerprint,
+        "driver": driver,
+        "environ_complete": bool(environ_complete),
     }
-    _save_forge_capabilities(cap_path, cache)
+    if status == CUDA_TEST_STATUS_VERIFIED and (not driver or not environ_complete):
+        entry["status"] = CUDA_TEST_STATUS_UNVERIFIED_NO_DRIVER if not driver else CUDA_TEST_STATUS_UNVERIFIED
+        entry["reason"] = (
+            f"{reason + '; ' if reason else ''}"
+            f"downgraded from verified: driver={driver or '<unknown>'}, environ_complete={environ_complete}"
+        )
+    with _CAPABILITIES_LOCK:
+        cache = _load_forge_capabilities(cap_path)
+        cache[CUDA_TEST_STATUS_KEY] = entry
+        _save_forge_capabilities(cap_path, cache)
+    return entry
+
+
+def compute_forge_cuda_env_fingerprint(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Лёгкий отпечаток (драйвер + окружение torch + сборка Forge) без тяжёлых подпроцессов.
+
+    Возвращает (fingerprint, breakdown). breakdown содержит ключи:
+    ``driver``, ``environ_side``, ``build_side``, ``environ_complete``,
+    ``python``, ``torch_version``, ``incomplete_reason``.
+    При пустом драйвере или неполном environ_side отпечаток всё равно строится,
+    но ``environ_complete=False`` / ``driver=""`` не позволят включить флаг.
+    """
+    driver = _detect_gpu_driver_version()
+    build_side, _cmd_args_path = compute_forge_build_fingerprint(
+        forge_root=forge_root, launcher_path=launcher_path
+    )
+
+    root = _resolve_effective_forge_root(forge_root=forge_root, launcher_path=launcher_path)
+    python_exe: Optional[Path] = None
+    try:
+        from core.forge_locator import find_forge_python
+        python_exe = find_forge_python(forge_root=forge_root, launcher_path=launcher_path)
+    except Exception:
+        python_exe = None
+
+    environ_side, incomplete_reason = _collect_torch_environ_signature(python_exe, root)
+    environ_complete = environ_side is not None
+
+    if environ_side is None:
+        norm_root = (
+            str(root).lower() if (root is not None and sys.platform == "win32")
+            else str(root or "unknown")
+        )
+        environ_side = f"incomplete:{norm_root}|{incomplete_reason}"
+
+    fp = f"driver:{driver or '<unknown>'}|env:{environ_side}|build:{build_side}"
+    torch_ver_match = re.search(r"torch_version:([^|]+)", environ_side)
+    breakdown: Dict[str, Any] = {
+        "driver": driver,
+        "environ_side": environ_side,
+        "build_side": build_side,
+        "environ_complete": environ_complete,
+        "incomplete_reason": incomplete_reason,
+        "python": str(python_exe) if python_exe is not None else "",
+        "torch_version": torch_ver_match.group(1) if torch_ver_match else "",
+    }
+    return fp, breakdown
+
+
+def resolve_forge_cuda_test_decision(
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+    capabilities_path: Optional[Path | str] = None,
+) -> Tuple[bool, str, str, Dict[str, Any]]:
+    """Решение по флагу --skip-torch-cuda-test.
+
+    Возвращает (should_skip, reason, fingerprint, breakdown).
+    Флаг включается ТОЛЬКО если:
+      * запись ``cuda_test`` имеет status == "verified";
+      * driver непустой;
+      * environ_side полный (environ_complete == True);
+      * entry["fingerprint"] == текущий отпечаток.
+    """
+    fp, breakdown = compute_forge_cuda_env_fingerprint(
+        forge_root=forge_root, launcher_path=launcher_path
+    )
+    entry = get_forge_cuda_test_status(capabilities_path=capabilities_path)
+
+    if not breakdown.get("driver"):
+        return False, "драйвер GPU не определён (NVML/nvidia-smi недоступны)", fp, breakdown
+    if not breakdown.get("environ_complete"):
+        return False, f"неполный отпечаток окружения ({breakdown.get('incomplete_reason', '')})", fp, breakdown
+    if not isinstance(entry, dict):
+        return False, "нет записи cuda_test (пробный запуск с реальной CUDA-проверкой)", fp, breakdown
+
+    status = entry.get("status")
+    if status != CUDA_TEST_STATUS_VERIFIED:
+        return False, f"cuda_test.status={status}", fp, breakdown
+    if not str(entry.get("driver") or "").strip():
+        return False, "в записи cuda_test отсутствует driver", fp, breakdown
+    if not entry.get("environ_complete", False):
+        return False, "запись cuda_test помечена как неполная", fp, breakdown
+    if entry.get("fingerprint") != fp:
+        return False, "отпечаток (драйвер/torch/сборка Forge) изменился", fp, breakdown
+
+    return True, "cuda_test verified для текущего отпечатка", fp, breakdown
 
 
 def check_forge_nowebui_support(
@@ -836,6 +1140,7 @@ def resolve_forge_startup_flags(
     avail_ram_mb: Optional[float] = None,
     ad_no_huggingface: Optional[bool] = None,
     skip_install: Optional[bool] = None,
+    skip_torch_cuda_test: Optional[bool] = None,
     forge_python: Optional[Path | str] = None,
     forge_root: Optional[Path | str] = None,
     launcher_path: Optional[Path | str] = None,
@@ -855,7 +1160,6 @@ def resolve_forge_startup_flags(
         "--cuda-malloc",
         "--opt-sdp-attention",
         "--no-download-sd-model",
-        "--skip-torch-cuda-test",
         "--no-hashing",
         "--disable-nan-check",
     ]
@@ -893,6 +1197,41 @@ def resolve_forge_startup_flags(
         except Exception as e:
             skip_install_val = False
             skip_install_reason = f"Ошибка проверки готовности окружения: {e}"
+
+    # --skip-torch-cuda-test: только по verified-записи cuda_test для текущего отпечатка
+    # (драйвер + окружение torch + сборка Forge). При отсутствии/устаревании/неполноте
+    # отпечатка флаг не ставится — Forge выполняет реальную CUDA-проверку при старте.
+    cuda_test_fingerprint: str = ""
+    cuda_test_breakdown: Dict[str, Any] = {}
+    skip_cuda_val: bool = False
+    skip_cuda_reason: str = ""
+    if skip_torch_cuda_test is True:
+        skip_cuda_val = True
+        skip_cuda_reason = "Принудительно включен через аргумент"
+        cuda_test_fingerprint, cuda_test_breakdown = compute_forge_cuda_env_fingerprint(
+            forge_root=forge_root, launcher_path=launcher_path
+        )
+    elif skip_torch_cuda_test is False:
+        skip_cuda_val = False
+        skip_cuda_reason = "Принудительно выключен через аргумент"
+        cuda_test_fingerprint, cuda_test_breakdown = compute_forge_cuda_env_fingerprint(
+            forge_root=forge_root, launcher_path=launcher_path
+        )
+    else:
+        try:
+            skip_cuda_val, skip_cuda_reason, cuda_test_fingerprint, cuda_test_breakdown = (
+                resolve_forge_cuda_test_decision(
+                    forge_root=forge_root,
+                    launcher_path=launcher_path,
+                    capabilities_path=capabilities_path,
+                )
+            )
+        except Exception as e:
+            skip_cuda_val = False
+            skip_cuda_reason = f"Ошибка определения отпечатка CUDA: {e}"
+
+    if skip_cuda_val and "--skip-torch-cuda-test" not in flags:
+        flags.append("--skip-torch-cuda-test")
 
     if ad_no_huggingface is None:
         try:
@@ -991,6 +1330,14 @@ def resolve_forge_startup_flags(
             deduped_flags.append(arg)
     flags = deduped_flags
 
+    # Флаг мог прийти из extra_args пользователя/настроек — действует единое решение
+    # (skip_torch_cuda_test=False или невалидный кэш обязаны снимать флаг).
+    if not skip_cuda_val and "--skip-torch-cuda-test" in flags:
+        flags = [f for f in flags if f != "--skip-torch-cuda-test"]
+        skip_cuda_reason = f"{skip_cuda_reason}; снят из extra_args"
+    if skip_cuda_val and "--skip-torch-cuda-test" not in flags:
+        flags.append("--skip-torch-cuda-test")
+
     meta = {
         "total_vram_gb": total_vram_gb,
         "pin_shared_memory": pin_ok,
@@ -1004,6 +1351,11 @@ def resolve_forge_startup_flags(
         "skip_install_reason": skip_install_reason,
         "missing_packages": missing_pkgs,
         "nowebui": nowebui_added or ("--nowebui" in flags),
+        "skip_torch_cuda_test": skip_cuda_val,
+        "skip_torch_cuda_test_reason": skip_cuda_reason,
+        "cuda_test_fingerprint": cuda_test_fingerprint,
+        "cuda_test_driver": cuda_test_breakdown.get("driver", ""),
+        "cuda_test_environ_complete": bool(cuda_test_breakdown.get("environ_complete", False)),
     }
     return flags, meta
 
