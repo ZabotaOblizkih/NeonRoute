@@ -26,6 +26,14 @@ logger = logging.getLogger("NeonRoute.CharactersGallery.DnaPartyMixin")
 
 
 class GalleryDnaPartyMixin:
+    def _logical_parent_win(self):
+        """Возвращает MainWindow через logical_parent().
+
+        CharactersGalleryDialog наследуется от IsolatedFramelessDialog и создаётся
+        с parent=None на уровне Qt, поэтому обычный self.parent() здесь не работает.
+        """
+        return self.logical_parent() if hasattr(self, "logical_parent") else self.parent()
+
     def _extract_and_apply_scenery_dna(self, card: CharacterCard, json_path: Path):
         """Фоновое извлечение геометрии окружения карточки через локальную LLM."""
         if getattr(card, "is_lorebook", False):
@@ -42,8 +50,9 @@ class GalleryDnaPartyMixin:
             return
 
         # 2. Фоновый инференс через TaskQueue
-        parent_win = self.parent()
-        if not (parent_win and hasattr(parent_win, "task_queue") and hasattr(parent_win, "lm_client")):
+        parent_win = self._logical_parent_win()
+        task_queue = self._ensure_task_queue_connected()
+        if not (parent_win and task_queue and hasattr(parent_win, "lm_client")):
             return
 
         desc_for_scenery = card.scenario or card.description or card.first_mes
@@ -145,16 +154,16 @@ class GalleryDnaPartyMixin:
             logger.warning(f"Ошибка фонового извлечения scenery_dna: {err}")
             self._update_card_analysis_ui()
 
-        self._ensure_task_queue_connected()
         self._running_analysis_tasks.setdefault(target_key, set()).add(task.id)
-        parent_win._active_tasks[task.id] = task
+        if hasattr(parent_win, "_active_tasks") and isinstance(parent_win._active_tasks, dict):
+            parent_win._active_tasks[task.id] = task
         self._active_dialog_tasks[task.id] = {
             "on_done": _on_scenery_done,
             "on_fail": _on_scenery_fail,
             "abort_fn": parent_win.lm_client.abort
         }
         self._update_card_analysis_ui()
-        parent_win.task_queue.enqueue(task)
+        task_queue.enqueue(task)
 
     def _extract_and_apply_visual_dna(self, card, json_path: Path):
         dna = getattr(card, "visual_dna", "")
@@ -207,8 +216,9 @@ class GalleryDnaPartyMixin:
         Фоновое распознавание состава отряда через локальную LLM в TaskQueue.
         Запускается ТОЛЬКО для карточек, идентифицированных как групповые.
         """
-        parent_win = self.parent()
-        if not (parent_win and hasattr(parent_win, "task_queue") and hasattr(parent_win, "lm_client")):
+        parent_win = self._logical_parent_win()
+        task_queue = self._ensure_task_queue_connected()
+        if not (parent_win and task_queue and hasattr(parent_win, "lm_client")):
             return
 
         # Исключаем заметки автора (авторские комментарии), system_prompt и посторонние метаданные:
@@ -328,16 +338,16 @@ class GalleryDnaPartyMixin:
             abort_fn=parent_win.lm_client.abort,
             metadata={"silent": True}
         )
-        self._ensure_task_queue_connected()
         self._running_analysis_tasks.setdefault(target_key, set()).add(task.id)
-        parent_win._active_tasks[task.id] = task
+        if hasattr(parent_win, "_active_tasks") and isinstance(parent_win._active_tasks, dict):
+            parent_win._active_tasks[task.id] = task
         self._active_dialog_tasks[task.id] = {
             "on_done": _on_party_done,
             "on_fail": _on_party_fail,
             "abort_fn": parent_win.lm_client.abort
         }
         self._update_card_analysis_ui()
-        parent_win.task_queue.enqueue(task)
+        task_queue.enqueue(task)
 
     def _update_party_selector_ui(self):
         """
@@ -479,7 +489,7 @@ class GalleryDnaPartyMixin:
         prompt_text = self.input_visual_dna.toPlainText().strip()
         if not prompt_text:
             self.btn_gallery_generate_art.setToolTip("⚠️ Промпт внешности (Visual DNA) пуст!")
-            parent_win = self.parent()
+            parent_win = self._logical_parent_win()
             if parent_win and hasattr(parent_win, "statusBar"):
                 parent_win.statusBar().showMessage("⚠️ Visual DNA пуст. Заполните теги внешности для генерации.", 4000)
             QMessageBox.warning(self, "Visual DNA пуст", "Поле внешности (Visual DNA) пусто.\nЗаполните теги внешности для генерации арта.")
@@ -489,7 +499,7 @@ class GalleryDnaPartyMixin:
             return
 
         card = self.active_entry["card"]
-        parent_win = self.parent()
+        parent_win = self._logical_parent_win()
         if not parent_win:
             QMessageBox.warning(self, "Ошибка", "Родительское окно недоступно.")
             return

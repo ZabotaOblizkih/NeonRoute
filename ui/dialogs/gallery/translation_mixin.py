@@ -71,8 +71,13 @@ class GalleryTranslationMixin:
         on_success,
         max_chunk_tokens: int = 600
     ):
-        parent_win = self.parent()
-        if not parent_win or not hasattr(parent_win, "task_queue") or not hasattr(parent_win, "lm_client"):
+        # CharactersGalleryDialog наследуется от IsolatedFramelessDialog, который
+        # создаётся с parent=None на уровне Qt (см. ui/common/isolated_frameless_dialog.py).
+        # Поэтому self.parent() всегда возвращает None, а MainWindow доступен только
+        # через logical_parent().
+        parent_win = self.logical_parent() if hasattr(self, "logical_parent") else self.parent()
+        task_queue = self._ensure_task_queue_connected()
+        if not parent_win or not task_queue or not hasattr(parent_win, "lm_client"):
             QMessageBox.warning(self, "Ошибка", "Модуль инференса недоступен.")
             return
 
@@ -110,7 +115,6 @@ class GalleryTranslationMixin:
             max_chunk_tokens=max_chunk_tokens,
             task_name=f"🌐 Перевод: {orig_btn_text}"
         )
-        self._ensure_task_queue_connected()
         if hasattr(parent_win, "_active_tasks") and isinstance(parent_win._active_tasks, dict):
             parent_win._active_tasks[task.id] = task
         self._active_dialog_tasks[task.id] = {
@@ -118,7 +122,7 @@ class GalleryTranslationMixin:
             "on_fail": _on_fail,
             "abort_fn": getattr(task, "abort_fn", getattr(parent_win.lm_client, "abort", None))
         }
-        parent_win.task_queue.enqueue(task)
+        task_queue.enqueue(task)
 
     def _translate_field(self, text_edit: QTextEdit, field_key: str, btn: QPushButton):
         """Translates a single field to Russian via robust literary pipeline."""
@@ -203,7 +207,7 @@ class GalleryTranslationMixin:
             QMessageBox.warning(self, "Внимание", "Пожалуйста, выберите персонажа.")
             return
 
-        parent_win = self.parent()
+        parent_win = self.logical_parent() if hasattr(self, "logical_parent") else self.parent()
         if not parent_win or not hasattr(parent_win, "_translate_character_card_task"):
             QMessageBox.warning(self, "Ошибка", "Метод перевода недоступен.")
             return
