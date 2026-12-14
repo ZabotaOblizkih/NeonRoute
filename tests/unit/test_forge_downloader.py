@@ -171,6 +171,7 @@ def test_install_forge_pipeline_success(tmp_path, monkeypatch, isolate_server_co
     with patch("shutil.disk_usage", return_value=mock_usage), \
          patch("services.forge_downloader.extract_7z_archive", side_effect=mock_extract), \
          patch("services.forge_downloader.download_file", side_effect=mock_download_file), \
+         patch("services.forge_downloader._ensure_blackwell_torch_for_root", return_value=(True, "skip in synthetic test")), \
          patch("services.forge_patcher.ForgePatcher.apply_patch", return_value=(True, "Patched")):
 
         progress_events = []
@@ -216,6 +217,232 @@ def test_install_forge_pipeline_success(tmp_path, monkeypatch, isolate_server_co
         assert "extract" in stages
         assert "adetailer" in stages
         assert "checkpoint" in stages
+
+
+def test_blackwell_spec_picks_cu128_asset_when_available(monkeypatch):
+    """RTX 5060: при наличии ассета cu128 в GitHub Releases выбирается он."""
+    mock_profile = {
+        "vendor": "nvidia",
+        "gpu_name": "NVIDIA GeForce RTX 5060",
+        "vram_total_mb": 8192,
+        "compute_cap": "12.0",
+    }
+    assets = [
+        ("webui_forge_cu121_torch231.7z",
+         "https://github.com/x/y/releases/download/latest/webui_forge_cu121_torch231.7z"),
+        ("webui_forge_cu128_torch27.7z",
+         "https://github.com/x/y/releases/download/latest/webui_forge_cu128_torch27.7z"),
+    ]
+    with patch("services.layer_budgeter.LayerBudgeter.detect_hardware_kv_profile", return_value=mock_profile), \
+         patch("services.forge_downloader._query_github_release_assets", return_value=assets):
+        spec = resolve_forge_hardware_spec()
+    assert spec.is_blackwell is True
+    assert spec.forge_url.endswith("webui_forge_cu128_torch27.7z")
+    assert spec.archive_filename == "webui_forge_cu128_torch27.7z"
+    assert spec.cuda_tag == "cu128"
+    assert spec.requires_torch_cu128_upgrade is False
+
+
+def test_blackwell_spec_fallback_sets_torch_cu128_upgrade_flag():
+    """RTX 5060: если релиз отдаёт только cu121, выставляется requires_torch_cu128_upgrade и cu121-имя."""
+    mock_profile = {
+        "vendor": "nvidia",
+        "gpu_name": "NVIDIA GeForce RTX 5060",
+        "vram_total_mb": 8192,
+        "compute_cap": "12.0",
+    }
+    assets = [
+        ("webui_forge_cu121_torch231.7z",
+         "https://github.com/x/y/releases/download/latest/webui_forge_cu121_torch231.7z"),
+    ]
+    with patch("services.layer_budgeter.LayerBudgeter.detect_hardware_kv_profile", return_value=mock_profile), \
+         patch("services.forge_downloader._query_github_release_assets", return_value=assets):
+        spec = resolve_forge_hardware_spec()
+    assert spec.is_blackwell is True
+    assert spec.archive_filename == "webui_forge_cu121_torch231.7z"
+    assert spec.cuda_tag == "cu121"
+    assert spec.requires_torch_cu128_upgrade is True
+
+
+def test_blackwell_spec_api_unavailable_falls_back_to_default_url():
+    """RTX 5060: при недоступном GitHub API возвращается fallback-URL и флаг обновления torch."""
+    mock_profile = {
+        "vendor": "nvidia",
+        "gpu_name": "NVIDIA GeForce RTX 5060",
+        "vram_total_mb": 8192,
+        "compute_cap": "12.0",
+    }
+    with patch("services.layer_budgeter.LayerBudgeter.detect_hardware_kv_profile", return_value=mock_profile), \
+         patch("services.forge_downloader._query_github_release_assets", return_value=None):
+        spec = resolve_forge_hardware_spec()
+    assert spec.is_blackwell is True
+    assert spec.forge_url.endswith("webui_forge_cu121_torch231.7z")
+    assert spec.archive_filename == "webui_forge_cu121_torch231.7z"
+    assert spec.requires_torch_cu128_upgrade is True
+
+
+def test_ada_spec_keeps_cu121_asset_and_no_torch_upgrade():
+    """Обратная совместимость: RTX 4060 (Ada) получает обычный cu121-ассет без обновления torch."""
+    mock_profile = {
+        "vendor": "nvidia",
+        "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+        "vram_total_mb": 8192,
+        "compute_cap": "8.9",
+    }
+    assets = [
+        ("webui_forge_cu128_torch27.7z",
+         "https://github.com/x/y/releases/download/latest/webui_forge_cu128_torch27.7z"),
+        ("webui_forge_cu121_torch231.7z",
+         "https://github.com/x/y/releases/download/latest/webui_forge_cu121_torch231.7z"),
+    ]
+    with patch("services.layer_budgeter.LayerBudgeter.detect_hardware_kv_profile", return_value=mock_profile), \
+         patch("services.forge_downloader._query_github_release_assets", return_value=assets):
+        spec = resolve_forge_hardware_spec()
+    assert spec.is_blackwell is False
+    assert spec.archive_filename == "webui_forge_cu121_torch231.7z"
+    assert spec.cuda_tag == "cu121"
+    assert spec.requires_torch_cu128_upgrade is False
+
+
+def test_install_forge_pipeline_uses_spec_archive_filename_for_part(tmp_path, monkeypatch):
+    """install_forge_pipeline формирует .7z и .part из spec.archive_filename, а не из хардкода cu121."""
+    from services.forge_downloader import ForgeInstallSpec
+
+    fake_spec = ForgeInstallSpec(
+        supported=True,
+        is_blackwell=True,
+        gpu_summary="NVIDIA GeForce RTX 5060 (8192 МБ VRAM)",
+        forge_url="https://example.com/webui_forge_cu128_torch27.7z",
+        checkpoint_url="https://example.com/ckpt.safetensors",
+        checkpoint_filename="dreamshaper_8.safetensors",
+        adetailer_models=(),
+        archive_filename="webui_forge_cu128_torch27.7z",
+        cuda_tag="cu128",
+        requires_torch_cu128_upgrade=False,
+    )
+    download_urls = []
+    mock_usage = MagicMock()
+    mock_usage.free = 30 * 1024 * 1024 * 1024
+    # На тестовой машине (возможно, реальный Blackwell) детект чекпоинтов/моделей не должен
+    # подменять spec — подменяем resolve_forge_hardware_spec, а также проверку torch.
+
+    def fake_download(url, dest_path, **kwargs):
+        download_urls.append((url, Path(dest_path).name))
+        Path(dest_path).write_text("x", encoding="utf-8")
+
+    monkeypatch.setattr("services.art_director_config.ART_DIRECTOR_MODELS_PATH", tmp_path / "models.json")
+    with patch("shutil.disk_usage", return_value=mock_usage), \
+         patch("services.forge_downloader.resolve_forge_hardware_spec", return_value=fake_spec), \
+         patch("services.forge_downloader.download_file", side_effect=fake_download), \
+         patch("services.forge_downloader._check_disk_space", return_value=(True, 30 * 1024 ** 3, 1)), \
+         patch("services.forge_downloader.extract_7z_archive", return_value=(False, "stop")), \
+         patch("services.forge_downloader._ensure_blackwell_torch_for_root", return_value=(True, "ok")):
+        target = tmp_path / "forge"
+        ok, root, msg = install_forge_pipeline(target, download_dreamshaper=False)
+        # Без реального дерева Forge распаковка не удалась по mock — проверяем только имя скачанного файла
+        assert download_urls, "download_file не был вызван"
+        assert download_urls[0][1] == "webui_forge_cu128_torch27.7z"
+        assert (target / "webui_forge_cu128_torch27.7z").is_file()
+        assert not (target / "webui_forge_cu121_torch231.7z").exists()
+        assert ok is False  # распаковка замокана на отказ
+
+
+def test_ensure_blackwell_torch_upgrades_when_sm120_missing(tmp_path, monkeypatch):
+    """Для Blackwell: если torch не поддерживает sm_120, пайплайн запускает обновление до cu128."""
+    from services.forge_downloader import ForgeInstallSpec, _ensure_blackwell_torch_for_root
+
+    forge_root = tmp_path / "forge"
+    py_dir = forge_root / "system" / "python"
+    py_dir.mkdir(parents=True)
+    (py_dir / "python.exe").write_text("fake", encoding="utf-8")
+
+    fake_spec = ForgeInstallSpec(
+        supported=True, is_blackwell=True, gpu_summary="RTX 5060", forge_url="u",
+        checkpoint_url="c", checkpoint_filename="d", adetailer_models=(),
+        archive_filename="webui_forge_cu121_torch231.7z", cuda_tag="cu121",
+        requires_torch_cu128_upgrade=True,
+    )
+    monkeypatch.setattr("core.forge_locator.find_forge_python", lambda **kw: py_dir / "python.exe")
+    with patch("services.forge_downloader._probe_forge_torch_sm120", return_value=(False, "sm_120 отсутствует")), \
+         patch("services.forge_downloader._upgrade_forge_torch_for_blackwell", return_value=(True, "torch обновлён")):
+        ok, detail = _ensure_blackwell_torch_for_root(forge_root, fake_spec)
+    assert ok is True
+    assert "cu128" in detail or "обновл" in detail.lower()
+
+
+def test_ensure_blackwell_torch_fails_when_no_python_found(tmp_path):
+    """Для Blackwell отсутствие встроенного Python не должно молча пропускаться."""
+    from services.forge_downloader import ForgeInstallSpec, _ensure_blackwell_torch_for_root
+
+    fake_spec = ForgeInstallSpec(
+        supported=True, is_blackwell=True, gpu_summary="RTX 5060", forge_url="u",
+        checkpoint_url="c", checkpoint_filename="d", adetailer_models=(),
+        requires_torch_cu128_upgrade=True,
+    )
+    ok, detail = _ensure_blackwell_torch_for_root(tmp_path, fake_spec)
+    assert ok is False
+    assert "python" in detail.lower()
+
+
+def test_install_forge_pipeline_reuses_root_and_upgrades_incompatible_torch(tmp_path, monkeypatch):
+    """Повторная установка на Blackwell поверх cu121-сборки не пропускает обновление torch до sm_120."""
+    from services.forge_downloader import ForgeInstallSpec
+
+    target = tmp_path / "forge_root"
+    existing = target / "webui_forge_cu121_torch231"
+    (existing / "system" / "python").mkdir(parents=True)
+    (existing / "system" / "python" / "python.exe").write_text("fake", encoding="utf-8")
+    (existing / "webui-user.bat").write_text("@echo off", encoding="utf-8")
+
+    fake_spec = ForgeInstallSpec(
+        supported=True, is_blackwell=True, gpu_summary="RTX 5060",
+        forge_url="https://example.com/webui_forge_cu121_torch231.7z",
+        checkpoint_url="c", checkpoint_filename="d", adetailer_models=(),
+        archive_filename="webui_forge_cu121_torch231.7z", cuda_tag="cu121",
+        requires_torch_cu128_upgrade=True,
+    )
+    upgrade_calls = []
+
+    def fake_upgrade(py):
+        upgrade_calls.append(str(py))
+        return True, "updated"
+
+    monkeypatch.setattr("services.art_director_config.ART_DIRECTOR_MODELS_PATH", tmp_path / "models.json")
+    with patch("services.forge_downloader.resolve_forge_hardware_spec", return_value=fake_spec), \
+         patch("services.forge_downloader._probe_forge_torch_sm120", return_value=(False, "sm_120 отсутствует")), \
+         patch("services.forge_downloader._upgrade_forge_torch_for_blackwell", side_effect=fake_upgrade), \
+         patch("services.forge_downloader.create_forge_launcher_bat", return_value=None), \
+         patch("services.forge_downloader.update_server_config_forge_root", return_value=True), \
+         patch("services.forge_patcher.ForgePatcher.apply_patch", return_value=(True, "ok")):
+        ok, root, msg = install_forge_pipeline(target, download_dreamshaper=False)
+    assert upgrade_calls, "Ожидалось автоматическое обновление torch до cu128"
+    assert Path(root).resolve() == existing.resolve()
+    assert ok is True
+
+
+def test_install_forge_pipeline_reuse_root_fails_if_upgrade_fails(tmp_path, monkeypatch):
+    """Если обновление torch на Blackwell не удалось, установка не рапортует успех."""
+    from services.forge_downloader import ForgeInstallSpec
+
+    target = tmp_path / "forge_root"
+    existing = target / "webui_forge_cu121_torch231"
+    (existing / "system" / "python").mkdir(parents=True)
+    (existing / "system" / "python" / "python.exe").write_text("fake", encoding="utf-8")
+    (existing / "webui-user.bat").write_text("@echo off", encoding="utf-8")
+
+    fake_spec = ForgeInstallSpec(
+        supported=True, is_blackwell=True, gpu_summary="RTX 5060",
+        forge_url="https://example.com/webui_forge_cu121_torch231.7z",
+        checkpoint_url="c", checkpoint_filename="d", adetailer_models=(),
+        archive_filename="webui_forge_cu121_torch231.7z", cuda_tag="cu121",
+        requires_torch_cu128_upgrade=True,
+    )
+    with patch("services.forge_downloader.resolve_forge_hardware_spec", return_value=fake_spec), \
+         patch("services.forge_downloader._probe_forge_torch_sm120", return_value=(False, "sm_120 отсутствует")), \
+         patch("services.forge_downloader._upgrade_forge_torch_for_blackwell", return_value=(False, "pip failed")):
+        ok, root, msg = install_forge_pipeline(target, download_dreamshaper=False)
+    assert ok is False
+    assert "sm_120" in msg
 
 
 def test_forge_download_worker_signals_and_cancel(tmp_path):
@@ -398,5 +625,3 @@ def test_forge_settings_dialog_installer_visibility(qtbot, tmp_path, monkeypatch
         qtbot.addWidget(dlg)
         assert not dlg.container_install.isHidden()
         dlg.reject()
-
-

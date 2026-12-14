@@ -716,9 +716,22 @@ class ForgeSettingsDialog(IsolatedFramelessDialog):
                 )
                 self.lbl_gpu_spec.setStyleSheet("font-size: 11px; color: #F59E0B;")
             elif spec.is_blackwell:
+                archive_name = getattr(spec, "archive_filename", "webui_forge_cu121_torch231.7z")
+                cuda_tag = getattr(spec, "cuda_tag", "cu121")
+                needs_upgrade = getattr(spec, "requires_torch_cu128_upgrade", False)
+                if needs_upgrade or cuda_tag in ("cu121", ""):
+                    detail_line = (
+                        f"Будет выбрана сборка {archive_name} с автоматическим обновлением "
+                        "PyTorch до CUDA 12.8+ (sm_120) во встроенном Python Forge."
+                    )
+                else:
+                    detail_line = (
+                        f"Будет выбрана сборка {archive_name} (CUDA 12.8+ / sm_120) — "
+                        "совместима с Blackwell."
+                    )
                 self.lbl_gpu_spec.setText(
                     f"⚡ {spec.gpu_summary} — архитектура Blackwell (RTX 50xx). "
-                    "Для стабильной работы может потребоваться обновление PyTorch 2.6+ / CUDA 12.8+."
+                    + detail_line
                 )
                 self.lbl_gpu_spec.setStyleSheet("font-size: 11px; color: #38BDF8;")
             else:
@@ -751,7 +764,8 @@ class ForgeSettingsDialog(IsolatedFramelessDialog):
                 self.container_install.show()
                 self.btn_download_forge.show()
                 target_p = Path(dir_path_str) if dir_path_str else Path("C:/sd-webui-forge")
-                part_p = target_p / "webui_forge_cu121_torch231.7z.part"
+                archive_name = getattr(self._hardware_spec, "archive_filename", "webui_forge_cu121_torch231.7z")
+                part_p = target_p / f"{archive_name}.part"
                 if part_p.exists() and part_p.stat().st_size > 0:
                     part_mb = part_p.stat().st_size / (1024 * 1024)
                     self.btn_download_forge.setText(f"Докачать SD Forge (найдено {part_mb:.0f} МБ)")

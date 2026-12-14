@@ -226,6 +226,102 @@ def test_get_clean_forge_env():
     assert cleaned.get("PYTHONUNBUFFERED") == "1"
 
 
+def test_get_clean_forge_env_isolates_torch_and_pip_cache(tmp_path):
+    """TORCH_HOME/PIP_CACHE_DIR перенаправляются внутрь папки Forge вместо глобальных кэшей."""
+    from core.forge_locator import get_clean_forge_env
+
+    forge_root = tmp_path / "forge"
+    forge_root.mkdir()
+    mock_env = {
+        "PATH": "C:\\Windows\\System32",
+        "TORCH_HOME": "C:\\Users\\user\\.cache\\torch",
+        "PIP_CACHE_DIR": "C:\\Users\\user\\AppData\\Local\\pip\\Cache",
+    }
+    cleaned = get_clean_forge_env(mock_env, forge_root=forge_root)
+    root_low = str(forge_root.resolve()).lower()
+    assert cleaned["TORCH_HOME"].lower().startswith(root_low)
+    assert cleaned["PIP_CACHE_DIR"].lower().startswith(root_low)
+    assert Path(cleaned["TORCH_HOME"]).is_dir()
+    assert Path(cleaned["PIP_CACHE_DIR"]).is_dir()
+
+
+def test_get_clean_forge_env_keeps_forge_local_caches(tmp_path):
+    """Если кэши уже указывают внутрь Forge — значения не перезаписываются."""
+    from core.forge_locator import get_clean_forge_env
+
+    forge_root = tmp_path / "forge"
+    local_torch = forge_root / "custom_torch"
+    local_pip = forge_root / "custom_pip"
+    local_torch.mkdir(parents=True)
+    local_pip.mkdir(parents=True)
+    mock_env = {
+        "PATH": "C:\\Windows\\System32",
+        "TORCH_HOME": str(local_torch),
+        "PIP_CACHE_DIR": str(local_pip),
+    }
+    cleaned = get_clean_forge_env(mock_env, forge_root=forge_root)
+    assert Path(cleaned["TORCH_HOME"]).resolve() == local_torch.resolve()
+    assert Path(cleaned["PIP_CACHE_DIR"]).resolve() == local_pip.resolve()
+
+
+def test_check_forge_environment_ready_rejects_torch_without_sm120_on_blackwell(tmp_path):
+    """На Blackwell окружение с torch без sm_120 не считается готовым (--skip-install не ставится)."""
+    from core.forge_locator import check_forge_environment_ready
+
+    fake_py = tmp_path / "system" / "python" / "python.exe"
+    fake_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_py.touch()
+    site_pkgs = tmp_path / "system" / "python" / "lib" / "site-packages"
+    site_pkgs.mkdir(parents=True, exist_ok=True)
+    for pkg in ("clip", "tqdm", "ftfy", "regex", "torch", "torchvision"):
+        (site_pkgs / pkg).mkdir(parents=True, exist_ok=True)
+
+    import subprocess as _sp
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        out = "" if len(calls) == 1 else '{"ok": false, "torch": "2.3.1", "cuda": "12.1"}'
+        rc = 0 if len(calls) == 1 else 1
+        return _sp.CompletedProcess(cmd, rc, stdout=out, stderr="")
+
+    with patch("core.forge_locator.subprocess.run", side_effect=fake_run):
+        ready, reason, missing = check_forge_environment_ready(
+            python_exe=fake_py, require_blackwell_sm120=True
+        )
+    assert ready is False
+    assert "sm_120" in reason
+    assert missing == ["torch(cu128/sm_120)"]
+
+
+def test_check_forge_environment_ready_accepts_torch_with_sm120_on_blackwell(tmp_path):
+    """На Blackwell окружение с torch, содержащим sm_120, считается готовым."""
+    from core.forge_locator import check_forge_environment_ready
+
+    fake_py = tmp_path / "system" / "python" / "python.exe"
+    fake_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_py.touch()
+    site_pkgs = tmp_path / "system" / "python" / "lib" / "site-packages"
+    site_pkgs.mkdir(parents=True, exist_ok=True)
+    for pkg in ("clip", "tqdm", "ftfy", "regex", "torch", "torchvision"):
+        (site_pkgs / pkg).mkdir(parents=True, exist_ok=True)
+
+    import subprocess as _sp
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        out = "" if len(calls) == 1 else '{"ok": true, "torch": "2.7.0", "cuda": "12.8"}'
+        return _sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    with patch("core.forge_locator.subprocess.run", side_effect=fake_run):
+        ready, reason, missing = check_forge_environment_ready(
+            python_exe=fake_py, require_blackwell_sm120=True
+        )
+    assert ready is True
+    assert missing == []
+
+
 def test_get_clean_forge_env_purges_proxy_variables():
     """Проверяет полное удаление прокси-переменных верхнего и нижнего регистра."""
     mock_env = {
@@ -449,6 +545,5 @@ def test_get_clean_forge_env_handles_messy_path():
     assert "neonroute" not in cleaned_path.lower()
     assert r"C:\Windows\System32" in cleaned_path
     assert all(part.strip() != "" for part in cleaned_path.split(";"))
-
 
 

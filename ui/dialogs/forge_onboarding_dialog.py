@@ -241,7 +241,8 @@ class ForgeOnboardingDialog(FramelessDialog):
         if cc_float >= 10.0 or "RTX 50" in self.gpu_name:
             extra_hints.append(
                 "⚡ Архитектура Blackwell (Compute Capability 12.x / 10.x): "
-                "рекомендуется сборка Forge с PyTorch 2.6+ и CUDA 12.8+."
+                "NeonRoute автоматически подберёт/настроит сборку Forge с поддержкой sm_120 "
+                "(CUDA 12.8+ / PyTorch cu128)."
             )
 
         info_text = (

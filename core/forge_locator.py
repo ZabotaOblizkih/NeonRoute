@@ -508,13 +508,16 @@ def has_forge_adetailer_extension(
     return True, False, "ADetailer extension not installed in Forge"
 
 
-def get_clean_forge_env(base_env: Optional[dict] = None) -> dict:
+def get_clean_forge_env(base_env: Optional[dict] = None, forge_root: Optional[Path | str] = None) -> dict:
     """
     Формирует изолированную копию переменных окружения для запуска Forge.
     - Удаляет переменные окружения Python NeonRoute: VIRTUAL_ENV, PYTHONPATH, PYTHONHOME.
     - Удаляет прокси-переменные (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, FTP_PROXY, AG_LS_PROXY
       и их варианты в нижнем регистре), препятствующие внутренним loopback-запросам Gradio/Uvicorn.
     - Задает NO_PROXY / no_proxy ("localhost,127.0.0.1,0.0.0.0") и PYTHONUNBUFFERED="1".
+    - Изолирует TORCH_HOME и PIP_CACHE_DIR: если глобальные кэши не указывают внутрь папки
+      Forge, перенаправляет их в <forge_root>/system/cache/..., чтобы не подтягивать старые
+      torch-кэши/ wheels от других окружений (особенно важно для Blackwell sm_120).
     - Очищает активное виртуальное окружение и директорию интерпретатора NeonRoute
       (включая runtime\\python, sys.executable parent и Scripts) из PATH, предотвращая
       подтягивание DLL и site-packages NeonRoute во встроенный Python Forge.
@@ -539,6 +542,41 @@ def get_clean_forge_env(base_env: Optional[dict] = None) -> dict:
     env["NO_PROXY"] = "localhost,127.0.0.1,0.0.0.0"
     env["no_proxy"] = "localhost,127.0.0.1,0.0.0.0"
     env["PYTHONUNBUFFERED"] = "1"
+
+    # Изоляция кэшей torch/pip от глобальных старых окружений
+    try:
+        target_root: Optional[Path] = Path(forge_root).resolve() if forge_root else None
+        if target_root is None:
+            try:
+                import config
+                rc = getattr(config, "FORGE_ROOT_DIR", None)
+                if rc:
+                    target_root = Path(rc).resolve()
+            except Exception:
+                target_root = None
+        if target_root is not None:
+            root_low = str(target_root).lower()
+            for cache_var, sub_dir in (("TORCH_HOME", "torch_cache"), ("PIP_CACHE_DIR", "pip_cache")):
+                cur_val = env.get(cache_var, "")
+                if cur_val:
+                    try:
+                        cur_norm = str(Path(cur_val).resolve()).lower()
+                    except Exception:
+                        cur_norm = cur_val.lower()
+                    if cur_norm == root_low or cur_norm.startswith(root_low + os.sep) or cur_norm.startswith(root_low + "/"):
+                        continue  # уже указывает внутрь Forge
+                cache_dir = target_root / "system" / "cache" / sub_dir
+                try:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                except Exception:
+                    pass
+                env[cache_var] = str(cache_dir)
+        else:
+            # Без известного корня Forge не наследуем чужие кэши
+            env.pop("TORCH_HOME", None)
+            env.pop("PIP_CACHE_DIR", None)
+    except Exception:
+        pass
 
     # Защита зафиксированных версий зависимостей Forge через PIP_CONSTRAINT
     try:
@@ -618,6 +656,79 @@ def get_clean_forge_env(base_env: Optional[dict] = None) -> dict:
 
 
 FORGE_REQUIRED_PACKAGES: Tuple[str, ...] = ("clip", "tqdm", "ftfy", "regex", "torch", "torchvision")
+
+
+def _detect_forge_is_blackwell() -> bool:
+    """
+    Определяет, является ли текущая GPU Blackwell (sm_120 / CC >= 10.0 / RTX 50xx).
+    Использует LayerBudgeter.detect_hardware_kv_profile(); при ошибке возвращает False.
+    """
+    try:
+        from services.layer_budgeter import LayerBudgeter
+        profile = LayerBudgeter.detect_hardware_kv_profile()
+        cap = profile.get("compute_cap")
+        try:
+            if cap is not None and cap != "N/A" and float(cap) >= 10.0:
+                return True
+        except (ValueError, TypeError):
+            pass
+        name = str(profile.get("gpu_name", "") or "")
+        return ("RTX 50" in name) or ("Blackwell" in name)
+    except Exception:
+        return False
+
+
+def check_forge_torch_supports_blackwell(
+    python_exe: Optional[Path | str] = None,
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+    timeout: float = 20.0,
+) -> Tuple[bool, str]:
+    """
+    Проверяет, что torch в окружении Forge реально поддерживает sm_120 (Blackwell).
+    Использует torch.cuda.get_arch_list(). Возвращает (ok, detail).
+    """
+    py_path: Optional[Path] = None
+    if python_exe:
+        try:
+            py_path = Path(python_exe).resolve()
+        except Exception:
+            py_path = None
+    else:
+        py_path = find_forge_python(forge_root=forge_root, launcher_path=launcher_path)
+    if not py_path or not py_path.is_file():
+        return False, "Интерпретатор Python Forge не найден"
+
+    code = (
+        "import json, torch; "
+        "archs = [str(a) for a in torch.cuda.get_arch_list()]; "
+        "print(json.dumps({'ok': ('sm_120' in archs), 'torch': torch.__version__, "
+        "'cuda': getattr(torch.version, 'cuda', None), 'archs': archs}))"
+    )
+    try:
+        proc = subprocess.run(
+            [str(py_path), "-c", code],
+            env=get_clean_forge_env(forge_root=forge_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:200]
+            return False, f"torch не импортируется: {detail}"
+        info = json.loads((proc.stdout or "").strip().splitlines()[-1] if proc.stdout else "{}")
+        archs = info.get("archs") or []
+        ok = bool(info.get("ok")) or any("sm_120" in str(a) for a in archs)
+        detail = (
+            f"torch={info.get('torch')} cuda={info.get('cuda')} "
+            f"archs={'/'.join(str(a) for a in archs[:8])}{'...' if len(archs) > 8 else ''}"
+        )
+        return (True, detail) if ok else (False, f"sm_120 отсутствует в torch.cuda.get_arch_list() ({detail})")
+    except Exception as e:
+        return False, f"ошибка проверки torch: {e}"
 
 
 def find_forge_python(
@@ -759,10 +870,12 @@ def check_forge_environment_ready(
     launcher_path: Optional[Path | str] = None,
     required_packages: Tuple[str, ...] = FORGE_REQUIRED_PACKAGES,
     timeout: float = 3.0,
+    require_blackwell_sm120: Optional[bool] = None,
 ) -> Tuple[bool, str, List[str]]:
     """
     Проверяет готовность Python-окружения Forge к автономному запуску (--skip-install).
     Проверяет наличие ключевых библиотек (clip, tqdm, ftfy, regex, torch, torchvision) без сетевых запросов.
+    Для Blackwell GPU (CC >= 10.0 / RTX 50xx) дополнительно проверяет поддержку sm_120 в torch.
     Возвращает: (is_ready, reason, missing_packages).
     """
     py_path: Optional[Path] = None
@@ -800,6 +913,33 @@ def check_forge_environment_ready(
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         if proc.returncode == 0:
+            if require_blackwell_sm120 is None:
+                require_blackwell_sm120 = _detect_forge_is_blackwell()
+            if require_blackwell_sm120:
+                # Проверка реальной поддержки sm_120 (torch должен иметь ядра под Blackwell)
+                _t_code = (
+                    "import json, torch; "
+                    "archs = [str(a) for a in torch.cuda.get_arch_list()]; "
+                    "print(json.dumps({'ok': ('sm_120' in archs), 'torch': torch.__version__, "
+                    "'cuda': getattr(torch.version, 'cuda', None)}))"
+                )
+                try:
+                    t_proc = subprocess.run(
+                        [str(py_path), "-c", _t_code],
+                        env=clean_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=max(timeout, 20.0),
+                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                    )
+                    if t_proc.returncode == 0 and '"ok": true' in (t_proc.stdout or "").lower():
+                        return True, f"Окружение Forge укомплектовано и поддерживает sm_120 ({t_proc.stdout.strip()[:160]})", []
+                    detail = (t_proc.stderr or t_proc.stdout or "").strip()[:200]
+                    return False, f"torch не поддерживает sm_120 (Blackwell): {detail}", ["torch(cu128/sm_120)"]
+                except Exception as be:
+                    return False, f"Ошибка проверки sm_120 в torch: {be}", ["torch(cu128/sm_120)"]
             return True, "Окружение Forge полностью укомплектовано", []
         missing = [p.strip() for p in proc.stdout.strip().split(",") if p.strip()]
         if not missing and proc.stderr:
@@ -837,5 +977,3 @@ def check_forge_environment_ready(
             pass
 
         return False, f"Ошибка проверки интерпретатора: {e}", pkgs_list
-
-

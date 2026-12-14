@@ -18,6 +18,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any, Callable, List, Union
+from urllib.parse import urlparse
 
 import urllib.request
 import urllib.error
@@ -41,6 +42,13 @@ FORGE_DEFAULT_GITHUB_API = "https://api.github.com/repos/lllyasviel/stable-diffu
 FORGE_FALLBACK_URL = (
     "https://github.com/lllyasviel/stable-diffusion-webui-forge/releases/download/latest/webui_forge_cu121_torch231.7z"
 )
+FORGE_BLACKWELL_DEFAULT_FILENAME = "webui_forge_cu121_torch231.7z"
+FORGE_BLACKWELL_ARCHIVE_KEYWORDS: Tuple[str, ...] = (
+    "cu128", "cu129", "cu130", "torch27", "torch28", "torch29", "torch210", "blackwell",
+)
+TORCH_BLACKWELL_UPGRADE_INDEX_URL = "https://download.pytorch.org/whl/cu128"
+TORCH_BLACKWELL_MIN_MAJOR = 2
+TORCH_BLACKWELL_MIN_MINOR = 7
 
 DREAMSHAPER_URL = (
     "https://huggingface.co/Lykon/DreamShaper/resolve/main/DreamShaper_8_pruned.safetensors"
@@ -69,6 +77,65 @@ class ForgeInstallSpec:
     checkpoint_url: str
     checkpoint_filename: str
     adetailer_models: Tuple[Tuple[str, str], ...]
+    archive_filename: str = "webui_forge_cu121_torch231.7z"
+    cuda_tag: str = "cu121"
+    requires_torch_cu128_upgrade: bool = False
+
+
+def _archive_filename_from_url(url: str, default: str = "webui_forge_cu121_torch231.7z") -> str:
+    """Извлекает имя файла архива из URL, с безопасным fallback на переданное имя."""
+    try:
+        name = Path(urlparse(url).path).name
+        if name and name.lower().endswith(".7z"):
+            return name
+    except Exception:
+        pass
+    return default
+
+
+def _cuda_tag_from_filename(filename: str) -> str:
+    """Определяет CUDA-тег сборки (cu121 / cu128 / ...) по имени архива."""
+    low = filename.lower()
+    for tag in ("cu130", "cu129", "cu128", "cu126", "cu124", "cu121", "cu118"):
+        if tag in low:
+            return tag
+    return "cu121"
+
+
+def _is_blackwell_asset(filename: str) -> bool:
+    low = filename.lower()
+    return low.endswith(".7z") and any(k in low for k in FORGE_BLACKWELL_ARCHIVE_KEYWORDS)
+
+
+def _is_base_forge_asset(filename: str) -> bool:
+    low = filename.lower()
+    if not low.endswith(".7z"):
+        return False
+    if _is_blackwell_asset(filename):
+        return False
+    return "webui_forge" in low or low.startswith("webui_") or "forge" in low
+
+
+def _query_github_release_assets(timeout: float = 5.0) -> Optional[List[Tuple[str, str]]]:
+    """Возвращает список пар (имя, URL) ассетов последнего релиза Forge или None при сбое."""
+    try:
+        req = urllib.request.Request(
+            FORGE_DEFAULT_GITHUB_API,
+            headers={"User-Agent": "NeonRoute-Forge-Downloader/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            assets = data.get("assets", [])
+            result: List[Tuple[str, str]] = []
+            for asset in assets:
+                name = str(asset.get("name", "") or "")
+                url = str(asset.get("browser_download_url", "") or "")
+                if name and url:
+                    result.append((name, url))
+            return result
+    except Exception as e:
+        logger.debug(f"[ForgeDownloader] GitHub API недоступен: {e}")
+        return None
 
 
 def resolve_forge_hardware_spec(fetch_latest_url: bool = True) -> ForgeInstallSpec:
@@ -78,6 +145,12 @@ def resolve_forge_hardware_spec(fetch_latest_url: bool = True) -> ForgeInstallSp
     (CC >= 10.0 или RTX 50xx) и ссылки на актуальные ассеты.
     При fetch_latest_url=False не выполняет блокирующий HTTPS-запрос к GitHub API
     (используется для мгновенного открытия UI-диалога настроек).
+
+    Для Blackwell (sm_120) предпочтительно выбирается ассет с CUDA 12.8+ / torch 2.7+
+    (cu128 / cu129 / torch27 / blackwell). Если официальный релиз Forge не содержит
+    готового .7z под Blackwell, возвращается базовый архив cu121 и выставляется
+    requires_torch_cu128_upgrade=True, чтобы install_forge_pipeline() обновил torch
+    встроенного Python Forge до cu128.
     """
     vendor = "unknown"
     vram_mb = 0
@@ -114,24 +187,45 @@ def resolve_forge_hardware_spec(fetch_latest_url: bool = True) -> ForgeInstallSp
 
     # Резолв URL Forge через GitHub Releases API (с таймаутом 5с и fallback)
     forge_url = FORGE_FALLBACK_URL
+    archive_filename = _archive_filename_from_url(FORGE_FALLBACK_URL, FORGE_BLACKWELL_DEFAULT_FILENAME)
+    requires_torch_cu128_upgrade = bool(is_blackwell and supported)
     if fetch_latest_url:
         try:
-            req = urllib.request.Request(
-                FORGE_DEFAULT_GITHUB_API,
-                headers={"User-Agent": "NeonRoute-Forge-Downloader/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                assets = data.get("assets", [])
-                for asset in assets:
-                    aname = asset.get("name", "").lower()
-                    if aname.endswith(".7z") and ("webui_forge" in aname or "cu121" in aname):
-                        found_url = asset.get("browser_download_url")
-                        if found_url:
-                            forge_url = found_url
+            assets = _query_github_release_assets(timeout=5.0)
+            if assets:
+                selected: Optional[Tuple[str, str]] = None
+                # 1) Blackwell: сначала ищем ассет с cu128+ / torch27+ / blackwell
+                if is_blackwell:
+                    for aname, aurl in assets:
+                        if _is_blackwell_asset(aname):
+                            selected = (aname, aurl)
                             break
+                # 2) Обычный профиль (или fallback, если под Blackwell ничего нет)
+                if selected is None:
+                    for aname, aurl in assets:
+                        if _is_base_forge_asset(aname):
+                            selected = (aname, aurl)
+                            break
+                if selected is not None:
+                    aname, aurl = selected
+                    forge_url = aurl
+                    archive_filename = aname
+                    requires_torch_cu128_upgrade = bool(supported and is_blackwell and not _is_blackwell_asset(aname))
+                    logger.info(
+                        f"[ForgeDownloader] Выбран ассет Forge: {aname} "
+                        f"(blackwell={is_blackwell}, require_torch_cu128_upgrade={requires_torch_cu128_upgrade})"
+                    )
         except Exception as e:
             logger.debug(f"[ForgeDownloader] GitHub API fallback к {FORGE_FALLBACK_URL}: {e}")
+        if supported and is_blackwell and not _is_blackwell_asset(archive_filename):
+            requires_torch_cu128_upgrade = True
+    else:
+        # Без сетевого запроса (UI) сохраняем предсказуемый fallback-URL
+        forge_url = FORGE_FALLBACK_URL
+        archive_filename = _archive_filename_from_url(forge_url, FORGE_BLACKWELL_DEFAULT_FILENAME)
+        requires_torch_cu128_upgrade = bool(supported and is_blackwell)
+
+    cuda_tag = _cuda_tag_from_filename(archive_filename)
 
     return ForgeInstallSpec(
         supported=supported,
@@ -141,6 +235,9 @@ def resolve_forge_hardware_spec(fetch_latest_url: bool = True) -> ForgeInstallSp
         checkpoint_url=DREAMSHAPER_URL,
         checkpoint_filename=DREAMSHAPER_FILENAME,
         adetailer_models=ADETAILER_MODELS,
+        archive_filename=archive_filename or FORGE_BLACKWELL_DEFAULT_FILENAME,
+        cuda_tag=cuda_tag,
+        requires_torch_cu128_upgrade=requires_torch_cu128_upgrade,
     )
 
 
@@ -393,6 +490,125 @@ def _check_disk_space(target_path: Path, required_bytes: int, part_path: Optiona
         return (True, 0, required_bytes)
 
 
+def _probe_forge_torch_sm120(python_exe: Path, timeout: float = 20.0) -> Tuple[bool, str]:
+    """
+    Проверяет в интерпретаторе Forge поддержку архитектуры sm_120 (Blackwell).
+    Возвращает (is_compatible, description).
+    Ошибка/таймаут считаются несовместимостью, чтобы не пропустить установку cu121.
+    """
+    code = (
+        "import json, torch; "
+        "archs = [str(a) for a in torch.cuda.get_arch_list()]; "
+        "ok = ('sm_120' in archs); "
+        "print(json.dumps({'ok': ok, 'torch': torch.__version__, "
+        "'cuda': getattr(torch.version, 'cuda', None), 'archs': archs}))"
+    )
+    try:
+        proc = subprocess.run(
+            [str(python_exe), "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:200]
+            return False, f"torch не установлен или не импортируется: {detail}"
+        info = json.loads((proc.stdout or "").strip().splitlines()[-1] if proc.stdout else "{}")
+        archs = info.get("archs") or []
+        ok = bool(info.get("ok")) or any("sm_120" in str(a) for a in archs)
+        detail = (
+            f"torch={info.get('torch')} cuda={info.get('cuda')} "
+            f"archs={'/'.join(str(a) for a in archs[:8])}{'...' if len(archs) > 8 else ''}"
+        )
+        if ok:
+            return True, detail
+        return False, f"sm_120 отсутствует в torch.cuda.get_arch_list() ({detail})"
+    except Exception as e:
+        return False, f"ошибка проверки torch в {python_exe}: {e}"
+
+
+def _upgrade_forge_torch_for_blackwell(
+    python_exe: Path,
+    timeout: float = 1800.0,
+) -> Tuple[bool, str]:
+    """
+    Обновляет PyTorch внутри встроенного Python Forge до сборки с поддержкой sm_120
+    (cu128: torch>=2.7 / torchvision). Не трогает system Python NeonRoute.
+    """
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env.pop("PIP_CONSTRAINT", None)
+    env.pop("PYTHONPATH", None)
+    env.pop("VIRTUAL_ENV", None)
+    try:
+        cmd = [
+            str(python_exe), "-m", "pip", "install", "--upgrade",
+            "torch", "torchvision", "torchaudio",
+            "--index-url", TORCH_BLACKWELL_UPGRADE_INDEX_URL,
+        ]
+        logger.info(f"[ForgeDownloader] Обновление PyTorch в Forge Python для Blackwell: {' '.join(cmd)}")
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[-600:]
+            return False, f"pip install torch (cu128) завершился с кодом {proc.returncode}: {detail}"
+        ok, detail = _probe_forge_torch_sm120(python_exe)
+        if ok:
+            return True, detail
+        return False, f"torch установлен, но sm_120 недоступен: {detail}"
+    except Exception as e:
+        return False, f"ошибка обновления torch (cu128) в {python_exe}: {e}"
+
+
+def _ensure_blackwell_torch_for_root(
+    resolved_root: Path,
+    spec: "ForgeInstallSpec",
+) -> Tuple[bool, str]:
+    """
+    Атомарная проверка/обновление torch под sm_120 для уже распакованного корня Forge.
+    Используется как для только распакованной, так и для повторно используемой сборки cu121.
+    """
+    if not spec.is_blackwell and not spec.requires_torch_cu128_upgrade:
+        return True, "Обновление torch не требуется."
+
+    from core.forge_locator import find_forge_python
+    python_exe = find_forge_python(forge_root=resolved_root)
+    if python_exe is None:
+        # Встроенный Python ещё не найден (нестандартная раскладка сборки).
+        # На Blackwell это ошибка: нельзя молча пропустить непроверенную cu121-сборку.
+        return False, (
+            "встроенный Python Forge не найден в "
+            f"{resolved_root} (ожидается system/python/python.exe) — невозможно проверить/обновить torch до cu128/sm_120"
+        )
+
+    ok, detail = _probe_forge_torch_sm120(python_exe)
+    if ok:
+        logger.info(f"[ForgeDownloader] torch в {python_exe} уже поддерживает sm_120 ({detail}).")
+        return True, f"torch уже поддерживает sm_120 ({detail})."
+
+    logger.warning(
+        f"[ForgeDownloader] Blackwell (sm_120): torch в {python_exe} не подходит ({detail}). "
+        f"Выполняется автообновление PyTorch через {TORCH_BLACKWELL_UPGRADE_INDEX_URL}..."
+    )
+    up_ok, up_detail = _upgrade_forge_torch_for_blackwell(python_exe)
+    if up_ok:
+        logger.info(f"[ForgeDownloader] PyTorch обновлён для Blackwell: {up_detail}")
+        return True, f"PyTorch обновлён до cu128/sm_120 ({up_detail})."
+    logger.error(f"[ForgeDownloader] Не удалось обновить PyTorch для Blackwell: {up_detail}")
+    return False, up_detail
+
+
 def install_forge_pipeline(
     target_dir: Path,
     download_dreamshaper: bool = True,
@@ -425,7 +641,8 @@ def install_forge_pipeline(
 
     # Расчёт необходимого места: 12 ГБ без DreamShaper, 14.5 ГБ с DreamShaper
     required_bytes = int((14.5 if download_dreamshaper else 12.0) * 1024 * 1024 * 1024)
-    archive_path = target_dir / "webui_forge_cu121_torch231.7z"
+    archive_filename = spec.archive_filename or FORGE_BLACKWELL_DEFAULT_FILENAME
+    archive_path = target_dir / archive_filename
     part_path = archive_path.with_suffix(archive_path.suffix + ".part")
 
     ok_space, free_bytes, req_bytes = _check_disk_space(target_dir, required_bytes, part_path)
@@ -441,7 +658,8 @@ def install_forge_pipeline(
     # ---------------------------------------------------------
     # Этап 1: Скачивание архива Forge
     # ---------------------------------------------------------
-    if not archive_path.is_file():
+    already_extracted = resolve_extracted_forge_root(target_dir) is not None
+    if not archive_path.is_file() and not already_extracted:
         if progress_cb:
             progress_cb("forge", 0, 100)
 
@@ -471,6 +689,23 @@ def install_forge_pipeline(
     # Этап 2: Распаковка архива и создание лаунчера
     # ---------------------------------------------------------
     resolved_root = resolve_extracted_forge_root(target_dir)
+    if resolved_root:
+        logger.info(
+            f"[ForgeDownloader] Обнаружена существующая распакованная сборка Forge: {resolved_root}. "
+            f"Блэкуэлл-совместимость: is_blackwell={spec.is_blackwell}, "
+            f"requires_torch_cu128_upgrade={spec.requires_torch_cu128_upgrade}. Проверяется torch/sm_120."
+        )
+        torch_ok, torch_detail = _ensure_blackwell_torch_for_root(resolved_root, spec)
+        if not torch_ok:
+            return (
+                False,
+                str(resolved_root),
+                "Сборка Forge распакована, но PyTorch для Blackwell (sm_120) несовместим, "
+                f"а автоматическое обновление через cu128 не удалось: {torch_detail}. "
+                "Установите вручную: python -m pip install --upgrade torch torchvision torchaudio "
+                f"--index-url {TORCH_BLACKWELL_UPGRADE_INDEX_URL}",
+            )
+
     if not resolved_root:
         if progress_cb:
             progress_cb("extract", 0, 100)
@@ -487,6 +722,17 @@ def install_forge_pipeline(
         resolved_root = resolve_extracted_forge_root(target_dir)
         if not resolved_root:
             return False, "", "Не удалось обнаружить корневую папку Forge после распаковки."
+
+        torch_ok, torch_detail = _ensure_blackwell_torch_for_root(resolved_root, spec)
+        if not torch_ok:
+            return (
+                False,
+                str(resolved_root),
+                "Forge распакован, но PyTorch для Blackwell (sm_120) несовместим, "
+                f"а автоматическое обновление через cu128 не удалось: {torch_detail}. "
+                "Установите вручную: python -m pip install --upgrade torch torchvision torchaudio "
+                f"--index-url {TORCH_BLACKWELL_UPGRADE_INDEX_URL}",
+            )
 
     # Создание лаунчера и привязка к server_config.ini
     create_forge_launcher_bat(resolved_root)

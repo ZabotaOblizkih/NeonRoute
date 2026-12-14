@@ -1,5 +1,34 @@
 # История изменений и релизов NeonRoute
 
+### Hotfix (`ui-fluent-redesign` · `fix: Forge Blackwell sm_120 autodownload`)
+
+* **fix(forge): автоподбор/докачка сборки Forge под Blackwell (`sm_120`, RTX 50xx) с автообновлением PyTorch до cu128**
+
+  **Причина:**
+  `resolve_forge_hardware_spec()` корректно выставлял `is_blackwell=True`, но не использовал флаг при выборе ассета и всегда возвращал `webui_forge_cu121_torch231.7z` (CUDA 12.1 + PyTorch 2.3.1), в котором нет CUDA-ядер под `sm_120` (появились в PyTorch 2.7+ / cu128). На RTX 5060 это приводило к ошибке `CUDA error: no kernel image is available for execution on the device` при первом вызове CUDA-ядра. Имя архива и `.part` были жёстко зашиты как `webui_forge_cu121_torch231.7z`, а повторная установка поверх существующей папки/cu121-сборки вслепую переиспользовала её без проверки совместимости torch. Флаг `--skip-torch-cuda-test` маскировал несовместимость до первого ядра (в этой задаче не менялся).
+
+  **Что изменено:**
+  * `services/forge_downloader.py`:
+    * `ForgeInstallSpec` расширен с обратной совместимостью: `archive_filename`, `cuda_tag`, `requires_torch_cu128_upgrade` (дефолтные значения).
+    * `resolve_forge_hardware_spec()`: при `is_blackwell` ищет в GitHub Releases ассет `.7z` с `cu128/cu129/cu130/torch27+/blackwell` и берёт его URL/имя/тег (`_is_blackwell_asset`, `_query_github_release_assets`, `_archive_filename_from_url`, `_cuda_tag_from_filename`); при отсутствии такого ассета или недоступности API — fallback на cu121-архив с `requires_torch_cu128_upgrade=True`. Для не-Blackwell поведение прежнее.
+    * `install_forge_pipeline()`: имя архива и `.part` берутся из `spec.archive_filename` (убран хардкод); перед переиспользованием уже распакованной сборки и после распаковки вызывается `_ensure_blackwell_torch_for_root()` — проверка `"sm_120" in torch.cuda.get_arch_list()` во встроенном Python Forge (`_probe_forge_torch_sm120`) и при необходимости автообновление `torch torchvision torchaudio` через `--index-url https://download.pytorch.org/whl/cu128` (`_upgrade_forge_torch_for_blackwell`). При неудаче обновления или отсутствии встроенного Python установка не сообщает об успехе и возвращает инструкцию для ручного pip. На не-Blackwell проверка не выполняется.
+  * `core/forge_locator.py`:
+    * `get_clean_forge_env(base_env=None, forge_root=None)`: изоляция `TORCH_HOME` и `PIP_CACHE_DIR` в `<forge_root>/system/cache/torch_cache` и `.../pip_cache` (глобальные кэши системы не наследуются; значения внутри Forge сохраняются).
+    * `check_forge_environment_ready(..., require_blackwell_sm120=None)`: для Blackwell (CC `>= 10.0` / RTX 50xx) после проверки пакетов дополнительно проверяет `sm_120` в `torch.cuda.get_arch_list()`; при отсутствии возвращает `ready=False`, `missing=["torch(cu128/sm_120)"]` (и `--skip-install` не добавляется). Добавлены `_detect_forge_is_blackwell()` и `check_forge_torch_supports_blackwell()`.
+  * `ui/dialogs/forge_settings_dialog.py`:
+    * `.part` для кнопки «Докачать» вычисляется из `spec.archive_filename`;
+    * текст Blackwell в `lbl_gpu_spec` сообщает о выбранной сборке и автонастройке (CUDA 12.8+ / sm_120) вместо пассивного «может потребоваться».
+  * `ui/dialogs/forge_onboarding_dialog.py`: подсказка Blackwell обновлена — NeonRoute автоматически подберёт/настроит сборку с поддержкой `sm_120` (CUDA 12.8+ / PyTorch cu128).
+  * `tests/unit/test_forge_downloader.py`, `tests/unit/test_forge_locator.py`: новые изолированные тесты (без сети) на выбор cu128-ассета для RTX 5060, fallback с флагом обновления torch, сохранение поведения Ada/Ampere/Turing, использование `spec.archive_filename`, обновление/ошибку обновления torch на Blackwell, изоляцию `TORCH_HOME`/`PIP_CACHE_DIR` и `sm_120`-проверку в `check_forge_environment_ready`.
+
+  **Проверка:**
+  * `pytest tests/unit/test_forge_downloader.py` — 23 passed; `tests/unit/test_forge_locator.py` — 25 passed (в указанном порядке);
+  * сводно `test_forge_downloader + test_forge_locator + test_forge_patcher` — 65 passed;
+  * `tests/smoke/test_forge_patcher_and_env_smoke.py + test_forge_patcher + test_forge_flags_and_empty_model` — 28 passed;
+  * смежные `test_forge_client / test_forge_nowebui / test_forge_handshake / test_forge_vram_profiles_smoke` — 142 passed.
+  * Примечание: существующая проблема порядка тестов (QConfig-синглтон в `test_forge_settings_dialog_*`) воспроизводится и на baseline `88fbf11` без изменений.
+  * Страховочная точка до правок: тег `backup-before-forge-blackwell-fix` на `88fbf1117cb0f2f64b149f64c72d3d44d6f0795d`.
+
 ### Hotfix (`ui-fluent-redesign` · `244bab3`)
 
 * **fix(gallery): починить перевод карточки и фоновый анализ через `logical_parent` (#14)**

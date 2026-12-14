@@ -14,8 +14,8 @@
 
 1. **Mutual Exclusion VRAM (8 ГБ)**: LLM и SD Forge никогда не загружаются в VRAM одновременно. Любое переключение выполняется строго через `VRAMArbiter` с предварительной проверкой доступности Forge (Anti-Thrashing Guard).
 2. **Static Prefix Anchoring**: Системный промпт `messages[0]` во всех режимах (Ассистент «Элария» и РП-чат Tavern/Chub) обязан оставаться побитово статичным (без timestamps, RAG, динамической памяти и динамического лорбука) для 100% KV-cache hit. В режиме Ассистента контекст хода (`<PassiveMemory>`, `<KnowledgeBase>`, скиллы, время) инжектируется в `<TurnContext>`, а в режиме Roleplay динамические статьи лорбука (`<RecalledLore>`), контекст сцены (`<SceneContext>`) и воспоминания (`<SceneMemory>`) инжектируются исключительно в эфемерную копию `messages[-1]`, сохраняя `messages[0]` и канонический `first_mes` (`messages[1]`) 100% неизменными.
-3. **Запрет хардкода путей Forge и артефактов**: Запрещены жесткие пути к диску `C:\` (включая `C:\neyroGPD`) и статическая привязка к конкретным папкам дистрибутивов (например, `webui_forge_cu121_torch231`). Все пути к Forge, webui, чекпоинтам SD, моделям ADetailer и апскейлерам ESRGAN разрешаются динамически через каскад `core/forge_locator.py` и `config.py` с раскрытием NTFS Junctions.
-4. **Изоляция окружения Forge и Offline Startup Guard**: Запуск Forge обязан использовать `get_clean_forge_env()` с очисткой `VIRTUAL_ENV`, `PYTHONPATH`, прокси-переменных (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `FTP_PROXY`, `AG_LS_PROXY` и их lowercase-вариантов), принудительным заданием `NO_PROXY`/`no_proxy="localhost,127.0.0.1,0.0.0.0"`, `PYTHONUNBUFFERED="1"` и удалением путей Python NeonRoute из `PATH`. При укомплектованном локальном окружении Python Forge (проверяемом через `check_forge_environment_ready`) в запуск обязательно инжектируется `--skip-install`, гарантирующий 100% автономный офлайн-старт без зависаний `launch.py` на `pypi.org`.
+3. **Запрет хардкода путей Forge и артефактов**: Запрещены жесткие пути к диску `C:\` (включая `C:\neyroGPD`) и статическая привязка к конкретным папкам дистрибутивов (например, `webui_forge_cu121_torch231`). Все пути к Forge, webui, чекпоинтам SD, моделям ADetailer и апскейлерам ESRGAN разрешаются динамически через каскад `core/forge_locator.py` и `config.py` с раскрытием NTFS Junctions. Имя архива Forge и файла докачки `.part` также не хардкодится: берётся из `ForgeInstallSpec.archive_filename`, вычисленного из выбранного ассета/URL.
+4. **Изоляция окружения Forge и Offline Startup Guard**: Запуск Forge обязан использовать `get_clean_forge_env()` с очисткой `VIRTUAL_ENV`, `PYTHONPATH`, прокси-переменных (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `FTP_PROXY`, `AG_LS_PROXY` и их lowercase-вариантов), принудительным заданием `NO_PROXY`/`no_proxy="localhost,127.0.0.1,0.0.0.0"`, `PYTHONUNBUFFERED="1"` и удалением путей Python NeonRoute из `PATH`. Дополнительно `TORCH_HOME` и `PIP_CACHE_DIR` изолируются в `<forge_root>/system/cache/torch_cache` и `.../pip_cache` (глобальные кэши системы не наследуются). При укомплектованном локальном окружении Python Forge (проверяемом через `check_forge_environment_ready`) в запуск обязательно инжектируется `--skip-install`, гарантирующий 100% автономный офлайн-старт без зависаний `launch.py` на `pypi.org`; для Blackwell- GPU (CC `>= 10.0` / RTX 50xx) окружение считается укомплектованным только при наличии `sm_120` в `torch.cuda.get_arch_list()`.
 5. **Изоляция служебных вызовов LLM**: Вторичные вызовы (экстракция каста, генерация арт-промптов) обязаны передавать `enable_thinking=False`, `id_slot=None` (не вытеснять слот 0 диалога) и не передавать `assistant` prefill при активном `response_format` (JSON Schema).
 6. **Раздельные слоты ADetailer**: Промпты лица (`face_slot`) и рук (`hand_slot`) изолированы в `VisualIntent` и `ArtDirector`. Неиспользуемые слоты получают маркер `[SKIP]` -> `ad_model = "None"`.
 7. **Детерминизм геометрии кадра**: Явный флаг `--ar` напрямую задает разрешение холста без эвристики `has_human`. ADetailer отвязан от геометрии (`force_ad: True` во всех бакетах).
@@ -134,6 +134,7 @@ flowchart TD
 
 1. **Core Domain (`core/`)**:
    - `core/forge_locator.py`: 5-уровневый каскад обнаружения директории Forge, парсинг аргументов лаунчера (`--models-dir`, `--ckpt-dir`, `--lora-dir`), каскадное разрешение каталога чекпоинтов `resolve_forge_models_directory` (`*/webui/models/Stable-diffusion`, `webui/models/Stable-diffusion`, `models/Stable-diffusion`), разрешение NTFS-симлинков и Junctions, изоляция окружения `get_clean_forge_env`, каскадный поиск интерпретатора `find_forge_python`, неблокирующий аудит зависимостей `check_forge_environment_ready`, запись в `server_config.ini`.
+   - `core/forge_locator.py`: 5-уровневый каскад обнаружения директории Forge, парсинг аргументов лаунчера (`--models-dir`, `--ckpt-dir`, `--lora-dir`), каскадное разрешение каталога чекпоинтов `resolve_forge_models_directory` (`*/webui/models/Stable-diffusion`, `webui/models/Stable-diffusion`, `models/Stable-diffusion`), разрешение NTFS-симлинков и Junctions, изоляция окружения `get_clean_forge_env` (включая изоляцию `TORCH_HOME` и `PIP_CACHE_DIR` внутрь `FORGE_ROOT_DIR/system/cache/`), каскадный поиск интерпретатора `find_forge_python`, неблокирующий аудит зависимостей `check_forge_environment_ready` (для Blackwell дополнительно проверяет поддержку `sm_120` в `torch.cuda.get_arch_list()`), запись в `server_config.ini`.
    - `core/win32_job.py`: `Win32JobManager` (Singleton) на чистом `ctypes` — привязка дочерних процессов к Windows Job Object с флагом `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000)`.
    - `core/session_manager.py`: фасад совместимости для SessionManager.
 2. **Application Services (`services/`)**:
@@ -671,14 +672,15 @@ flowchart TD
 
     subgraph Isolation ["3. Изоляция окружения (get_clean_forge_env)"]
         ENV["os.environ"] --> POP_VENV["Удаление VIRTUAL_ENV, PYTHONPATH, PYTHONHOME"]
-        POP_VENV --> CLEAN_PATH["Санитация PATH (удаление .venv/Scripts и .venv/bin)"]
+        POP_VENV --> ISOLATE_CACHE["Изоляция TORCH_HOME и PIP_CACHE_DIR в FORGE_ROOT_DIR/system/cache/*"]
+        ISOLATE_CACHE --> CLEAN_PATH["Санитация PATH (удаление .venv/Scripts, .venv/bin и runtime/python)"]
         CLEAN_PATH --> CLEAN_ENV["Изолированный словарь env"]
     end
 
     subgraph OfflineGuard ["4. Аудит окружения и --skip-install Guard"]
-        FIND_PY["find_forge_python(launcher_path, forge_root)"] --> CHECK_ENV["check_forge_environment_ready(find_spec / site-packages)"]
+        FIND_PY["find_forge_python(launcher_path, forge_root)"] --> CHECK_ENV["check_forge_environment_ready(find_spec / site-packages + sm_120 для Blackwell)"]
         CHECK_ENV -->|Укомплектовано| INJECT_SKIP["Инжекция --skip-install в flags и FALLBACK_ARGS"]
-        CHECK_ENV -->|Отсутствуют пакеты| LOG_WARN["Предупреждение в лог + диагностика недостающих пакетов"]
+        CHECK_ENV -->|Отсутствуют пакеты / нет sm_120| LOG_WARN["Предупреждение в лог + диагностика недостающих пакетов (torch(cu128/sm_120))"]
     end
 
     subgraph Verification ["5. Двухфакторная проверка доступности"]
@@ -719,9 +721,10 @@ flowchart TD
 #### Изоляция окружения дочернего процесса (`get_clean_forge_env`)
 - Из словаря переменных окружения дочернего процесса Forge безусловно удаляются `VIRTUAL_ENV`, `PYTHONPATH`, `PYTHONHOME`.
 - Из переменной `PATH` удаляются директории активного виртуального окружения NeonRoute (`.venv\Scripts`, `.venv\bin` и любые подкаталоги `VIRTUAL_ENV`), исключая подмешивание несовместимых версий зависимостей.
+- Изоляция torch/pip кэшей: `TORCH_HOME` и `PIP_CACHE_DIR` перенаправляются в `<forge_root>/system/cache/torch_cache` и `<forge_root>/system/cache/pip_cache`, если в родительском окружении они указывают вне папки Forge (глобальные старые кэши). Если переменная уже указывает внутрь `FORGE_ROOT_DIR` — значение сохраняется; без известного корня Forge обе переменные удаляются и не наследуются.
 - Безусловная очистка сетевых прокси-переменных: удаляются `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `FTP_PROXY`, `AG_LS_PROXY` и их варианты в нижнем регистре (`http_proxy`, `https_proxy`, `all_proxy`, `ftp_proxy`, `ag_ls_proxy`), что предотвращает сбои локального HTTP handshake (`/sdapi/v1/options`) из-за перехвата трафика системными или корпоративными прокси.
 - Явно задаются локальные исключения: `NO_PROXY="localhost,127.0.0.1,0.0.0.0"`, `no_proxy="localhost,127.0.0.1,0.0.0.0"` и флаг немедленного сброса потоков вывода `PYTHONUNBUFFERED="1"`.
-- Сохраняются критические системные каталоги Windows (`System32`, `SystemRoot`, `ComSpec`, `TEMP`) и пути к NVIDIA CUDA Toolkit (`CUDA 12.1\bin`).
+- Сохраняются критические системные каталоги Windows (`System32`, `SystemRoot`, `ComSpec`, `TEMP`) и пути к NVIDIA CUDA Toolkit (`CUDA 12.1\bin` и др. системный `PATH`). Для Blackwell CUDA-ядра поставляются внутри wheel-пакета `torch cu128` (через `--index-url https://download.pytorch.org/whl/cu128`) и не зависят от системного CUDA Toolkit в `PATH` — обновление PyTorch выполняется автоматически при установке (см. 3.2.1).
 
 #### Автономный оффлайн-запуск и защита от зависаний pip (`--skip-install` Guard)
 - **Проблема**: В чистом изолированном окружении (`get_clean_forge_env`) сброс сетевых прокси блокирует доступ `pip` к внешним индексам `pypi.org` (что критически необходимо для защиты локальных HTTP-сокетов Gradio/Uvicorn). Если Forge запускается без флага `--skip-install`, фаза `prepare_environment()` в `modules/launch_utils.py` выполняет `run_pip("install clip==1.0")`, пытается разрешить `tqdm` через интернет, зависает по таймауту `ReadTimeoutError` (15 с x 5 попыток) и процесс падает с `exit code: 1`.
@@ -730,6 +733,7 @@ flowchart TD
 - **Предстартовый аудит готовности (`check_forge_environment_ready`)**:
   - Выполняет быструю ($< 0.2$ с) проверку наличия обязательных библиотек (`clip`, `tqdm`, `ftfy`, `regex`, `torch`, `torchvision`) через `importlib.util.find_spec` в изолированном подпроцессе под управлением `get_clean_forge_env()` с жестким таймаутом `3.0` с (без импорта тяжелых весов).
   - Предусматривает резервный файловый анализ директорий `site-packages` (для сред тестирования и бестелесных mock-окружений).
+  - **Проверка Blackwell (`sm_120`)**: для GPU с `compute_cap >= 10.0` / RTX 50xx (или при явном `require_blackwell_sm120=True`) дополнительно запускается подпроцесс `torch.cuda.get_arch_list()`. Если `"sm_120"` отсутствует в списке архитектур (например, `torch 2.3.1/cu121`), окружение считается неготовым: возвращается `ready=False`, `missing=["torch(cu128/sm_120)"]`, и `resolve_forge_startup_flags()` **не добавляет** `--skip-install`.
 - **Автоматическая инжекция `--skip-install`**:
   - Если окружение укомплектовано, `services/art_director/vram_policy.py` (`resolve_forge_startup_flags`) автоматически включает флаг `--skip-install` в параметры запуска и `COMMANDLINE_ARGS` (с дедупликацией относительно пользовательских `extra_args`). `ProcessManager` логирует статус `🛡️ Автономный запуск Forge: --skip-install включен`, и `launch.py` стартует мгновенно в 100% оффлайн-режиме без обращения к `pypi.org`.
   - Если библиотеки реально отсутствуют, `--skip-install` опускается, в лог пишется предупреждение `⚠️ Запуск Forge БЕЗ --skip-install`, а при крахе процесса (код 1) в текст ошибки включаются имена конкретных отсутствующих пакетов.
@@ -756,16 +760,21 @@ flowchart TD
         HW["LayerBudgeter.detect_hardware_kv_profile()"] --> VENDOR{"NVIDIA && VRAM >= 3800 MB?"}
         VENDOR -- Нет --> UNSUPPORTED["supported = False (предупреждение в UI)"]
         VENDOR -- Да --> BLACKWELL{"CC >= 10.0 || RTX 50xx?"}
-        BLACKWELL -- Да --> BW_FLAG["is_blackwell = True (hint: PyTorch 2.6+)"]
+        BLACKWELL -- Да --> BW_FLAG["is_blackwell = True"]
+        BW_FLAG --> BW_ASSET{"В GitHub Releases есть .7z с cu128+/torch27+/blackwell?"}
+        BW_ASSET -- Да --> BW_PICK["forge_url = ассет cu128+, archive_filename из имени, cuda_tag=cu128"]
+        BW_ASSET -- Нет --> BW_FALLBACK["Fallback cu121-архив + requires_torch_cu128_upgrade = True"]
         BLACKWELL -- Нет --> STD_NVIDIA["Стандартный профиль Turing/Ampere/Ada"]
-        STD_NVIDIA & BW_FLAG --> GH_API["GitHub API /releases/latest -> cu121*.7z (fallback: latest URL)"]
+        STD_NVIDIA --> GH_API["GitHub API /releases/latest -> webui_forge*.7z (fallback: latest cu121 URL)"]
     end
 
     subgraph Pipeline ["2. Установочный конвейер (install_forge_pipeline)"]
         SPACE{"Free Disk >= 12/14.5 GB?"} -- Нет --> ERR_SPACE["Ошибка: Недостаточно места на диске"]
         SPACE -- Да --> STAGE1["Этап 1: download_file (Forge 7z + Range/206 .part)"]
-        STAGE1 --> STAGE2["Этап 2: extract_7z_archive (tar.exe -> 7z.exe -> py7zr)"]
-        STAGE2 --> LAUNCHER["create_forge_launcher_bat(resolved_root)"]
+        STAGE1 --> ARCHIVE["Имя архива и .part из spec.archive_filename (не хардкод cu121)"]
+        ARCHIVE --> STAGE2["Этап 2: существующий root? -> пропуск распаковки; иначе extract_7z_archive"]
+        STAGE2 --> TORCH_CHECK["Blackwell: проверка sm_120 в system/python + автообновление torch через cu128"]
+        TORCH_CHECK --> LAUNCHER["create_forge_launcher_bat(resolved_root)"]
         LAUNCHER --> PATCH["ForgePatcher.apply_patch (Best-effort)"]
         PATCH --> STAGE3["Этап 3: Загрузка ADetailer (face_yolov8m.pt + hand_yolov9c.pt)"]
         STAGE3 --> STAGE4["Этап 4: Скачивание DreamShaper 8 (~2.1 ГБ)"]
@@ -784,14 +793,30 @@ flowchart TD
 1. **Транспорт и докачка (`download_file`)**:
    - Единый с `LlamaDownloader` HTTP-транспорт с таймаутом 60 с, 3 ретраями и поддержкой докачки через `.part` (HTTP Range / 206 Partial Content).
    - При отмене пользователем (`cancel()`) файл `.part` не удаляется, позволяя продолжить скачивание с прерванного байта.
+   - **Имя архива из спецификации**: `install_forge_pipeline()` использует `target_dir / spec.archive_filename` (и соответствующее `<archive>.part`), а не жёстко зашитое `webui_forge_cu121_torch231.7z`. Поле `ForgeInstallSpec.archive_filename` вычисляется из имени выбранного ассета (`Path(urlparse(forge_url).path).name`) с fallback на `webui_forge_cu121_torch231.7z`; `ForgeSettingsDialog` строит путь кнопки «Докачать» из того же `spec.archive_filename`.
 
-2. **Каскадная 3-фазная распаковка (`extract_7z_archive`)**:
+2. **Выбор сборки под Blackwell (`sm_120`, RTX 50xx) в `resolve_forge_hardware_spec`**:
+   - При `is_blackwell=True` (CC `>= 10.0` или имя GPU с `RTX 50` / `Blackwell`) GitHub Releases API опрашивается в первую очередь на ассеты `.7z` с `cu128`/`cu129`/`cu130`/`torch27`/`torch28`/`torch29`/`blackwell` в имени файла. Найденный ассет выбирается как `forge_url`, `archive_filename` берётся из его имени, `cuda_tag` определяется по имени (`cu128` и т.д.), `requires_torch_cu128_upgrade=False`.
+   - Если официальный релиз отдаёт только базовый `webui_forge_cu121_torch231.7z` или GitHub API недоступен, возвращается fallback-URL cu121-архива и выставляется `requires_torch_cu128_upgrade=True`: пайплайн автоматически обновит PyTorch во встроенном Python Forge.
+   - Для `is_blackwell=False` сохраняется прежний выбор: первый подходящий базовый `webui_forge*.7z` из релиза либо `FORGE_FALLBACK_URL`; `requires_torch_cu128_upgrade=False`.
+   - `ForgeInstallSpec` расширен с обратной совместимостью: `archive_filename: str = "webui_forge_cu121_torch231.7z"`, `cuda_tag: str = "cu121"`, `requires_torch_cu128_upgrade: bool = False`.
+
+3. **Проверка и автообновление torch для Blackwell в `install_forge_pipeline`**:
+   - Перед переиспользованием уже распакованной сборки (`resolve_extracted_forge_root(target_dir)`) и после распаковки для Blackwell-спецификации выполняется `_ensure_blackwell_torch_for_root()`:
+     - встроенный интерпретатор ищется через `find_forge_python(forge_root=resolved_root)` (`<root>/system/python/python.exe`);
+     - проверяется `"sm_120" in torch.cuda.get_arch_list()` с фиксацией `torch.__version__` и `torch.version.cuda` (`_probe_forge_torch_sm120`);
+     - если `sm_120` отсутствует или torch не импортируется — выполняется `pip install --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128` в этом же Python (`_upgrade_forge_torch_for_blackwell`), затем проверка повторяется;
+     - при неудаче обновления установка не сообщает об успехе: возвращается `ok=False` с инструкцией для ручного `pip install ... --index-url .../cu128`;
+     - для Blackwell отсутствие встроенного Python в корне считается ошибкой (нельзя молча пропустить непроверенную cu121-сборку).
+   - Для `is_blackwell=False` проверка/обновление torch не выполняются.
+
+4. **Каскадная 3-фазная распаковка (`extract_7z_archive`)**:
    - **Фаза 1 (нативная Win32):** Системный `tar.exe` (Windows 10 билд 17063+ / Windows 11 bsdtar с libarchive), выполняемый без всплывающего окна (`CREATE_NO_WINDOW`).
    - **Фаза 2 (системная утилита):** Поиск бинарников `7z.exe` / `7za.exe` в `PATH`, `C:\Program Files\7-Zip\` и `C:\Program Files (x86)\7-Zip\`.
    - **Фаза 3 (чистый Python fallback):** Библиотека `py7zr>=0.20.0`.
    - Если все методы завершились неудачно, архив сохраняется на диске со статусом `MANUAL_EXTRACT_REQUIRED`.
 
-3. **Генерация безопасного лаунчера (`create_forge_launcher_bat`)**:
+5. **Генерация безопасного лаунчера (`create_forge_launcher_bat`)**:
    - В корне `forge_root` генерируется `forge_launcher.bat`:
      ```bat
      @echo off
@@ -808,10 +833,10 @@ flowchart TD
      ```
    - Решает критический конфликт официального дистрибутива Forge, где `run.bat` теряет аргументы `%*`, а `webui-user.bat` затирает `COMMANDLINE_ARGS=`. При передаче аргументов через `%*` переменная `COMMANDLINE_ARGS` принудительно очищается, исключая двойной проброс флагов в `launch.py` (`COMMANDLINE_ARGS` + `sys.argv`). При зачистке остаточных процессов Forge `ProcessManager._is_managed_forge_process()` использует нормализованные пути `FORGE_ROOT_DIR` и `FORGE_LAUNCHER_PATH` без жёстких строковых маркеров (`neyrogpd`).
 
-4. **Автоматическая регистрация DreamShaper 8**:
+6. **Автоматическая регистрация DreamShaper 8**:
    - При установке стартового чекпоинта `dreamshaper_8.safetensors` конвейер обновляет `data/art_director_models.json`, выставляя профилю `"dreamshaper_8"` признак `"is_default": True` и сбрасывая его у нескачанного `"model_sd15.safetensors"`. Это позволяет пользователю генерировать арты сразу после установки без ручного сканирования через `ModelsManagerDialog`.
 
-5. **Валидация физических дисков и жизненный цикл `ForgeDownloadWorker`**:
+7. **Валидация физических дисков и жизненный цикл `ForgeDownloadWorker`**:
    - **Защита от отсутствующего диска (`validate_or_fallback_forge_dir`, `get_default_forge_install_dir`)**: перед созданием папок и скачиванием выполняется валидация существования физического корня диска (`Path(target_dir).anchor`). Если целевой путь указывает на отсутствующий том (например, `D:\neyroGPD` при наличии только диска `C:`), предотвращается краш и ошибка `[WinError 3]` с автоматическим переводом на системный диск (`C:\sd-webui-forge` или `C:\neyroGPD`).
    - **Синглтон и изоляция потока**: `ForgeDownloadWorker` управляется как синглтон активного инстанса (`ForgeDownloadWorker.get_active_instance()`) с `parent=None`. Это гарантирует отсутствие гонок потоков при повторном нажатии кнопок, безопасное переподключение сигналов `progress_signal` и `finished_signal` при закрытии/переоткрытии `ForgeSettingsDialog`, а также исключает прямые обращения к виджетам из не-GUI потока.
 
@@ -866,6 +891,7 @@ flowchart TD
    - **Запрет автоскачивания ADetailer (`switch_ad_no_hf`)**: управляет ключом `forge_ad_no_huggingface` (SSOT по умолчанию `True` в `DEFAULT_CONFIG` — только локальные веса). При активации (`True`) и подтверждённом наличии расширения `ADetailer` в сборке Forge (`has_forge_adetailer_extension` / `check_forge_adetailer_support`) передаёт флаг `--ad-no-huggingface` в аргументы запуска процесса Forge (изменение вступает в силу после перезапуска Forge); при отсутствии расширения флаг автоматически пропускается.
    - **Режим генерации иллюстраций (`segmented_art`)**: выбор между ручным рендером по кнопке в чате (`"manual"`) и сквозной фоновой генерацией сразу при получении промпта (`"auto"`).
    - **Калибровка порога `VAETile` (`services/art_director/vram_policy.py`)**: в режиме `FAST_KEEP_VRAM` для SDXL с активным `ADetailer` без `Hires.fix` принудительное включение `Never OOM Integrated` (`enable_vae_tiling=True`, `inf_mem=512 МБ`) срабатывает с порога `>= 1024×1024` (`1 048 576 px`). Стандартный портретный холст `896×1152` (`1 032 192 px`) декодируется без тайлинга VAE.
+   - **Карточка автозагрузчика и Blackwell**: `_update_installer_ui()` получает `resolve_forge_hardware_spec(fetch_latest_url=False)`. Для Blackwell отображается выбранная сборка и статус автонастройки: при `requires_torch_cu128_upgrade=True` (fallback на `webui_forge_cu121_torch231.7z`) — «будет выполнено автоматическое обновление PyTorch до CUDA 12.8+ (sm_120) во встроенном Python Forge»; при выборе готового ассета `cu128+` — «сборка ... (CUDA 12.8+ / sm_120), совместима с Blackwell». Логика кнопки «Докачать» использует `self._hardware_spec.archive_filename` для поиска `.part`; онбординг (`ForgeOnboardingDialog`) сообщает, что NeonRoute автоматически подберёт/настроит сборку с поддержкой `sm_120`.
 2. **Контракт мгновенного бесколлизионного сохранения (Zero-Click AutoSave)**:
    - Переключение тумблеров `switch_fp8` и `switch_ad_no_hf` мгновенно фиксирует изменения на диске через `ConfigManager.update_setting(key, value)` и обновляет in-memory словарь `parent_win.app_config` без необходимости нажатия кнопки «Сохранить». Изменения не теряются при закрытии диалога крестиком, клавишей Esc или кнопкой «Отмена».
    - Защита от паразитного дребезга: метод синхронизации UI `_sync_with_current_config()` изолирует установку начальных состояний тумблеров через `blockSignals(True) ... finally: blockSignals(False)`, предотвращая холостые операции ввода-вывода при каждом открытии окна.
@@ -949,7 +975,7 @@ sequenceDiagram
 Вместо жёсткой блокировки в оффлоад на $\le 8$ ГБ система динамически подбирает политику памяти для каждого кадра через `services/art_director/vram_policy.py`, `services/process_manager.py`, `services/art_director/director.py` и `services/forge_client.py`:
 1. **Стартовые флаги Forge (`resolve_forge_startup_flags`)**:
    - Принудительный `--always-offload-from-vram` при старте добавляется **только** при `total_vram_gb < 6.0`. На системах с $\ge 6$ ГБ VRAM стартовый оффлоад снят.
-   - **Автономный оффлайн-запуск (`--skip-install`)**: автоматический аудит окружения через `check_forge_environment_ready(python_exe, forge_root, launcher_path)`. При наличии обязательных пакетов (`clip`, `tqdm`, `ftfy`, `regex`, `torch`, `torchvision`) флаг `--skip-install` инжектируется в команду запуска и `COMMANDLINE_ARGS` (с дедупликацией относительно `extra_args`), обеспечивая 100% автономный офлайн-старт без зависаний `launch.py` на `pypi.org`. При отсутствии пакетов флаг не добавляется, логируется предупреждение и формируется детальная диагностика недостающих зависимостей.
+   - **Автономный оффлайн-запуск (`--skip-install`)**: автоматический аудит окружения через `check_forge_environment_ready(python_exe, forge_root, launcher_path)`. При наличии обязательных пакетов (`clip`, `tqdm`, `ftfy`, `regex`, `torch`, `torchvision`) флаг `--skip-install` инжектируется в команду запуска и `COMMANDLINE_ARGS` (с дедупликацией относительно `extra_args`), обеспечивая 100% автономный офлайн-старт без зависаний `launch.py` на `pypi.org`. На Blackwell (CC `>= 10.0` / RTX 50xx) дополнительно требуется `sm_120` в `torch.cuda.get_arch_list()`; при его отсутствии аудит возвращает `missing=["torch(cu128/sm_120)"]`, `--skip-install` не добавляется, логируется сопутствующее предупреждение. При отсутствии пакетов флаг не добавляется, логируется предупреждение и формируется детальная диагностика недостающих зависимостей.
    - **Динамическое управление флагом `--ad-no-huggingface` и дедупликация аргументов**: управляется через `ConfigManager` (`"forge_ad_no_huggingface"`, по умолчанию **ВКЛ (`True`)** в `DEFAULT_CONFIG`). Перед добавлением `--ad-no-huggingface` выполняется проверка `check_forge_adetailer_support()` (`has_forge_adetailer_extension()` в `core/forge_locator.py` по `extensions`, `extensions-builtin` и `modules/cmd_args.py` с раскрытием NTFS Junctions). Если расширение ADetailer отсутствует, флаг пропускается во избежание падения `launch.py` с кодом `2`; весь итоговый список флагов `resolve_forge_startup_flags()` проходит финальную упорядоченную дедупликацию.
    - **Диагностическое логирование флагов**: `ProcessManager` и `ForgeClient` логируют полный статус флагов (`ad_no_huggingface={status}`), при этом при выключенном состоянии выводится явное уведомление о доступности онлайн-загрузки с Hugging Face.
    - **Динамическое управление точностью VAE**: через `LayerBudgeter.detect_hardware_kv_profile()` определяется архитектура GPU. Для NVIDIA GPU с `compute_cap >= (8, 0)` (RTX 30xx/40xx/50xx, архитектуры Ampere, Ada, Blackwell) передаётся флаг `"--vae-in-bf16"` (убирая легаси `--no-half-vae` и `--vae-in-fp32`), что обеспечивает нативный инференс VAE в bfloat16 и экономит до 300+ МБ VRAM без риска NaN-артефактов. Для GPU с `compute_cap < (8, 0)` или не-NVIDIA сохраняется безопасная пара `["--no-half-vae", "--vae-in-fp32"]`.
@@ -2150,6 +2176,3 @@ $$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text
    - `MainWindow._start_background_services()` передаёт вычисленную задержку в `warmup_memory_engine(delay=...)` (под `PYTEST_CURRENT_TEST` сохраняется быстрый таймер `0.2 с`). Барьер показа окна (`_release_startup_barrier()` / `startup_ready`) не блокируется ожиданием `memory_warmup`.
    - `warmup_memory_engine()` в `services/memory_db.py` перед инициализацией проверяет `_is_memory_engine_warmed()`: если пользователь отправил запрос раньше окончания таймера и `FastEmbed`/`LanceDB` уже инициализировались лениво под `_EMBED_INIT_LOCK`, повторная работа пропускается, а колбэк `on_finished()` в `finally` штатно переводит `memory_warmup` в `ServiceReadiness.READY`.
    - `ModelRouter.update_embeddings_async(delay=None)` при `delay is None` использует `get_background_warmup_delay()` (с подавлением отложенного таймера под `PYTEST_CURRENT_TEST`).
-
-
-
