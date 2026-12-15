@@ -1018,7 +1018,7 @@ class AssistantFlowControllerMixin:
                     r_text = p.get("text") or p.get("message") or p.get("remind") or p.get("content") or (getattr(call, "body", "") or "")
                     r_time = p.get("time") or p.get("remind_at") or p.get("at") or p.get("when") or ""
                     logger.info(f"[Reminder] LLM вызвала set_reminder: text={r_text!r}, raw_time={r_time!r}")
-                    res = ToolEngine.execute_tool_call(call)
+                    res = ToolEngine.execute_tool_call(call, mode="assistant")
                     if res.success:
                         logger.info(f"[Reminder] Успешно сохранено: {res.output}")
                         detail = re.sub(r'^\[Успешно\]:\s*', '', str(res.output)).strip()

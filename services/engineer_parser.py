@@ -9,11 +9,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Set
 
 from services.tool_engine import ToolEngine
+from services.tool_parser import ToolCall
+from services.tool_specs import TOOL_SPECS
 from services.code_validator import CodeValidator
 from services.regex_filter import TextRegexFilter
 from services.engineer_context import EngineerContext, BINARY_EXTENSIONS
 
 logger = logging.getLogger("NeonRoute.EngineerParser")
+
+READ_ONLY_TOOL_NAMES: Set[str] = {
+    name for name, spec in TOOL_SPECS.items() if "analysis" in spec.allowed_modes and not spec.mutating
+}
+
 
 @dataclass
 class ParsedTurnActions:
@@ -22,10 +29,12 @@ class ParsedTurnActions:
     patch_blocks: List[Tuple[str, str]] = field(default_factory=list)
     replace_blocks: List[str] = field(default_factory=list)
     git_checkpoint_results: List[str] = field(default_factory=list)
+    read_only_calls: List[ToolCall] = field(default_factory=list)
+    blocked_mutating_calls: List[str] = field(default_factory=list)
     last_error: str = ""
 
     def has_any_actions(self) -> bool:
-        return bool(self.write_blocks or self.patch_blocks or self.replace_blocks)
+        return bool(self.write_blocks or self.patch_blocks or self.replace_blocks or self.read_only_calls)
 
 class EngineerResponseParser:
     """Парсер ответов LLM с поддержкой явных тегов и многоуровневых fallback-эвристик."""
@@ -46,11 +55,33 @@ class EngineerResponseParser:
         declared_entry_file: Optional[str],
         is_maintenance: bool,
         planned_files: List[str],
-        file_backups: Dict[str, str]
+        file_backups: Dict[str, str],
+        is_analysis: bool = False,
     ) -> ParsedTurnActions:
         actions = ParsedTurnActions()
         response_text = str(response_text or "")
         response_text = TextRegexFilter.strip_thought_blocks(response_text)
+
+        tool_calls = ToolEngine.parse_tool_calls(response_text)
+        if is_analysis:
+            blocked: List[str] = []
+            for tc in tool_calls:
+                t_name = (tc.name or "").strip().lower()
+                if t_name in READ_ONLY_TOOL_NAMES:
+                    actions.read_only_calls.append(tc)
+                else:
+                    if t_name and t_name not in blocked:
+                        blocked.append(t_name)
+            for mut_name in ("write_file", "patch_file", "replace_symbol", "run_script", "copy_file", "git_checkpoint"):
+                if re.search(rf"<<TOOL:{mut_name}", response_text, flags=re.IGNORECASE) and mut_name not in blocked:
+                    blocked.append(mut_name)
+            if blocked:
+                actions.blocked_mutating_calls = blocked
+                actions.last_error = (
+                    f"Режим Read-Only (analysis): вызов мутирующих инструментов ({', '.join(blocked)}) запрещён."
+                )
+                logger.warning(f"[EngineerParser] {actions.last_error}")
+            return actions
 
         # 1. Парсинг через теги write_file
         write_blocks = []
@@ -71,9 +102,12 @@ class EngineerResponseParser:
 
         replace_blocks = []
         git_checkpoint_results = []
-        tool_calls = ToolEngine.parse_tool_calls(response_text)
         found_cp_tc = False
         for tc in tool_calls:
+            t_name = (tc.name or "").strip().lower()
+            if t_name in READ_ONLY_TOOL_NAMES:
+                actions.read_only_calls.append(tc)
+                continue
             if not actions.write_blocks and tc.name == "write_file":
                 fn = tc.params.get("filename") or ""
                 cnt = tc.params.get("content") or tc.body or ""

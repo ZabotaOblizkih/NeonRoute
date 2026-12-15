@@ -198,8 +198,44 @@ class ContextWindowBuilder:
         # -------------------------------------------------------------
         if is_engineer:
             logger.info("[SysPrompt.Origin] Режим: engineer | Источник: Изолированная песочница Workspace Subagent")
-            task_text = kwargs.get("task_prompt", "") or kwargs.get("task_text", "") or kwargs.get("user_message", "") or ""
-            return get_engineer_system_prompt(task_text=task_text, is_analysis=kwargs.get("is_analysis", False))
+            task_text = (
+                kwargs.get("task_prompt", "")
+                or kwargs.get("task_text", "")
+                or kwargs.get("user_query", "")
+                or kwargs.get("user_message", "")
+                or ""
+            )
+            is_analysis = bool(kwargs.get("is_analysis", False))
+            worker_rules = kwargs.get("injected_worker_rules")
+            if worker_rules is None and not is_analysis:
+                worker_rules = ""
+                try:
+                    from services.engineer_skill_router import EngineerSkillRouter
+
+                    manual_skill = kwargs.get("active_engineer_skill")
+                    if not manual_skill and session_id:
+                        try:
+                            from services.session_manager import SessionManager
+                            sess = SessionManager._sessions_cache.get(str(session_id)) or SessionManager.load_session(str(session_id))
+                            if isinstance(sess, dict) and isinstance(sess.get("metadata"), dict):
+                                manual_skill = sess["metadata"].get("active_engineer_skill")
+                        except Exception:
+                            pass
+
+                    router = EngineerSkillRouter.get_instance()
+                    if manual_skill and manual_skill != "auto" and manual_skill in router.skills:
+                        skill_meta = router.skills[manual_skill]
+                    else:
+                        _skill_id, _score, skill_meta = router.route(task_text)
+                    if isinstance(skill_meta, dict):
+                        worker_rules = skill_meta.get("worker_rules", "") or ""
+                except Exception as _e_route:
+                    logger.warning(f"[ContextWindowBuilder] Ошибка маршрутизации скилла инженера: {_e_route}")
+            return get_engineer_system_prompt(
+                task_text=task_text,
+                is_analysis=is_analysis,
+                injected_worker_rules=worker_rules or "",
+            )
 
         # -------------------------------------------------------------
         # ДОМЕН 3: АССИСТЕНТ (Элария + LanceDB)
@@ -996,7 +1032,10 @@ class ContextWindowBuilder:
                 matched_knowledge_docs=kwargs.get("matched_knowledge_docs"),
                 enable_reasoning=enable_reasoning or kwargs.get("enable_reasoning", False),
                 selected_forge_checkpoint=kwargs.get("selected_forge_checkpoint"),
-                custom_system_prompt=kwargs.get("custom_system_prompt")
+                custom_system_prompt=kwargs.get("custom_system_prompt"),
+                is_analysis=kwargs.get("is_analysis", False),
+                active_engineer_skill=kwargs.get("active_engineer_skill"),
+                injected_worker_rules=kwargs.get("injected_worker_rules")
             )
             safe_user_name = str(user_name).strip() if user_name else "пользователь"
             system_content = system_prompt.replace("{user_name}", safe_user_name)

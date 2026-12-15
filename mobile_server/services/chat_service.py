@@ -572,24 +572,41 @@ def _trigger_rp_cast_extractor(
     threading.Thread(target=_rp_extractor_worker, daemon=True).start()
 
 
-def _execute_mobile_tool_calls(session_id: str, raw_text: str) -> Tuple[str, List[str]]:
+def _execute_mobile_tool_calls(
+    session_id: str,
+    raw_text: str,
+    mode: Optional[str] = None,
+) -> Tuple[str, List[str]]:
     """Executes ToolEngine calls if present in LLM output and returns (clean_text, tool_summaries)."""
-    from services.tool_engine import ToolEngine
+    from services.sandbox_manager import SandboxManager
+    from services.tool_engine import ToolEngine, ToolResult
+    from services.tool_specs import is_tool_allowed, normalize_tool_mode
 
     if not ToolEngine.has_tool_call(raw_text):
         return raw_text, []
 
-    ToolEngine.set_active_session_id(session_id)
+    mode_norm = normalize_tool_mode(mode)
     calls = ToolEngine.parse_tool_calls(raw_text)
     summaries: List[str] = []
-    for call in calls:
-        try:
-            res = ToolEngine.execute_tool_call(call, session_id=session_id)
-            out = (getattr(res, "output", "") or "").strip()
-            status = "✅" if getattr(res, "success", False) else "⚠️"
-            summaries.append(f"{status} {call.name}: {out[:300]}" if out else f"{status} {call.name}")
-        except Exception as exc:
-            summaries.append(f"⚠️ {call.name}: {exc}")
+    with SandboxManager.session_scope(session_id):
+        for call in calls:
+            try:
+                if mode_norm is not None:
+                    try:
+                        res = ToolEngine.execute_tool_call(call, session_id=session_id, mode=mode_norm)
+                    except TypeError:
+                        allowed, deny_reason = is_tool_allowed(call.name, mode_norm)
+                        if not allowed:
+                            res = ToolResult(tool_name=(call.name or "").lower(), success=False, output=deny_reason)
+                        else:
+                            res = ToolEngine.execute_tool_call(call, session_id=session_id)
+                else:
+                    res = ToolEngine.execute_tool_call(call, session_id=session_id)
+                out = (getattr(res, "output", "") or "").strip()
+                status = "✅" if getattr(res, "success", False) else "⚠️"
+                summaries.append(f"{status} {call.name}: {out[:300]}" if out else f"{status} {call.name}")
+            except Exception as exc:
+                summaries.append(f"⚠️ {call.name}: {exc}")
 
     clean_text = ToolEngine.strip_tool_tags(raw_text).strip()
     if summaries:
@@ -757,7 +774,7 @@ async def stream_chat_sse(
                 memory_content = full_normal
                 if extracted_image_prompt and "[IMAGE_PROMPT:" not in memory_content:
                     memory_content = (full_normal + f"\n\n[IMAGE_PROMPT: {extracted_image_prompt}]").strip()
-                full_normal, _tool_summaries = _execute_mobile_tool_calls(session_id, full_normal)
+                full_normal, _tool_summaries = _execute_mobile_tool_calls(session_id, full_normal, mode="assistant")
                 memory_content = full_normal
             elif target_mode == AppMode.ROLEPLAY:
                 fin = finalize_roleplay_turn_output(
@@ -773,7 +790,7 @@ async def stream_chat_sse(
                 rp_pref_style = fin["preferred_style"]
                 memory_content = full_normal
             else:
-                full_normal, _tool_summaries = _execute_mobile_tool_calls(session_id, full_normal_raw)
+                full_normal, _tool_summaries = _execute_mobile_tool_calls(session_id, full_normal_raw, mode=target_mode.value)
                 full_normal = full_normal.strip()
                 memory_content = full_normal
 

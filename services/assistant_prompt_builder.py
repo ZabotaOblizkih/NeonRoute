@@ -11,6 +11,7 @@ from typing import Dict, Any, List, Optional, Union
 
 from services.document_parser import ParsedDocument
 from services.skill_router import SkillRouter
+from services.tool_specs import render_tools_prompt
 
 logger = logging.getLogger("NeonRoute.AssistantPromptBuilder")
 
@@ -151,7 +152,7 @@ SYSTEM_PERSONA_TEMPLATE = (
     "- Документы (<AttachedDocument>) и база (<KnowledgeBase>): используй строго их факты. Если ответа нет в тексте — прямо скажи об этом. Не выдумывай.\n\n"
     "### ИНСТРУМЕНТ НАПОМИНАНИЙ\n"
     "-Ты можешь помогать пользователю не дать забыть о деле, ставить напоминания, если это уместно в разговоре, то в конце ответа выведи тег:\n"
-    "<<TOOL:set_reminder text=\"краткая суть\" time=\"YYYY-MM-DD HH:MM:SS\">> (или относительный сдвиг +5m, +1h, +1d).\n"
+    f"{render_tools_prompt('assistant')}\n"
     "- Внутри text=\"...\" не используй двойные кавычки (заменяй на «ёлочки»).\n"
     "- Не вызывай тег при вопросах о прошлом («напомни, как работает X»).\n"
 )

@@ -837,13 +837,132 @@ class SandboxManager:
         return resolved_target
 
     @classmethod
-    def validate_read_path(cls, path_str: str) -> Path:
+    def _normalize_mode(cls, mode: Optional[str]) -> Optional[str]:
+        if mode is None:
+            return None
+        raw = mode.value if hasattr(mode, "value") else str(mode)
+        norm = raw.strip().lower()
+        return norm or None
+
+    @classmethod
+    def get_allowed_read_roots(
+        cls,
+        session_id: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> List[Path]:
+        mode_norm = cls._normalize_mode(mode)
+        active_sid = str(session_id).strip() if session_id else cls._active_session_id
+        if session_id and str(session_id).strip() != (cls._active_session_id or "") and not getattr(cls, "_workspace_dir_override", None):
+            workspace = (WORKSPACE_DIR / "projects" / active_sid).resolve()
+        else:
+            workspace = cls.get_workspace_dir().resolve()
+
+        if mode_norm in ("engineer", "analysis"):
+            return [workspace]
+
+        user_home = Path.home().resolve()
+        roots = [
+            workspace,
+            WORKSPACE_DIR.resolve(),
+            BASE_DIR.resolve(),
+            FORGE_ROOT_DIR.resolve(),
+            (user_home / "Desktop").resolve(),
+            (user_home / "Documents").resolve(),
+            (user_home / "Downloads").resolve(),
+        ]
+        unique_roots: List[Path] = []
+        for r in roots:
+            if r not in unique_roots:
+                unique_roots.append(r)
+        return unique_roots
+
+    @classmethod
+    def validate_find_roots(
+        cls,
+        search_root: Optional[str] = None,
+        session_id: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> List[Path]:
+        mode_norm = cls._normalize_mode(mode)
+        if mode_norm not in ("engineer", "analysis"):
+            user_home = Path.home()
+            target_roots: List[Path] = []
+            if search_root:
+                sr_norm = str(search_root).strip().lower()
+                if sr_norm in ("documents", "документы", "docs", "~/documents"):
+                    target_roots.append(user_home / "Documents")
+                elif sr_norm in ("desktop", "рабочий стол", "~/desktop"):
+                    target_roots.append(user_home / "Desktop")
+                elif sr_norm in ("downloads", "загрузки", "~/downloads"):
+                    target_roots.append(user_home / "Downloads")
+                elif sr_norm in ("workspace", "песочница"):
+                    target_roots.append(cls.get_workspace_dir())
+                else:
+                    r_cand = Path(search_root).resolve()
+                    if r_cand.exists():
+                        target_roots.append(r_cand)
+            if not target_roots:
+                active_sid = str(session_id).strip() if session_id else cls.get_active_session_id()
+                sess_dir = (OUTPUTS_DIR / "sessions" / active_sid).resolve() if active_sid else None
+                target_roots = [
+                    user_home / "Documents",
+                    cls.get_workspace_dir(),
+                    user_home / "Downloads",
+                    user_home / "Desktop",
+                ]
+                if sess_dir and sess_dir.exists():
+                    target_roots.insert(1, sess_dir)
+            return target_roots
+
+        allowed_roots = cls.get_allowed_read_roots(session_id=session_id, mode=mode_norm)
+        ws_root = allowed_roots[0]
+        if not search_root or not str(search_root).strip():
+            return list(allowed_roots)
+
+        raw_sr = str(search_root).strip().strip("'\"`")
+        sr_norm = raw_sr.lower()
+        if sr_norm in (
+            "documents", "документы", "docs", "~/documents",
+            "desktop", "рабочий стол", "~/desktop",
+            "downloads", "загрузки", "~/downloads",
+        ):
+            raise PermissionError(
+                f"Ошибка: Поиск в '{raw_sr}' запрещён политикой безопасности в режиме '{mode_norm}' (доступен только workspace)."
+            )
+        if sr_norm in ("workspace", "песочница", "."):
+            return [ws_root]
+
+        p_sr = Path(raw_sr)
+        cand = (ws_root / p_sr).resolve() if not p_sr.is_absolute() else p_sr.resolve()
+        is_allowed = False
+        for root in allowed_roots:
+            try:
+                cand.relative_to(root)
+                is_allowed = True
+                break
+            except ValueError:
+                continue
+        if not is_allowed:
+            raise PermissionError(
+                f"Ошибка: Поиск за пределами workspace запрещён политикой безопасности в режиме '{mode_norm}': {cand}"
+            )
+        return [cand]
+
+    @classmethod
+    def validate_read_path(
+        cls,
+        path_str: str,
+        mode: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> Path:
         p = Path(path_str)
-        workspace = cls.get_workspace_dir().resolve()
+        allowed_roots = cls.get_allowed_read_roots(session_id=session_id, mode=mode)
+        workspace = allowed_roots[0]
+        mode_norm = cls._normalize_mode(mode)
 
         if not p.is_absolute():
             cand = (workspace / p).resolve()
-            resolved = cand if cand.exists() else p.resolve()
+            resolved = cand if (cand.exists() or mode_norm in ("engineer", "analysis")) else p.resolve()
         else:
             resolved = p.resolve()
 
@@ -854,23 +973,44 @@ class SandboxManager:
                     f"Чтение из системной/заблокированной директории запрещено политикой безопасности: '{part}' (путь: {resolved})"
                 )
 
+        if mode_norm in ("engineer", "analysis"):
+            is_allowed = False
+            for root in allowed_roots:
+                try:
+                    resolved.relative_to(root)
+                    is_allowed = True
+                    break
+                except ValueError:
+                    continue
+            if not is_allowed:
+                raise PermissionError(
+                    f"Ошибка: Доступ к пути за пределами workspace запрещён политикой безопасности в режиме '{mode_norm}'."
+                )
+
         if not resolved.exists():
             raise FileNotFoundError(f"Файл или директория не найдены: {path_str}")
 
         return resolved
 
     @classmethod
-    def validate_read_file_path(cls, path_str: str, session_id: Optional[str] = None) -> Path:
+    def validate_read_file_path(
+        cls,
+        path_str: str,
+        session_id: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> Path:
         if not path_str or not str(path_str).strip():
             raise FileNotFoundError("Ошибка: Имя файла не указано.")
 
         import html
         raw = html.unescape(str(path_str)).strip().strip("'\"`")
         p = Path(raw)
-        workspace = cls.get_workspace_dir().resolve()
+        mode_norm = cls._normalize_mode(mode)
+        allowed_roots = cls.get_allowed_read_roots(session_id=session_id, mode=mode_norm)
+        workspace = allowed_roots[0]
 
         active_sid = str(session_id).strip() if session_id else cls._active_session_id
-        session_dir = (OUTPUTS_DIR / "sessions" / active_sid).resolve() if active_sid else None
+        session_dir = (OUTPUTS_DIR / "sessions" / active_sid).resolve() if (active_sid and mode_norm not in ("engineer", "analysis")) else None
 
         if not p.is_absolute():
             clean_rel = cls.clean_workspace_filename(raw)
@@ -927,14 +1067,7 @@ class SandboxManager:
             if part_clean in sensitive_parts or cls.is_ignored_directory(part_clean):
                 raise PermissionError("Ошибка: Доступ к системному пути запрещен политикой безопасности песочницы.")
 
-        user_home = Path.home().resolve()
-        allowed_roots = [
-            BASE_DIR.resolve(),
-            FORGE_ROOT_DIR.resolve(),
-            (user_home / "Desktop").resolve(),
-            (user_home / "Documents").resolve(),
-            (user_home / "Downloads").resolve(),
-        ]
+        allowed_roots = cls.get_allowed_read_roots(session_id=active_sid, mode=mode_norm)
 
         is_allowed = False
         for root in allowed_roots:

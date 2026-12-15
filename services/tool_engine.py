@@ -17,9 +17,19 @@ from typing import Dict, Any, List, Optional, Tuple, Union
 from services.sandbox_manager import SandboxManager, ScriptExecutionResult
 from services.code_engine import ASTSkeletonizer, PatchApplier, SelfHealingEngine
 from services.tool_parser import ToolCall, ToolResult, ToolParser
+from services.tool_specs import (
+    ToolSpec,
+    TOOL_SPECS,
+    normalize_tool_mode,
+    is_tool_allowed,
+    render_tools_prompt,
+)
 from config import OUTPUTS_DIR
 logger = logging.getLogger("NeonRoute.ToolEngine")
-__all__ = ["ToolEngine", "ToolCall", "ToolResult", "ToolParser", "sanitize_code"]
+__all__ = [
+    "ToolEngine", "ToolCall", "ToolResult", "ToolParser", "sanitize_code",
+    "ToolSpec", "TOOL_SPECS", "render_tools_prompt",
+]
 
 
 def sanitize_code(raw_code: str, module_name: str) -> str:
@@ -305,6 +315,8 @@ class ToolEngine:
         ext: Optional[str] = None,
         search_root: Optional[str] = None,
         content_query: Optional[str] = None,
+        session_id: Optional[str] = None,
+        mode: Optional[str] = None,
         **kwargs
     ) -> ToolResult:
         try:
@@ -392,33 +404,14 @@ class ToolEngine:
                 if matches_query and matches_ext and match_content(p_file):
                     seen_paths.add(p_file)
                     matches.append(p_file)
-            user_home = Path.home()
-            target_roots: List[Path] = []
-            if search_root:
-                sr_norm = str(search_root).strip().lower()
-                if sr_norm in ("documents", "документы", "docs", "~/documents"):
-                    target_roots.append(user_home / "Documents")
-                elif sr_norm in ("desktop", "рабочий стол", "~/desktop"):
-                    target_roots.append(user_home / "Desktop")
-                elif sr_norm in ("downloads", "загрузки", "~/downloads"):
-                    target_roots.append(user_home / "Downloads")
-                elif sr_norm in ("workspace", "песочница"):
-                    target_roots.append(SandboxManager.get_workspace_dir())
-                else:
-                    r_cand = Path(search_root).resolve()
-                    if r_cand.exists():
-                        target_roots.append(r_cand)
-            if not target_roots:
-                active_sid = SandboxManager.get_active_session_id()
-                sess_dir = (OUTPUTS_DIR / "sessions" / active_sid).resolve() if active_sid else None
-                target_roots = [
-                    user_home / "Documents",
-                    SandboxManager.get_workspace_dir(),
-                    user_home / "Downloads",
-                    user_home / "Desktop"
-                ]
-                if sess_dir and sess_dir.exists():
-                    target_roots.insert(1, sess_dir)
+            try:
+                target_roots = SandboxManager.validate_find_roots(
+                    search_root=search_root,
+                    session_id=session_id,
+                    mode=mode,
+                )
+            except PermissionError as pe:
+                return ToolResult(tool_name="find_files", success=False, output=str(pe))
             for p_dir in target_roots:
                 if not p_dir.exists():
                     continue
@@ -470,11 +463,17 @@ class ToolEngine:
         cls,
         filename: str,
         start_line: int = 1,
-        max_lines: int = 100,
-        session_id: Optional[str] = None
+        max_lines: int = 200,
+        session_id: Optional[str] = None,
+        mode: Optional[str] = None,
     ) -> ToolResult:
         try:
-            target_path = SandboxManager.validate_read_file_path(filename, session_id=session_id)
+            mode_norm = normalize_tool_mode(mode)
+            target_path = SandboxManager.validate_read_file_path(
+                filename,
+                session_id=session_id,
+                mode=mode_norm,
+            )
             content = None
             for enc in ("utf-8", "cp1251", "utf-8-sig"):
                 try:
@@ -489,11 +488,17 @@ class ToolEngine:
             all_lines = content.splitlines()
             total_lines = len(all_lines)
             start_l = max(1, int(start_line)) if str(start_line).isdigit() else 1
-            max_l = max(1, min(int(max_lines), 500)) if str(max_lines).isdigit() else 100
+            chunk_cap = 200 if mode_norm in ("engineer", "analysis") else 500
+            default_chunk = 200 if mode_norm in ("engineer", "analysis") else 200
+            max_l = max(1, min(int(max_lines), chunk_cap)) if str(max_lines).isdigit() else default_chunk
             if total_lines == 0:
-                output = "[строки 0-0 из 0]:\n(файл пуст)"
+                output = "[строки 0-0 из 0]:\n(файл пуст)\n--- [<EOF>, всего строк: 0] ---"
             elif start_l > total_lines:
-                output = f"[строки {start_l}-{start_l} из {total_lines}]:\n(начальная строка выходит за пределы файла)"
+                output = (
+                    f"[строки {start_l}-{start_l} из {total_lines}]:\n"
+                    f"(начальная строка выходит за пределы файла)\n"
+                    f"--- [<EOF>, всего строк: {total_lines}] ---"
+                )
             else:
                 slice_lines = all_lines[start_l - 1 : start_l - 1 + max_l]
                 end_l = start_l + len(slice_lines) - 1
@@ -502,7 +507,14 @@ class ToolEngine:
                     for i, line in enumerate(slice_lines)
                 ]
                 header = f"[строки {start_l}-{end_l} из {total_lines}]:"
-                output = f"{header}\n" + "\n".join(formatted_lines)
+                if end_l < total_lines:
+                    footer = (
+                        f"\n--- [Показаны строки {start_l}–{end_l} из {total_lines}. "
+                        f"Для продолжения вызови read_file с start_line={end_l + 1}] ---"
+                    )
+                else:
+                    footer = f"\n--- [<EOF>, всего строк: {total_lines}] ---"
+                output = f"{header}\n" + "\n".join(formatted_lines) + footer
             return ToolResult(
                 tool_name="read_file",
                 success=True,
@@ -518,9 +530,9 @@ class ToolEngine:
 
     @classmethod
 
-    def read_document(cls, path: str, max_chars: int = 3000) -> ToolResult:
+    def read_document(cls, path: str, max_chars: int = 3000, session_id: Optional[str] = None, mode: Optional[str] = None) -> ToolResult:
         try:
-            target_path = SandboxManager.validate_read_path(path)
+            target_path = SandboxManager.validate_read_path(path, mode=mode, session_id=session_id)
             if not target_path.is_file():
                 return ToolResult(tool_name="read_document", success=False, output=f"Путь не является файлом: {target_path}")
             readable_exts = {
@@ -616,9 +628,9 @@ class ToolEngine:
 
     @classmethod
 
-    def summarize_folder(cls, path: str) -> ToolResult:
+    def summarize_folder(cls, path: str, session_id: Optional[str] = None, mode: Optional[str] = None) -> ToolResult:
         try:
-            target = SandboxManager.validate_read_path(path)
+            target = SandboxManager.validate_read_path(path, mode=mode, session_id=session_id)
             if not target.is_dir():
                 return ToolResult(tool_name="summarize_folder", success=False, output=f"Путь не является папкой: {target}")
             subdirs: List[str] = []
@@ -719,9 +731,9 @@ class ToolEngine:
 
     @classmethod
 
-    def get_ast_skeleton(cls, filename: str) -> ToolResult:
+    def get_ast_skeleton(cls, filename: str, session_id: Optional[str] = None, mode: Optional[str] = None) -> ToolResult:
         try:
-            target_path = SandboxManager.validate_read_file_path(filename)
+            target_path = SandboxManager.validate_read_file_path(filename, session_id=session_id, mode=mode)
             with open(target_path, "r", encoding="utf-8") as f:
                 source_code = f.read()
             skeleton_text = ASTSkeletonizer.skeletonize(source_code)
@@ -924,9 +936,20 @@ class ToolEngine:
 
     @classmethod
 
-    def execute_tool_call(cls, call: ToolCall, session_id: Optional[str] = None) -> ToolResult:
-        name = call.name.lower()
+    def execute_tool_call(
+        cls,
+        call: ToolCall,
+        session_id: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> ToolResult:
+        name = (call.name or "").strip().lower()
         p = call.params
+        mode_norm = normalize_tool_mode(mode)
+        if mode_norm is not None:
+            allowed, deny_reason = is_tool_allowed(name, mode_norm)
+            if not allowed:
+                logger.warning(f"[ToolEngine] Блокировка вызова {name!r} в режиме {mode_norm!r}: {deny_reason}")
+                return ToolResult(tool_name=name, success=False, output=deny_reason)
         if name == "write_file":
             filename = p.get("filename") or p.get("path") or p.get("file") or p.get("name") or "output.txt"
             content = p.get("content") or (call.body or "")
@@ -947,32 +970,44 @@ class ToolEngine:
             ext = p.get("ext")
             search_root = p.get("search_root") or p.get("root") or p.get("path")
             content_query = p.get("content_query") or p.get("content") or p.get("text")
-            return cls.find_files(query=query, ext=ext, search_root=search_root, content_query=content_query)
+            call_sid = p.get("session_id") or session_id
+            return cls.find_files(
+                query=query,
+                ext=ext,
+                search_root=search_root,
+                content_query=content_query,
+                session_id=call_sid,
+                mode=mode_norm,
+            )
         elif name == "read_file":
             fn = p.get("filename") or p.get("path") or p.get("file") or p.get("name") or ""
             try:
                 st = int(p.get("start_line", 1))
             except (ValueError, TypeError):
                 st = 1
+            default_ml = 200 if mode_norm in ("engineer", "analysis") else 200
             try:
-                ml = int(p.get("max_lines", 100))
+                ml = int(p.get("max_lines", default_ml))
             except (ValueError, TypeError):
-                ml = 100
+                ml = default_ml
             call_sid = p.get("session_id") or session_id
-            return cls.read_file(filename=fn, start_line=st, max_lines=ml, session_id=call_sid)
+            return cls.read_file(filename=fn, start_line=st, max_lines=ml, session_id=call_sid, mode=mode_norm)
         elif name == "read_document":
             path = p.get("path") or p.get("filename") or ""
             max_chars = int(p.get("max_chars", 3000))
-            return cls.read_document(path=path, max_chars=max_chars)
+            call_sid = p.get("session_id") or session_id
+            return cls.read_document(path=path, max_chars=max_chars, session_id=call_sid, mode=mode_norm)
         elif name == "open_explorer":
             path = p.get("path") or p.get("filename") or ""
             return cls.open_explorer(path=path)
         elif name == "summarize_folder":
             path = p.get("path") or p.get("folder") or ""
-            return cls.summarize_folder(path=path)
+            call_sid = p.get("session_id") or session_id
+            return cls.summarize_folder(path=path, session_id=call_sid, mode=mode_norm)
         elif name == "get_ast_skeleton":
             filename = p.get("filename") or p.get("path") or p.get("file") or p.get("name") or ""
-            return cls.get_ast_skeleton(filename=filename)
+            call_sid = p.get("session_id") or session_id
+            return cls.get_ast_skeleton(filename=filename, session_id=call_sid, mode=mode_norm)
         elif name == "patch_file":
             filename = p.get("filename") or p.get("path") or p.get("file") or p.get("name") or ""
             search_block = p.get("search") or p.get("search_block") or ""
@@ -1010,9 +1045,9 @@ class ToolEngine:
 
     @classmethod
 
-    def execute_tool(cls, name: str, params: Dict[str, Any], content: str = "") -> str:
+    def execute_tool(cls, name: str, params: Dict[str, Any], content: str = "", mode: Optional[str] = None) -> str:
         call = ToolCall(name=name, params=dict(params), body=content)
-        res = cls.execute_tool_call(call)
+        res = cls.execute_tool_call(call, mode=mode)
         return res.output
     _parse_attributes = staticmethod(ToolParser._parse_attributes)
     normalize_tool_text = staticmethod(ToolParser.normalize_tool_text)

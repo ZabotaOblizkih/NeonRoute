@@ -5,6 +5,7 @@ System prompts, knowledge bases, and package resolution metadata for SubagentEng
 
 import importlib.util
 from typing import Dict, List, Optional
+from services.tool_specs import render_tools_prompt
 
 
 # Сопоставление имени импорта с реальным именем пакета в PyPI / pip
@@ -59,31 +60,63 @@ def resolve_pip_package(import_name: str) -> Optional[str]:
     return None
 
 
+_ENGINEER_INVARIANTS = (
+    "### ИНВАРИАНТЫ\n"
+    "1. Не откатывай посторонние изменения в рабочем дереве (git worktree).\n"
+    "2. Без явного запроса не выполняй разрушающие git-команды (reset --hard, checkout --).\n"
+    "3. Устраняй первопричину проблемы, а не маскируй симптом поверхностным патчем.\n"
+    "4. Не создавай параллельных источников истины и дублирующего состояния."
+)
+
+
 def get_engineer_system_prompt(
     artifact_format: str = "cli",
     is_analysis: bool = False,
     injected_worker_rules: str = "",
     **kwargs
 ) -> str:
-    """Компактный мета-промпт Инженера (Работяги) с инъекцией стандартов реализации."""
-    return (
+    """Компактный мета-промпт Инженера или Read-Only аудитора с едиными инструментами из TOOL_SPECS."""
+    rules_clean = (injected_worker_rules or "").strip()
+    rules_block = f"### СТАНДАРТЫ АРХЕТИПА\n{rules_clean}" if rules_clean else ""
+
+    if is_analysis:
+        role_block = (
+            "### РОЛЬ И ОГРАНИЧЕНИЯ (READ-ONLY АУДИТ)\n"
+            "Ты — ведущий системный аналитик и аудитор кода NeonRoute.\n"
+            "СТРОГИЙ ЗАПРЕТ: изменение и создание файлов, правки кода и запуск скриптов полностью запрещены — только чтение и анализ.\n"
+            "Двухшаговая навигация: сначала используй find_files / get_ast_skeleton / summarize_folder для карты модулей и номеров строк, "
+            "затем читай нужные диапазоны точечно через read_file (до 200 строк за шаг). "
+            "Когда фактов достаточно — дай обоснованный разбор со ссылками на файлы и строки."
+        )
+        tools_block = f"### ИНСТРУМЕНТЫ\n{render_tools_prompt('analysis')}"
+        parts = [role_block, _ENGINEER_INVARIANTS]
+        if rules_block:
+            parts.append(rules_block)
+        parts.append(tools_block)
+        return "\n\n".join(parts)
+
+    role_block = (
         "### РОЛЬ И ЦЕЛЬ\n"
-        "Ты — ведущий инженер-разработчик NeonRoute.\n"
-        "Твоя задача — реализовать код файлов строго по архитектурному плану и спецификации контрактов.\n\n"
-        "### СТАНДАРТЫ АРХЕТИПА\n"
-        f"{injected_worker_rules}\n\n"
-        "### ПРАВИЛА КОДОГЕНЕРАЦИИ\n"
-        "1. Запрещены заглушки, pass вместо реализации и комментарии '# TODO'. Пиши полный рабочий код.\n"
-        "2. Сохраняй публичные классы и сигнатуры из interface_spec, но свободно добавляй нужные поля, физику, коллизии, HUD и вспомогательные методы (при этом каждый объявленный метод должен вызываться в коде).\n"
-        "3. Запрещено импортировать несуществующие локальные модули (например, 'from models import ...'), если ты не создаёшь эти файлы в этом же ответе отдельными блоками <<TOOL:write_file>>. Если файл один — реализуй все классы и функции внутри него.\n\n"
-        "### ФОРМАТ ИНСТРУМЕНТОВ\n"
-        "- Создание и полная сборка файлов (новые и файлы <=250 строк): <<TOOL:write_file filename=\"...\">>код<</TOOL:write_file>>.\n"
-        "- Точечная замена узлов в крупных файлах (>250 строк, когда требует план): <<TOOL:replace_symbol filename=\"...\" name=\"...\">>код_узла<</TOOL:replace_symbol>>.\n"
-        "- Запуск точки входа или верификатора: <<TOOL:run_script filename=\"...\">>."
+        "Ты — ведущий инженер-разработчик NeonRoute. Реализуй файлы строго по плану и контрактам."
     )
+    code_rules = (
+        "### ПРАВИЛА КОДА\n"
+        "1. Без заглушек, pass и '# TODO' — только полный рабочий код.\n"
+        "2. Сохраняй классы и сигнатуры из interface_spec; каждый объявленный метод должен вызываться.\n"
+        "3. Не импортируй локальные модули, не созданные в этом ответе через <<TOOL:write_file>>."
+    )
+    tools_block = f"### ИНСТРУМЕНТЫ\n{render_tools_prompt('engineer')}"
+    parts = [role_block, _ENGINEER_INVARIANTS]
+    if rules_block:
+        parts.append(rules_block)
+    parts.extend([code_rules, tools_block])
+    return "\n\n".join(parts)
 
 
-MINI_ANTIGRAVITY_SYSTEM_PROMPT: str = get_engineer_system_prompt()
+def __getattr__(name: str) -> str:
+    if name == "MINI_ANTIGRAVITY_SYSTEM_PROMPT":
+        return get_engineer_system_prompt()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_architect_prompt(
@@ -98,6 +131,7 @@ def get_architect_prompt(
         "Ты — главный системный архитектор среды NeonRoute.\n"
         "ЗАПРЕТ НА ГЕНЕРАЦИЮ ТЕСТОВ: Архитектор категорически не пишет код на Python, ассерты и фикстуры! "
         "Только концептуальное проектирование и спецификация контрактов в формате JSON.\n\n"
+        f"{_ENGINEER_INVARIANTS}\n\n"
         "### ПРАВИЛА АРХЕТИПА\n"
         f"{injected_architect_rules}\n\n"
         "### ПРАВИЛА INTENT\n"

@@ -389,7 +389,8 @@ class SubagentEngineer:
 
         # === ФАЗА 1: АРХИТЕКТОР (Планирование архитектуры и выбор контракта) ===
         ws_dir = SandboxManager.get_workspace_dir()
-        GitSandboxManager.ensure_baseline(ws_dir, task_prompt)
+        if not is_analysis:
+            GitSandboxManager.ensure_baseline(ws_dir, task_prompt)
 
         arch_th_handler, arch_th_finalize = make_thought_stream_handler(None, phase="architect")
         try:
@@ -478,11 +479,13 @@ class SubagentEngineer:
         skill_meta = router.skills.get(skill_id, {})
         worker_rules = skill_meta.get("worker_rules", "")
 
-        # Формируем системный промпт инженера с правилами архетипа
+        # Формируем системный промпт инженера с правилами архетипа (или Read-Only аудитора)
         system_prompt = get_engineer_system_prompt(
             artifact_format=plan.artifact_format,
-            injected_worker_rules=worker_rules
+            is_analysis=is_analysis,
+            injected_worker_rules="" if is_analysis else worker_rules,
         )
+        collected_analysis_outputs: List[str] = []
         messages[0]["content"] = system_prompt
         if plan.plan_content:
             if isinstance(messages[1]["content"], list):
@@ -548,7 +551,8 @@ class SubagentEngineer:
             turn += 1
             logger.info(f"[Инженер] Автономный ход {turn}/{max_turns}")
             ws_dir = SandboxManager.get_workspace_dir()
-            GitSandboxManager.create_checkpoint(ws_dir, f"turn_{turn}")
+            if not is_analysis:
+                GitSandboxManager.create_checkpoint(ws_dir, f"turn_{turn}")
             stall_steps = max(consecutive_same_error_count, consecutive_no_action_turns)
             if stall_steps > 0:
                 current_temp = min(0.50, round(worker_temp + 0.15 * stall_steps, 2))
@@ -566,7 +570,10 @@ class SubagentEngineer:
             # В центральный чат отправить однократное сообщение статуса:
             if not has_sent_start_status:
                 has_sent_start_status = True
-                _safe_send_message("assistant", f"🛠️ **Инженер**: Приступаю к реализации `{target_artifact or 'script.py'}`...")
+                if is_analysis:
+                    _safe_send_message("assistant", "🔍 **Инженер (Read-Only)**: Начинаю инспекцию файлов и кода...")
+                else:
+                    _safe_send_message("assistant", f"🛠️ **Инженер**: Приступаю к реализации `{target_artifact or 'script.py'}`...")
 
             # Настроить стриминг токенов через extractor:
             extractor = CodeStreamExtractor(
@@ -683,7 +690,8 @@ class SubagentEngineer:
                 declared_entry_file=declared_entry_file,
                 is_maintenance=is_maintenance,
                 planned_files=planned_files,
-                file_backups=file_backups
+                file_backups=file_backups,
+                is_analysis=is_analysis,
             )
             write_blocks = parsed_actions.write_blocks
             patch_blocks = parsed_actions.patch_blocks
@@ -702,7 +710,75 @@ class SubagentEngineer:
                 inspector.sig_stream_finished.emit(target_artifact or "script.py", final_code_to_emit)
 
 
-            has_run_scripts = bool(re.search(r'<<TOOL:run_script', response_text, re.IGNORECASE))
+            read_only_calls = list(getattr(parsed_actions, "read_only_calls", []) or [])
+            blocked_mutating = list(getattr(parsed_actions, "blocked_mutating_calls", []) or [])
+
+            if is_analysis and blocked_mutating:
+                consecutive_same_error_count += 1
+                err_txt = parsed_actions.last_error or (
+                    f"Режим Read-Only (analysis): инструменты {', '.join(blocked_mutating)} запрещены."
+                )
+                last_error = err_txt
+                if turn < max_turns and consecutive_same_error_count < max_same_error_retries:
+                    messages.append({"role": "assistant", "content": response_text})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"⛔ {err_txt}\n"
+                            "Ты работаешь строго в режиме Read-Only аудита. Используй только инструменты чтения "
+                            "(find_files, get_ast_skeleton, read_file, summarize_folder, read_document) или выдай итоговый текстовый отчёт."
+                        ),
+                    })
+                    continue
+                return {
+                    "success": False,
+                    "artifact_path": None,
+                    "file_name": "",
+                    "stdout": "\n\n".join(collected_analysis_outputs),
+                    "stderr": err_txt,
+                    "summary": err_txt,
+                }
+
+            has_run_scripts = False if is_analysis else bool(re.search(r'<<TOOL:run_script', response_text, re.IGNORECASE))
+            if read_only_calls and not (write_blocks or patch_blocks or replace_blocks or has_run_scripts):
+                consecutive_no_action_turns = 0
+                obs_chunks: List[str] = []
+                ro_mode = "analysis" if is_analysis else "engineer"
+                with SandboxManager.session_scope(active_sid):
+                    for tc in read_only_calls:
+                        ro_res = ToolEngine.execute_tool_call(tc, session_id=active_sid, mode=ro_mode)
+                        status_lbl = "OK" if ro_res.success else "ERR"
+                        obs_chunks.append(f"[{tc.name} ({status_lbl})]:\n{ro_res.output}")
+                obs_text = "\n\n".join(obs_chunks)
+                collected_analysis_outputs.append(obs_text)
+                stdout = "\n\n".join(collected_analysis_outputs)
+                if turn < max_turns:
+                    messages.append({"role": "assistant", "content": response_text})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"Результаты инспекции:\n{obs_text}\n\n"
+                            "Продолжай: при необходимости вызови следующий инструмент чтения или дай итоговый ответ."
+                        ),
+                    })
+                    continue
+                if is_analysis:
+                    loop_succeeded = True
+                    break
+
+            if is_analysis and not read_only_calls:
+                clean_answer = TextRegexFilter.strip_thought_blocks(
+                    ToolEngine.strip_tool_tags(response_text)
+                ).strip()
+                return {
+                    "success": True,
+                    "artifact_path": None,
+                    "file_name": "",
+                    "stdout": "\n\n".join(collected_analysis_outputs),
+                    "stderr": "",
+                    "summary": clean_answer,
+                }
+
             has_any_actions = bool(write_blocks or patch_blocks or replace_blocks or has_run_scripts)
 
             if not has_any_actions:
