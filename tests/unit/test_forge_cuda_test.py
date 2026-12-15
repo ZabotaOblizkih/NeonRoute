@@ -632,3 +632,103 @@ def test_create_forge_launcher_bat_preserves_other_fallback_args(tmp_path):
     for flag in ("--api", "--port 7860", "--listen", "--cuda-malloc", "--opt-sdp-attention",
                  "--no-download-sd-model", "--no-hashing", "--disable-nan-check"):
         assert flag in content
+
+
+# ---------------------------------------------------------------------------
+# 6. Единая сводка и логирование причины --skip-torch-cuda-test
+# ---------------------------------------------------------------------------
+
+def test_forge_cuda_test_summary_and_diagnostics_single_source(tmp_path, monkeypatch):
+    from services.art_director.vram_policy import (
+        build_forge_cuda_test_summary,
+        collect_forge_startup_diagnostics,
+        format_forge_cuda_test_summary,
+        set_forge_cuda_test_status,
+    )
+
+    forge_root, launcher, cap_path = _make_fake_forge(tmp_path)
+    _patch_common(monkeypatch)
+    _set_driver(monkeypatch, "576.02")
+    _mark_verified(forge_root, launcher, cap_path)
+
+    diag_verified = collect_forge_startup_diagnostics(
+        capabilities_path=cap_path,
+        forge_root=forge_root,
+        launcher_path=launcher,
+    )
+    assert "--skip-torch-cuda-test" in diag_verified["flags"]
+    cuda_v = diag_verified["cuda_test"]
+    assert cuda_v["skip_torch_cuda_test"] is True
+    assert cuda_v["status"] == CUDA_TEST_STATUS_VERIFIED
+    assert cuda_v["driver"] == "576.02"
+    assert cuda_v["environ_complete"] is True
+    assert cuda_v["cuda_test_fingerprint"]
+    assert "skip_torch_cuda_test=True" in diag_verified["cuda_line"]
+    assert "driver=576.02" in diag_verified["cuda_line"]
+    assert "environ_complete=True" in diag_verified["cuda_line"]
+    assert diag_verified["cuda_line"] in diag_verified["summary_line"]
+
+    set_forge_cuda_test_status(
+        CUDA_TEST_STATUS_INVALID,
+        reason="crash during startup",
+        fingerprint=cuda_v["cuda_test_fingerprint"],
+        driver="576.02",
+        environ_complete=True,
+        capabilities_path=cap_path,
+        forge_root=forge_root,
+        launcher_path=launcher,
+    )
+    diag_invalid = collect_forge_startup_diagnostics(
+        capabilities_path=cap_path,
+        forge_root=forge_root,
+        launcher_path=launcher,
+    )
+    assert "--skip-torch-cuda-test" not in diag_invalid["flags"]
+    assert diag_invalid["cuda_test"]["status"] == CUDA_TEST_STATUS_INVALID
+    assert "skip_torch_cuda_test=False" in diag_invalid["cuda_line"]
+    assert "status=invalid" in diag_invalid["cuda_line"]
+    assert format_forge_cuda_test_summary(
+        build_forge_cuda_test_summary(capabilities_path=cap_path, forge_root=forge_root, launcher_path=launcher)
+    ) == diag_invalid["cuda_line"]
+
+
+def test_run_forge_start_and_retry_log_cuda_decision_reason_and_tail(tmp_path, monkeypatch, caplog):
+    import logging
+    import config
+
+    forge_root, launcher, cap_path = _make_fake_forge(tmp_path)
+    _pm_env(forge_root, launcher, monkeypatch)
+    _patch_common(monkeypatch)
+    _set_driver(monkeypatch, "576.02")
+    _mark_verified(forge_root, launcher, cap_path)
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("services.process_manager.LOGS_DIR", logs_dir)
+    monkeypatch.setattr(config, "LOGS_DIR", logs_dir)
+
+    pm = ProcessManager()
+    captured = []
+    base_factory = _fake_popen_factory(captured, crash_first=True)
+
+    def popen_with_log(cmd, *args, **kwargs):
+        if len(captured) == 0:
+            (logs_dir / "forge.log").write_text(
+                "init line\nCUDA error line from first crash\n",
+                encoding="utf-8",
+            )
+        return base_factory(cmd, *args, **kwargs)
+
+    _patch_pm_launch(monkeypatch, pm, popen_with_log)
+    with caplog.at_level(logging.INFO):
+        pm._run_forge_start()
+
+    messages = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Стартовые флаги Forge:" in messages
+    assert "skip_torch_cuda_test=True" in messages
+    assert "driver=576.02" in messages
+    assert "environ_complete=True" in messages
+    assert "status=invalid" in messages
+    assert "skip_torch_cuda_test=False" in messages
+    assert "Хвост logs/forge.log первого запуска:" in messages
+    assert "CUDA error line from first crash" in messages

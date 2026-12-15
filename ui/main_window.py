@@ -61,7 +61,7 @@ from ui.components.chat_bubble import (
 from ui.components.chat_list_item import ChatSessionItemWidget
 from ui.components.chat_stream_widget import ChatStreamWidget
 from ui.components.workspace_inspector import WorkspaceInspectorWidget
-from ui.components.typing_loader import TypingLoaderWidget
+from ui.components.typing_loader import TypingLoaderWidget, FloatingChatStatusWidget
 from ui.components.status_bar_widget import MainStatusBar
 from ui.components.emoji_picker import EmojiPickerMenu
 from ui.components.search_bar import SearchBarWidget
@@ -82,7 +82,7 @@ from ui.controllers.chat_flow_controller import ChatFlowControllerMixin
 from ui.controllers.roleplay_controller import RoleplayControllerMixin
 from services.roleplay_flow_controller import RoleplayFlowControllerMixin
 from ui.controllers.assistant_flow_controller import AssistantFlowControllerMixin
-from ui.controllers.hardware_engine import HardwareEngineMixin
+from ui.controllers.hardware_engine import HardwareEngineMixin, resolve_server_state_name
 from ui.controllers.engineer_controller import EngineerControllerMixin
 from ui.controllers.header_controller import HeaderStateController
 from ui.workers.shutdown_worker import ShutdownWorker
@@ -224,6 +224,7 @@ class MainWindow(
 
         # Live Inference & Tasks
         self.typing_loader: Optional[TypingLoaderWidget] = None
+        self.floating_status: Optional[FloatingChatStatusWidget] = None
         self._active_tasks: Dict[str, InferenceTask] = {}
         self._active_generation_status: Optional[str] = None
         if hasattr(self, "forge_client") and self.forge_client:
@@ -563,6 +564,12 @@ class MainWindow(
             self.btn_scroll_down.clicked.connect(self._on_scroll_down_clicked)
             self.btn_scroll_down.hide()
 
+            # Плавающий Fluent-индикатор статуса загрузки модели и генерации
+            self.floating_status = FloatingChatStatusWidget(
+                parent=self.scroll_area.viewport(),
+                on_geometry_changed=self._reposition_floating_status,
+            )
+
             # EventFilter для сохранения строгого центра при resize вьюпорта
             self.scroll_area.viewport().installEventFilter(self)
 
@@ -625,6 +632,11 @@ class MainWindow(
         self.process_manager.server_state_changed.connect(self._on_server_state_changed)
         if hasattr(self.process_manager, "custom_server_required"):
             self.process_manager.custom_server_required.connect(self._on_custom_server_required)
+        pm_init_state = str(getattr(getattr(self.process_manager, "server_state", None), "value", "")).lower()
+        if pm_init_state in ("starting", "restoring", "switching_model"):
+            from utils.config_manager import is_cloud_api_enabled
+            if not is_cloud_api_enabled(getattr(self, "app_config", None)):
+                self._set_floating_model_loading(True, "Загрузка модели...")
 
         # Health Checker Background Worker (Non-blocking)
         self.health_worker.health_updated.connect(self._on_health_updated)
@@ -980,7 +992,7 @@ class MainWindow(
     def _on_server_state_changed(self, old_state: str, new_state: str):
         if getattr(self, "_is_closing", False) or getattr(self, "_shutdown_started", False):
             return
-        norm = (new_state or "").lower()
+        norm = resolve_server_state_name(old_state, new_state)
         if norm == "ready":
             self._emit_service_state("llm_server", ServiceReadiness.READY)
             self._startup_milestone_done.emit("llm_server")
@@ -1233,6 +1245,7 @@ class MainWindow(
                 if watched is self.scroll_area.viewport():
                     if event.type() == QEvent.Type.Resize:
                         self._reposition_scroll_down_button()
+                        self._reposition_floating_status()
         except RuntimeError:
             pass
         return super().eventFilter(watched, event)
@@ -1322,6 +1335,11 @@ class MainWindow(
     def closeEvent(self, event):
         self._is_closing = True
         self._shutdown_started = True
+        if getattr(self, "floating_status", None) is not None:
+            try:
+                self.floating_status.cleanup()
+            except Exception:
+                pass
         bg_timer = getattr(self, "_bg_resize_timer", None)
         if bg_timer is not None:
             try:

@@ -12,7 +12,7 @@ from services.session_manager import SessionManager
 from services.memory_db import handle_memory_command
 from services.tool_engine import ToolEngine
 from services.voice_worker import get_voice_worker
-from ui.components.typing_loader import TypingLoaderWidget
+from ui.components.typing_loader import TypingLoaderWidget, FloatingChatStatusWidget
 from ui.components.chat_bubble import ChatMessageWidget
 
 logger = logging.getLogger("NeonRoute.TaskLifecycle")
@@ -490,21 +490,27 @@ class TaskLifecycleMixin:
         task = self._active_tasks.get(task_id)
         is_attached_to_widget = bool(task and task.metadata and task.metadata.get("target_widget"))
         if task_type in ("scene_art", "image") and is_attached_to_widget:
-            # Не создаем TypingLoaderWidget внизу ленты, так как статус отображается прямо на кнопке-чипе сообщения!
+            # Не показываем индикатор внизу вьюпорта, так как статус отображается прямо на кнопке-чипе сообщения!
             return
 
-        self.typing_loader = TypingLoaderWidget(
-            sender_name=sender_name,
-            action_text=action_text,
-            avatar_path=avatar_path,
-            icon=icon,
-            parent=self.chat_container
-        )
-        self.chat_layout.insertWidget(self.chat_layout.count() - 1, self.typing_loader, alignment=Qt.AlignmentFlag.AlignTop)
-        self._scroll_to_bottom()
+        floating_status = getattr(self, "floating_status", None)
+        if floating_status is not None and hasattr(floating_status, "set_typing"):
+            floating_status.set_typing(True, action_text)
+
+    def _has_active_typing_loader(self) -> bool:
+        if getattr(self, "typing_loader", None) is not None:
+            return True
+        floating = getattr(self, "floating_status", None)
+        return bool(floating is not None and getattr(floating, "is_typing_active", False))
 
     def _remove_typing_loader(self):
-        if self.typing_loader is not None:
+        floating_status = getattr(self, "floating_status", None)
+        if floating_status is not None and hasattr(floating_status, "clear_typing"):
+            try:
+                floating_status.clear_typing()
+            except RuntimeError:
+                pass
+        if getattr(self, "typing_loader", None) is not None:
             try:
                 self.chat_layout.removeWidget(self.typing_loader)
                 self.typing_loader.stop_animation()

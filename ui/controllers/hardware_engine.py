@@ -28,6 +28,28 @@ from ui.components.chat_bubble import ChatMessageWidget
 logger = logging.getLogger("NeonRoute.HardwareEngine")
 
 
+_SERVER_STATE_NAMES = {
+    "stopped",
+    "starting",
+    "ready",
+    "switching_model",
+    "evicted_for_forge",
+    "restoring",
+    "error",
+}
+
+
+def resolve_server_state_name(arg1: str, arg2: str = "") -> str:
+    """
+    Нормализует имя состояния из сигнала server_state_changed.
+    Поддерживает как контракт ProcessManager (state_name, message),
+    так и legacy-вызовы в тестах (old_state, new_state).
+    """
+    a1 = (arg1 or "").strip().lower()
+    a2 = (arg2 or "").strip().lower()
+    return a2 if a2 in _SERVER_STATE_NAMES else a1
+
+
 class HardwareEngineMixin:
     """
     Единый фасад оборудования и бэкендов для MainWindow.
@@ -39,29 +61,42 @@ class HardwareEngineMixin:
     # -------------------------------------------------------------------------
     # 1. Мониторинг здоровья серверов и телеметрия VRAM/RAM
     # -------------------------------------------------------------------------
+    def _set_floating_model_loading(self, active: bool, text: str = "Загрузка модели..."):
+        floating = getattr(self, "floating_status", None)
+        if floating is not None and hasattr(floating, "set_model_loading"):
+            try:
+                floating.set_model_loading(active, text)
+            except RuntimeError:
+                pass
+
     @pyqtSlot(str, str)
     def _on_server_state_changed(self, old_state: str, new_state: str):
-        logger.info(f"[ServerState] {old_state} -> {new_state}")
+        norm = resolve_server_state_name(old_state, new_state)
+        logger.info(f"[ServerState] -> {norm.upper()}")
         from utils.config_manager import is_cloud_api_enabled
         if is_cloud_api_enabled(getattr(self, "app_config", None)):
+            self._set_floating_model_loading(False)
             sb = self.statusBar() if hasattr(self, "statusBar") and callable(self.statusBar) else None
             if sb and hasattr(sb, "refresh_llm_cloud_status"):
                 sb.refresh_llm_cloud_status(getattr(self, "app_config", None))
             return
-        norm = (new_state or "").lower()
         if norm == "ready":
+            self._set_floating_model_loading(False)
             self.pill_lm.set_status(True, "llama-server Online")
             self.btn_lms_toggle.setText("⚡ Стоп LLM")
             self.btn_lms_toggle.setToolTip("Остановить локальный сервер llama-server.exe (порт 1234)")
         elif norm in ("starting", "restoring", "switching_model"):
-            self.pill_lm.set_status(False, f"Запуск ({new_state})...")
+            self._set_floating_model_loading(True, "Загрузка модели...")
+            self.pill_lm.set_status(False, f"Запуск ({norm.upper()})...")
             self.btn_lms_toggle.setText("⚡ Стоп LLM")
             self.btn_lms_toggle.setToolTip("Локальный сервер llama-server.exe запускается...")
         elif norm in ("stopped", "error"):
+            self._set_floating_model_loading(False)
             self.pill_lm.set_status(False, "Offline")
             self.btn_lms_toggle.setText("⚡ Старт LLM")
             self.btn_lms_toggle.setToolTip("Запустить / остановить локальный сервер llama-server.exe (порт 1234)")
         elif norm == "evicted_for_forge":
+            self._set_floating_model_loading(False)
             self.pill_lm.set_status(False, "Выгружен для Forge")
             self.btn_lms_toggle.setText("⚡ Старт LLM")
             self.btn_lms_toggle.setToolTip("LLM выгружен из VRAM для работы Forge. Нажмите для ручного возврата.")
@@ -453,6 +488,7 @@ class HardwareEngineMixin:
 
     def _on_process_action_completed(self, action_name: str, success: bool, message: str):
         if "lms_load" in action_name:
+            self._set_floating_model_loading(False)
             if not self.is_busy:
                 self.btn_send.setEnabled(True)
             if success:

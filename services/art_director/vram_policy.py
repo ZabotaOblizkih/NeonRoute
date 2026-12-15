@@ -1360,6 +1360,178 @@ def resolve_forge_startup_flags(
     return flags, meta
 
 
+def build_forge_cuda_test_summary(
+    startup_meta: Optional[Dict[str, Any]] = None,
+    *,
+    capabilities_path: Optional[Path | str] = None,
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Собирает единую структурированную сводку решения по --skip-torch-cuda-test."""
+    cached: Optional[Dict[str, Any]] = None
+    try:
+        cached = get_forge_cuda_test_status(capabilities_path=capabilities_path)
+    except Exception:
+        cached = None
+
+    cached_status = str(cached.get("status", "") or "none") if isinstance(cached, dict) else "none"
+    cached_reason = str(cached.get("reason", "") or "") if isinstance(cached, dict) else ""
+
+    if startup_meta is not None:
+        skip_val = bool(startup_meta.get("skip_torch_cuda_test", False))
+        reason = str(startup_meta.get("skip_torch_cuda_test_reason", "") or "")
+        fp = str(startup_meta.get("cuda_test_fingerprint", "") or "")
+        driver = str(startup_meta.get("cuda_test_driver", "") or "")
+        environ_complete = bool(startup_meta.get("cuda_test_environ_complete", False))
+    else:
+        try:
+            skip_val, reason, fp, breakdown = resolve_forge_cuda_test_decision(
+                forge_root=forge_root,
+                launcher_path=launcher_path,
+                capabilities_path=capabilities_path,
+            )
+            driver = str((breakdown or {}).get("driver", "") or "")
+            environ_complete = bool((breakdown or {}).get("environ_complete", False))
+        except Exception as e:
+            skip_val = False
+            reason = f"Ошибка определения решения cuda_test: {e}"
+            fp = ""
+            driver = ""
+            environ_complete = False
+
+    if isinstance(cached, dict):
+        if not driver:
+            driver = str(cached.get("driver", "") or "")
+        if not fp:
+            fp = str(cached.get("fingerprint", "") or "")
+
+    return {
+        "skip_torch_cuda_test": skip_val,
+        "skip_torch_cuda_test_reason": reason,
+        "driver": driver,
+        "environ_complete": environ_complete,
+        "cuda_test_fingerprint": fp,
+        "status": cached_status,
+        "cached_reason": cached_reason,
+    }
+
+
+def format_forge_cuda_test_summary(cuda_summary: Dict[str, Any]) -> str:
+    """Единый текстовый формат решения и причины для --skip-torch-cuda-test."""
+    skip_val = bool(cuda_summary.get("skip_torch_cuda_test", False))
+    reason = str(cuda_summary.get("skip_torch_cuda_test_reason", "") or "unknown")
+    status = str(cuda_summary.get("status", "") or "none")
+    driver = str(cuda_summary.get("driver", "") or "unknown")
+    env_complete = bool(cuda_summary.get("environ_complete", False))
+    fp = str(cuda_summary.get("cuda_test_fingerprint", "") or "none")
+    cached_reason = str(cuda_summary.get("cached_reason", "") or "")
+    parts = [
+        f"skip_torch_cuda_test={skip_val}",
+        f"reason={reason}",
+        f"status={status}",
+        f"driver={driver}",
+        f"environ_complete={env_complete}",
+        f"fingerprint={fp}",
+    ]
+    if cached_reason and cached_reason != reason:
+        parts.append(f"cached_reason={cached_reason}")
+    return ", ".join(parts)
+
+
+def format_forge_startup_flags_summary(
+    startup_meta: Dict[str, Any],
+    startup_flags: Optional[List[str]] = None,
+    *,
+    cuda_summary: Optional[Dict[str, Any]] = None,
+    capabilities_path: Optional[Path | str] = None,
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> str:
+    """Единая строка-сводка стартовых флагов Forge и причин их выбора для логов и отчётов."""
+    vram_gb = float(startup_meta.get("total_vram_gb", 0.0) or 0.0)
+    ad_no_hf_val = startup_meta.get("ad_no_huggingface", True)
+    skip_inst_val = startup_meta.get("skip_install", False)
+    skip_inst_reason = str(startup_meta.get("skip_install_reason", "") or "")
+    pin_shared = startup_meta.get("pin_shared_memory", False)
+    pin_reason = str(startup_meta.get("pin_reason", "") or "")
+    startup_offload = startup_meta.get("startup_always_offload", False)
+    eff_cuda_summary = (
+        cuda_summary
+        if cuda_summary is not None
+        else build_forge_cuda_test_summary(
+            startup_meta,
+            capabilities_path=capabilities_path,
+            forge_root=forge_root,
+            launcher_path=launcher_path,
+        )
+    )
+    cuda_text = format_forge_cuda_test_summary(eff_cuda_summary)
+    parts = [
+        f"VRAM={vram_gb:.1f}GB",
+        f"ad_no_huggingface={ad_no_hf_val}",
+        f"skip_install={skip_inst_val} ({skip_inst_reason})",
+        f"cuda_test=[{cuda_text}]",
+        f"pin_shared_memory={pin_shared} ({pin_reason})",
+        f"startup_offload={startup_offload}",
+    ]
+    if startup_flags is not None:
+        parts.append(f"flags={' '.join(startup_flags) if startup_flags else '<none>'}")
+    return " | ".join(parts)
+
+
+def collect_forge_startup_diagnostics(
+    startup_meta: Optional[Dict[str, Any]] = None,
+    startup_flags: Optional[List[str]] = None,
+    *,
+    extra_args: Optional[List[str]] = None,
+    capabilities_path: Optional[Path | str] = None,
+    forge_root: Optional[Path | str] = None,
+    launcher_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Собирает единую диагностическую сводку флагов запуска Forge для логов и баг-репортов."""
+    eff_flags: Optional[List[str]] = list(startup_flags) if startup_flags is not None else None
+    eff_meta: Dict[str, Any] = dict(startup_meta) if startup_meta is not None else {}
+    if startup_meta is None:
+        if extra_args is None:
+            try:
+                from config import FORGE_EXTRA_ARGS
+                extra_args = list(FORGE_EXTRA_ARGS) if FORGE_EXTRA_ARGS else None
+            except Exception:
+                extra_args = None
+        eff_flags, eff_meta = resolve_forge_startup_flags(
+            extra_args=extra_args,
+            forge_root=forge_root,
+            launcher_path=launcher_path,
+            capabilities_path=capabilities_path,
+        )
+
+    cuda_summary = build_forge_cuda_test_summary(
+        eff_meta,
+        capabilities_path=capabilities_path,
+        forge_root=forge_root,
+        launcher_path=launcher_path,
+    )
+    cuda_line = format_forge_cuda_test_summary(cuda_summary)
+    summary_line = format_forge_startup_flags_summary(
+        eff_meta,
+        startup_flags=eff_flags,
+        cuda_summary=cuda_summary,
+        capabilities_path=capabilities_path,
+        forge_root=forge_root,
+        launcher_path=launcher_path,
+    )
+    return {
+        "flags": eff_flags if eff_flags is not None else [],
+        "cuda_test": cuda_summary,
+        "cuda_line": cuda_line,
+        "summary_line": summary_line,
+        "skip_install": bool(eff_meta.get("skip_install", False)),
+        "skip_install_reason": str(eff_meta.get("skip_install_reason", "") or ""),
+        "nowebui": bool(eff_meta.get("nowebui", False)),
+        "ad_no_huggingface": bool(eff_meta.get("ad_no_huggingface", False)),
+    }
+
+
 def resolve_forge_offload_policy(
     width: int = 896,
     height: int = 1152,

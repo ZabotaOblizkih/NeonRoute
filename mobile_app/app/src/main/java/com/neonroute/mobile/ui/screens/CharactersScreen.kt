@@ -1,5 +1,8 @@
 package com.neonroute.mobile.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -61,12 +64,19 @@ fun CharactersScreen(
     resolveMediaUrl: (String?) -> String?,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
-    onCreateCharacter: () -> Unit,
+    onImportCharacter: (Uri) -> Unit,
     onEditCharacter: (CharacterSummaryDto) -> Unit,
     onStartRoleplay: (CharacterSummaryDto) -> Unit,
 ) {
     var selectedCard by remember { mutableStateOf<CharacterSummaryDto?>(null) }
     val hapticTap = rememberHapticTap()
+    val importCardLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onImportCharacter(uri)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
@@ -74,9 +84,16 @@ fun CharactersScreen(
             actions = {
                 IconButton(onClick = {
                     hapticTap()
-                    onCreateCharacter()
+                    importCardLauncher.launch(
+                        arrayOf(
+                            "application/json",
+                            "image/png",
+                            "text/plain",
+                            "application/octet-stream",
+                        )
+                    )
                 }) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Создать персонажа", tint = NeonPalette.AccentRose)
+                    Icon(Icons.Rounded.Add, contentDescription = "Импортировать персонажа", tint = NeonPalette.AccentRose)
                 }
                 IconButton(onClick = {
                     hapticTap()

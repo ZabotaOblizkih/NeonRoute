@@ -53,10 +53,11 @@ mobile_app/
             ├── MainActivity.kt                    # Edge-to-edge хост, навигация вкладок, полноэкранный просмотрщик изображений, IME insets
             ├── AppViewModel.kt                    # Единое реактивное состояние MainUiState и оркестрация API/SSE/поллинга
             ├── data/
+            │   ├── CharacterCardParser.kt         # Импорт карточек персонажей (.json chara_card_v2 / .png tEXt/iTXt/zTXt chara + встроенный аватар)
             │   ├── CloudConfigHelpers.kt          # Портированные SSOT-хелперы (sanitizeApiKeyInput, extractCloudflareAccountId, пресеты, геометрия)
             │   ├── CloudDirectClient.kt           # Прямой облачный LLM SSE и Cloudflare Workers AI Image клиент
             │   ├── ConnectionStore.kt             # EncryptedSharedPreferences (AES256-GCM), ConnectionMode, RoutingMode, CloudSettingsConfig
-            │   ├── LocalSessionCache.kt           # Персистентный JSON-кэш сессий, сообщений (pendingSync) и memorySummary
+            │   ├── LocalSessionCache.kt           # Персистентный JSON-кэш сессий, очереди удалений (deletedSessionIds), pendingSync и memorySummary
             │   ├── Models.kt                      # @Serializable DTO (REST/SSE + /api/system/cloud-sync + /api/sessions/{id}/sync)
             │   ├── NeonRouteApi.kt                # HTTP/SSE клиент ПК-шлюза, authInterceptor, cloud-sync и session sync
             │   ├── ImageActions.kt                # Скачивание в MediaStore Pictures/NeonRoute и шаринг через FileProvider
@@ -70,10 +71,10 @@ mobile_app/
                 │   └── ThoughtSpoiler.kt          # Раскрывающийся спойлер рассуждений <think>
                 └── screens/
                     ├── QrConnectScreen.kt         # Камера CameraX + ML Kit для сопряжения по QR
-                    ├── HomeScreen.kt              # Главная вкладка со списком чатов
+                    ├── HomeScreen.kt              # Главная вкладка со списком чатов и удалением по долгому тапу
                     ├── GalleryScreen.kt           # Галерея сгенерированных изображений
                     ├── ChatScreen.kt              # Чат, фон сцены, прогресс-бар арта, правая шторка арт-моделей, автопрокрутка IME
-                    ├── CharactersScreen.kt        # Каталог карточек персонажей и создание/редактирование РП-персонажей
+                    ├── CharactersScreen.kt        # Каталог карточек персонажей и импорт .json/.png карточек через системный проводник
                     ├── GallerySystemScreen.kt     # Вкладка «Система»: режим чата, статус синхронизации, телеметрия VRAM и переходы
                     ├── SystemSections.kt          # Переиспользуемые секции настроек (Cloud LLM, Cloudflare Image, ПК, Art Models)
                     └── SettingsScreens.kt         # Корневое меню шестерёнки, профиль/РП-персона, редактор персонажей, память и «О проекте»

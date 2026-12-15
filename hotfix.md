@@ -1,94 +1,39 @@
 # История изменений и релизов NeonRoute
 
-### Hotfix (`ui-fluent-redesign` · `fix: Forge --skip-torch-cuda-test по отпечатку драйвера и окружения`)
+## Последние изменения (2026-12-15)
 
-* **fix(forge): безопасное авто-выставление `--skip-torch-cuda-test` по отпечатку (драйвер + torch + сборка Forge)**
+> **Ключевое обновление:** единое логирование и диагностика флагов запуска SD Forge (`--skip-torch-cuda-test`) с выводом в баг-репорты, прозрачный плавающий индикатор статуса загрузки модели и ответа в чате (`FloatingChatStatusWidget`), а также приведение диалогов **«Руководство пользователя»**, **«Правила мира и лор»** и облачных страниц **«Настройки»** к единому стилю Fluent UI.
 
-  **Причина:**
-  `--skip-torch-cuda-test` добавлялся безусловно в `resolve_forge_startup_flags()` и дублировался в `FALLBACK_ARGS` `forge_launcher.bat`. Флаг маскировал несовместимость CUDA/PyTorch (например, cu121 + `sm_120` на Blackwell) до первого CUDA-ядра, а при ручном запуске батника был всегда включён.
+### Что изменилось
 
-  **Что изменено:**
-  * `services/art_director/vram_policy.py`:
-    * `--skip-torch-cuda-test` убран из базового списка `resolve_forge_startup_flags()`; добавлен параметр `skip_torch_cuda_test: Optional[bool] = None` (True/False — принудительно, None — по записи кэша). В `meta` добавлены `skip_torch_cuda_test`, `skip_torch_cuda_test_reason`, `cuda_test_fingerprint`, `cuda_test_driver`, `cuda_test_environ_complete`.
-    * `_detect_gpu_driver_version()`: `pynvml.nvmlSystemGetDriverVersion()` → fallback `nvidia-smi --query-gpu=driver_version` (`timeout=1.0`, `CREATE_NO_WINDOW`) → при ошибке `""`.
-    * `compute_forge_cuda_env_fingerprint(forge_root, launcher_path)`: лёгкий отпечаток `driver | environ_side | build_side` без тяжёлых подпроцессов. `environ_side` — нормализованные пути `forge_root`/`python.exe` (`find_forge_python`), `stat` (`mtime_ns`/`size`) `torch/__init__.py` и `torch-*.dist-info` + `METADATA`, строка `Version:` (защита от `pip install` без смены mtime), `torchvision-*.dist-info`. При отсутствии python/torch — `environ_complete=False`. `build_side` — существующий `compute_forge_build_fingerprint()`.
-    * `get_forge_cuda_test_status()` / `set_forge_cuda_test_status()`: запись под top-level ключом `"cuda_test"` в `data/forge_capabilities.json` через `_load/_save_forge_capabilities` (`atomic_write_json`), read-modify-write защищён общим `threading.Lock` (`_CAPABILITIES_LOCK`) вместе с `set_forge_nowebui_status()`. При `driver == ""` статус `verified` понижается до `unverified_no_driver` (консервативно — флаг не включается).
-    * `resolve_forge_cuda_test_decision()`: `--skip-torch-cuda-test` включается только при `status == "verified"`, непустом `driver`, полном `environ_complete` и совпадении `fingerprint`. Если пользовательские `extra_args` содержат флаг, но решение отрицательное — флаг снимается.
-  * `services/forge_downloader.py`: `create_forge_launcher_bat()` — `--skip-torch-cuda-test` убран из `FALLBACK_ARGS` (единый источник правды — `resolve_forge_startup_flags`).
-  * `services/process_manager.py`:
-    * `_run_forge_start(_disable_nowebui_retry=False, _no_skip_cuda_test_retry=False)`; при `_no_skip_cuda_test_retry=True` в `resolve_forge_startup_flags()` передаётся `skip_torch_cuda_test=False`. Решение и причина логируются в блоке стартовых флагов.
-    * После успешного `server_ready` (handshake `/sdapi/v1/options`) `set_forge_cuda_test_status("verified", ...)` сохраняется только при непустом `driver` и полном отпечатке.
-    * При падении до порта / таймауте / исключении с включённым флагом (и если не `_is_shutdown_requested()` и не конфликт чужого порта до Popen) — запись `cuda_test` сбрасывается в `invalid`, логируется причина и хвост `logs/forge.log` первого падения, выполняется **однократный** `_run_forge_start(_no_skip_cuda_test_retry=True)` (защита от двойного старта при не-CUDA сбоях: повтор не делается при shutdown, а на ретрае `used_skip_cuda=False` → рекурсия невозможна).
-    * `_retry_forge_without_skip_cuda_test()` и `_tail_forge_log()` — вспомогательные методы.
-  * `services/forge_client.py`: `_invalidate_cuda_test_if_cuda_error()` — при runtime-ошибке (`CUDA error`, `no kernel image is available`, `invalid device function`, …) в ответе API запись `cuda_test` сбрасывается в `invalid`, чтобы следующий запуск Forge прошёл полную CUDA-проверку.
-  * `tests/unit/test_forge_cuda_test.py`: 30 изолированных тестов (`tmp_path`, monkeypatch `config.DATA_DIR`/`FORGE_ROOT_DIR`, NVML/`nvidia-smi`, `Popen`, handshake) на отпечаток, хранилище, решение, override, снятие флага из `extra_args`, фиксацию `verified`, retry без флага, shutdown-guard и runtime-ошибку CUDA.
-  * `ARCHITECTURE.md`: обновлён пример `FALLBACK_ARGS` и раздел о стартовых флагах.
+#### Диагностика флагов запуска Forge и баг-репорты
 
-  **Проверка:**
-  * `tests/unit/test_forge_cuda_test.py` — 30 passed;
-  * смежные `tests/unit` (`-k "forge or vram or process_manager"`) — 310 passed;
-  * `tests/smoke/test_forge_vram_profiles_smoke + test_forge_patcher_and_env_smoke + test_user_personas_journey_smoke + test_readme_user_edge_cases_smoke` — 33 passed, 1 xfailed.
-  * Страховочная точка до правок: коммит `827a238` (`chore: снимок состояния перед авто-выставлением флага проверки CUDA в Forge`) и тег `backup-before-forge-cuda-test-flag`.
+- **Единая сводка причины `--skip-torch-cuda-test`:** при каждом старте Forge в лог пишется полная причина выставления или снятия `--skip-torch-cuda-test` (статус из кэша, драйвер GPU, полнота окружения, отпечаток и итоговый список флагов), а при однократном перезапуске после сбоя — причина сброса статуса в `invalid` и хвост `logs/forge.log`.
+- **Вывод флагов Forge в баг-репорт:** в формируемый баг-репорт добавлен блок с активными стартовыми флагами Forge и причиной решения по `--skip-torch-cuda-test` с обязательным маскированием путей и секретов через `sanitize_text()` и соблюдением лимита длины отчёта.
 
-### Hotfix (`ui-fluent-redesign` · `fix: Forge Blackwell sm_120 autodownload`)
+#### Fluent UI: плавающий статус в чате и единая стилизация диалогов
 
-* **fix(forge): автоподбор/докачка сборки Forge под Blackwell (`sm_120`, RTX 50xx) с автообновлением PyTorch до cu128**
+- **Прозрачный плавающий индикатор в чате:** вместо отдельного бабла и процентного счётчика «Загрузка модели» реализован плавающий оверлей поверх viewport чата для состояний «Загрузка модели...» и «Элария думает / печатает...», который автоматически скрывается сразу с началом стриминга токенов ответа.
+- **Единый стиль скролла, «Правил мира и лор» и облачных настроек:** в окне «Руководство пользователя» подключён плавный Fluent-скроллбар, окно «Правила мира и лор» с поддиалогами приведено к общей Fluent-стилистике и адаптивной палитре, а в облачных вкладках «Настроек» включён перенос заголовков (`setWordWrap(True)`) для исключения горизонтального переполнения.
 
-  **Причина:**
-  `resolve_forge_hardware_spec()` корректно выставлял `is_blackwell=True`, но не использовал флаг при выборе ассета и всегда возвращал `webui_forge_cu121_torch231.7z` (CUDA 12.1 + PyTorch 2.3.1), в котором нет CUDA-ядер под `sm_120` (появились в PyTorch 2.7+ / cu128). На RTX 5060 это приводило к ошибке `CUDA error: no kernel image is available for execution on the device` при первом вызове CUDA-ядра. Имя архива и `.part` были жёстко зашиты как `webui_forge_cu121_torch231.7z`, а повторная установка поверх существующей папки/cu121-сборки вслепую переиспользовала её без проверки совместимости torch. Флаг `--skip-torch-cuda-test` маскировал несовместимость до первого ядра (в этой задаче не менялся).
+---
 
-  **Что изменено:**
-  * `services/forge_downloader.py`:
-    * `ForgeInstallSpec` расширен с обратной совместимостью: `archive_filename`, `cuda_tag`, `requires_torch_cu128_upgrade` (дефолтные значения).
-    * `resolve_forge_hardware_spec()`: при `is_blackwell` ищет в GitHub Releases ассет `.7z` с `cu128/cu129/cu130/torch27+/blackwell` и берёт его URL/имя/тег (`_is_blackwell_asset`, `_query_github_release_assets`, `_archive_filename_from_url`, `_cuda_tag_from_filename`); при отсутствии такого ассета или недоступности API — fallback на cu121-архив с `requires_torch_cu128_upgrade=True`. Для не-Blackwell поведение прежнее.
-    * `install_forge_pipeline()`: имя архива и `.part` берутся из `spec.archive_filename` (убран хардкод); перед переиспользованием уже распакованной сборки и после распаковки вызывается `_ensure_blackwell_torch_for_root()` — проверка `"sm_120" in torch.cuda.get_arch_list()` во встроенном Python Forge (`_probe_forge_torch_sm120`) и при необходимости автообновление `torch torchvision torchaudio` через `--index-url https://download.pytorch.org/whl/cu128` (`_upgrade_forge_torch_for_blackwell`). При неудаче обновления или отсутствии встроенного Python установка не сообщает об успехе и возвращает инструкцию для ручного pip. На не-Blackwell проверка не выполняется.
-  * `core/forge_locator.py`:
-    * `get_clean_forge_env(base_env=None, forge_root=None)`: изоляция `TORCH_HOME` и `PIP_CACHE_DIR` в `<forge_root>/system/cache/torch_cache` и `.../pip_cache` (глобальные кэши системы не наследуются; значения внутри Forge сохраняются).
-    * `check_forge_environment_ready(..., require_blackwell_sm120=None)`: для Blackwell (CC `>= 10.0` / RTX 50xx) после проверки пакетов дополнительно проверяет `sm_120` в `torch.cuda.get_arch_list()`; при отсутствии возвращает `ready=False`, `missing=["torch(cu128/sm_120)"]` (и `--skip-install` не добавляется). Добавлены `_detect_forge_is_blackwell()` и `check_forge_torch_supports_blackwell()`.
-  * `ui/dialogs/forge_settings_dialog.py`:
-    * `.part` для кнопки «Докачать» вычисляется из `spec.archive_filename`;
-    * текст Blackwell в `lbl_gpu_spec` сообщает о выбранной сборке и автонастройке (CUDA 12.8+ / sm_120) вместо пассивного «может потребоваться».
-  * `ui/dialogs/forge_onboarding_dialog.py`: подсказка Blackwell обновлена — NeonRoute автоматически подберёт/настроит сборку с поддержкой `sm_120` (CUDA 12.8+ / PyTorch cu128).
-  * `tests/unit/test_forge_downloader.py`, `tests/unit/test_forge_locator.py`: новые изолированные тесты (без сети) на выбор cu128-ассета для RTX 5060, fallback с флагом обновления torch, сохранение поведения Ada/Ampere/Turing, использование `spec.archive_filename`, обновление/ошибку обновления torch на Blackwell, изоляцию `TORCH_HOME`/`PIP_CACHE_DIR` и `sm_120`-проверку в `check_forge_environment_ready`.
+### Технический список изменений (Changelog)
 
-  **Проверка:**
-  * `pytest tests/unit/test_forge_downloader.py` — 23 passed; `tests/unit/test_forge_locator.py` — 25 passed (в указанном порядке);
-  * сводно `test_forge_downloader + test_forge_locator + test_forge_patcher` — 65 passed;
-  * `tests/smoke/test_forge_patcher_and_env_smoke.py + test_forge_patcher + test_forge_flags_and_empty_model` — 28 passed;
-  * смежные `test_forge_client / test_forge_nowebui / test_forge_handshake / test_forge_vram_profiles_smoke` — 142 passed.
-  * Примечание: существующая проблема порядка тестов (QConfig-синглтон в `test_forge_settings_dialog_*`) воспроизводится и на baseline `88fbf11` без изменений.
-  * Страховочная точка до правок: тег `backup-before-forge-blackwell-fix` на `88fbf1117cb0f2f64b149f64c72d3d44d6f0795d`.
+- **Единое логирование и диагностика Forge (`services/art_director/vram_policy.py`, `services/process_manager.py`, `services/bug_report_service.py`):**
+  - В `vram_policy.py` добавлены общие хелперы `build_forge_cuda_test_summary()`, `format_forge_cuda_test_summary()`, `format_forge_startup_flags_summary()` и `collect_forge_startup_diagnostics()` для переиспользования без дублирования между стартом Forge, ретраем и сбором баг-репорта.
+  - В `ProcessManager._run_forge_start()` и `ProcessManager._retry_forge_without_skip_cuda_test()` логирование стартовых флагов и причины сброса `cuda_test` в `'invalid'` переведено на единые форматтеры `vram_policy`.
+  - В `bug_report_service.py` добавлен `try/except`-изолированный сбор `forge_startup` в `collect_environment_summary()` и секция `## Флаги запуска Forge` в `build_bug_report_payload()` с фильтрацией через `sanitize_text()` и сохранением усечения по `max_body_chars`.
+- **Плавающий индикатор чата и Fluent UI-диалоги (`ui/components/typing_loader.py`, `ui/main_window.py`, `ui/controllers/*.py`, `ui/dialogs/help_dialog.py`, `ui/dialogs/campaign_info_dialog.py`, `ui/dialogs/campaign_subdialogs.py`, `ui/dialogs/settings_dialog.py`):**
+  - Реализован `FloatingChatStatusWidget` на базе Fluent UI и интегрирован в `MainWindow` и контроллеры (`chat_flow_controller.py`, `engineer_controller.py`, `hardware_engine.py`, `task_lifecycle_controller.py`).
+  - В `HelpDialog` добавлен `SmoothScrollDelegate` с отключённым системным горизонтальным скроллом; в `CampaignInfoDialog` и `campaign_subdialogs.py` обновлены стили на `IsolatedFramelessDialog`, `SegmentedWidget`, `SmoothScrollDelegate` и адаптивную палитру.
+  - В `SettingsDialog` для заголовков разделов «Настройка облачных моделей» и «Облачные модели генерации изображения» включён `setWordWrap(True)`.
+- **Тесты (`tests/unit/test_forge_cuda_test.py`, `tests/unit/test_bug_report_service.py`, `tests/ui/test_floating_chat_status.py`):**
+  - Добавлены модульные тесты на единую сводку `cuda_test`, логи старта/ретрая с хвостом `forge.log`, санитизацию и усечение блока флагов Forge в баг-репорте, а также UI-тесты плавающего статуса чата.
 
-### Hotfix (`ui-fluent-redesign` · `244bab3`)
+## v1.0.1.2-beta (2026-12-14)
 
-* **fix(gallery): починить перевод карточки и фоновый анализ через `logical_parent` (#14)**
-
-  **Причина:**
-  `CharactersGalleryDialog` наследуется от `IsolatedFramelessDialog`, который создаётся с `parent=None` на уровне Qt. Из-за этого `self.parent()` в миксинах галереи всегда возвращал `None`, хотя `MainWindow` доступен через `logical_parent()`. В результате:
-  * кнопки перевода карточки отображали «Модуль инференса недоступен»;
-  * не запускались фоновая экстракция Scenery DNA и распознавание отряда;
-  * кнопка «Сгенерировать арт» показывала «Родительское окно недоступно».
-
-  **Что изменено:**
-  * `ui/dialogs/gallery/translation_mixin.py`:
-    * получение `MainWindow` при переводе отдельного поля и всей карточки переведено на `logical_parent()`;
-    * постановка задачи в очередь выполняется через `_ensure_task_queue_connected()`.
-  * `ui/dialogs/gallery/dna_party_mixin.py`:
-    * добавлен хелпер `_logical_parent_win()`;
-    * через него резолвится родительское окно для экстракции Scenery DNA, распознавания отряда и генерации арта;
-    * добавлена защита при регистрации задачи в `_active_tasks`.
-
-  **Примечание:** поведение `IsolatedFramelessDialog` не менялось — используется существующий `logical_parent()`.
-
-  **Проверка:**
-  * `python -m py_compile` для изменённых файлов;
-  * проверка импорта `CharactersGalleryDialog`;
-  * мок-тест: при `self.parent() is None` и `logical_parent() -> MainWindow` создаются задачи перевода, Scenery DNA и отряда, а кнопка генерации арта вызывает `_on_scene_art_requested`.
-
-
-## Обновление (2026-12-14)
-
-> **Ключевое обновление:** переключение LLM-модели и режима рассуждений («думать» Авто / Вкл. / Выкл.) «на лету» строго в рамках конкретного чата через компактную кнопку-пилл в поле ввода и адаптивный полупрозрачный поповер, изоляция стриминга и фона при переключении диалогов во время генерации, а также исправление обрезки текста в окне «Настройки».
+> **Ключевое обновление:** переключение LLM-модели и режима рассуждений («думать» Авто / Вкл. / Выкл.) «на лету» строго в рамках конкретного чата через компактную кнопку-пилл в поле ввода и адаптивный полупрозрачный поповер, изоляция стриминга и фоновой загрузки при переключении диалогов во время генерации, поддержка видеокарт NVIDIA Blackwell (`sm_120`, RTX 50xx) с автоподбором сборки Forge и обновлением PyTorch до `cu128`, безопасное автовыставление `--skip-torch-cuda-test` по отпечатку драйвера и окружения, исправление перевода и анализа карточек в галерее персонажей, а также полировка Fluent-иконок и вёрстки настроек.
 
 ### Что изменилось
 
@@ -97,29 +42,34 @@
 - **Компактный пилл в строке ввода и адаптивный поповер:** внутри поля ввода слева от кнопки отправки размещена полупрозрачная кнопка с коротким именем модели (`ElideRight`), индикатором активных рассуждений (`Вкл.` / `Выкл.`) и шевроном. По нажатию над ней открывается компактный поповер **«Только для этого чата»**, палитра которого при каждом открытии автоматически подстраивается под текущие обои окна; поповер закрывается по клику вне меню и клавише `Esc` с возвратом фокуса в поле ввода.
 - **Строгая изоляция по `chat_id`:** выбор модели и режима рассуждений сохраняется только в текущей сессии и не затрагивает другие диалоги и глобальные настройки режимов (`config.json`). Пункт **«Рассуждения»** отображается только для моделей с поддержкой reasoning; при переключении на обычную модель ручной флаг рассуждений сбрасывается и `enable_thinking=True` не отправляется.
 - **Поддержка во всех режимах и сохранение выбора инженера:** локальные overrides чата применяются в режимах Ассистента (включая корректировку `xtc_probability` и `max_tokens` под итоговый флаг рассуждений), Ролевого чата, общего потока/пост-инструментального синтеза и эпического/инженерного воркера, а переключение тумблера «Инженер / Диалог» больше не затирает модель, явно выбранную для чата.
-
-#### Защита от гонок при генерации и исправления интерфейса настроек
-
 - **Блокировка смены модели и изоляция чанков при переключении чатов:** пока активна генерация (`is_busy`), пилл переключения модели и смена режима рассуждений блокируются с подсказкой, поповер автоматически закрывается, а фоновая предзагрузка локальной модели (`ModelSwitchWorker`) при переходе между диалогами не запускается. В коллбэках стриминга проверяется соответствие `session_id` задачи открытому чату, чтобы токены старого ответа не отрисовывались в другом диалоге.
-- **Читаемость текста в окне «Настройки»:** исправлена высота карточек настроек с многострочными описаниями (`SettingCard`), авто-подстройка высоты страниц в `SettingsDialog` и ширина бокового меню, чтобы длинные подсказки и названия пунктов больше не обрезались.
+
+#### SD WebUI Forge: поддержка Blackwell (`sm_120`, RTX 50xx) и безопасный `--skip-torch-cuda-test`
+
+- **Автоподбор сборки Forge под Blackwell (`sm_120`, RTX 50xx) и обновление PyTorch до `cu128`:** при обнаружении GPU архитектуры Blackwell программа ищет в релизах сборку с поддержкой `cu128+` / `sm_120`, а при её отсутствии или повторной установке поверх существующей сборки автоматически проверяет `torch.cuda.get_arch_list()` и обновляет `torch`, `torchvision` и `torchaudio` через индекс `cu128`. Глобальные кэши `TORCH_HOME` и `PIP_CACHE_DIR` изолированы внутри папки Forge (`<forge_root>/system/cache/...`).
+- **Безопасное автовыставление `--skip-torch-cuda-test` по отпечатку окружения:** флаг `--skip-torch-cuda-test` убран из безусловных аргументов запуска и `forge_launcher.bat` — теперь он включается только после успешной проверки связки `версия драйвера GPU + PyTorch + сборка Forge`. При обновлении драйвера/PyTorch или ошибке CUDA во время запуска/генерации флаг автоматически сбрасывается и выполняется безопасный перезапуск с полной проверкой CUDA.
+
+#### Галерея персонажей и полировка Fluent-интерфейса
+
+- **Исправление перевода карточки и фонового анализа в галерее персонажей:** кнопки перевода карточки, фоновая экстракция Scenery DNA, распознавание отряда и кнопка «Сгенерировать арт» в галерее персонажей переведены на `logical_parent()`, что полностью устранило сообщения «Модуль инференса недоступен» и «Родительское окно недоступно» (PR #14).
+- **Единые Fluent-иконки в меню, «Правила мира и лор» и вёрстка «Настроек»:** в пунктах меню лишние эмодзи заменены на стандартные векторные иконки Fluent, окно «Правила мира и лор» приведено к общей стилистике интерфейса, а в окне «Настройки» исправлена высота многострочных карточек (`SettingCard`) и ширина бокового меню без обрезки текста.
 
 ---
 
 ### Технический список изменений (Changelog)
 
-- **UI-компоненты селектора модели и рассуждений (`ui/components/chat_model_selector.py`, `ui/components/input_box.py`, `ui/components/chat_input_panel.py`, `ui/main_window.py`):**
-  - Реализованы `ChatModelOption`, `ChatModelViewState`, `ChatModelPillButton` (ограничение ширины `205px`, `ElideRight`, индикатор рассуждений, состояние `set_busy()`) и `ChatModelPopover` (`Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint`, `QFrame`-строки, 3 экрана, пересчёт `extract_adaptive_palette()` при открытии).
-  - В `ChatInputBox` встроен `self.model_pill` слева от `action_btn` с динамическими `setViewportMargins`; в `ChatInputPanel` добавлены сигналы `chat_model_override_changed`, `chat_thinking_override_changed` и метод `set_busy()`, подключённые к `MainWindow._create_main_content()`.
-- **Модель сессии и единые резолверы (`services/session_manager.py`, `utils/config_manager.py`):**
-  - В `SessionManager.create_session()`, `load_session()` и `list_sessions()` (JSON и SQLite `header_json`) добавлены поля `is_custom_model: bool = False` и `thinking_enabled: Optional[bool] = None`.
-  - В `utils/config_manager.py` добавлены функции `resolve_session_model()` и `resolve_session_thinking_override()` с защитой от включения thinking на не-думающих моделях и без мутации `config.json`.
-- **Контроллеры потоков, сессий и жизненного цикла задач (`ui/controllers/assistant_flow_controller.py`, `services/roleplay_flow_controller.py`, `ui/controllers/chat_flow_controller.py`, `ui/controllers/engineer_controller.py`, `ui/controllers/session_controller.py`, `ui/controllers/task_lifecycle_controller.py`):**
-  - Резолверы `resolve_session_model()` и `resolve_session_thinking_override()` подключены в `_enqueue_assistant_llm_task()`, `build_roleplay_sampling_params()`, `_enqueue_roleplay_llm_task()`, `_enqueue_llm_task()` и `_dispatch_ephemeral_doc_worker()`; расчёт `xtc_prob` и `effective_max_tokens` в `_enqueue_assistant_llm_task()` перенесён после итогового `resolve_effective_thinking()`.
-  - В `EngineerControllerMixin._on_engine_mode_toggled()` добавлена защита `current_session["model_id"]` от перезаписи при `is_custom_model == True`.
-  - В `SessionControllerMixin` добавлены `_build_chat_model_view_state()`, `_sync_chat_model_selector_ui()`, `_on_chat_model_override_selected()`, `_on_chat_thinking_override_selected()`, `_is_generation_busy()` и защита от запуска `ensure_model_loaded()` во время занятой очереди; в `ChatFlowControllerMixin` и `TaskLifecycleMixin` добавлена изоляция стриминга по `_is_task_for_current_session()`.
-- **Исправление вёрстки настроек и тесты (`ui/dialogs/settings_dialog.py`, `tests/ui/test_chat_model_selector.py`, `tests/unit/test_per_chat_model_and_thinking.py`):**
-  - Устранена обрезка многострочных `SettingCard`, обновлены `_AutoHeightStackedWidget` и ширина навигации в `SettingsDialog`.
-  - Добавлены UI- и модульные тесты на per-chat изоляцию моделей и рассуждений, отсутствие записи в глобальный `config.json`, блокировку при `is_busy` и изоляцию чанков при переключении чатов.
+- **Per-chat селектор модели и рассуждений (`ui/components/chat_model_selector.py`, `ui/components/input_box.py`, `ui/components/chat_input_panel.py`, `ui/main_window.py`, `services/session_manager.py`, `utils/config_manager.py`, `ui/controllers/*.py`, `services/roleplay_flow_controller.py`):**
+  - Реализованы `ChatModelOption`, `ChatModelViewState`, `ChatModelPillButton` (`205px`, `ElideRight`, индикатор рассуждений, `set_busy()`) и `ChatModelPopover` (`Popup`, 3 экрана, пересчёт `extract_adaptive_palette()` при открытии), встроенные в `ChatInputBox` и `ChatInputPanel`.
+  - В `SessionManager` (JSON и SQLite `header_json`) добавлены поля `is_custom_model: bool = False` и `thinking_enabled: Optional[bool] = None`; в `utils/config_manager.py` добавлены `resolve_session_model()` и `resolve_session_thinking_override()`.
+  - Резолверы подключены в `assistant_flow_controller.py` (с пересчётом `xtc_prob` и `effective_max_tokens` после `resolve_effective_thinking()`), `roleplay_flow_controller.py`, `chat_flow_controller.py` и `_dispatch_ephemeral_doc_worker()`; в `EngineerControllerMixin._on_engine_mode_toggled()` защищено поле `current_session["model_id"]` при `is_custom_model == True`.
+  - В `SessionControllerMixin`, `ChatFlowControllerMixin` и `TaskLifecycleMixin` добавлены синхронизация пилла при смене диалога, защита от запуска `ensure_model_loaded()` во время активной генерации и фильтрация чанков стриминга по `_is_task_for_current_session()`.
+- **Поддержка Blackwell (`sm_120`) и отпечаток `--skip-torch-cuda-test` (`services/forge_downloader.py`, `core/forge_locator.py`, `services/art_director/vram_policy.py`, `services/process_manager.py`, `services/forge_client.py`, `ui/dialogs/forge_settings_dialog.py`, `forge_onboarding_dialog.py`):**
+  - В `forge_downloader.py` расширен `ForgeInstallSpec` (`archive_filename`, `cuda_tag`, `requires_torch_cu128_upgrade`), добавлены выбор `cu128+`-ассетов в `resolve_forge_hardware_spec()` и проверка/автообновление PyTorch под `sm_120` (`_ensure_blackwell_torch_for_root()`) в `install_forge_pipeline()`; в `core/forge_locator.py` добавлены изоляция `TORCH_HOME`/`PIP_CACHE_DIR` и проверка `sm_120` в `check_forge_environment_ready()`.
+  - В `vram_policy.py` реализованы `_detect_gpu_driver_version()`, `compute_forge_cuda_env_fingerprint()`, `get_forge_cuda_test_status()` / `set_forge_cuda_test_status()` (под `_CAPABILITIES_LOCK` в `data/forge_capabilities.json`) и `resolve_forge_cuda_test_decision()`; `--skip-torch-cuda-test` убран из `FALLBACK_ARGS` в `forge_downloader.py`.
+  - В `process_manager.py` добавлены однократный перезапуск `_retry_forge_without_skip_cuda_test()` и `_tail_forge_log()` при падении старта Forge с включённым флагом, а в `forge_client.py` — `_invalidate_cuda_test_if_cuda_error()` при runtime-ошибках CUDA.
+- **Галерея персонажей и полировка Fluent UI (`ui/dialogs/gallery/translation_mixin.py`, `ui/dialogs/gallery/dna_party_mixin.py`, `ui/dialogs/settings_dialog.py`):**
+  - В миксинах `CharactersGalleryDialog` обращение к `self.parent()` при переводе карточки, анализе Scenery DNA, распознавании отряда и генерации арта переведено на `logical_parent()` (PR #14).
+  - В пунктах меню заменены эмодзи на стандартные Fluent-иконки, окно «Правила мира и лор» приведено к общей стилистике, а в `SettingsDialog` устранена обрезка многострочных карточек `SettingCard` и обновлены `_AutoHeightStackedWidget` и ширина навигации.
 
 ## v1.0.1.1-beta (2026-12-13)
 

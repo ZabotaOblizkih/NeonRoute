@@ -2,36 +2,40 @@
 Campaign Info & State Dialog for NeonRoute.
 Directly bound to native RPCastManager (history/cast_<session_id>.json).
 5 Tabs:
-1. 🧠 Память, сюжет и статус (Quest, Hero & Companion condition / mutations, Intimacy Milestones, World State)
-2. 🎒 Инвентарь и снаряжение (Items directly bound to cast_data["inventory"])
-3. 📖 Сценарий и завязка (Scenario and card prompt)
-4. 👥 Второстепенные персонажи (NPCs, vital_status, presence, visual_dna, facts)
-5. 📍 Локация и атмосфера (current_location, last_visual_prompt)
+1. Память, сюжет и статус (Quest, Hero & Companion condition / mutations, Intimacy Milestones, World State)
+2. Инвентарь и снаряжение (Items directly bound to cast_data["inventory"])
+3. Сценарий и завязка (Scenario and card prompt)
+4. Второстепенные персонажи (NPCs, vital_status, presence, visual_dna, facts)
+5. Локация и атмосфера (current_location, last_visual_prompt)
 
-Modernized with QFluentWidgets, SegmentedWidget and Glassmorphism styling under Agentrules.md.
+Modernized with IsolatedFramelessDialog, FluentTitleBar, QFluentWidgets,
+SegmentedWidget, SmoothScrollDelegate, and Adaptive Palette.
 """
 
-import os
 import re
 import json
-import shutil
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QStackedWidget, QTextBrowser, QWidget, QListWidget,
-    QListWidgetItem, QInputDialog, QMessageBox, QFrame,
-    QGraphicsDropShadowEffect
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QStackedWidget,
+    QTextBrowser,
+    QWidget,
+    QListWidgetItem,
+    QFrame,
 )
 
 from qfluentwidgets import (
     SegmentedWidget,
+    SingleDirectionScrollArea,
+    SmoothScrollDelegate,
+    ListWidget,
     PushButton,
     PrimaryPushButton,
-    TransparentToolButton,
     LineEdit,
     TextEdit,
     CheckBox,
@@ -46,6 +50,9 @@ from config import CHARACTERS_DIR
 from services.rp_cast_manager import RPCastManager
 from services.session_manager import SessionManager
 from ui.common.icon_utils import SafeFIF
+from ui.common.isolated_frameless_dialog import IsolatedFramelessDialog
+from ui.common.palette_utils import extract_adaptive_palette
+from ui.common.toast_helper import toast_info, toast_warning, toast_success, toast_error
 
 try:
     from config import LOREBOOKS_DIR
@@ -58,6 +65,10 @@ from ui.dialogs.campaign_subdialogs import (
     EntityConditionDialog,
     CastEditDialog,
     SelectLorebookDialog,
+    TextPromptDialog,
+    init_campaign_titlebar,
+    resolve_campaign_pixmap,
+    build_campaign_dialog_qss,
 )
 
 __all__ = [
@@ -68,98 +79,59 @@ __all__ = [
 ]
 
 
-class CampaignInfoDialog(QDialog):
+class CampaignInfoDialog(IsolatedFramelessDialog):
     """Дашборд мастера: 5 вкладок (Память и статус, Инвентарь, Лор, Каст, Локация)."""
+
     def __init__(self, character_card: Any, current_session: Optional[Dict[str, Any]] = None, parent=None):
-        super().__init__(parent)
+        super().__init__(parent=parent)
         self.card = character_card
         self.session = current_session or {}
         self.session_id = self.session.get("id", "")
         card_name = getattr(self.card, "name", "Модуль") or "Модуль"
 
+        self.setObjectName("CampaignInfoDialog")
         self.setWindowTitle(f"Сводка кампании — {card_name}")
-        self.resize(840, 630)
-        self.setMinimumSize(740, 520)
+        self.resize(860, 650)
+        self.setMinimumSize(740, 540)
 
-        # Drop shadow effect
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 180))
-        self.setGraphicsEffect(shadow)
+        init_campaign_titlebar(self)
 
-        self.setStyleSheet("""
-            QDialog {
-                background-color: rgba(14, 19, 31, 0.96);
-                color: #CBD5E1;
-                border: 1px solid rgba(0, 240, 255, 0.25);
-                border-radius: 14px;
-            }
-            QLabel {
-                color: #94A3B8;
-                font-size: 11px;
-                font-weight: 700;
-                letter-spacing: 0.5px;
-            }
-            QListWidget {
-                background-color: rgba(10, 15, 26, 0.75);
-                color: #F8FAFC;
-                border: 1px solid rgba(255, 255, 255, 0.10);
-                border-radius: 8px;
-                padding: 6px;
-            }
-            QListWidget::item {
-                padding: 6px 10px;
-                border-radius: 6px;
-                margin-bottom: 2px;
-                border: 1px solid transparent;
-            }
-            QListWidget::item:hover {
-                background-color: rgba(0, 240, 255, 0.08);
-                color: #38BDF8;
-            }
-            QListWidget::item:selected {
-                background-color: rgba(0, 240, 255, 0.18);
-                color: #00F0FF;
-                font-weight: bold;
-                border: 1px solid rgba(0, 240, 255, 0.35);
-            }
-            QTextBrowser {
-                background-color: rgba(10, 15, 26, 0.85);
-                color: #E2E8F0;
-                border: 1px solid rgba(255, 255, 255, 0.10);
-                border-radius: 8px;
-                padding: 10px;
-                font-family: 'Consolas', 'Segoe UI', monospace;
-                font-size: 12px;
-                line-height: 1.4;
-            }
-        """)
+        self._current_palette: Dict[str, str] = {}
+        self._setup_ui(card_name)
+        self.update_adaptive_palette()
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
+    def _setup_ui(self, card_name: str):
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, self.titleBar.height(), 0, 0)
+        root_layout.setSpacing(0)
+
+        self.body_widget = QWidget(self)
+        self.body_widget.setObjectName("CampaignBodyWidget")
+        layout = QVBoxLayout(self.body_widget)
+        layout.setContentsMargins(22, 14, 22, 18)
         layout.setSpacing(12)
 
         # Header bar
         header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(10)
         is_env = getattr(self.card, "is_environment", False) if self.card else False
-        self.icon_widget = IconWidget(FIF.GLOBE if is_env else FIF.LIBRARY, self)
-        self.icon_widget.setFixedSize(20, 20)
-        header.addWidget(self.icon_widget)
+        self.icon_widget = IconWidget(FIF.GLOBE if is_env else FIF.LIBRARY, self.body_widget)
+        self.icon_widget.setFixedSize(22, 22)
+        header.addWidget(self.icon_widget, 0, Qt.AlignmentFlag.AlignVCenter)
 
         title_prefix = "Сводка окружения и мира" if is_env else "Сводка кампании"
-        self.title_lbl = QLabel(f"{title_prefix}: {card_name}", self)
-        self.title_lbl.setStyleSheet("color: #00F0FF; font-size: 15px; font-weight: 800; letter-spacing: 0.5px;")
-        header.addWidget(self.title_lbl, 1)
+        self.title_lbl = QLabel(f"{title_prefix}: {card_name}", self.body_widget)
+        self.title_lbl.setObjectName("CampaignTitle")
+        header.addWidget(self.title_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_choose_lore = PushButton("Выбрать лор", self, icon=SafeFIF.BOOK_SHELF)
+        self.btn_choose_lore = PushButton("Выбрать лор", self.body_widget, icon=SafeFIF.BOOK_SHELF)
         self.btn_choose_lore.setToolTip("Подключить модуль правил или лорбук к этой сессии")
         self.btn_choose_lore.installEventFilter(ToolTipFilter(self.btn_choose_lore, showDelay=300, position=ToolTipPosition.BOTTOM))
         self.btn_choose_lore.clicked.connect(self._open_select_lore_dialog)
         header.addWidget(self.btn_choose_lore)
 
-        self.btn_refresh = PushButton("Обновить", self, icon=FIF.SYNC)
+        self.btn_refresh = PushButton("Обновить", self.body_widget, icon=FIF.SYNC)
         self.btn_refresh.setToolTip("Перечитать данные с диска")
         self.btn_refresh.installEventFilter(ToolTipFilter(self.btn_refresh, showDelay=300, position=ToolTipPosition.BOTTOM))
         self.btn_refresh.clicked.connect(self.load_data)
@@ -168,8 +140,8 @@ class CampaignInfoDialog(QDialog):
         layout.addLayout(header)
 
         # Segmented Control & Stacked Widget
-        self.segmented_bar = SegmentedWidget(self)
-        self.stacked_widget = QStackedWidget(self)
+        self.segmented_bar = SegmentedWidget(self.body_widget)
+        self.stacked_widget = QStackedWidget(self.body_widget)
 
         tab_state = self._create_state_tab()
         tab_inv = self._create_inventory_tab()
@@ -178,19 +150,20 @@ class CampaignInfoDialog(QDialog):
         tab_loc = self._create_location_tab()
 
         self._tabs_map = [
-            ("tab_state", "🧠 Память и статус", tab_state),
-            ("tab_inv", "🎒 Инвентарь", tab_inv),
-            ("tab_lore", "📖 Сценарий", tab_lore),
-            ("tab_cast", "👥 Каст и NPC", tab_cast),
-            ("tab_loc", "📍 Локация", tab_loc),
+            ("tab_state", "Память и статус", FIF.INFO, tab_state),
+            ("tab_inv", "Инвентарь", FIF.TAG, tab_inv),
+            ("tab_lore", "Сценарий", SafeFIF.BOOK_SHELF, tab_lore),
+            ("tab_cast", "Каст и NPC", FIF.PEOPLE, tab_cast),
+            ("tab_loc", "Локация", FIF.PIN, tab_loc),
         ]
 
-        for route_key, label_text, widget in self._tabs_map:
+        for route_key, label_text, tab_icon, widget in self._tabs_map:
             self.stacked_widget.addWidget(widget)
             self.segmented_bar.addItem(
                 routeKey=route_key,
                 text=label_text,
-                onClick=lambda checked=False, w=widget: self.stacked_widget.setCurrentWidget(w)
+                icon=tab_icon,
+                onClick=lambda checked=False, w=widget: self.stacked_widget.setCurrentWidget(w),
             )
 
         self.segmented_bar.setCurrentItem("tab_state")
@@ -202,14 +175,58 @@ class CampaignInfoDialog(QDialog):
         # Bottom Bar
         bottom_bar = QHBoxLayout()
         bottom_bar.addStretch()
-        btn_close = PushButton("Закрыть", self)
+        btn_close = PushButton("Закрыть", self.body_widget)
         btn_close.clicked.connect(self.accept)
         bottom_bar.addWidget(btn_close)
         layout.addLayout(bottom_bar)
 
+        root_layout.addWidget(self.body_widget)
+
+    def update_adaptive_palette(self):
+        palette = extract_adaptive_palette(resolve_campaign_pixmap(self))
+        self._current_palette = palette
+        base_qss = build_campaign_dialog_qss(
+            "CampaignInfoDialog",
+            "CampaignInfoDialog",
+            "CampaignBodyWidget",
+            palette,
+        )
+        extra_qss = f"""
+            QLabel#CampaignTitle {{
+                color: #F8FAFC;
+                font-family: 'Segoe UI', -apple-system, sans-serif;
+                font-size: 18px;
+                font-weight: 700;
+            }}
+            QLabel#QuestStatusLabel {{
+                color: {palette['accent']};
+                font-size: 12px;
+                font-weight: 700;
+            }}
+            QLabel.entity_summary {{
+                color: {palette['text_primary']};
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QLabel#FocusCompanionLabel {{
+                color: {palette['group_title']};
+                font-size: 12px;
+                font-weight: 700;
+            }}
+        """
+        self.setStyleSheet(base_qss + extra_qss)
+
     def showEvent(self, event):
         super().showEvent(event)
+        self.update_adaptive_palette()
         self.load_data()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.reject()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
     def _get_actor_names(self):
         sess_persona_id = self.session.get("user_persona_id") if isinstance(self.session, dict) else None
@@ -217,6 +234,12 @@ class CampaignInfoDialog(QDialog):
         u_name = persona.get("name") or "Игрок"
         c_name = getattr(self.card, "name", "Спутница") or "Спутница"
         return u_name, c_name
+
+    def _ask_text(self, title: str, label: str, text: str = "", placeholder: str = "") -> tuple[str, bool]:
+        dlg = TextPromptDialog(title=title, label=label, text=text, placeholder=placeholder, parent=self)
+        if dlg.exec():
+            return dlg.value(), True
+        return "", False
 
     def _open_select_lore_dialog(self):
         cur_lore = self.session.get("active_lorebook")
@@ -227,7 +250,7 @@ class CampaignInfoDialog(QDialog):
             try:
                 SessionManager.save_session(self.session)
             except Exception as e:
-                QMessageBox.warning(self, "Ошибка сохранения", f"Не удалось сохранить сессию: {e}")
+                toast_error(self, "Ошибка сохранения", f"Не удалось сохранить сессию: {e}")
             self.load_data()
 
     def load_data(self):
@@ -239,11 +262,13 @@ class CampaignInfoDialog(QDialog):
         active_lore = self.session.get("active_lorebook")
         if active_lore:
             lore_stem = Path(active_lore).stem
-            self.btn_choose_lore.setText(f"📚 {lore_stem}")
-            self.btn_choose_lore.setStyleSheet("PushButton { background-color: rgba(14, 53, 71, 0.8); border: 1px solid #00F0FF; color: #00F0FF; font-weight: bold; }")
+            self.btn_choose_lore.setText(lore_stem)
+            self.btn_choose_lore.setProperty("active", True)
         else:
             self.btn_choose_lore.setText("Выбрать лор")
-            self.btn_choose_lore.setStyleSheet("")
+            self.btn_choose_lore.setProperty("active", False)
+        self.btn_choose_lore.style().unpolish(self.btn_choose_lore)
+        self.btn_choose_lore.style().polish(self.btn_choose_lore)
 
         # Tab 1: State & Milestones
         is_env = getattr(self.card, "is_environment", False) if self.card else False
@@ -271,7 +296,7 @@ class CampaignInfoDialog(QDialog):
                 selected_idx = 0
                 for idx, (eid, ent) in enumerate(party.items()):
                     p_name = ent.get("canonical_name", eid)
-                    self.combo_focus_comp.addItem(f"🛡️ {p_name}", userData=p_name)
+                    self.combo_focus_comp.addItem(p_name, icon=FIF.PEOPLE, userData=p_name)
                     if p_name.lower().strip() == cur_focus.lower().strip():
                         selected_idx = idx
                 self.combo_focus_comp.setCurrentIndex(selected_idx)
@@ -285,7 +310,7 @@ class CampaignInfoDialog(QDialog):
                     self.row_focus_widget.setVisible(False)
 
         q_title = cast_data.get("active_quest", "")
-        self.lbl_q_status.setText(f" [АКТИВНО: {q_title}]" if q_title else " [СВОБОДНО]")
+        self.lbl_q_status.setText(f"[АКТИВНО: {q_title}]" if q_title else "[СВОБОДНО]")
         self.lbl_p_status.setText(self._format_entity_summary(cast_data.get("player_state", {})))
         self.lbl_c_status.setText(self._format_entity_summary(cast_data.get("companion_state", {})))
 
@@ -296,13 +321,13 @@ class CampaignInfoDialog(QDialog):
         tone = rel_ctx.get("dynamic_tone") or cast_data.get("relationship_state", "")
 
         if found:
-            self.list_milestones.addItem(QListWidgetItem(f"🏛️ Фундамент: {found}"))
+            self.list_milestones.addItem(QListWidgetItem(FIF.LIBRARY.icon(), f"Фундамент: {found}"))
         if bond and bond != found:
-            self.list_milestones.addItem(QListWidgetItem(f"🔗 Статус союза: {bond}"))
+            self.list_milestones.addItem(QListWidgetItem(FIF.LINK.icon(), f"Статус союза: {bond}"))
         elif not found and bond:
-            self.list_milestones.addItem(QListWidgetItem(f"🔗 Статус союза: {bond}"))
+            self.list_milestones.addItem(QListWidgetItem(FIF.LINK.icon(), f"Статус союза: {bond}"))
         if tone:
-            self.list_milestones.addItem(QListWidgetItem(f"🎭 Тон момента: {tone}"))
+            self.list_milestones.addItem(QListWidgetItem(FIF.HEART.icon(), f"Тон момента: {tone}"))
 
         legacy_ms = [m for m in cast_data.get("intimacy_milestones", []) if m not in (found, bond)]
         for item in legacy_ms:
@@ -314,7 +339,7 @@ class CampaignInfoDialog(QDialog):
 
         self.list_stats.clear()
         for s_name, s_val in cast_data.get("stats", {}).items():
-            self.list_stats.addItem(QListWidgetItem(f"📈 {s_name}: {s_val}"))
+            self.list_stats.addItem(QListWidgetItem(FIF.PIE_SINGLE.icon(), f"{s_name}: {s_val}"))
 
         # Tab 2: Inventory
         self.inventory_items = list(cast_data.get("inventory", []))
@@ -342,7 +367,7 @@ class CampaignInfoDialog(QDialog):
                 content_txt = getattr(entry, "content", "")
                 comment = getattr(entry, "comment", "") or f"Статья {idx}"
                 keys_str = f" [Ключи: {', '.join(keys)}]" if keys else " [Константа]"
-                lines.append(f"\n#### 📖 {comment}{keys_str}\n{content_txt.strip()}")
+                lines.append(f"\n#### {comment}{keys_str}\n{content_txt.strip()}")
             sections.append("\n".join(lines))
 
         # External Lorebook
@@ -361,7 +386,7 @@ class CampaignInfoDialog(QDialog):
                         keys_str = f" [Ключи: {', '.join(keys)}]" if isinstance(keys, list) and keys else (f" [Ключи: {keys}]" if keys else " [Константа]")
                         comment = entry.get("comment") or entry.get("name") or f"Статья {idx}"
                         content_txt = entry.get("content") or ""
-                        lines.append(f"\n#### 📚 {comment}{keys_str}\n{content_txt.strip()}")
+                        lines.append(f"\n#### {comment}{keys_str}\n{content_txt.strip()}")
                     sections.append("\n".join(lines))
                 except Exception as e:
                     sections.append(f"\n### ВНЕШНИЙ ЛОРБУК: {active_lore}\n(Ошибка чтения файла: {e})")
@@ -385,33 +410,33 @@ class CampaignInfoDialog(QDialog):
 
     # --- 1. ПАМЯТЬ, СЮЖЕТ И СТАТУС ---
     def _create_state_tab(self) -> QWidget:
+        scroll = SingleDirectionScrollArea(self.body_widget)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
         w = QWidget()
         v = QVBoxLayout(w)
-        v.setContentsMargins(4, 8, 4, 8)
-        v.setSpacing(8)
+        v.setContentsMargins(4, 8, 12, 8)
+        v.setSpacing(10)
 
         comp_name = getattr(self.card, "name", "Спутница") or "Спутница"
 
         # Soft Card: Active Quest
         card_q = QFrame(w)
         card_q.setObjectName("QuestCard")
-        card_q.setStyleSheet("""
-            QFrame#QuestCard {
-                background-color: rgba(20, 28, 45, 0.65);
-                border: 1px solid rgba(0, 240, 255, 0.20);
-                border-radius: 10px;
-            }
-        """)
+        card_q.setProperty("class", "CampaignCard")
         row_q = QHBoxLayout(card_q)
-        row_q.setContentsMargins(12, 6, 12, 6)
+        row_q.setContentsMargins(12, 8, 12, 8)
         row_q.setSpacing(8)
         icon_q = IconWidget(FIF.FLAG, card_q)
         icon_q.setFixedSize(16, 16)
         row_q.addWidget(icon_q, 0, Qt.AlignmentFlag.AlignVCenter)
-        row_q.addWidget(QLabel("ТЕКУЩАЯ ЦЕЛЬ:", card_q), 0, Qt.AlignmentFlag.AlignVCenter)
-        self.lbl_q_status = QLabel(" [СВОБОДНО]", card_q)
-        self.lbl_q_status.setStyleSheet("color: #38BDF8; font-weight: 700;")
-        row_q.addWidget(self.lbl_q_status, 1)
+        lbl_q_title = QLabel("ТЕКУЩАЯ ЦЕЛЬ:", card_q)
+        lbl_q_title.setProperty("class", "card_title")
+        row_q.addWidget(lbl_q_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_q_status = QLabel("[СВОБОДНО]", card_q)
+        self.lbl_q_status.setObjectName("QuestStatusLabel")
+        row_q.addWidget(self.lbl_q_status, 1, Qt.AlignmentFlag.AlignVCenter)
 
         btn_q_done = PushButton("Завершить", card_q, icon=FIF.ACCEPT)
         btn_q_done.clicked.connect(self._complete_quest)
@@ -425,23 +450,20 @@ class CampaignInfoDialog(QDialog):
         # Soft Card: Hero State
         card_p = QFrame(w)
         card_p.setObjectName("PlayerCard")
-        card_p.setStyleSheet("""
-            QFrame#PlayerCard {
-                background-color: rgba(20, 28, 45, 0.65);
-                border: 1px solid rgba(0, 240, 255, 0.20);
-                border-radius: 10px;
-            }
-        """)
+        card_p.setProperty("class", "CampaignCard")
         row_p = QHBoxLayout(card_p)
-        row_p.setContentsMargins(12, 6, 12, 6)
+        row_p.setContentsMargins(12, 8, 12, 8)
         row_p.setSpacing(8)
         icon_p = IconWidget(FIF.CERTIFICATE, card_p)
         icon_p.setFixedSize(16, 16)
         row_p.addWidget(icon_p, 0, Qt.AlignmentFlag.AlignVCenter)
-        row_p.addWidget(QLabel("СОСТОЯНИЕ ГЕРОЯ:", card_p), 0, Qt.AlignmentFlag.AlignVCenter)
+        lbl_p_title = QLabel("СОСТОЯНИЕ ГЕРОЯ:", card_p)
+        lbl_p_title.setProperty("class", "card_title")
+        row_p.addWidget(lbl_p_title, 0, Qt.AlignmentFlag.AlignVCenter)
         self.lbl_p_status = QLabel("", card_p)
-        self.lbl_p_status.setStyleSheet("color: #E2E8F0; font-size: 11px;")
-        row_p.addWidget(self.lbl_p_status, 1)
+        self.lbl_p_status.setProperty("class", "entity_summary")
+        self.lbl_p_status.setWordWrap(True)
+        row_p.addWidget(self.lbl_p_status, 1, Qt.AlignmentFlag.AlignVCenter)
 
         btn_p_edit = PushButton("Изменить", card_p, icon=FIF.EDIT)
         btn_p_edit.clicked.connect(lambda: self._edit_entity("player", "Герой"))
@@ -451,22 +473,16 @@ class CampaignInfoDialog(QDialog):
         # Party Focus Companion Switcher
         self.row_focus_widget = QFrame(w)
         self.row_focus_widget.setObjectName("FocusRow")
-        self.row_focus_widget.setStyleSheet("""
-            QFrame#FocusRow {
-                background-color: rgba(16, 23, 38, 0.50);
-                border: 1px solid rgba(56, 189, 248, 0.20);
-                border-radius: 8px;
-            }
-        """)
+        self.row_focus_widget.setProperty("class", "CampaignCard")
         row_focus = QHBoxLayout(self.row_focus_widget)
-        row_focus.setContentsMargins(12, 6, 12, 6)
+        row_focus.setContentsMargins(12, 8, 12, 8)
         row_focus.setSpacing(8)
 
         icon_focus = IconWidget(FIF.PEOPLE, self.row_focus_widget)
         icon_focus.setFixedSize(16, 16)
         row_focus.addWidget(icon_focus, 0, Qt.AlignmentFlag.AlignVCenter)
         self.lbl_focus_comp = QLabel("АКТИВНЫЙ СПУТНИК В ФОКУСЕ:", self.row_focus_widget)
-        self.lbl_focus_comp.setStyleSheet("color: #38BDF8; font-weight: 700;")
+        self.lbl_focus_comp.setObjectName("FocusCompanionLabel")
         row_focus.addWidget(self.lbl_focus_comp, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.combo_focus_comp = ComboBox(self.row_focus_widget)
@@ -481,25 +497,21 @@ class CampaignInfoDialog(QDialog):
         is_env = getattr(self.card, "is_environment", False) if self.card else False
         self.row_c_widget = QFrame(w)
         self.row_c_widget.setObjectName("CompanionCard")
-        self.row_c_widget.setStyleSheet("""
-            QFrame#CompanionCard {
-                background-color: rgba(20, 28, 45, 0.65);
-                border: 1px solid rgba(0, 240, 255, 0.20);
-                border-radius: 10px;
-            }
-        """)
+        self.row_c_widget.setProperty("class", "CampaignCard")
         row_c = QHBoxLayout(self.row_c_widget)
-        row_c.setContentsMargins(12, 6, 12, 6)
+        row_c.setContentsMargins(12, 8, 12, 8)
         row_c.setSpacing(8)
 
         icon_c = IconWidget(FIF.HEART, self.row_c_widget)
         icon_c.setFixedSize(16, 16)
         row_c.addWidget(icon_c, 0, Qt.AlignmentFlag.AlignVCenter)
         self.lbl_c_title = QLabel(f"СОСТОЯНИЕ ({comp_name}):", self.row_c_widget)
+        self.lbl_c_title.setProperty("class", "card_title")
         row_c.addWidget(self.lbl_c_title, 0, Qt.AlignmentFlag.AlignVCenter)
         self.lbl_c_status = QLabel("", self.row_c_widget)
-        self.lbl_c_status.setStyleSheet("color: #E2E8F0; font-size: 11px;")
-        row_c.addWidget(self.lbl_c_status, 1)
+        self.lbl_c_status.setProperty("class", "entity_summary")
+        self.lbl_c_status.setWordWrap(True)
+        row_c.addWidget(self.lbl_c_status, 1, Qt.AlignmentFlag.AlignVCenter)
 
         btn_c_edit = PushButton("Изменить", self.row_c_widget, icon=FIF.EDIT)
         btn_c_edit.clicked.connect(lambda: self._edit_entity("companion", getattr(self, "_current_focus_name", comp_name)))
@@ -510,12 +522,15 @@ class CampaignInfoDialog(QDialog):
             self.row_c_widget.setVisible(False)
 
         # Milestones
-        v.addWidget(QLabel("ВЕХИ БЛИЗОСТИ И ОТНОШЕНИЙ (<IntimacyMilestones>):", w))
-        self.list_milestones = QListWidget(w)
-        self.list_milestones.setFixedHeight(70)
+        lbl_ms = QLabel("ВЕХИ БЛИЗОСТИ И ОТНОШЕНИЙ (<IntimacyMilestones>):", w)
+        lbl_ms.setProperty("class", "section_title")
+        v.addWidget(lbl_ms)
+        self.list_milestones = ListWidget(w)
+        self.list_milestones.setFixedHeight(78)
         v.addWidget(self.list_milestones)
 
         row_ms_btn = QHBoxLayout()
+        row_ms_btn.setSpacing(8)
         btn_add_ms = PushButton("Добавить веху", w, icon=FIF.ADD)
         btn_add_ms.clicked.connect(self._add_intimacy_milestone)
         row_ms_btn.addWidget(btn_add_ms)
@@ -526,12 +541,15 @@ class CampaignInfoDialog(QDialog):
         v.addLayout(row_ms_btn)
 
         # World State
-        v.addWidget(QLabel("ПРАВИЛА И ОПАСНОСТИ МИРА (<WorldState>):", w))
-        self.list_world_state = QListWidget(w)
-        self.list_world_state.setFixedHeight(70)
+        lbl_ws = QLabel("ПРАВИЛА И ОПАСНОСТИ МИРА (<WorldState>):", w)
+        lbl_ws.setProperty("class", "section_title")
+        v.addWidget(lbl_ws)
+        self.list_world_state = ListWidget(w)
+        self.list_world_state.setFixedHeight(78)
         v.addWidget(self.list_world_state)
 
         row_ws_btn = QHBoxLayout()
+        row_ws_btn.setSpacing(8)
         btn_add_ws = PushButton("Добавить правило", w, icon=FIF.ADD)
         btn_add_ws.clicked.connect(self._add_world_state)
         row_ws_btn.addWidget(btn_add_ws)
@@ -542,12 +560,15 @@ class CampaignInfoDialog(QDialog):
         v.addLayout(row_ws_btn)
 
         # Stats
-        v.addWidget(QLabel("ШКАЛЫ СОСТОЯНИЯ И ПАРАМЕТРОВ (<Stats>):", w))
-        self.list_stats = QListWidget(w)
-        self.list_stats.setFixedHeight(65)
+        lbl_st = QLabel("ШКАЛЫ СОСТОЯНИЯ И ПАРАМЕТРОВ (<Stats>):", w)
+        lbl_st.setProperty("class", "section_title")
+        v.addWidget(lbl_st)
+        self.list_stats = ListWidget(w)
+        self.list_stats.setFixedHeight(72)
         v.addWidget(self.list_stats)
 
         row_stat_btn = QHBoxLayout()
+        row_stat_btn.setSpacing(8)
         btn_add_stat = PushButton("Изменить / Добавить шкалу", w, icon=FIF.ADD)
         btn_add_stat.clicked.connect(self._edit_stat)
         row_stat_btn.addWidget(btn_add_stat)
@@ -557,7 +578,9 @@ class CampaignInfoDialog(QDialog):
         row_stat_btn.addStretch()
         v.addLayout(row_stat_btn)
 
-        return w
+        v.addStretch()
+        scroll.setWidget(w)
+        return scroll
 
     def _on_focus_companion_changed(self, index: int):
         if index < 0 or not hasattr(self, "combo_focus_comp"):
@@ -574,11 +597,11 @@ class CampaignInfoDialog(QDialog):
     def _format_entity_summary(self, state: Dict[str, Any]) -> str:
         vital = state.get("vital_status", "alive")
         if vital == "dead":
-            v_str = "🔴 ПОГИБ(ЛА) (МЁРТВ)"
+            v_str = "ПОГИБ(ЛА) (МЁРТВ)"
         elif vital == "critical":
-            v_str = "🟡 При смерти / Тяжело ранен(а)"
+            v_str = "При смерти / Тяжело ранен(а)"
         else:
-            v_str = "🟢 Жив(а)"
+            v_str = "Жив(а)"
 
         muts = state.get("mutations", [])
         muts_str = f" | Мутации/раны: {', '.join(muts)}" if muts else " | Без ранений"
@@ -611,35 +634,34 @@ class CampaignInfoDialog(QDialog):
         cast_data = RPCastManager.load_cast(self.session_id, user_name=u_name, companion_name=c_name)
         cast_data["active_quest"] = ""
         RPCastManager.save_cast(self.session_id, cast_data)
-        self.lbl_q_status.setText(" [СВОБОДНО]")
+        self.lbl_q_status.setText("[СВОБОДНО]")
 
     def _edit_quest(self):
         u_name, c_name = self._get_actor_names()
         cast_data = RPCastManager.load_cast(self.session_id, user_name=u_name, companion_name=c_name)
         cur = cast_data.get("active_quest", "")
-        text, ok = QInputDialog.getText(self, "Цель сцены", "Текущая сюжетная задача:", text=cur)
+        text, ok = self._ask_text("Цель сцены", "Текущая сюжетная задача:", text=cur)
         if ok:
             t = text.strip()
             cast_data["active_quest"] = t
             RPCastManager.save_cast(self.session_id, cast_data)
-            self.lbl_q_status.setText(f" [АКТИВНО: {t}]" if t else " [СВОБОДНО]")
+            self.lbl_q_status.setText(f"[АКТИВНО: {t}]" if t else "[СВОБОДНО]")
 
     def _add_intimacy_milestone(self):
-        text, ok = QInputDialog.getText(self, "Обновление связи со спутницей", "Новый статус союза / веха:")
+        text, ok = self._ask_text("Обновление связи со спутницей", "Новый статус союза / веха:")
         if ok and text.strip():
             u_name, c_name = self._get_actor_names()
             cast_data = RPCastManager.load_cast(self.session_id, user_name=u_name, companion_name=c_name)
-            rel_ctx = cast_data.setdefault("relationship_context", {
-                "dynamic_tone": "",
-                "foundation": "",
-                "current_bond": ""
-            })
+            rel_ctx = cast_data.setdefault(
+                "relationship_context",
+                {"dynamic_tone": "", "foundation": "", "current_bond": ""},
+            )
             clean_text = text.strip()
             if not rel_ctx.get("foundation"):
                 rel_ctx["foundation"] = clean_text
             else:
                 rel_ctx["current_bond"] = clean_text
-            
+
             cast_data.setdefault("intimacy_milestones", []).append(clean_text)
             RPCastManager.save_cast(self.session_id, cast_data)
             self.load_data()
@@ -649,11 +671,10 @@ class CampaignInfoDialog(QDialog):
         if row >= 0:
             u_name, c_name = self._get_actor_names()
             cast_data = RPCastManager.load_cast(self.session_id, user_name=u_name, companion_name=c_name)
-            rel_ctx = cast_data.setdefault("relationship_context", {
-                "dynamic_tone": "",
-                "foundation": "",
-                "current_bond": ""
-            })
+            rel_ctx = cast_data.setdefault(
+                "relationship_context",
+                {"dynamic_tone": "", "foundation": "", "current_bond": ""},
+            )
             item = self.list_milestones.item(row)
             if item:
                 txt = item.text()
@@ -673,7 +694,7 @@ class CampaignInfoDialog(QDialog):
             self.load_data()
 
     def _add_world_state(self):
-        text, ok = QInputDialog.getText(self, "Новое правило мира", "Опасность / правило:")
+        text, ok = self._ask_text("Новое правило мира", "Опасность / правило:")
         if ok and text.strip():
             u_name, c_name = self._get_actor_names()
             cast_data = RPCastManager.load_cast(self.session_id, user_name=u_name, companion_name=c_name)
@@ -693,9 +714,9 @@ class CampaignInfoDialog(QDialog):
                 self.list_world_state.takeItem(row)
 
     def _edit_stat(self):
-        name, ok1 = QInputDialog.getText(self, "Шкала", "Имя параметра (например: Привязанность):")
+        name, ok1 = self._ask_text("Шкала", "Имя параметра (например: Привязанность):")
         if ok1 and name.strip():
-            val, ok2 = QInputDialog.getText(self, "Значение", f"Значение для '{name.strip()}':")
+            val, ok2 = self._ask_text("Значение", f"Значение для '{name.strip()}':")
             if ok2 and val.strip():
                 u_name, c_name = self._get_actor_names()
                 cast_data = RPCastManager.load_cast(self.session_id, user_name=u_name, companion_name=c_name)
@@ -724,8 +745,10 @@ class CampaignInfoDialog(QDialog):
 
         self.inventory_items = []
 
-        layout.addWidget(QLabel("ПРЕДМЕТЫ ИНВЕНТАРЯ ОТРЯДА (<Inventory>):", w))
-        self.list_inventory = QListWidget(w)
+        lbl_inv = QLabel("ПРЕДМЕТЫ ИНВЕНТАРЯ ОТРЯДА (<Inventory>):", w)
+        lbl_inv.setProperty("class", "section_title")
+        layout.addWidget(lbl_inv)
+        self.list_inventory = ListWidget(w)
         layout.addWidget(self.list_inventory, 1)
 
         row_btn = QHBoxLayout()
@@ -742,8 +765,8 @@ class CampaignInfoDialog(QDialog):
         row_btn.addStretch()
         layout.addLayout(row_btn)
 
-        lbl_hint = QLabel("💡 Инвентарь автоматически учитывается моделью при описании действий и решений.", w)
-        lbl_hint.setStyleSheet("color: #64748B; font-size: 11px;")
+        lbl_hint = QLabel("Инвентарь автоматически учитывается моделью при описании действий и решений.", w)
+        lbl_hint.setProperty("class", "hint_sub")
         layout.addWidget(lbl_hint)
 
         return w
@@ -752,10 +775,10 @@ class CampaignInfoDialog(QDialog):
         self.list_inventory.clear()
         for it in self.inventory_items:
             it_name = it.get("name", str(it)) if isinstance(it, dict) else str(it)
-            self.list_inventory.addItem(QListWidgetItem(f"📦 {it_name}"))
+            self.list_inventory.addItem(QListWidgetItem(FIF.TAG.icon(), it_name))
 
     def _add_inventory_item(self):
-        text, ok = QInputDialog.getText(self, "Новый предмет", "Название предмета:")
+        text, ok = self._ask_text("Новый предмет", "Название предмета:")
         if ok and text.strip():
             item_name = text.strip()
             self.inventory_items.append(item_name)
@@ -770,7 +793,7 @@ class CampaignInfoDialog(QDialog):
         if 0 <= row < len(self.inventory_items):
             cur = self.inventory_items[row]
             cur_name = cur.get("name", str(cur)) if isinstance(cur, dict) else str(cur)
-            text, ok = QInputDialog.getText(self, "Изменить предмет", "Название предмета:", text=cur_name)
+            text, ok = self._ask_text("Изменить предмет", "Название предмета:", text=cur_name)
             if ok and text.strip():
                 self.inventory_items[row] = text.strip()
                 u_name, c_name = self._get_actor_names()
@@ -795,6 +818,7 @@ class CampaignInfoDialog(QDialog):
         v = QVBoxLayout(w)
         v.setContentsMargins(4, 8, 4, 8)
         self.tb_lore = QTextBrowser(w)
+        self._lore_scroll_delegate = SmoothScrollDelegate(self.tb_lore)
         v.addWidget(self.tb_lore)
         return w
 
@@ -807,12 +831,13 @@ class CampaignInfoDialog(QDialog):
 
         self.cast_entities: Dict[str, Dict[str, Any]] = {}
 
-        self.list_cast = QListWidget(w)
+        self.list_cast = ListWidget(w)
         self.list_cast.currentRowChanged.connect(self._on_cast_row_changed)
         layout.addWidget(self.list_cast, 1)
 
         self.tb_npc_details = QTextBrowser(w)
-        self.tb_npc_details.setFixedHeight(90)
+        self.tb_npc_details.setFixedHeight(96)
+        self._npc_scroll_delegate = SmoothScrollDelegate(self.tb_npc_details)
         layout.addWidget(self.tb_npc_details)
 
         btn_row = QHBoxLayout()
@@ -832,6 +857,7 @@ class CampaignInfoDialog(QDialog):
         self.btn_del = PushButton("Удалить", w, icon=FIF.DELETE)
         self.btn_del.clicked.connect(self._delete_npc)
         btn_row.addWidget(self.btn_del)
+        btn_row.addStretch()
         layout.addLayout(btn_row)
 
         return w
@@ -849,19 +875,24 @@ class CampaignInfoDialog(QDialog):
             role = npc.get("role", "npc")
 
             if role == "companion":
-                stat_badge = "🛡️ [Спутник отряда]"
+                stat_badge = "[Спутник отряда]"
+                item_icon = FIF.PEOPLE.icon()
             elif v_stat == "dead":
-                stat_badge = "💀 [МЁРТВ]"
+                stat_badge = "[МЁРТВ]"
+                item_icon = FIF.CANCEL.icon()
             elif v_stat == "critical":
-                stat_badge = "🟡 [Тяжело ранен]"
+                stat_badge = "[Тяжело ранен]"
+                item_icon = FIF.HEART.icon()
             elif presence == "physical":
-                stat_badge = "🟢 [В сцене]"
+                stat_badge = "[В сцене]"
+                item_icon = FIF.ACCEPT.icon()
             else:
-                stat_badge = "💭 [В памяти]"
+                stat_badge = "[В памяти]"
+                item_icon = FIF.HISTORY.icon()
 
             facts = "; ".join(npc.get("facts", []))
             facts_preview = f" — {facts[:45]}..." if facts else ""
-            self.list_cast.addItem(QListWidgetItem(f"{stat_badge} {name}{facts_preview}"))
+            self.list_cast.addItem(QListWidgetItem(item_icon, f"{stat_badge} {name}{facts_preview}"))
 
     def _on_cast_row_changed(self, row: int):
         keys = self._get_entity_keys()
@@ -884,7 +915,7 @@ class CampaignInfoDialog(QDialog):
             )
             self.tb_npc_details.setPlainText(details)
 
-            is_companion = (role == "companion")
+            is_companion = role == "companion"
             if hasattr(self, "btn_del"):
                 self.btn_del.setEnabled(not is_companion)
             if hasattr(self, "btn_scene"):
@@ -933,7 +964,7 @@ class CampaignInfoDialog(QDialog):
             if npc.get("role") == "companion":
                 return
             if npc.get("vital_status") == "dead":
-                QMessageBox.warning(self, "Внимание", "Мёртвый персонаж не может быть переведён в активную сцену.")
+                toast_warning(self, "Внимание", "Мёртвый персонаж не может быть переведён в активную сцену.")
                 return
             new_pres = "memory" if npc.get("presence", "physical") == "physical" else "physical"
             npc["presence"] = new_pres
@@ -967,28 +998,36 @@ class CampaignInfoDialog(QDialog):
         layout.setContentsMargins(4, 8, 4, 8)
         layout.setSpacing(10)
 
-        layout.addWidget(QLabel("НАЗВАНИЕ ТЕКУЩЕЙ ЛОКАЦИИ:"))
+        lbl_loc = QLabel("НАЗВАНИЕ ТЕКУЩЕЙ ЛОКАЦИИ:", w)
+        lbl_loc.setProperty("class", "section_title")
+        layout.addWidget(lbl_loc)
         self.loc_name_input = LineEdit(w)
         self.loc_name_input.setPlaceholderText("Например: Заброшенный склеп, Таверна 'Пьяный Дракон'...")
         layout.addWidget(self.loc_name_input)
 
-        self.cb_is_enclosed = CheckBox("🔒 Замкнутое укрытие / подземелье (изоляция от открытого неба)", w)
+        self.cb_is_enclosed = CheckBox("Замкнутое укрытие / подземелье (изоляция от открытого неба)", w)
         self.cb_is_enclosed.setToolTip("Если включено, в сценах и артах подавляется естественный дневной свет и открытое небо.")
         layout.addWidget(self.cb_is_enclosed)
 
-        layout.addWidget(QLabel("СВЕТ И АТМОСФЕРА СЦЕНЫ (Сенсорный срез момента):"))
+        lbl_amb = QLabel("СВЕТ И АТМОСФЕРА СЦЕНЫ (Сенсорный срез момента):", w)
+        lbl_amb.setProperty("class", "section_title")
+        layout.addWidget(lbl_amb)
         self.loc_ambience_input = LineEdit(w)
         self.loc_ambience_input.setPlaceholderText("Например: Затхлый полумрак, дрожащий свет факела, сырой камень...")
         layout.addWidget(self.loc_ambience_input)
 
-        layout.addWidget(QLabel("БАЗОВЫЙ КУПОЛ МИРА (Глобальный сеттинг):"))
+        lbl_base = QLabel("БАЗОВЫЙ КУПОЛ МИРА (Глобальный сеттинг):", w)
+        lbl_base.setProperty("class", "section_title")
+        layout.addWidget(lbl_base)
         self.world_baseline_input = LineEdit(w)
         self.world_baseline_input.setPlaceholderText("По умолчанию: Земной мир, естественное освещение")
         layout.addWidget(self.world_baseline_input)
 
-        layout.addWidget(QLabel("ПОСЛЕДНИЙ ВИЗУАЛЬНЫЙ КАДР / АРТ-ПРОМПТ (SD FORGE TAGS):"))
+        lbl_vis = QLabel("ПОСЛЕДНИЙ ВИЗУАЛЬНЫЙ КАДР / АРТ-ПРОМПТ (SD FORGE TAGS):", w)
+        lbl_vis.setProperty("class", "section_title")
+        layout.addWidget(lbl_vis)
         self.loc_visual_input = TextEdit(w)
-        self.loc_visual_input.setFixedHeight(75)
+        self.loc_visual_input.setFixedHeight(85)
         self.loc_visual_input.setPlaceholderText("Например: ancient crypt, stone sarcophagus, torchlight, volumetric dust...")
         layout.addWidget(self.loc_visual_input)
 
@@ -1017,14 +1056,14 @@ class CampaignInfoDialog(QDialog):
                 break
         if found_loc:
             self.loc_name_input.setText(found_loc)
-            QMessageBox.information(self, "Локация найдена", f"Обнаружена локация: {found_loc}")
+            toast_info(self, "Локация найдена", f"Обнаружена локация: {found_loc}")
         else:
-            QMessageBox.information(self, "Поиск", "В недавних сообщениях нет тега [Локация: ...].")
+            toast_info(self, "Поиск", "В недавних сообщениях нет тега [Локация: ...].")
 
     def _save_location(self):
         u_name, c_name = self._get_actor_names()
         cast_data = RPCastManager.load_cast(self.session_id, user_name=u_name, companion_name=c_name)
-        
+
         loc = self.loc_name_input.text().strip()
         v_prompt = self.loc_visual_input.toPlainText().strip()
         amb = self.loc_ambience_input.text().strip()
@@ -1044,4 +1083,4 @@ class CampaignInfoDialog(QDialog):
             env["location_dna"] = loc
 
         RPCastManager.save_cast(self.session_id, cast_data)
-        QMessageBox.information(self, "Успешно", "Параметры локации, атмосферы и визуального кадра сохранены.")
+        toast_success(self, "Успешно", "Параметры локации, атмосферы и визуального кадра сохранены.")

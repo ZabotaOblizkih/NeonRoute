@@ -125,6 +125,7 @@ data class OfflineCacheSnapshot(
     @SerialName("user_knowledge") val userKnowledge: UserKnowledgeSummaryDto = UserKnowledgeSummaryDto(),
     val characters: List<CachedCharacterEntry> = emptyList(),
     @SerialName("session_casts") val sessionCasts: Map<String, SessionCastResponseDto> = emptyMap(),
+    @SerialName("deleted_session_ids") val deletedSessionIds: List<String> = emptyList(),
 )
 
 class LocalSessionCache(context: Context) {
@@ -174,12 +175,14 @@ class LocalSessionCache(context: Context) {
 
     fun mergeServerSessionSummaries(serverList: List<SessionSummaryDto>): List<SessionSummaryDto> {
         synchronized(lock) {
+            val deletedPending = snapshot.deletedSessionIds.toSet()
             val pendingLocalOnly = snapshot.sessionDetails.values
-                .filter { it.pendingSync }
+                .filter { it.pendingSync && it.id !in deletedPending }
                 .associateBy { it.id }
 
             val mergedById = linkedMapOf<String, SessionSummaryDto>()
             for (item in serverList) {
+                if (item.id in deletedPending) continue
                 val localEntry = pendingLocalOnly[item.id]
                 if (localEntry != null) {
                     mergedById[item.id] = item.copy(
@@ -297,12 +300,36 @@ class LocalSessionCache(context: Context) {
         }
     }
 
-    fun removeSession(sessionId: String) {
+    fun removeSession(sessionId: String, queueServerDelete: Boolean = true) {
         synchronized(lock) {
             val nextDetails = snapshot.sessionDetails.toMutableMap().apply { remove(sessionId) }
             val nextSessions = snapshot.sessions.filterNot { it.id == sessionId }
             val nextCasts = snapshot.sessionCasts.toMutableMap().apply { remove(sessionId) }
-            snapshot = snapshot.copy(sessions = nextSessions, sessionDetails = nextDetails, sessionCasts = nextCasts)
+            val nextDeleted = if (queueServerDelete && sessionId !in snapshot.deletedSessionIds) {
+                snapshot.deletedSessionIds + sessionId
+            } else {
+                snapshot.deletedSessionIds
+            }
+            snapshot = snapshot.copy(
+                sessions = nextSessions,
+                sessionDetails = nextDetails,
+                sessionCasts = nextCasts,
+                deletedSessionIds = nextDeleted,
+            )
+            persistLocked()
+        }
+    }
+
+    fun getPendingDeletedSessionIds(): List<String> = synchronized(lock) {
+        snapshot.deletedSessionIds
+    }
+
+    fun markSessionDeletedOnServer(sessionId: String) {
+        synchronized(lock) {
+            if (sessionId !in snapshot.deletedSessionIds) return
+            snapshot = snapshot.copy(
+                deletedSessionIds = snapshot.deletedSessionIds.filterNot { it == sessionId },
+            )
             persistLocked()
         }
     }
@@ -639,7 +666,8 @@ class LocalSessionCache(context: Context) {
         snapshot.assistantUser.pendingSync ||
             snapshot.activePersonaPendingSync ||
             snapshot.rpPersonas.any { it.pendingSync } ||
-            snapshot.characters.any { it.pendingSync }
+            snapshot.characters.any { it.pendingSync } ||
+            snapshot.deletedSessionIds.isNotEmpty()
     }
 
     fun saveSessionCast(sessionId: String, cast: SessionCastResponseDto) {

@@ -2606,12 +2606,16 @@ class ProcessManager(QObject):
         логирует причину и хвост лога первого падения, затем запускает
         _run_forge_start(_no_skip_cuda_test_retry=True).
         """
-        from services.art_director.vram_policy import set_forge_cuda_test_status
+        from services.art_director.vram_policy import (
+            set_forge_cuda_test_status,
+            compute_forge_cuda_env_fingerprint,
+            build_forge_cuda_test_summary,
+            format_forge_cuda_test_summary,
+        )
 
+        fp, breakdown = ("", {})
         try:
-            fp, breakdown = ("", {})
             try:
-                from services.art_director.vram_policy import compute_forge_cuda_env_fingerprint
                 fp, breakdown = compute_forge_cuda_env_fingerprint(
                     forge_root=forge_root, launcher_path=launcher_path
                 )
@@ -2629,9 +2633,26 @@ class ProcessManager(QObject):
         except Exception as e:
             logger.debug(f"[ProcessManager] Не удалось сбросить cuda_test в invalid: {e}")
 
+        cuda_line = f"skip_torch_cuda_test=False, reason={reason}, status=invalid"
+        try:
+            cuda_summary = build_forge_cuda_test_summary(
+                {
+                    "skip_torch_cuda_test": False,
+                    "skip_torch_cuda_test_reason": reason,
+                    "cuda_test_fingerprint": fp,
+                    "cuda_test_driver": str(breakdown.get("driver", "")),
+                    "cuda_test_environ_complete": bool(breakdown.get("environ_complete", False)),
+                },
+                forge_root=forge_root,
+                launcher_path=launcher_path,
+            )
+            cuda_line = format_forge_cuda_test_summary(cuda_summary)
+        except Exception:
+            pass
+
         tail = self._tail_forge_log(forge_log_path) if forge_log_path else ""
         logging.getLogger("NeonRoute.ForgeStart").warning(
-            f"Запуск Forge с --skip-torch-cuda-test не прошёл (причина: {reason}). "
+            f"Запуск Forge с --skip-torch-cuda-test не прошёл ({cuda_line}). "
             "Запись cuda_test сброшена в 'invalid'; выполняется однократный перезапуск "
             "без --skip-torch-cuda-test для реальной CUDA-проверки."
         )
@@ -2727,6 +2748,7 @@ class ProcessManager(QObject):
                 from services.art_director.vram_policy import (
                     resolve_forge_startup_flags,
                     get_forge_nowebui_status,
+                    format_forge_startup_flags_summary,
                 )
 
                 llm_active = bool(
@@ -2754,16 +2776,13 @@ class ProcessManager(QObject):
                 ad_no_hf_val = startup_meta.get("ad_no_huggingface", True)
                 skip_inst_val = startup_meta.get("skip_install", False)
                 skip_inst_reason = startup_meta.get("skip_install_reason", "")
-                skip_cuda_val = startup_meta.get("skip_torch_cuda_test", False)
-                skip_cuda_reason = startup_meta.get("skip_torch_cuda_test_reason", "")
-                logger.info(
-                    f"[ProcessManager] Стартовые флаги Forge: VRAM={startup_meta['total_vram_gb']:.1f}GB | "
-                    f"ad_no_huggingface={ad_no_hf_val} | "
-                    f"skip_install={skip_inst_val} ({skip_inst_reason}) | "
-                    f"skip_torch_cuda_test={skip_cuda_val} ({skip_cuda_reason}) | "
-                    f"pin_shared_memory={startup_meta['pin_shared_memory']} ({startup_meta['pin_reason']}) | "
-                    f"startup_offload={startup_meta['startup_always_offload']}"
+                flags_summary = format_forge_startup_flags_summary(
+                    startup_meta,
+                    startup_flags=startup_flags,
+                    forge_root=eff_forge_root,
+                    launcher_path=launcher_path,
                 )
+                logger.info(f"[ProcessManager] Стартовые флаги Forge: {flags_summary}")
                 if skip_inst_val:
                     logger.info(f"[ProcessManager] 🛡️ Автономный запуск Forge: --skip-install включен ({skip_inst_reason}).")
                 else:

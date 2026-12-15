@@ -447,3 +447,119 @@ def test_build_bug_report_payload_includes_last_error_even_with_custom_summary(m
         assert "UnboundLocalError" in payload.body
     finally:
         clear_last_recorded_error()
+
+
+@pytest.mark.parametrize(
+    ("cuda_status", "cached_reason", "expected_skip"),
+    [
+        ("verified", "smoke ok", True),
+        ("invalid", "crash during first forge start", False),
+    ],
+)
+def test_bug_report_includes_sanitized_forge_startup_flags_and_cuda_reason(
+    tmp_path, monkeypatch, cuda_status, cached_reason, expected_skip
+):
+    from services.art_director.vram_policy import (
+        compute_forge_cuda_env_fingerprint,
+        set_forge_cuda_test_status,
+    )
+
+    data_dir = tmp_path / "data"
+    logs_dir = tmp_path / "logs"
+    forge_root = tmp_path / "forge_tree"
+    (forge_root / "modules").mkdir(parents=True)
+    (forge_root / "launch.py").write_text("print('launch')", encoding="utf-8")
+    (forge_root / "modules" / "cmd_args.py").write_text('parser.add_argument("--api", action="store_true")\n', encoding="utf-8")
+    launcher = forge_root / "run.bat"
+    launcher.write_text("@echo off\n", encoding="utf-8")
+
+    secret_py = tmp_path / "Users" / "SecretReportUser" / "forge" / "python.exe"
+    secret_py.parent.mkdir(parents=True)
+    secret_py.touch()
+    site = secret_py.parent / "Lib" / "site-packages"
+    (site / "torch").mkdir(parents=True)
+    (site / "torch" / "__init__.py").write_text("# torch\n", encoding="utf-8")
+    dist = site / "torch-2.7.0+cu128.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: torch\nVersion: 2.7.0+cu128\n", encoding="utf-8")
+
+    data_dir.mkdir(parents=True)
+    logs_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(config, "LOGS_DIR", logs_dir)
+    monkeypatch.setattr(config, "FORGE_ROOT_DIR", forge_root)
+    monkeypatch.setattr(config, "FORGE_LAUNCHER_PATH", launcher)
+    monkeypatch.setattr("services.art_director.vram_policy.resolve_hardware_vram_budget", lambda sm=None: (8.0, 7.0))
+    monkeypatch.setattr("services.art_director.vram_policy.should_enable_pin_shared_memory", lambda **kw: (True, "OK"))
+    monkeypatch.setattr("services.art_director.vram_policy._detect_gpu_driver_version", lambda: "576.02")
+    monkeypatch.setattr(
+        "core.forge_locator.find_forge_python",
+        lambda *a, **k: secret_py,
+    )
+    monkeypatch.setattr(
+        "core.forge_locator.check_forge_environment_ready",
+        lambda *a, **k: (True, "ok", []),
+    )
+
+    cap_path = data_dir / "forge_capabilities.json"
+    fp, breakdown = compute_forge_cuda_env_fingerprint(forge_root=forge_root, launcher_path=launcher)
+    set_forge_cuda_test_status(
+        cuda_status,
+        reason=cached_reason,
+        fingerprint=fp,
+        driver=breakdown["driver"],
+        environ_complete=breakdown["environ_complete"],
+        capabilities_path=cap_path,
+        forge_root=forge_root,
+        launcher_path=launcher,
+    )
+
+    env_summary = collect_environment_summary()
+    fs_meta = env_summary["forge_startup"]
+    assert fs_meta["cuda_test"]["skip_torch_cuda_test"] is expected_skip
+    assert "SecretReportUser" not in fs_meta["cuda_line"]
+    assert "SecretReportUser" not in fs_meta["summary_line"]
+
+    payload = build_bug_report_payload(
+        error_summary="Forge check",
+        log_tail_lines=0,
+        source="unit_test",
+    )
+    assert "## Флаги запуска Forge" in payload.body
+    assert f"skip_torch_cuda_test={expected_skip}" in payload.body
+    assert f"status={cuda_status}" in payload.body
+    assert "driver=576.02" in payload.body
+    assert "SecretReportUser" not in payload.body
+    if expected_skip:
+        assert "--skip-torch-cuda-test" in payload.body
+    else:
+        assert cached_reason in payload.body
+        flags_line = next(line for line in payload.body.splitlines() if line.startswith("- **Flags**:"))
+        assert "--skip-torch-cuda-test" not in flags_line
+
+
+def test_bug_report_forge_startup_resilient_and_respects_max_body_chars(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "LOGS_DIR", tmp_path / "logs")
+    with patch(
+        "services.art_director.vram_policy.collect_forge_startup_diagnostics",
+        side_effect=RuntimeError("diag boom"),
+    ):
+        env_summary = collect_environment_summary()
+    assert env_summary["forge_startup"] == {}
+
+    env_with_long_flags = dict(env_summary)
+    env_with_long_flags["forge_startup"] = {
+        "flags": ["--api", "--port", "7860", "--skip-torch-cuda-test"],
+        "cuda_line": "skip_torch_cuda_test=True, reason=" + ("R" * 400),
+        "summary_line": "VRAM=8.0GB | " + ("S" * 600),
+    }
+    with patch("services.bug_report_service.collect_environment_summary", return_value=env_with_long_flags):
+        payload = build_bug_report_payload(
+            error_summary="Overflow check",
+            log_tail_lines=0,
+            max_body_chars=900,
+            source="unit_test",
+        )
+    assert len(payload.body) <= 900
+    assert payload.body.endswith(TRUNCATION_MARKER)

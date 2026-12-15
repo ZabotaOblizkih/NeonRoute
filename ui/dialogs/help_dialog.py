@@ -27,6 +27,7 @@ from qfluentwidgets import (
     PushButton,
     SearchLineEdit,
     CaptionLabel,
+    SmoothScrollDelegate,
     FluentIcon as FIF,
     IconWidget,
 )
@@ -487,19 +488,6 @@ class HelpDialog(IsolatedFramelessDialog):
                 border-color: {palette['border']};
                 color: #F8FAFC;
             }}
-            #HelpDialog QScrollBar:vertical {{
-                background: transparent;
-                width: 8px;
-                margin: 0px;
-            }}
-            #HelpDialog QScrollBar::handle:vertical {{
-                background: {palette['border']};
-                min-height: 24px;
-                border-radius: 4px;
-            }}
-            #HelpDialog QScrollBar::handle:vertical:hover {{
-                background: {palette['accent']};
-            }}
         """)
 
         for card in self._cards:
@@ -553,6 +541,7 @@ class HelpDialog(IsolatedFramelessDialog):
         scroll = QScrollArea(body_widget)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_delegate = SmoothScrollDelegate(scroll)
 
         self._content_widget = QWidget()
         self._content_layout = QVBoxLayout(self._content_widget)

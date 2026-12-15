@@ -672,7 +672,7 @@ class EngineerControllerMixin:
         self._display_engineer_thought(phase, ev_type, ev_data)
 
     def _display_engineer_thought(self, phase: str, ev_type: str, ev_data: str):
-        if getattr(self, "typing_loader", None) is not None:
+        if hasattr(self, "_remove_typing_loader"):
             self._remove_typing_loader()
 
         active_task = None
@@ -736,7 +736,7 @@ class EngineerControllerMixin:
                 self._scroll_to_bottom()
 
     def _display_engineer_plan_card(self, card_text: str):
-        if getattr(self, "typing_loader", None) is not None:
+        if hasattr(self, "_remove_typing_loader"):
             self._remove_typing_loader()
 
         active_task = None

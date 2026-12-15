@@ -1,13 +1,14 @@
 {
   "persona_default": {
-    "name": "Игрок",
+    "name": "Клауд",
     "gender": "male",
-    "avatar_path": null,
-    "bio": "",
-    "personality": "",
-    "backstory": "",
-    "inventory": "",
-    "visual_dna": "",
-    "outfit": ""
+    "avatar_path": "C:\\NeonRoute\\characters\\user_rp_persona_default_avatar.png",
+    "bio": "Стальной характер\nВышел из леса и на него напали волки, он сражался как лев, но проиграл",
+    "personality": "Стальной характер",
+    "backstory": "Вышел из леса и на него напали волки, он сражался как лев, но проиграл",
+    "inventory": "меч",
+    "visual_dna": "шрам на щеке, черные волосы",
+    "outfit": "черный комбенизон",
+    "updated_at": "2026-12-15T03:28:12Z"
   }
 }

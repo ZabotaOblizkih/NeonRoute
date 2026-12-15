@@ -1096,6 +1096,11 @@ class ChatFlowControllerMixin:
             self._current_streaming_widget = None
 
         # Создаем бабл только тогда, когда пришел первый видимый печатный символ
+        has_loader = (
+            self._has_active_typing_loader()
+            if hasattr(self, "_has_active_typing_loader")
+            else (getattr(self, "typing_loader", None) is not None)
+        )
         if getattr(self, "_turn_bubble", None) is None:
             if not chunk.strip():
                 return
@@ -1103,7 +1108,7 @@ class ChatFlowControllerMixin:
                 e2e_ttft = time.perf_counter() - self._send_click_ts
                 self._send_click_ts = None
                 logger.info(f"[UI-TELEMETRY] End-to-End TTFT: {e2e_ttft:.2f} сек (Send -> UI First Token)")
-            if self.typing_loader is not None:
+            if has_loader:
                 self._remove_typing_loader()
 
             sender_name = self.active_character.name if (hasattr(self, "active_character") and self.active_character) else "Элария"
@@ -1116,7 +1121,7 @@ class ChatFlowControllerMixin:
                 p_sources = getattr(self, "_pending_knowledge_sources", None)
                 if p_sources:
                     self._turn_bubble.set_knowledge_sources(p_sources)
-        elif self.typing_loader is not None:
+        elif has_loader:
             self._remove_typing_loader()
             # Гарантированный сброс устаревшего visual_intent у нового бабла
             if hasattr(self._turn_bubble, "visual_intent"):
@@ -1882,6 +1887,33 @@ class ChatFlowControllerMixin:
 
         self._prev_scroll_max = max_val
 
+    def _reposition_floating_status(self):
+        """Позиционирует прозрачный плавающий индикатор статуса в нижней левой зоне вьюпорта чата."""
+        floating = getattr(self, "floating_status", None)
+        if not floating:
+            return
+        if not hasattr(self, "scroll_area") or not self.scroll_area:
+            return
+        vp = self.scroll_area.viewport()
+        if not vp:
+            return
+        try:
+            floating.adjustSize()
+            vp_h = vp.height()
+            fw = floating.width()
+            fh = floating.height()
+            x = 18
+            y = max(8, vp_h - fh - 14)
+
+            btn_down = getattr(self, "btn_scroll_down", None)
+            if btn_down and btn_down.isVisible():
+                if x + fw + 10 > btn_down.x():
+                    y = max(8, btn_down.y() - fh - 8)
+
+            floating.move(x, y)
+        except RuntimeError:
+            pass
+
     def _reposition_scroll_down_button(self):
         """Позиционирует кнопку 'Вниз' строго по центру чата на 18px выше нижней границы вьюпорта."""
         if not hasattr(self, "btn_scroll_down") or not self.btn_scroll_down:
@@ -1910,11 +1942,13 @@ class ChatFlowControllerMixin:
         if not self.btn_scroll_down.isVisible():
             self.btn_scroll_down.show()
             self.btn_scroll_down.raise_()
+        self._reposition_floating_status()
 
     def _hide_scroll_down_button(self):
         """Скрывает плавающую кнопку 'Вниз'."""
         if hasattr(self, "btn_scroll_down") and self.btn_scroll_down and self.btn_scroll_down.isVisible():
             self.btn_scroll_down.hide()
+            self._reposition_floating_status()
 
     def _on_scroll_down_clicked(self):
         """Обработка клика по кнопке 'Вниз': переход ко дну и скрытие кнопки."""

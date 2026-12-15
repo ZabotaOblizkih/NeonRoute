@@ -15,6 +15,8 @@ import com.neonroute.mobile.data.AssistantUserSyncItemDto
 import com.neonroute.mobile.data.CachedAssistantUser
 import com.neonroute.mobile.data.CachedCharacterEntry
 import com.neonroute.mobile.data.CachedUserPersona
+import com.neonroute.mobile.data.CharacterCardParser
+import com.neonroute.mobile.data.CharacterImportException
 import com.neonroute.mobile.data.CharacterSummaryDto
 import com.neonroute.mobile.data.CharacterSyncItemDto
 import com.neonroute.mobile.data.CharacterSyncRequestDto
@@ -461,7 +463,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun computePendingSyncCount(): Int {
         val snap = sessionCache.getSnapshot()
-        val sessCount = sessionCache.getPendingSyncEntries().size
+        val sessCount = sessionCache.getPendingSyncEntries().size + snap.deletedSessionIds.size
         val profileCount = (if (snap.assistantUser.pendingSync) 1 else 0) +
             (if (snap.activePersonaPendingSync) 1 else 0) +
             snap.rpPersonas.count { it.pendingSync }
@@ -567,9 +569,144 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteSession(sessionId: String) {
+        val cleanId = sessionId.trim()
+        if (cleanId.isEmpty()) return
+
+        val wasActive = _uiState.value.activeSession?.id == cleanId
+        if (wasActive) {
+            streamJob?.cancel()
+            eventsJob?.cancel()
+            artProgressJob?.cancel()
+            voiceManager.stopPlayback()
+        }
+
+        sessionCache.removeSession(cleanId, queueServerDelete = true)
+        _uiState.update { st ->
+            st.copy(
+                sessions = sessionCache.getSnapshot().sessions,
+                activeSession = if (wasActive) null else st.activeSession,
+                messages = if (wasActive) emptyList() else st.messages,
+                activeSessionCast = if (wasActive) null else st.activeSessionCast,
+                sceneBackgroundUrl = if (wasActive) null else st.sceneBackgroundUrl,
+                artStatusBanner = if (wasActive) null else st.artStatusBanner,
+                artProgress = if (wasActive) null else st.artProgress,
+                attachedDocuments = if (wasActive) emptyList() else st.attachedDocuments,
+                isStreaming = if (wasActive) false else st.isStreaming,
+                isThinking = if (wasActive) false else st.isThinking,
+                activeRequestId = if (wasActive) null else st.activeRequestId,
+                pendingSyncCount = computePendingSyncCount(),
+                snackbarMessage = if (!shouldUsePcServer()) {
+                    "Чат удалён локально (будет удалён на ПК при подключении)"
+                } else null,
+            )
+        }
+
+        if (!shouldUsePcServer()) return
+
+        viewModelScope.launch {
+            try {
+                api.deleteSession(cleanId)
+                sessionCache.markSessionDeletedOnServer(cleanId)
+                _uiState.update {
+                    it.copy(
+                        pendingSyncCount = computePendingSyncCount(),
+                        snackbarMessage = "Чат удалён",
+                    )
+                }
+            } catch (e: ApiHttpException) {
+                if (e.statusCode == 404) {
+                    sessionCache.markSessionDeletedOnServer(cleanId)
+                    _uiState.update {
+                        it.copy(
+                            pendingSyncCount = computePendingSyncCount(),
+                            snackbarMessage = "Чат удалён",
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            snackbarMessage = "Чат удалён локально (ошибка ПК HTTP ${e.statusCode}, повторим при синке)",
+                        )
+                    }
+                }
+            } catch (_: UnauthorizedException) {
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isPcOnline = false,
+                        snackbarMessage = "Чат удалён локально (синхронизируется при подключении к ПК)",
+                    )
+                }
+            }
+        }
+    }
+
+    fun importCharacterCard(context: Context, uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val (parsedEntry, avatarPath) = withContext(Dispatchers.IO) {
+                    val displayName = resolveDisplayName(context, uri)
+                    val maxBytes = 25 * 1024 * 1024
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                        val raw = input.readBytes()
+                        if (raw.size > maxBytes) {
+                            throw CharacterImportException("Файл слишком большой (макс. 25 МБ)")
+                        }
+                        raw
+                    } ?: throw CharacterImportException("Не удалось открыть выбранный файл")
+
+                    val existingIds = sessionCache.getCharacters(includeDeleted = true).map { it.id }.toSet()
+                    val parsed = CharacterCardParser.parseBytes(
+                        bytes = bytes,
+                        filename = displayName,
+                        existingIds = existingIds,
+                    )
+                    val savedAvatarPath = parsed.avatarBytes?.let { avBytes ->
+                        val dir = File(context.filesDir, "local_avatars").apply { mkdirs() }
+                        val dest = File(dir, "import_${parsed.entry.id}.${parsed.avatarExtension}")
+                        dest.writeBytes(avBytes)
+                        dest.absolutePath
+                    }
+                    parsed.entry to savedAvatarPath
+                }
+
+                val finalEntry = parsedEntry.copy(
+                    localAvatarPath = avatarPath,
+                    pendingSync = true,
+                )
+                saveLocalCharacter(finalEntry)
+                _uiState.update {
+                    it.copy(snackbarMessage = "Персонаж «${finalEntry.name}» импортирован")
+                }
+            } catch (e: CharacterImportException) {
+                _uiState.update {
+                    it.copy(snackbarMessage = e.message ?: "Ошибка разбора карточки персонажа")
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Ошибка импорта карточки: ${e.message ?: "неизвестная ошибка"}")
+                }
+            }
+        }
+    }
+
     private suspend fun syncPendingSessionsAndCloudInternal(resolvedUrl: String) {
         _uiState.update { it.copy(isSyncingCloud = true) }
         val hostLabel = extractHostLabel(resolvedUrl)
+
+        val pendingDeletes = sessionCache.getPendingDeletedSessionIds()
+        for (delSid in pendingDeletes) {
+            try {
+                api.deleteSession(delSid)
+                sessionCache.markSessionDeletedOnServer(delSid)
+            } catch (e: ApiHttpException) {
+                if (e.statusCode == 404) {
+                    sessionCache.markSessionDeletedOnServer(delSid)
+                }
+            } catch (_: Exception) {
+            }
+        }
 
         val pendingEntries = sessionCache.getPendingSyncEntries()
         var syncedOkCount = 0

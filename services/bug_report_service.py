@@ -303,6 +303,7 @@ def collect_environment_summary() -> Dict[str, Any]:
         "ram_available_gb": "N/A",
         "gpu_owner": "N/A",
         "runtime_profile": {},
+        "forge_startup": {},
         "missing_dependencies": "N/A",
         "packages": {},
     }
@@ -478,6 +479,29 @@ def collect_environment_summary() -> Dict[str, Any]:
     except Exception:
         pass
 
+    # 8. Стартовые флаги Forge и причина --skip-torch-cuda-test (через единую сводку vram_policy)
+    try:
+        import config as _cfg
+        from services.art_director.vram_policy import collect_forge_startup_diagnostics
+
+        raw_extra = getattr(_cfg, "FORGE_EXTRA_ARGS", None)
+        forge_diag = collect_forge_startup_diagnostics(
+            extra_args=list(raw_extra) if raw_extra else None,
+            forge_root=getattr(_cfg, "FORGE_ROOT_DIR", None),
+            launcher_path=getattr(_cfg, "FORGE_LAUNCHER_PATH", None),
+        )
+        summary["forge_startup"] = {
+            "flags": [sanitize_text(str(f)) for f in forge_diag.get("flags", [])],
+            "cuda_test": {
+                k: sanitize_text(str(v)) if isinstance(v, str) else v
+                for k, v in (forge_diag.get("cuda_test") or {}).items()
+            },
+            "cuda_line": sanitize_text(str(forge_diag.get("cuda_line", ""))),
+            "summary_line": sanitize_text(str(forge_diag.get("summary_line", ""))),
+        }
+    except Exception:
+        summary["forge_startup"] = {}
+
     return summary
 
 
@@ -611,6 +635,27 @@ def build_bug_report_payload(
             f"- **Packages**: `{env_summary.get('packages', {})}`"
         ),
     ]
+
+    try:
+        forge_startup = env_summary.get("forge_startup")
+        if isinstance(forge_startup, dict):
+            summary_line = str(forge_startup.get("summary_line") or "").strip()
+            cuda_line = str(forge_startup.get("cuda_line") or "").strip()
+            flags_val = forge_startup.get("flags")
+            fs_lines = []
+            if isinstance(flags_val, list):
+                flags_str = " ".join(str(f) for f in flags_val) if flags_val else "<none>"
+                fs_lines.append(f"- **Flags**: `{sanitize_text(flags_str)}`")
+            if cuda_line and cuda_line not in summary_line:
+                fs_lines.append(f"- **CUDA Test**: `{sanitize_text(cuda_line)}`")
+            if summary_line:
+                fs_lines.append(f"- **Startup Summary**: `{sanitize_text(summary_line)}`")
+            elif cuda_line and not fs_lines:
+                fs_lines.append(f"- **CUDA Test**: `{sanitize_text(cuda_line)}`")
+            if fs_lines:
+                sections.append("## Флаги запуска Forge\n" + "\n".join(fs_lines))
+    except Exception:
+        pass
 
     clean_tb = sanitize_text(eff_tb)
     if clean_tb:

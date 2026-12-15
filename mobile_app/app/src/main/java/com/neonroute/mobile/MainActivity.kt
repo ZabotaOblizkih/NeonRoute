@@ -268,6 +268,7 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                             vm.openSession(sid)
                             isChatOpen = true
                         },
+                        onDeleteSession = vm::deleteSession,
                     )
                     AppTab.GALLERY -> GalleryScreen(
                         galleryItems = state.galleryItems,
@@ -289,10 +290,7 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                         resolveMediaUrl = vm.api::resolveMediaUrl,
                         onRefresh = vm::refreshCharacters,
                         onOpenSettings = { activeSettingsDest = SettingsDestination.ROOT },
-                        onCreateCharacter = {
-                            editingCharacterId = null
-                            activeSettingsDest = SettingsDestination.CHARACTER_EDITOR
-                        },
+                        onImportCharacter = { uri -> vm.importCharacterCard(ctx, uri) },
                         onEditCharacter = { card ->
                             editingCharacterId = card.id
                             activeSettingsDest = SettingsDestination.CHARACTER_EDITOR
