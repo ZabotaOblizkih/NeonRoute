@@ -2,9 +2,14 @@
 
 ## Последние изменения (2026-12-15)
 
-> **Ключевое обновление:** единое логирование и диагностика флагов запуска SD Forge (`--skip-torch-cuda-test`) с выводом в баг-репорты, прозрачный плавающий индикатор статуса загрузки модели и ответа в чате (`FloatingChatStatusWidget`), а также приведение диалогов **«Руководство пользователя»**, **«Правила мира и лор»** и облачных страниц **«Настройки»** к единому стилю Fluent UI.
+> **Ключевое обновление:** унификация реестра и прав инструментов (`TOOL_SPECS`), закрытие контуров прав и изоляция сессий в `mobile_server`, полноценный автономный Read-Only аудит кода в режиме «Инженер» с постраничным чтением файлов и строгим ограничением доступа границами `workspace`, а также единое логирование и диагностика флагов запуска SD Forge (`--skip-torch-cuda-test`) с выводом в баг-репорты, прозрачный плавающий индикатор статуса в чате (`FloatingChatStatusWidget`) и приведение диалогов **«Руководство пользователя»**, **«Правила мира и лор»** и облачных страниц **«Настройки»** к единому стилю Fluent UI.
 
 ### Что изменилось
+
+#### Единый реестр инструментов, защита мобильного шлюза и Read-Only аудит в режиме «Инженер»
+
+- **Единый источник истины для инструментов и защита режимов:** права доступа и форматы вызова всех 13 инструментов сведены в единый декларативный реестр `TOOL_SPECS`, а `ToolEngine` проверяет допустимость инструмента для активного режима до любого обращения к файловой системе. В мобильном шлюзе режим «Ассистент» теперь строго ограничен инструментом напоминаний (`set_reminder`), а активная сессия изолируется через `SandboxManager.session_scope` без гонок при параллельных запросах.
+- **Полноценный Read-Only аудит и строгие границы `workspace` в «Инженере»:** режим анализа (`is_analysis=True`) переведён в реальный read-only контур: модель получает специализированный промпт аудитора, пошагово исследует проект через `find_files`, `get_ast_skeleton`, `summarize_folder`, `read_document` и постраничный `read_file` (до 200 строк на шаг с подсказкой `start_line` и маркером `<EOF>`), а любые попытки записи или запуска скриптов жёстко блокируются. Доступ инструментов чтения и поиска в инженерных режимах ограничен строго рамками `workspace` (без выхода в `Desktop`, `Documents`, `Downloads` и корень проекта), а мобильный шлюз теперь получает те же стандарты архетипов `EngineerSkillRouter`, что и десктопный Инженер, укладываясь в бюджет промпта до 3 500 символов.
 
 #### Диагностика флагов запуска Forge и баг-репорты
 
@@ -20,6 +25,18 @@
 
 ### Технический список изменений (Changelog)
 
+- **Единый реестр `TOOL_SPECS` и диспетчер инструментов (`services/tool_specs.py`, `services/tool_engine.py`, `services/assistant_prompt_builder.py`):**
+  - Выделен декларативный реестр `TOOL_SPECS` (`ToolSpec`, `render_tools_prompt()`, `is_tool_allowed()`, `normalize_tool_mode()`) с реэкспортом в `ToolEngine`.
+  - В `ToolEngine.execute_tool_call(..., mode=None)` добавлена проверка прав до обращения к ФС с сохранением обратной совместимости при `mode=None`, а в `SYSTEM_PERSONA_TEMPLATE` тег `set_reminder` переведён на `render_tools_prompt("assistant")`.
+- **Закрытие контура `mobile_server` и единые правила архетипов (`mobile_server/services/chat_service.py`, `services/context_window_builder.py`, `ui/controllers/assistant_flow_controller.py`):**
+  - В `_execute_mobile_tool_calls()` прямой `ToolEngine.set_active_session_id()` заменён на `SandboxManager.session_scope(session_id)`; вызовы из `AppMode.ASSISTANT` и `assistant_flow_controller.py` переведены на явный `mode="assistant"`.
+  - В `ContextWindowBuilder.build_system_prompt()` для `is_engineer=True` подключена маршрутизация через `EngineerSkillRouter` с инъекцией `worker_rules` в `get_engineer_system_prompt()`.
+- **Read-Only аудит, постраничный `read_file` и границы `workspace` (`services/engineer_prompts.py`, `services/engineer_parser.py`, `services/subagent_engineer.py`, `services/sandbox_manager.py`, `services/tool_engine.py`):**
+  - В `engineer_prompts.py` добавлены 4 инженерных инварианта (`_ENGINEER_INVARIANTS`) в промпты рабочего и архитектора, выделен Read-Only Audit Prompt при `is_analysis=True`, в `engineer`-промпт добавлены `patch_file`, `get_ast_skeleton`, `read_file`, `find_files`, а `MINI_ANTIGRAVITY_SYSTEM_PROMPT` переведён на ленивый PEP 562 `__getattr__`.
+  - В `EngineerResponseParser.parse_turn_actions(..., is_analysis=False)` и цикле `SubagentEngineer.execute_worker()` реализован многошаговый разбор и выполнение `read_only_calls` в `SandboxManager.session_scope`, восстановлен проброс `is_analysis` в системный промпт воркера и жёстко заблокированы мутации, git-чекпоинты и fallback-генерация при `is_analysis=True`.
+  - В `ToolEngine.read_file()` для `engineer`/`analysis` введён лимит чанка до 200 строк с явными маркерами пагинации (`start_line={end + 1}` / `<EOF>`), а в `SandboxManager` (`get_allowed_read_roots()`, `validate_find_roots()`, `validate_read_path()`, `validate_read_file_path()`) и `ToolEngine.find_files()` чтение и поиск сужены строго до `workspace`.
+- **Тесты (`tests/unit/test_engineer_tool_specs.py`):**
+  - Добавлены модульные тесты бюджета промпта (`<= 3500` символов), Read-Only изоляции `is_analysis=True`, сквозного цикла `SubagentEngineer`, защиты `mobile_server`, пагинации `read_file` и границ `workspace`.
 - **Единое логирование и диагностика Forge (`services/art_director/vram_policy.py`, `services/process_manager.py`, `services/bug_report_service.py`):**
   - В `vram_policy.py` добавлены общие хелперы `build_forge_cuda_test_summary()`, `format_forge_cuda_test_summary()`, `format_forge_startup_flags_summary()` и `collect_forge_startup_diagnostics()` для переиспользования без дублирования между стартом Forge, ретраем и сбором баг-репорта.
   - В `ProcessManager._run_forge_start()` и `ProcessManager._retry_forge_without_skip_cuda_test()` логирование стартовых флагов и причины сброса `cuda_test` в `'invalid'` переведено на единые форматтеры `vram_policy`.
