@@ -49,6 +49,7 @@ mobile_app/
         │   ├── values/{colors,strings,themes}.xml # Цвета, строки и тёмная тема окна
         │   └── xml/file_paths.xml                 # Пути FileProvider для cacheDir (image share)
         └── java/com/neonroute/mobile/
+            ├── NeonRouteApplication.kt            # Application + SingletonImageLoader.Factory (единый процессный ImageLoader/DiskCache/ConnectionStore)
             ├── MainActivity.kt                    # Edge-to-edge хост, навигация вкладок, полноэкранный просмотрщик изображений, IME insets
             ├── AppViewModel.kt                    # Единое реактивное состояние MainUiState и оркестрация API/SSE/поллинга
             ├── data/
@@ -65,12 +66,17 @@ mobile_app/
                 ├── components/
                 │   ├── ChatInputBar.kt            # Поле ввода, кнопка выбора арт-модели, микрофон, кнопка «Стоп»
                 │   ├── MessageBubble.kt           # Рендер баблов, GFM Markdown, RP-элементы, кнопка «Арт сцены», меню действий
+                │   ├── SyncConflictDialog.kt      # Диалог разрешения конфликтов синхронизации («Было на ПК» / «С телефона»)
                 │   └── ThoughtSpoiler.kt          # Раскрывающийся спойлер рассуждений <think>
                 └── screens/
                     ├── QrConnectScreen.kt         # Камера CameraX + ML Kit для сопряжения по QR
+                    ├── HomeScreen.kt              # Главная вкладка со списком чатов
+                    ├── GalleryScreen.kt           # Галерея сгенерированных изображений
                     ├── ChatScreen.kt              # Чат, фон сцены, прогресс-бар арта, правая шторка арт-моделей, автопрокрутка IME
-                    ├── CharactersScreen.kt        # Каталог карточек персонажей и создание РП-сессий
-                    └── GallerySystemScreen.kt     # Галерея, статус VRAM/сервисов, настройки подключения (Авто/Локальный/VPN)
+                    ├── CharactersScreen.kt        # Каталог карточек персонажей и создание/редактирование РП-персонажей
+                    ├── GallerySystemScreen.kt     # Вкладка «Система»: режим чата, статус синхронизации, телеметрия VRAM и переходы
+                    ├── SystemSections.kt          # Переиспользуемые секции настроек (Cloud LLM, Cloudflare Image, ПК, Art Models)
+                    └── SettingsScreens.kt         # Корневое меню шестерёнки, профиль/РП-персона, редактор персонажей, память и «О проекте»
 ```
 
 ---

@@ -70,14 +70,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import com.neonroute.mobile.ui.components.SyncConflictDialog
 import com.neonroute.mobile.ui.screens.CharactersScreen
 import com.neonroute.mobile.ui.screens.ChatScreen
 import com.neonroute.mobile.ui.screens.GalleryScreen
 import com.neonroute.mobile.ui.screens.GallerySystemScreen
 import com.neonroute.mobile.ui.screens.HomeScreen
 import com.neonroute.mobile.ui.screens.QrConnectScreen
+import com.neonroute.mobile.ui.screens.SettingsDestination
+import com.neonroute.mobile.ui.screens.SettingsHostScreen
 import com.neonroute.mobile.ui.theme.NeonPalette
 import com.neonroute.mobile.ui.theme.NeonRouteTheme
 import com.neonroute.mobile.ui.theme.rememberHapticTap
@@ -113,14 +115,13 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by remember { mutableStateOf(AppTab.HOME) }
     var isChatOpen by remember { mutableStateOf(false) }
+    var activeSettingsDest by remember { mutableStateOf<SettingsDestination?>(null) }
+    var editingCharacterId by remember { mutableStateOf<String?>(null) }
     var imagePreview by remember { mutableStateOf<ImagePreviewState?>(null) }
     val imeVisible = WindowInsets.isImeVisible
     val hapticTap = rememberHapticTap()
 
     val ctx = LocalContext.current
-    LaunchedEffect(vm.imageLoader) {
-        SingletonImageLoader.setSafe { vm.imageLoader }
-    }
 
     LaunchedEffect(state.snackbarMessage) {
         val msg = state.snackbarMessage
@@ -149,7 +150,7 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
         containerColor = NeonPalette.BgDeep,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (!imeVisible && !isChatOpen) {
+            if (!imeVisible && !isChatOpen && activeSettingsDest == null) {
                 NeonBottomBar(
                     currentTab = currentTab,
                     onSelectTab = { tab ->
@@ -167,7 +168,7 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                     },
                     onCreateChat = {
                         hapticTap()
-                        vm.createNewSession(mode = "assistant")
+                        vm.createNewSession(mode = state.activeChatMode)
                         isChatOpen = true
                     },
                 )
@@ -181,7 +182,47 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                 .consumeWindowInsets(innerPadding)
                 .imePadding(),
         ) {
-            if (isChatOpen) {
+            val settingsDest = activeSettingsDest
+            if (settingsDest != null) {
+                SettingsHostScreen(
+                    destination = settingsDest,
+                    initialEditCharacterId = editingCharacterId,
+                    state = state,
+                    cachedMemorySummary = vm.sessionCache.getMemorySummary(),
+                    resolveMediaUrl = vm.api::resolveMediaUrl,
+                    onNavigate = { nextDest ->
+                        if (nextDest != SettingsDestination.CHARACTER_EDITOR) {
+                            editingCharacterId = null
+                        }
+                        activeSettingsDest = nextDest
+                        when (nextDest) {
+                            SettingsDestination.ART_MODELS -> vm.refreshArtModels()
+                            SettingsDestination.MEMORY -> vm.refreshSessionCast()
+                            else -> Unit
+                        }
+                    },
+                    onClose = {
+                        activeSettingsDest = null
+                        editingCharacterId = null
+                    },
+                    onSyncNow = vm::syncNow,
+                    onSaveAssistantProfile = vm::saveLocalAssistantProfile,
+                    onSavePersona = vm::saveLocalPersona,
+                    onDeletePersona = vm::deleteLocalPersona,
+                    onSelectActivePersona = vm::selectActivePersona,
+                    onSaveCharacter = vm::saveLocalCharacter,
+                    onDeleteCharacter = vm::deleteLocalCharacter,
+                    onRefreshSessionCast = vm::refreshSessionCast,
+                    onSetRoutingMode = vm::setRoutingMode,
+                    onToggleSyncFromServer = vm::setSyncCloudFromServer,
+                    onSaveCloudSettings = vm::saveCloudSettings,
+                    onFetchCloudModels = vm::fetchCloudLlmModels,
+                    onSaveConnectionSettings = vm::updateConnectionSettings,
+                    onResetQr = vm::disconnectToQr,
+                    onRefreshArtModels = { vm.refreshArtModels() },
+                    onSelectArtModel = { vm.selectArtModel(it) },
+                )
+            } else if (isChatOpen) {
                 ChatScreen(
                     state = state,
                     resolveMediaUrl = vm.api::resolveMediaUrl,
@@ -222,6 +263,7 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                         sessions = state.sessions,
                         resolveMediaUrl = vm.api::resolveMediaUrl,
                         onRefresh = { vm.refreshSessions(autoSelectFirst = false) },
+                        onOpenSettings = { activeSettingsDest = SettingsDestination.ROOT },
                         onSelectSession = { sid ->
                             vm.openSession(sid)
                             isChatOpen = true
@@ -231,6 +273,7 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                         galleryItems = state.galleryItems,
                         resolveMediaUrl = vm.api::resolveMediaUrl,
                         onRefresh = vm::refreshGallery,
+                        onOpenSettings = { activeSettingsDest = SettingsDestination.ROOT },
                         onOpenImage = { clickedUrl ->
                             val galleryUrls = state.galleryItems.mapNotNull { vm.api.resolveMediaUrl(it.url) }
                                 .filter { it.isNotBlank() }
@@ -245,6 +288,15 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                         characters = state.characters,
                         resolveMediaUrl = vm.api::resolveMediaUrl,
                         onRefresh = vm::refreshCharacters,
+                        onOpenSettings = { activeSettingsDest = SettingsDestination.ROOT },
+                        onCreateCharacter = {
+                            editingCharacterId = null
+                            activeSettingsDest = SettingsDestination.CHARACTER_EDITOR
+                        },
+                        onEditCharacter = { card ->
+                            editingCharacterId = card.id
+                            activeSettingsDest = SettingsDestination.CHARACTER_EDITOR
+                        },
                         onStartRoleplay = { card ->
                             vm.createNewSession(mode = "roleplay", characterId = card.id, title = card.name)
                             isChatOpen = true
@@ -254,31 +306,36 @@ private fun NeonRouteRoot(vm: AppViewModel = viewModel()) {
                         systemStatus = state.systemStatus,
                         connectionConfig = state.connectionConfig,
                         cloudSettings = state.cloudSettings,
+                        activeChatMode = state.activeChatMode,
                         isPcOnline = state.isPcOnline,
                         isSyncingCloud = state.isSyncingCloud,
-                        isFetchingCloudModels = state.isFetchingCloudModels,
                         syncStatusText = state.syncStatusText,
+                        pendingSyncCount = state.pendingSyncCount,
                         artModels = state.artModels,
                         activeArtModelId = state.activeArtModelId,
-                        isSwitchingArtModel = state.isSwitchingArtModel,
                         onRefresh = {
                             vm.refreshSystemStatus()
                             vm.refreshArtModels()
                         },
-                        onRefreshArtModels = { vm.refreshArtModels() },
-                        onSelectArtModel = { vm.selectArtModel(it) },
+                        onOpenSettings = { activeSettingsDest = SettingsDestination.ROOT },
+                        onOpenSection = { dest -> activeSettingsDest = dest },
+                        onSetActiveChatMode = vm::setActiveChatMode,
                         onUnloadVram = vm::unloadVram,
-                        onSaveConnectionSettings = vm::updateConnectionSettings,
                         onResetQr = vm::disconnectToQr,
-                        onSetRoutingMode = vm::setRoutingMode,
-                        onToggleSyncFromServer = vm::setSyncCloudFromServer,
                         onSyncNow = vm::syncNow,
-                        onSaveCloudSettings = vm::saveCloudSettings,
-                        onFetchCloudModels = vm::fetchCloudLlmModels,
                     )
                 }
             }
         }
+    }
+
+    if (state.pendingSyncConflicts.isNotEmpty()) {
+        SyncConflictDialog(
+            conflicts = state.pendingSyncConflicts,
+            isResolving = state.isResolvingConflicts,
+            onOverwriteSelected = vm::resolveSyncConflicts,
+            onKeepAsIs = vm::dismissSyncConflictsKeepServer,
+        )
     }
 
     imagePreview?.let { preview ->

@@ -1,14 +1,5 @@
 package com.neonroute.mobile.data
 
-import android.content.Context
-import android.net.Uri
-import coil3.ImageLoader
-import coil3.disk.DiskCache
-import coil3.key.Keyer
-import coil3.memory.MemoryCache
-import coil3.network.okhttp.OkHttpNetworkFetcherFactory
-import coil3.request.Options
-import okio.Path.Companion.toOkioPath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -44,18 +35,7 @@ class NeonRouteApi(
         encodeDefaults = true
     }
 
-    private val authInterceptor = Interceptor { chain ->
-        val cfg = connectionStore.config.value
-        val reqBuilder = chain.request().newBuilder()
-        if (cfg != null && cfg.token.isNotEmpty()) {
-            reqBuilder.header("Authorization", "Bearer ${cfg.token}")
-        }
-        val response = chain.proceed(reqBuilder.build())
-        if (response.code == 401) {
-            onUnauthorized()
-        }
-        response
-    }
+    private val authInterceptor = buildAuthInterceptor(connectionStore, onUnauthorized)
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .addInterceptor(authInterceptor)
@@ -69,47 +49,6 @@ class NeonRouteApi(
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
     )
-
-    private fun stableMediaCacheKey(rawUrl: String): String {
-        val trimmed = rawUrl.trim()
-        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return trimmed
-        val path = parsed.encodedPath?.takeIf { it.isNotBlank() } ?: return trimmed
-        if (!path.startsWith("/media/")) return trimmed
-        val keptParams = parsed.queryParameterNames
-            .filter { it != "token" }
-            .sorted()
-            .mapNotNull { key ->
-                parsed.getQueryParameter(key)?.let { value ->
-                    "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
-                }
-            }
-        return if (keptParams.isEmpty()) path else "$path?${keptParams.joinToString("&")}"
-    }
-
-    fun createImageLoader(context: Context): ImageLoader {
-        val cacheDir = context.cacheDir.resolve("coil_image_cache")
-        return ImageLoader.Builder(context)
-            .memoryCache {
-                MemoryCache.Builder()
-                    .maxSizePercent(context, 0.25)
-                    .build()
-            }
-            .diskCache {
-                DiskCache.Builder()
-                    .directory(cacheDir.toOkioPath())
-                    .maxSizeBytes(256L * 1024 * 1024)
-                    .build()
-            }
-            .components {
-                add(
-                    Keyer<String> { data, _: Options ->
-                        if (data.contains("/media/")) stableMediaCacheKey(data) else null
-                    }
-                )
-                add(OkHttpNetworkFetcherFactory(callFactory = { httpClient }))
-            }
-            .build()
-    }
 
     fun resolveMediaUrl(relativeOrAbsolute: String?): String? {
         val raw = relativeOrAbsolute?.trim().orEmpty()
@@ -300,6 +239,80 @@ class NeonRouteApi(
         val req = Request.Builder().url("${requireBaseUrl()}/api/characters").get().build()
         return executeJson(req)
     }
+
+    suspend fun getCharacter(characterId: String): CharacterSummaryDto {
+        val encoded = URLEncoder.encode(characterId.trim(), "UTF-8")
+        val req = Request.Builder().url("${requireBaseUrl()}/api/characters/$encoded").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun createCharacter(payload: CharacterCreateRequestDto): CharacterMutationResponseDto {
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/characters").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun updateCharacter(
+        characterId: String,
+        payload: CharacterUpdateRequestDto,
+    ): CharacterMutationResponseDto {
+        val encoded = URLEncoder.encode(characterId.trim(), "UTF-8")
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/characters/$encoded").put(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun deleteCharacter(
+        characterId: String,
+        baseUpdatedAt: String? = null,
+        forceOverwrite: Boolean = false,
+    ): CharacterMutationResponseDto {
+        val encoded = URLEncoder.encode(characterId.trim(), "UTF-8")
+        val params = mutableListOf<String>()
+        if (!baseUpdatedAt.isNullOrBlank()) {
+            params.add("base_updated_at=${URLEncoder.encode(baseUpdatedAt, "UTF-8")}")
+        }
+        if (forceOverwrite) {
+            params.add("force_overwrite=true")
+        }
+        val query = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+        val req = Request.Builder().url("${requireBaseUrl()}/api/characters/$encoded$query").delete().build()
+        return executeJson(req)
+    }
+
+    suspend fun syncCharacters(payload: CharacterSyncRequestDto): CharacterSyncResponseDto {
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/characters/sync").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun getProfile(): ProfileResponseDto {
+        val req = Request.Builder().url("${requireBaseUrl()}/api/profile").get().build()
+        return executeJson(req)
+    }
+
+    suspend fun updateProfile(payload: ProfileSyncRequestDto): ProfileSyncResponseDto {
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/profile").put(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun syncProfile(payload: ProfileSyncRequestDto): ProfileSyncResponseDto {
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA)
+        val req = Request.Builder().url("${requireBaseUrl()}/api/profile/sync").post(body).build()
+        return executeJson(req)
+    }
+
+    suspend fun getSessionCast(sessionId: String): SessionCastResponseDto {
+        val encoded = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val req = Request.Builder().url("${requireBaseUrl()}/api/sessions/$encoded/cast").get().build()
+        return executeJson(req)
+    }
+
+    fun userAvatarUrl(target: String): String? = resolveMediaUrl("/media/user-avatar/${target.trim()}")
+
+    fun characterAvatarUrl(characterId: String): String? =
+        resolveMediaUrl("/media/character-avatar/${characterId.trim()}")
 
     suspend fun abortChat(sessionId: String?, requestId: String?): ChatAbortResponse {
         val body = json.encodeToString(ChatAbortRequest(sessionId, requestId))
@@ -509,5 +522,21 @@ class NeonRouteApi(
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        fun buildAuthInterceptor(
+            connectionStore: ConnectionStore,
+            onUnauthorized: (() -> Unit)? = null,
+        ): Interceptor = Interceptor { chain ->
+            val cfg = connectionStore.config.value
+            val reqBuilder = chain.request().newBuilder()
+            if (cfg != null && cfg.token.isNotEmpty()) {
+                reqBuilder.header("Authorization", "Bearer ${cfg.token}")
+            }
+            val response = chain.proceed(reqBuilder.build())
+            if (response.code == 401) {
+                onUnauthorized?.invoke()
+            }
+            response
+        }
     }
 }

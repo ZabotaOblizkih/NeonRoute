@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,6 +42,7 @@ fun HomeScreen(
     sessions: List<SessionSummaryDto>,
     resolveMediaUrl: (String?) -> String?,
     onRefresh: () -> Unit,
+    onOpenSettings: () -> Unit,
     onSelectSession: (String) -> Unit,
 ) {
     val hapticTap = rememberHapticTap()
@@ -59,6 +61,18 @@ fun HomeScreen(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "Обновить",
                         tint = NeonPalette.TextPrimary,
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        hapticTap()
+                        onOpenSettings()
+                    },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Настройки",
+                        tint = NeonPalette.AccentCyan,
                     )
                 }
             },

@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -52,6 +53,7 @@ fun GalleryScreen(
     galleryItems: List<ArtGalleryItemDto>,
     resolveMediaUrl: (String?) -> String?,
     onRefresh: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenImage: (String) -> Unit,
     onDownloadImage: (String) -> Unit,
     onShareImage: (String) -> Unit,
@@ -72,6 +74,18 @@ fun GalleryScreen(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "Обновить",
                         tint = NeonPalette.TextPrimary,
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        hapticTap()
+                        onOpenSettings()
+                    },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Настройки",
+                        tint = NeonPalette.AccentCyan,
                     )
                 }
             },

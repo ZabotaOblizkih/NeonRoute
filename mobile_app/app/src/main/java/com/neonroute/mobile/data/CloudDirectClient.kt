@@ -115,6 +115,10 @@ class CloudDirectClient {
         baseUrl: String,
         apiKey: String,
         modelId: String,
+        userName: String = "Пользователь",
+        userBio: String = "",
+        activePersona: CachedUserPersona? = null,
+        characterCard: CharacterSummaryDto? = null,
     ): Flow<SseChatEvent> = callbackFlow {
         val cleanUrl = baseUrl.trim().trimEnd('/')
         val cleanKey = CloudConfigHelpers.sanitizeApiKeyInput(apiKey)
@@ -127,7 +131,14 @@ class CloudDirectClient {
             return@callbackFlow
         }
 
-        val systemPrompt = buildSystemPrompt(mode = mode, memorySummary = memorySummary)
+        val systemPrompt = buildSystemPrompt(
+            mode = mode,
+            memorySummary = memorySummary,
+            userName = userName,
+            userBio = userBio,
+            activePersona = activePersona,
+            characterCard = characterCard,
+        )
         val msgsJson = buildJsonArray {
             add(
                 buildJsonObject {
@@ -411,23 +422,73 @@ class CloudDirectClient {
         outFile
     }
 
-    private fun buildSystemPrompt(mode: String, memorySummary: String): String {
-        val base = when (mode.lowercase()) {
-            "roleplay" ->
-                "Ты ведёшь интерактивную текстовую ролевую игру на языке пользователя. " +
+    internal fun buildSystemPrompt(
+        mode: String,
+        memorySummary: String,
+        userName: String = "Пользователь",
+        userBio: String = "",
+        activePersona: CachedUserPersona? = null,
+        characterCard: CharacterSummaryDto? = null,
+    ): String {
+        val normMode = mode.lowercase()
+        val cleanUserName = userName.trim().ifBlank { "Пользователь" }
+        val cleanUserBio = userBio.trim()
+
+        if (normMode == "roleplay") {
+            val parts = mutableListOf<String>()
+            val charName = characterCard?.name?.trim().orEmpty()
+            if (characterCard != null && charName.isNotEmpty()) {
+                parts += "Ты отыгрываешь роль персонажа $charName. Полностью перевоплотись в этого персонажа и отвечай в характере сцены на языке пользователя."
+                val cardLines = buildList {
+                    characterCard.description?.trim()?.takeIf { it.isNotEmpty() }?.let { add("Описание: $it") }
+                    characterCard.personality?.trim()?.takeIf { it.isNotEmpty() }?.let { add("Характер: $it") }
+                    characterCard.scenario?.trim()?.takeIf { it.isNotEmpty() }?.let { add("Сценарий: $it") }
+                    characterCard.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }?.let { add("Инструкции: $it") }
+                }
+                if (cardLines.isNotEmpty()) {
+                    parts += "<CharacterCard>\n${cardLines.joinToString("\n")}\n</CharacterCard>"
+                }
+            } else {
+                parts += "Ты ведёшь интерактивную текстовую ролевую игру на языке пользователя. " +
                     "Отвечай атмосферно, последовательно и сохраняй характер сцены."
+            }
+
+            val pName = activePersona?.name?.trim().orEmpty().ifBlank { "Игрок" }
+            val pGender = if (activePersona?.gender.equals("female", ignoreCase = true)) "Женский" else "Мужской"
+            val playerLines = buildList {
+                add("Имя протагониста: $pName")
+                add("Пол: $pGender")
+                activePersona?.personality?.trim()?.takeIf { it.isNotEmpty() }?.let { add("Характер: $it") }
+                activePersona?.backstory?.trim()?.takeIf { it.isNotEmpty() }?.let { add("Предыстория: $it") }
+                activePersona?.bio?.trim()?.takeIf { it.isNotEmpty() && activePersona.backstory.isBlank() }?.let {
+                    add("О персонаже игрока: $it")
+                }
+                activePersona?.outfit?.trim()?.takeIf { it.isNotEmpty() }?.let { add("Одежда: $it") }
+                activePersona?.visualDna?.trim()?.takeIf { it.isNotEmpty() }?.let { add("Внешность (Visual DNA): $it") }
+            }
+            parts += "<PlayerCharacter>\n${playerLines.joinToString("\n")}\nОбращайся к игроку по имени — $pName.\n</PlayerCharacter>"
+            return parts.joinToString("\n\n")
+        }
+
+        val base = when (normMode) {
             "engineer", "engineering" ->
                 "Ты Элария (NeonRoute Engineer) — опытный инженер-разработчик. Отвечай точно, кратко и по делу."
             else ->
                 "Ты Элария — умный, живой и внимательный персональный ассистент в NeonRoute. " +
                     "Отвечай на русском языке (если пользователь не пишет на другом), ясно и по делу."
         }
-        val cleanMem = memorySummary.trim()
-        return if (cleanMem.isNotEmpty() && mode.lowercase() != "roleplay") {
-            "$base\n\n<UserMemory>\n$cleanMem\n</UserMemory>"
-        } else {
-            base
+        val sections = mutableListOf(base)
+        val userInfoLines = buildList {
+            add("Имя: $cleanUserName")
+            if (cleanUserBio.isNotEmpty()) add("О себе: $cleanUserBio")
         }
+        sections += "<UserInfo>\n${userInfoLines.joinToString("\n")}\n</UserInfo>"
+
+        val cleanMem = memorySummary.trim()
+        if (cleanMem.isNotEmpty()) {
+            sections += "<UserMemory>\n$cleanMem\n</UserMemory>"
+        }
+        return sections.joinToString("\n\n")
     }
 
     private fun cleanImagePrompt(rawPrompt: String): String {

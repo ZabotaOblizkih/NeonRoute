@@ -21,7 +21,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -30,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -56,6 +60,9 @@ fun CharactersScreen(
     characters: List<CharacterSummaryDto>,
     resolveMediaUrl: (String?) -> String?,
     onRefresh: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onCreateCharacter: () -> Unit,
+    onEditCharacter: (CharacterSummaryDto) -> Unit,
     onStartRoleplay: (CharacterSummaryDto) -> Unit,
 ) {
     var selectedCard by remember { mutableStateOf<CharacterSummaryDto?>(null) }
@@ -67,9 +74,21 @@ fun CharactersScreen(
             actions = {
                 IconButton(onClick = {
                     hapticTap()
+                    onCreateCharacter()
+                }) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Создать персонажа", tint = NeonPalette.AccentRose)
+                }
+                IconButton(onClick = {
+                    hapticTap()
                     onRefresh()
                 }) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = NeonPalette.TextPrimary)
+                }
+                IconButton(onClick = {
+                    hapticTap()
+                    onOpenSettings()
+                }) {
+                    Icon(Icons.Rounded.Settings, contentDescription = "Настройки", tint = NeonPalette.AccentCyan)
                 }
             },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = NeonPalette.SurfaceGraphite),
@@ -197,19 +216,34 @@ fun CharactersScreen(
                 }
 
                 Spacer(Modifier.height(18.dp))
-                Button(
-                    onClick = {
-                        hapticTap()
-                        selectedCard = null
-                        onStartRoleplay(card)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = NeonPalette.AccentRose,
-                        contentColor = NeonPalette.BgDeep,
-                    ),
+                Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("Начать РП-сессию")
+                    OutlinedButton(
+                        onClick = {
+                            hapticTap()
+                            selectedCard = null
+                            onEditCharacter(card)
+                        },
+                        border = BorderStroke(1.dp, NeonPalette.BorderSubtle),
+                    ) {
+                        Icon(Icons.Rounded.Edit, contentDescription = "Редактировать", tint = NeonPalette.TextPrimary)
+                    }
+                    Button(
+                        onClick = {
+                            hapticTap()
+                            selectedCard = null
+                            onStartRoleplay(card)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NeonPalette.AccentRose,
+                            contentColor = NeonPalette.BgDeep,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Начать РП-сессию")
+                    }
                 }
                 Spacer(Modifier.height(20.dp))
             }

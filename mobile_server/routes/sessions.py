@@ -314,37 +314,31 @@ async def delete_session(
 @router.get("/{session_id}/cast")
 async def get_session_cast(session_id: str):
     """
-    Returns campaign status (location, quest, inventory, stats, companion, world_state)
-    from history/cast_{session_id}.json.
+    Returns read-only campaign status and generation model memory/scene state
+    (location, quest, inventory, stats, companion, world_state, visual_dna,
+    current_outfit, location_dna, player_state, mutations, entities)
+    from history/cast_{session_id}.json and session character metadata.
     """
     cast_file = HISTORY_DIR / f"cast_{session_id}.json"
 
     def _read_cast():
-        if not cast_file.exists():
-            return {
-                "session_id": session_id,
-                "location": "Неизвестная локация",
-                "quest": "Исследование мира",
-                "inventory": [],
-                "stats": {},
-                "companion": "",
-                "relationship_state": "Нейтральное",
-                "world_state": [],
-            }
-        try:
-            with open(cast_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return {
-                "session_id": session_id,
-                "location": data.get("current_location") or "Локация не указана",
-                "quest": data.get("active_quest") or "Свободное действие",
-                "inventory": data.get("inventory") or [],
-                "stats": data.get("stats") or {},
-                "companion": data.get("focus_companion") or "",
-                "relationship_state": data.get("relationship_state") or "Знакомство",
-                "world_state": data.get("world_state") or [],
-            }
-        except Exception:
+        sess = SessionManager.load_session(session_id) or {}
+        char_data = sess.get("character_data") if isinstance(sess.get("character_data"), dict) else {}
+        sess_persona_id = sess.get("user_persona_id")
+        is_rp = AppMode.from_session(sess) == AppMode.ROLEPLAY if sess else True
+
+        data: Dict[str, Any] = {}
+        read_error = False
+        if cast_file.exists():
+            try:
+                with open(cast_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                read_error = True
+
+        if read_error:
             return {
                 "session_id": session_id,
                 "location": "Ошибка чтения файла каста",
@@ -354,7 +348,101 @@ async def get_session_cast(session_id: str):
                 "companion": "",
                 "relationship_state": "",
                 "world_state": [],
+                "visual_dna": "",
+                "current_outfit": "",
+                "location_dna": "",
+                "scene_ambience": "",
+                "is_enclosed": False,
+                "player_state": {},
+                "companion_state": {},
+                "mutations": [],
+                "entities": [],
             }
+
+        env = data.get("environment") if isinstance(data.get("environment"), dict) else {}
+        comp_state = data.get("companion_state") if isinstance(data.get("companion_state"), dict) else {}
+        raw_p_state = data.get("player_state") if isinstance(data.get("player_state"), dict) else {}
+
+        visual_dna = str(comp_state.get("visual_dna") or char_data.get("visual_dna") or "").strip()
+        current_outfit = str(comp_state.get("current_outfit") or "").strip()
+        location_dna = str(env.get("location_dna") or char_data.get("scenery_dna") or "").strip()
+        scene_ambience = str(env.get("scene_ambience") or "").strip()
+        is_enclosed = bool(env.get("is_enclosed", False))
+
+        comp_muts = [str(m).strip() for m in (comp_state.get("mutations") or []) if str(m).strip()]
+        player_muts = [str(m).strip() for m in (raw_p_state.get("mutations") or []) if str(m).strip()]
+        combined_mutations: List[str] = []
+        for m in comp_muts + player_muts:
+            if m not in combined_mutations:
+                combined_mutations.append(m)
+
+        active_persona = {}
+        try:
+            active_persona = SessionManager.get_active_user_persona(
+                is_roleplay=is_rp,
+                session_persona_id=sess_persona_id,
+            ) or {}
+        except Exception:
+            active_persona = {}
+
+        player_state_out = {
+            "vital_status": str(raw_p_state.get("vital_status") or "alive"),
+            "mutations": player_muts,
+            "name": str(active_persona.get("name") or ("Игрок" if is_rp else "Пользователь")),
+            "gender": str(active_persona.get("gender") or ""),
+            "visual_dna": str(active_persona.get("visual_dna") or ""),
+            "outfit": str(active_persona.get("outfit") or ""),
+        }
+
+        companion_state_out = {
+            "vital_status": str(comp_state.get("vital_status") or "alive"),
+            "visual_dna": visual_dna,
+            "current_outfit": current_outfit,
+            "mutations": comp_muts,
+        }
+
+        entities_out: List[Dict[str, Any]] = []
+        raw_entities = data.get("entities") if isinstance(data.get("entities"), dict) else {}
+        for eid, ent in raw_entities.items():
+            if not isinstance(ent, dict):
+                continue
+            ec_state = ent.get("companion_state") if isinstance(ent.get("companion_state"), dict) else {}
+            e_muts = [str(m).strip() for m in (ec_state.get("mutations") or ent.get("mutations") or []) if str(m).strip()]
+            entities_out.append({
+                "id": str(eid),
+                "name": str(ent.get("canonical_name") or eid),
+                "role": str(ent.get("role") or "npc"),
+                "vital_status": str(ent.get("vital_status") or "alive"),
+                "presence": str(ent.get("presence") or "physical"),
+                "visual_dna": str(ec_state.get("visual_dna") or ent.get("visual_dna") or "").strip(),
+                "current_outfit": str(ec_state.get("current_outfit") or "").strip(),
+                "mutations": e_muts,
+                "facts": [str(ft).strip() for ft in (ent.get("facts") or []) if str(ft).strip()],
+            })
+
+        default_loc = "Неизвестная локация" if not cast_file.exists() else "Локация не указана"
+        default_quest = "Исследование мира" if not cast_file.exists() else "Свободное действие"
+        default_rel = "Нейтральное" if not cast_file.exists() else "Знакомство"
+
+        return {
+            "session_id": session_id,
+            "location": data.get("current_location") or default_loc,
+            "quest": data.get("active_quest") or default_quest,
+            "inventory": data.get("inventory") or [],
+            "stats": data.get("stats") or {},
+            "companion": data.get("focus_companion") or char_data.get("name") or "",
+            "relationship_state": data.get("relationship_state") or default_rel,
+            "world_state": data.get("world_state") or [],
+            "visual_dna": visual_dna,
+            "current_outfit": current_outfit,
+            "location_dna": location_dna,
+            "scene_ambience": scene_ambience,
+            "is_enclosed": is_enclosed,
+            "player_state": player_state_out,
+            "companion_state": companion_state_out,
+            "mutations": combined_mutations,
+            "entities": entities_out,
+        }
 
     return await asyncio.to_thread(_read_cast)
 

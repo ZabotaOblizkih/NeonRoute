@@ -186,7 +186,13 @@ data class CharacterSummaryDto(
     val personality: String? = null,
     val scenario: String? = null,
     @SerialName("first_mes") val firstMes: String? = null,
+    @SerialName("mes_example") val mesExample: String? = null,
+    @SerialName("visual_dna") val visualDna: String? = null,
+    @SerialName("scenery_dna") val sceneryDna: String? = null,
+    @SerialName("system_prompt") val systemPrompt: String? = null,
+    @SerialName("is_male") val isMale: Boolean? = null,
     val tags: List<String> = emptyList(),
+    @SerialName("updated_at") val updatedAt: String? = null,
 )
 
 @Serializable
@@ -434,3 +440,271 @@ data class SessionPushEvent(
     val event: String,
     val data: String,
 )
+
+// ─── Stage 2: Profile, RP Personas, Knowledge, Characters Sync & Session Cast ───
+
+@Serializable
+data class SyncConflictItemDto(
+    @SerialName("entity_type") val entityType: String = "",
+    @SerialName("entity_id") val entityId: String = "",
+    val field: String = "",
+    @SerialName("item_name") val itemName: String = "",
+    @SerialName("old_value") val oldValue: String = "",
+    @SerialName("new_value") val newValue: String = "",
+    @SerialName("server_updated_at") val serverUpdatedAt: String? = null,
+    @SerialName("client_updated_at") val clientUpdatedAt: String? = null,
+)
+
+@Serializable
+data class AssistantUserProfileDto(
+    val name: String = "Пользователь",
+    val bio: String = "",
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+)
+
+@Serializable
+data class AssistantUserSyncItemDto(
+    val name: String? = null,
+    val bio: String? = null,
+    @SerialName("avatar_base64") val avatarBase64: String? = null,
+    @SerialName("avatar_filename") val avatarFilename: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("base_updated_at") val baseUpdatedAt: String? = null,
+    @SerialName("force_overwrite") val forceOverwrite: Boolean = false,
+    @SerialName("force_fields") val forceFields: List<String> = emptyList(),
+)
+
+@Serializable
+data class UserPersonaDto(
+    val id: String,
+    val name: String = "Игрок",
+    val gender: String = "male",
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+    val bio: String = "",
+    val personality: String = "",
+    val backstory: String = "",
+    val inventory: String = "",
+    @SerialName("visual_dna") val visualDna: String = "",
+    val outfit: String = "",
+    @SerialName("updated_at") val updatedAt: String? = null,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class UserPersonaSyncItemDto(
+    val id: String,
+    val name: String? = null,
+    val gender: String? = null,
+    val bio: String? = null,
+    val personality: String? = null,
+    val backstory: String? = null,
+    val inventory: String? = null,
+    @SerialName("visual_dna") val visualDna: String? = null,
+    val outfit: String? = null,
+    @SerialName("avatar_base64") val avatarBase64: String? = null,
+    @SerialName("avatar_filename") val avatarFilename: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("base_updated_at") val baseUpdatedAt: String? = null,
+    val deleted: Boolean = false,
+    @SerialName("force_overwrite") val forceOverwrite: Boolean = false,
+    @SerialName("force_fields") val forceFields: List<String> = emptyList(),
+)
+
+@Serializable
+data class RpProfileSettingsDto(
+    @SerialName("active_persona_id") val activePersonaId: String = "persona_default",
+    @SerialName("active_persona_updated_at") val activePersonaUpdatedAt: String? = null,
+    val personas: List<UserPersonaDto> = emptyList(),
+    @SerialName("deleted_persona_ids") val deletedPersonaIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class RpProfileSyncSettingsDto(
+    @SerialName("active_persona_id") val activePersonaId: String? = null,
+    @SerialName("active_persona_updated_at") val activePersonaUpdatedAt: String? = null,
+    @SerialName("active_persona_base_updated_at") val activePersonaBaseUpdatedAt: String? = null,
+    val personas: List<UserPersonaSyncItemDto> = emptyList(),
+)
+
+@Serializable
+data class UserKnowledgeFactDto(
+    val id: JsonElement? = null,
+    val fact: String = "",
+    val category: String = "general",
+)
+
+@Serializable
+data class UserKnowledgeSummaryDto(
+    @SerialName("editable_summary") val editableSummary: String = "",
+    @SerialName("dossier_context") val dossierContext: String = "",
+    @SerialName("dossier_sections") val dossierSections: Map<String, String> = emptyMap(),
+    val facts: List<UserKnowledgeFactDto> = emptyList(),
+)
+
+@Serializable
+data class ProfileResponseDto(
+    @SerialName("assistant_user") val assistantUser: AssistantUserProfileDto = AssistantUserProfileDto(),
+    @SerialName("assistant_name") val assistantName: String = "Элария",
+    @SerialName("rp_settings") val rpSettings: RpProfileSettingsDto = RpProfileSettingsDto(),
+    @SerialName("user_knowledge") val userKnowledge: UserKnowledgeSummaryDto = UserKnowledgeSummaryDto(),
+)
+
+@Serializable
+data class ProfileSyncRequestDto(
+    @SerialName("assistant_user") val assistantUser: AssistantUserSyncItemDto? = null,
+    @SerialName("rp_settings") val rpSettings: RpProfileSyncSettingsDto? = null,
+    @SerialName("knowledge_summary") val knowledgeSummary: String? = null,
+    @SerialName("knowledge_force_overwrite") val knowledgeForceOverwrite: Boolean = false,
+    val resolution: String = "manual",
+)
+
+@Serializable
+data class ProfileSyncResponseDto(
+    val success: Boolean = false,
+    @SerialName("applied_count") val appliedCount: Int = 0,
+    val conflicts: List<SyncConflictItemDto> = emptyList(),
+    val profile: ProfileResponseDto = ProfileResponseDto(),
+)
+
+@Serializable
+data class CharacterCreateRequestDto(
+    val id: String? = null,
+    val name: String,
+    val author: String? = null,
+    val description: String = "",
+    val personality: String = "",
+    val scenario: String = "",
+    @SerialName("first_mes") val firstMes: String = "",
+    @SerialName("mes_example") val mesExample: String = "",
+    @SerialName("visual_dna") val visualDna: String = "",
+    @SerialName("scenery_dna") val sceneryDna: String = "",
+    @SerialName("system_prompt") val systemPrompt: String = "",
+    @SerialName("is_male") val isMale: Boolean? = null,
+    val tags: List<String> = emptyList(),
+    @SerialName("avatar_base64") val avatarBase64: String? = null,
+    @SerialName("avatar_filename") val avatarFilename: String? = null,
+)
+
+@Serializable
+data class CharacterUpdateRequestDto(
+    val name: String? = null,
+    val author: String? = null,
+    val description: String? = null,
+    val personality: String? = null,
+    val scenario: String? = null,
+    @SerialName("first_mes") val firstMes: String? = null,
+    @SerialName("mes_example") val mesExample: String? = null,
+    @SerialName("visual_dna") val visualDna: String? = null,
+    @SerialName("scenery_dna") val sceneryDna: String? = null,
+    @SerialName("system_prompt") val systemPrompt: String? = null,
+    @SerialName("is_male") val isMale: Boolean? = null,
+    val tags: List<String>? = null,
+    @SerialName("avatar_base64") val avatarBase64: String? = null,
+    @SerialName("avatar_filename") val avatarFilename: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("base_updated_at") val baseUpdatedAt: String? = null,
+    @SerialName("force_overwrite") val forceOverwrite: Boolean = false,
+)
+
+@Serializable
+data class CharacterSyncItemDto(
+    val id: String,
+    val name: String? = null,
+    val author: String? = null,
+    val description: String? = null,
+    val personality: String? = null,
+    val scenario: String? = null,
+    @SerialName("first_mes") val firstMes: String? = null,
+    @SerialName("mes_example") val mesExample: String? = null,
+    @SerialName("visual_dna") val visualDna: String? = null,
+    @SerialName("scenery_dna") val sceneryDna: String? = null,
+    @SerialName("system_prompt") val systemPrompt: String? = null,
+    @SerialName("is_male") val isMale: Boolean? = null,
+    val tags: List<String>? = null,
+    @SerialName("avatar_base64") val avatarBase64: String? = null,
+    @SerialName("avatar_filename") val avatarFilename: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("base_updated_at") val baseUpdatedAt: String? = null,
+    val deleted: Boolean = false,
+    @SerialName("force_overwrite") val forceOverwrite: Boolean = false,
+)
+
+@Serializable
+data class CharacterSyncRequestDto(
+    val characters: List<CharacterSyncItemDto> = emptyList(),
+    val resolution: String = "manual",
+)
+
+@Serializable
+data class CharacterMutationResponseDto(
+    val success: Boolean = false,
+    @SerialName("character_id") val characterId: String = "",
+    val message: String = "",
+    val character: CharacterSummaryDto? = null,
+    val conflicts: List<SyncConflictItemDto> = emptyList(),
+)
+
+@Serializable
+data class CharacterSyncResponseDto(
+    val success: Boolean = false,
+    @SerialName("added_count") val addedCount: Int = 0,
+    @SerialName("updated_count") val updatedCount: Int = 0,
+    @SerialName("deleted_count") val deletedCount: Int = 0,
+    val conflicts: List<SyncConflictItemDto> = emptyList(),
+    val characters: List<CharacterSummaryDto> = emptyList(),
+    @SerialName("deleted_ids") val deletedIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class CastPlayerStateDto(
+    @SerialName("vital_status") val vitalStatus: String = "alive",
+    val mutations: List<String> = emptyList(),
+    val name: String = "Игрок",
+    val gender: String = "",
+    @SerialName("visual_dna") val visualDna: String = "",
+    val outfit: String = "",
+)
+
+@Serializable
+data class CastCompanionStateDto(
+    @SerialName("vital_status") val vitalStatus: String = "alive",
+    @SerialName("visual_dna") val visualDna: String = "",
+    @SerialName("current_outfit") val currentOutfit: String = "",
+    val mutations: List<String> = emptyList(),
+)
+
+@Serializable
+data class CastEntityDto(
+    val id: String = "",
+    val name: String = "",
+    val role: String = "npc",
+    @SerialName("vital_status") val vitalStatus: String = "alive",
+    val presence: String = "physical",
+    @SerialName("visual_dna") val visualDna: String = "",
+    @SerialName("current_outfit") val currentOutfit: String = "",
+    val mutations: List<String> = emptyList(),
+    val facts: List<String> = emptyList(),
+)
+
+@Serializable
+data class SessionCastResponseDto(
+    @SerialName("session_id") val sessionId: String = "",
+    val location: String = "",
+    val quest: String = "",
+    val inventory: List<String> = emptyList(),
+    val stats: Map<String, JsonElement> = emptyMap(),
+    val companion: String = "",
+    @SerialName("relationship_state") val relationshipState: String = "",
+    @SerialName("world_state") val worldState: List<String> = emptyList(),
+    @SerialName("visual_dna") val visualDna: String = "",
+    @SerialName("current_outfit") val currentOutfit: String = "",
+    @SerialName("location_dna") val locationDna: String = "",
+    @SerialName("scene_ambience") val sceneAmbience: String = "",
+    @SerialName("is_enclosed") val isEnclosed: Boolean = false,
+    @SerialName("player_state") val playerState: CastPlayerStateDto = CastPlayerStateDto(),
+    @SerialName("companion_state") val companionState: CastCompanionStateDto = CastCompanionStateDto(),
+    val mutations: List<String> = emptyList(),
+    val entities: List<CastEntityDto> = emptyList(),
+)
+

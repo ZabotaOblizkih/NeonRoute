@@ -11,6 +11,7 @@
         android:required="false" />
 
     <application
+        android:name=".NeonRouteApplication"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"

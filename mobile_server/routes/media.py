@@ -10,11 +10,12 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 
 import config
 from config import (
-    CHARACTERS_DIR, OUTPUTS_DIR, ASSETS_DIR,
+    CHARACTERS_DIR, OUTPUTS_DIR, ASSETS_DIR, DATA_DIR, AVATARS_DIR,
     DEFAULT_ASSISTANT_AVATAR, DEFAULT_ENGINEER_AVATAR, DEFAULT_ROLEPLAY_AVATAR
 )
 from services.mode_coordinator import AppMode
 from services.session_manager import SessionManager
+from services.user_profile_manager import UserProfileManager
 
 router = APIRouter()
 
@@ -110,6 +111,36 @@ async def get_character_avatar(character_id: str, request: Request):
     if avatar_path:
         return _file_response(request, Path(avatar_path))
     return _svg_response(request, cid, color="#ff007f")
+
+
+@router.get("/user-avatar/{target}")
+async def get_user_profile_avatar(target: str, request: Request):
+    """
+    Returns the avatar image for assistant_user ('assistant') or an RP persona ID.
+    """
+    clean_target = target.strip()
+    profiles = UserProfileManager.load_user_profiles()
+    raw_path = None
+    label = "U"
+
+    if clean_target == "assistant":
+        asst = profiles.get("assistant_user") or {}
+        raw_path = asst.get("avatar_path")
+        label = str(asst.get("name") or "User")
+    else:
+        personas = (profiles.get("rp_settings") or {}).get("personas") or {}
+        pdata = personas.get(clean_target) or {}
+        raw_path = pdata.get("avatar_path")
+        label = str(pdata.get("name") or clean_target)
+
+    if raw_path:
+        cand = Path(str(raw_path)).resolve()
+        allowed_roots = (CHARACTERS_DIR.resolve(), DATA_DIR.resolve(), AVATARS_DIR.resolve())
+        if cand.exists() and cand.is_file() and any(root in cand.parents for root in allowed_roots):
+            return _file_response(request, cand)
+
+    color = "#00e5ff" if clean_target == "assistant" else "#f472b6"
+    return _svg_response(request, label, color=color)
 
 
 @router.get("/image")

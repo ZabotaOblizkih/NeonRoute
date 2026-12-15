@@ -6,16 +6,19 @@ Extracts persona data, greetings, examples, and formats roleplay system prompts.
 
 import json
 import re
+import threading
 import uuid
 import base64
 import logging
 from dataclasses import dataclass, field, asdict, is_dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple, Union, List
-from config import CHARACTERS_DIR
+from config import CHARACTERS_DIR, DATA_DIR
 
 logger = logging.getLogger("NeonRoute.TavernParser")
+CHARACTERS_TOMBSTONES_FILE = DATA_DIR / "characters_sync_tombstones.json"
+_CHARACTER_SYNC_LOCK = threading.RLock()
 
 
 
@@ -642,6 +645,17 @@ class TavernParser:
         resolved_source_path = str(src_path.resolve()) if src_path else (str(source_path) if source_path else None)
         avatar_path_val = str(avatar_path.resolve()) if isinstance(avatar_path, Path) else (str(avatar_path) if avatar_path else None)
 
+        explicit_is_male = None
+        for d in (target, raw_data):
+            if isinstance(d, dict):
+                nr_ext = (d.get("extensions") or {}).get("neonroute")
+                if isinstance(nr_ext, dict) and nr_ext.get("is_male") is not None:
+                    explicit_is_male = bool(nr_ext.get("is_male"))
+                    break
+                if d.get("is_male") is not None:
+                    explicit_is_male = bool(d.get("is_male"))
+                    break
+
         card = CharacterCard(
             name=name,
             description=description,
@@ -683,6 +697,7 @@ class TavernParser:
             expressions=expressions,
             lore_entries=entries,
             companions=ext_comps,
+            is_male=explicit_is_male,
             character_book=raw_char_book
         )
 
@@ -858,6 +873,540 @@ class TavernParser:
         except Exception as e:
             logger.error(f"Failed to save card translations: {e}")
         return False
+
+    @staticmethod
+    def _now_iso() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @staticmethod
+    def _parse_iso_epoch(raw_ts: Optional[str]) -> float:
+        val = str(raw_ts or "").strip()
+        if not val:
+            return 0.0
+        try:
+            clean = val[:-1] + "+00:00" if val.endswith("Z") else val
+            dt = datetime.fromisoformat(clean)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def get_card_updated_at(card: Optional[CharacterCard], json_path: Path) -> str:
+        raw = card.raw_data if (card and isinstance(card.raw_data, dict)) else {}
+        target = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        for src in (target, raw):
+            if isinstance(src, dict):
+                ext_ts = ((src.get("extensions") or {}).get("neonroute") or {}).get("updated_at")
+                if ext_ts and str(ext_ts).strip():
+                    return str(ext_ts).strip()
+                top_ts = src.get("updated_at")
+                if top_ts and str(top_ts).strip():
+                    return str(top_ts).strip()
+        try:
+            if json_path.exists():
+                return datetime.fromtimestamp(json_path.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def load_character_tombstones() -> Dict[str, Dict[str, Any]]:
+        with _CHARACTER_SYNC_LOCK:
+            if CHARACTERS_TOMBSTONES_FILE.exists():
+                try:
+                    data = json.loads(CHARACTERS_TOMBSTONES_FILE.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return data
+                except Exception as exc:
+                    logger.warning(f"[TavernParser] Failed to read tombstones: {exc}")
+            return {}
+
+    @staticmethod
+    def save_character_tombstones(tombstones: Dict[str, Dict[str, Any]]) -> bool:
+        with _CHARACTER_SYNC_LOCK:
+            from utils.file_utils import atomic_write_json
+            return atomic_write_json(CHARACTERS_TOMBSTONES_FILE, tombstones)
+
+    @staticmethod
+    def _resolve_card_in_dir(char_id: str, characters_dir: Path) -> Optional[Path]:
+        clean = (char_id or "").strip()
+        if not clean or "/" in clean or "\\" in clean or ".." in clean:
+            return None
+        direct = characters_dir / f"{clean}.json"
+        if direct.exists() and direct.is_file():
+            return direct
+        low = clean.lower()
+        for p in characters_dir.glob("*.json"):
+            if p.stem.lower() == low:
+                return p
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                target = raw.get("data", raw) if ("spec" in raw or "data" in raw) else raw
+                if str(target.get("id") or raw.get("id") or "").strip().lower() == low:
+                    return p
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def save_character_avatar(
+        char_id: str,
+        raw_b64: str,
+        filename_hint: Optional[str] = None,
+        characters_dir: Optional[Path] = None,
+    ) -> Optional[Path]:
+        data_str = str(raw_b64 or "").strip()
+        if not data_str:
+            return None
+        ext = ".png"
+        if data_str.startswith("data:") and ";base64," in data_str:
+            header, data_str = data_str.split(";base64,", 1)
+            low_hdr = header.lower()
+            if "jpeg" in low_hdr or "jpg" in low_hdr:
+                ext = ".jpg"
+            elif "webp" in low_hdr:
+                ext = ".webp"
+        try:
+            raw_bytes = base64.b64decode(data_str.strip(), validate=False)
+        except Exception:
+            return None
+        if not raw_bytes or len(raw_bytes) < 16 or len(raw_bytes) > 10 * 1024 * 1024:
+            return None
+
+        if raw_bytes.startswith(b"\xff\xd8\xff"):
+            ext = ".jpg"
+        elif raw_bytes.startswith(b"RIFF") and b"WEBP" in raw_bytes[:16]:
+            ext = ".webp"
+        elif raw_bytes.startswith(b"\x89PNG"):
+            ext = ".png"
+
+        hint_suf = Path(str(filename_hint or "").strip()).suffix.lower()
+        if hint_suf in (".png", ".jpg", ".jpeg", ".webp") and not raw_bytes.startswith((b"\xff\xd8\xff", b"\x89PNG")):
+            ext = ".jpg" if hint_suf == ".jpeg" else hint_suf
+
+        target_dir = Path(characters_dir or CHARACTERS_DIR)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", (char_id or "char").strip())[:64] or "char"
+        dest = target_dir / f"{safe_id}_avatar{ext}"
+        tmp = target_dir / f".{dest.name}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(raw_bytes)
+        tmp.replace(dest)
+        return dest
+
+    @staticmethod
+    def upsert_character_card(
+        char_id: Optional[str],
+        fields: Dict[str, Any],
+        characters_dir: Optional[Path] = None,
+        stamp_updated_at: Optional[str] = None,
+    ) -> Tuple[CharacterCard, Path, bool]:
+        """
+        Создаёт или частично обновляет JSON-карточку chara_card_v2 в CHARACTERS_DIR,
+        сохраняя нетронутыми переводы *_ru, lorebook/character_book, companions и прочие поля.
+        Возвращает (CharacterCard, json_path, is_created).
+        """
+        with _CHARACTER_SYNC_LOCK:
+            target_dir = Path(characters_dir or CHARACTERS_DIR)
+            target_dir.mkdir(parents=True, exist_ok=True)
+
+            raw_id = str(char_id or "").strip()
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_id) if raw_id else f"char_{uuid.uuid4().hex[:8]}"
+            existing_path = TavernParser._resolve_card_in_dir(safe_id, target_dir) if raw_id else None
+            is_created = existing_path is None
+            json_path = existing_path or (target_dir / f"{safe_id}.json")
+
+            raw: Dict[str, Any] = {}
+            if existing_path and existing_path.exists():
+                try:
+                    loaded = json.loads(existing_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        raw = loaded
+                except Exception:
+                    raw = {}
+
+            if not raw or not any(k in raw for k in ("name", "data")):
+                raw = {
+                    "spec": "chara_card_v2",
+                    "spec_version": "2.0",
+                    "data": {
+                        "id": safe_id,
+                        "name": "Новый персонаж",
+                        "description": "",
+                        "personality": "",
+                        "scenario": "",
+                        "first_mes": "",
+                        "mes_example": "",
+                        "visual_dna": "",
+                        "scenery_dna": "",
+                        "system_prompt": "",
+                        "alternate_greetings": [],
+                        "creator_notes": "",
+                        "tags": [],
+                    },
+                }
+
+            is_v2 = raw.get("spec") == "chara_card_v2" or isinstance(raw.get("data"), dict)
+            target = raw.setdefault("data", {}) if is_v2 else raw
+            if not target.get("id"):
+                target["id"] = safe_id
+
+            def _has_cyrillic(s: str) -> bool:
+                return bool(s and re.search(r"[а-яА-ЯёЁ]{3,}", s))
+
+            if fields.get("name") is not None:
+                clean_name = str(fields.get("name") or "").strip() or "Новый персонаж"
+                target["name"] = clean_name
+                if raw is not target and "name" in raw:
+                    raw["name"] = clean_name
+
+            bilingual_fields = ("description", "personality", "scenario", "first_mes", "mes_example")
+            for fld in bilingual_fields:
+                if fields.get(fld) is None:
+                    continue
+                val = str(fields.get(fld) or "").strip()
+                ru_key = f"{fld}_ru"
+                if _has_cyrillic(val):
+                    # Сохраняем английский оригинал, если он уже есть на ПК, и обновляем _ru;
+                    # для новой/пустой карточки заполняем также базовое поле.
+                    if not str(target.get(fld) or "").strip() or _has_cyrillic(str(target.get(fld) or "")):
+                        target[fld] = val
+                    target[ru_key] = val
+                else:
+                    target[fld] = val
+                    if target.get(ru_key) and not val:
+                        target[ru_key] = ""
+
+            for fld in ("visual_dna", "scenery_dna", "system_prompt"):
+                if fields.get(fld) is not None:
+                    val = str(fields.get(fld) or "").strip()
+                    target[fld] = val
+                    if raw is not target and fld in raw:
+                        raw[fld] = val
+
+            if fields.get("author") is not None:
+                target["creator_notes"] = str(fields.get("author") or "").strip()
+
+            if fields.get("tags") is not None:
+                raw_tags = fields.get("tags")
+                if isinstance(raw_tags, (list, tuple)):
+                    target["tags"] = [str(t).strip() for t in raw_tags if str(t).strip()]
+
+            ext = target.setdefault("extensions", {})
+            if not isinstance(ext, dict):
+                ext = {}
+                target["extensions"] = ext
+            nr_ext = ext.setdefault("neonroute", {})
+            if not isinstance(nr_ext, dict):
+                nr_ext = {}
+                ext["neonroute"] = nr_ext
+
+            if fields.get("is_male") is not None:
+                nr_ext["is_male"] = bool(fields.get("is_male"))
+                target["is_male"] = bool(fields.get("is_male"))
+
+            if fields.get("avatar_base64"):
+                saved_av = TavernParser.save_character_avatar(
+                    char_id=safe_id,
+                    raw_b64=str(fields.get("avatar_base64")),
+                    filename_hint=fields.get("avatar_filename"),
+                    characters_dir=target_dir,
+                )
+                if saved_av is not None:
+                    target["avatar_path"] = str(saved_av)
+
+            now_iso = stamp_updated_at or TavernParser._now_iso()
+            nr_ext["updated_at"] = now_iso
+            target["updated_at"] = now_iso
+
+            from utils.file_utils import atomic_write_json
+            if not atomic_write_json(json_path, raw):
+                raise IOError(f"Failed to write character card: {json_path}")
+
+            tombstones = TavernParser.load_character_tombstones()
+            if safe_id in tombstones:
+                tombstones.pop(safe_id, None)
+                TavernParser.save_character_tombstones(tombstones)
+
+            card = TavernParser.parse_file(json_path)
+            if card is None:
+                raise IOError(f"Failed to reload character card: {json_path}")
+            return card, json_path, is_created
+
+    @staticmethod
+    def delete_character_card(
+        char_id: str,
+        characters_dir: Optional[Path] = None,
+    ) -> Tuple[bool, str]:
+        """Удаляет JSON-карточку и локальный аватар из CHARACTERS_DIR и фиксирует tombstone."""
+        with _CHARACTER_SYNC_LOCK:
+            target_dir = Path(characters_dir or CHARACTERS_DIR)
+            card_path = TavernParser._resolve_card_in_dir(char_id, target_dir)
+            if not card_path or not card_path.exists():
+                return False, ""
+
+            card = TavernParser.parse_file(card_path)
+            card_name = card.name if card else char_id
+            stem = card_path.stem
+
+            card_path.unlink(missing_ok=True)
+            for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                av = target_dir / f"{stem}_avatar{ext}"
+                if av.exists() and av.is_file():
+                    av.unlink(missing_ok=True)
+
+            tombstones = TavernParser.load_character_tombstones()
+            tombstones[stem] = {
+                "deleted_at": TavernParser._now_iso(),
+                "name": card_name,
+            }
+            TavernParser.save_character_tombstones(tombstones)
+            return True, card_name
+
+    @staticmethod
+    def _card_compare_snapshot(card: CharacterCard) -> Dict[str, Any]:
+        return {
+            "name": (card.name or "").strip(),
+            "description": ((card.description_ru or card.description or "").strip()),
+            "personality": ((card.personality_ru or card.personality or "").strip()),
+            "scenario": ((card.scenario_ru or card.scenario or "").strip()),
+            "first_mes": ((card.first_mes_ru or card.first_mes or "").strip()),
+            "mes_example": ((card.mes_example_ru or card.mes_example or "").strip()),
+            "visual_dna": (getattr(card, "visual_dna", "") or "").strip(),
+            "scenery_dna": (getattr(card, "scenery_dna", "") or "").strip(),
+            "system_prompt": (getattr(card, "system_prompt", "") or "").strip(),
+            "is_male": bool(getattr(card, "is_male", False)),
+            "tags": [str(t).strip() for t in (getattr(card, "tags", None) or []) if str(t).strip()],
+        }
+
+    @staticmethod
+    def sync_characters_batch(
+        incoming_items: List[Dict[str, Any]],
+        characters_dir: Optional[Path] = None,
+        resolution: str = "manual",
+    ) -> Dict[str, Any]:
+        """
+        Двусторонняя синхронизация РП-персонажей с проверкой updated_at и конфликтов имён/полей.
+        Возвращает {"added_count", "updated_count", "deleted_count", "conflicts", "cards", "deleted_ids"}.
+        """
+        with _CHARACTER_SYNC_LOCK:
+            target_dir = Path(characters_dir or CHARACTERS_DIR)
+            target_dir.mkdir(parents=True, exist_ok=True)
+
+            def _scan_map() -> Dict[str, Tuple[CharacterCard, Path, str]]:
+                out: Dict[str, Tuple[CharacterCard, Path, str]] = {}
+                for p in sorted(target_dir.glob("*.json"), key=lambda f: f.name.lower()):
+                    c = TavernParser.parse_file(p)
+                    if not c or not c.name:
+                        continue
+                    cid = p.stem
+                    upd = TavernParser.get_card_updated_at(c, p)
+                    out[cid] = (c, p, upd)
+                return out
+
+            srv_map = _scan_map()
+            tombstones = TavernParser.load_character_tombstones()
+            res_mode = (resolution or "manual").strip().lower()
+
+            added_count = 0
+            updated_count = 0
+            deleted_count = 0
+            conflicts: List[Dict[str, Any]] = []
+
+            def _versions_match(base_ts: Optional[str], srv_ts: Optional[str]) -> bool:
+                b = str(base_ts or "").strip()
+                s = str(srv_ts or "").strip()
+                if not s:
+                    return True
+                if not b:
+                    return False
+                if b == s:
+                    return True
+                b_ep = TavernParser._parse_iso_epoch(b)
+                s_ep = TavernParser._parse_iso_epoch(s)
+                return b_ep > 0.0 and abs(b_ep - s_ep) < 1e-6
+
+            for raw_item in incoming_items:
+                if not isinstance(raw_item, dict):
+                    continue
+                cid = str(raw_item.get("id") or "").strip()
+                if not cid or "/" in cid or "\\" in cid or ".." in cid:
+                    continue
+
+                is_deleted = bool(raw_item.get("deleted", False))
+                cli_ts = str(raw_item.get("updated_at") or "").strip()
+                base_ts = raw_item.get("base_updated_at")
+                force = res_mode == "prefer_client" or bool(raw_item.get("force_overwrite", False))
+
+                if is_deleted:
+                    if cid in srv_map:
+                        srv_card, _, srv_ts = srv_map[cid]
+                        if res_mode == "prefer_server":
+                            continue
+                        if force or _versions_match(base_ts, srv_ts):
+                            ok, _ = TavernParser.delete_character_card(cid, characters_dir=target_dir)
+                            if ok:
+                                deleted_count += 1
+                                srv_map.pop(cid, None)
+                                tombstones = TavernParser.load_character_tombstones()
+                        else:
+                            conflicts.append({
+                                "entity_type": "character",
+                                "entity_id": cid,
+                                "field": "deleted",
+                                "item_name": f"Персонаж: {srv_card.name}",
+                                "old_value": srv_card.name,
+                                "new_value": "(удалить)",
+                                "server_updated_at": srv_ts or None,
+                                "client_updated_at": cli_ts or None,
+                            })
+                    continue
+
+                inc_name = str(raw_item.get("name") or "").strip() or "Новый персонаж"
+                if cid not in srv_map:
+                    tomb = tombstones.get(cid)
+                    if tomb and not force and res_mode != "prefer_server":
+                        del_ep = TavernParser._parse_iso_epoch(tomb.get("deleted_at"))
+                        cli_ep = TavernParser._parse_iso_epoch(cli_ts)
+                        if del_ep > cli_ep:
+                            conflicts.append({
+                                "entity_type": "character",
+                                "entity_id": cid,
+                                "field": "character",
+                                "item_name": f"Персонаж: {inc_name}",
+                                "old_value": "(удалён на ПК)",
+                                "new_value": inc_name,
+                                "server_updated_at": tomb.get("deleted_at"),
+                                "client_updated_at": cli_ts or None,
+                            })
+                            continue
+
+                    # Check name collision with an existing card on PC
+                    colliding_cid = None
+                    colliding_card = None
+                    colliding_ts = ""
+                    for ex_cid, (ex_card, _, ex_ts) in srv_map.items():
+                        if ex_cid != cid and ex_card.name.strip().lower() == inc_name.lower():
+                            colliding_cid = ex_cid
+                            colliding_card = ex_card
+                            colliding_ts = ex_ts
+                            break
+
+                    if colliding_card is not None and not force:
+                        if res_mode == "prefer_server":
+                            continue
+                        conflicts.append({
+                            "entity_type": "character",
+                            "entity_id": cid,
+                            "field": "name",
+                            "item_name": f"Персонаж: {inc_name}",
+                            "old_value": colliding_card.name,
+                            "new_value": inc_name,
+                            "server_updated_at": colliding_ts or None,
+                            "client_updated_at": cli_ts or None,
+                        })
+                        continue
+
+                    target_cid = colliding_cid if (colliding_cid and force) else cid
+                    card, jpath, created = TavernParser.upsert_character_card(
+                        target_cid,
+                        raw_item,
+                        characters_dir=target_dir,
+                    )
+                    srv_map[jpath.stem] = (card, jpath, TavernParser.get_card_updated_at(card, jpath))
+                    if created:
+                        added_count += 1
+                    else:
+                        updated_count += 1
+                    continue
+
+                # Existing card on PC
+                srv_card, srv_path, srv_ts = srv_map[cid]
+                srv_snap = TavernParser._card_compare_snapshot(srv_card)
+
+                changed_fields: Dict[str, Any] = {}
+                for fld in ("name", "description", "personality", "scenario", "first_mes", "mes_example", "visual_dna", "scenery_dna", "system_prompt"):
+                    if raw_item.get(fld) is not None:
+                        val = str(raw_item.get(fld) or "").strip()
+                        if val != srv_snap[fld]:
+                            changed_fields[fld] = val
+                if raw_item.get("is_male") is not None and bool(raw_item.get("is_male")) != srv_snap["is_male"]:
+                    changed_fields["is_male"] = bool(raw_item.get("is_male"))
+                if raw_item.get("tags") is not None:
+                    inc_tags = [str(t).strip() for t in (raw_item.get("tags") or []) if str(t).strip()]
+                    if inc_tags != srv_snap["tags"]:
+                        changed_fields["tags"] = inc_tags
+                if raw_item.get("avatar_base64"):
+                    changed_fields["avatar_base64"] = raw_item.get("avatar_base64")
+                    changed_fields["avatar_filename"] = raw_item.get("avatar_filename")
+
+                if not changed_fields:
+                    continue
+                if res_mode == "prefer_server":
+                    continue
+
+                if force or _versions_match(base_ts, srv_ts):
+                    card, jpath, _ = TavernParser.upsert_character_card(
+                        cid,
+                        changed_fields,
+                        characters_dir=target_dir,
+                    )
+                    srv_map[cid] = (card, jpath, TavernParser.get_card_updated_at(card, jpath))
+                    updated_count += 1
+                else:
+                    # Only emit conflicts for fields where both sides hold differing non-empty values;
+                    # fill empty server fields cleanly without losing user data.
+                    safe_fill: Dict[str, Any] = {}
+                    for fld, cli_val in changed_fields.items():
+                        if fld in ("avatar_base64", "avatar_filename"):
+                            conflicts.append({
+                                "entity_type": "character",
+                                "entity_id": cid,
+                                "field": "avatar",
+                                "item_name": f"Персонаж ({srv_card.name}): аватар",
+                                "old_value": "(аватар на ПК)",
+                                "new_value": "(новый аватар с телефона)",
+                                "server_updated_at": srv_ts or None,
+                                "client_updated_at": cli_ts or None,
+                            })
+                            continue
+                        srv_val = srv_snap.get(fld)
+                        if (isinstance(srv_val, str) and not srv_val) or (isinstance(srv_val, list) and not srv_val):
+                            safe_fill[fld] = cli_val
+                        elif isinstance(cli_val, str) and not cli_val:
+                            continue
+                        else:
+                            conflicts.append({
+                                "entity_type": "character",
+                                "entity_id": cid,
+                                "field": fld,
+                                "item_name": f"Персонаж ({srv_card.name}): {fld}",
+                                "old_value": ", ".join(srv_val) if isinstance(srv_val, list) else str(srv_val),
+                                "new_value": ", ".join(cli_val) if isinstance(cli_val, list) else str(cli_val),
+                                "server_updated_at": srv_ts or None,
+                                "client_updated_at": cli_ts or None,
+                            })
+                    if safe_fill:
+                        card, jpath, _ = TavernParser.upsert_character_card(
+                            cid,
+                            safe_fill,
+                            characters_dir=target_dir,
+                        )
+                        srv_map[cid] = (card, jpath, TavernParser.get_card_updated_at(card, jpath))
+                        updated_count += 1
+
+            final_map = _scan_map()
+            final_tombstones = TavernParser.load_character_tombstones()
+            return {
+                "added_count": added_count,
+                "updated_count": updated_count,
+                "deleted_count": deleted_count,
+                "conflicts": conflicts,
+                "cards": [(c, p, ts) for c, p, ts in final_map.values()],
+                "deleted_ids": sorted(final_tombstones.keys()),
+            }
 
 
 save_card_companions = TavernParser.save_card_companions

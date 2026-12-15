@@ -105,7 +105,13 @@ class CharacterSummary(BaseModel):
     personality: Optional[str] = None
     scenario: Optional[str] = None
     first_mes: Optional[str] = None
+    mes_example: Optional[str] = None
+    visual_dna: Optional[str] = None
+    scenery_dna: Optional[str] = None
+    system_prompt: Optional[str] = None
+    is_male: Optional[bool] = None
     tags: List[str] = Field(default_factory=list)
+    updated_at: Optional[str] = None
 
 
 class SendMessageRequest(BaseModel):
@@ -434,4 +440,238 @@ class SyncSessionResponse(BaseModel):
     added_count: int = 0
     message: str = ""
     messages: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+# ─── Stage 1: User Profile, RP Personas, Knowledge & Characters Sync ───
+
+class SyncConflictItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    entity_type: str
+    entity_id: str
+    field: str
+    item_name: str
+    old_value: str
+    new_value: str
+    server_updated_at: Optional[str] = None
+    client_updated_at: Optional[str] = None
+
+
+class AssistantUserProfilePayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = "Пользователь"
+    bio: str = ""
+    avatar_url: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class AssistantUserSyncItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: Optional[str] = None
+    bio: Optional[str] = None
+    avatar_base64: Optional[str] = None
+    avatar_filename: Optional[str] = None
+    updated_at: Optional[str] = None
+    base_updated_at: Optional[str] = None
+    force_overwrite: bool = False
+    force_fields: List[str] = Field(default_factory=list)
+
+
+class UserPersonaPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    name: str = "Игрок"
+    gender: str = "male"
+    avatar_url: Optional[str] = None
+    bio: str = ""
+    personality: str = ""
+    backstory: str = ""
+    inventory: str = ""
+    visual_dna: str = ""
+    outfit: str = ""
+    updated_at: Optional[str] = None
+    deleted: bool = False
+
+
+class UserPersonaSyncItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    name: Optional[str] = None
+    gender: Optional[str] = None
+    bio: Optional[str] = None
+    personality: Optional[str] = None
+    backstory: Optional[str] = None
+    inventory: Optional[str] = None
+    visual_dna: Optional[str] = None
+    outfit: Optional[str] = None
+    avatar_base64: Optional[str] = None
+    avatar_filename: Optional[str] = None
+    updated_at: Optional[str] = None
+    base_updated_at: Optional[str] = None
+    deleted: bool = False
+    force_overwrite: bool = False
+    force_fields: List[str] = Field(default_factory=list)
+
+
+class RpProfileSettingsPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    active_persona_id: str = "persona_default"
+    active_persona_updated_at: Optional[str] = None
+    personas: List[UserPersonaPayload] = Field(default_factory=list)
+    deleted_persona_ids: List[str] = Field(default_factory=list)
+
+
+class RpProfileSyncSettings(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    active_persona_id: Optional[str] = None
+    active_persona_updated_at: Optional[str] = None
+    active_persona_base_updated_at: Optional[str] = None
+    personas: List[UserPersonaSyncItem] = Field(default_factory=list)
+
+
+class UserKnowledgeFactItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: Optional[Any] = None
+    fact: str = ""
+    category: str = "general"
+
+
+class UserKnowledgeSummaryPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    editable_summary: str = ""
+    dossier_context: str = ""
+    dossier_sections: Dict[str, str] = Field(default_factory=dict)
+    facts: List[UserKnowledgeFactItem] = Field(default_factory=list)
+
+
+class ProfileResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    assistant_user: AssistantUserProfilePayload = Field(default_factory=AssistantUserProfilePayload)
+    assistant_name: str = "Элария"
+    rp_settings: RpProfileSettingsPayload = Field(default_factory=RpProfileSettingsPayload)
+    user_knowledge: UserKnowledgeSummaryPayload = Field(default_factory=UserKnowledgeSummaryPayload)
+
+
+class ProfileSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    assistant_user: Optional[AssistantUserSyncItem] = None
+    rp_settings: Optional[RpProfileSyncSettings] = None
+    knowledge_summary: Optional[str] = None
+    knowledge_force_overwrite: bool = False
+    resolution: Literal["manual", "prefer_client", "prefer_server"] = "manual"
+
+
+class ProfileSyncResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    success: bool = True
+    applied_count: int = 0
+    conflicts: List[SyncConflictItem] = Field(default_factory=list)
+    profile: ProfileResponse
+
+
+class CharacterCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: Optional[str] = None
+    name: str
+    author: Optional[str] = None
+    description: str = ""
+    personality: str = ""
+    scenario: str = ""
+    first_mes: str = ""
+    mes_example: str = ""
+    visual_dna: str = ""
+    scenery_dna: str = ""
+    system_prompt: str = ""
+    is_male: Optional[bool] = None
+    tags: List[str] = Field(default_factory=list)
+    avatar_base64: Optional[str] = None
+    avatar_filename: Optional[str] = None
+
+
+class CharacterUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: Optional[str] = None
+    author: Optional[str] = None
+    description: Optional[str] = None
+    personality: Optional[str] = None
+    scenario: Optional[str] = None
+    first_mes: Optional[str] = None
+    mes_example: Optional[str] = None
+    visual_dna: Optional[str] = None
+    scenery_dna: Optional[str] = None
+    system_prompt: Optional[str] = None
+    is_male: Optional[bool] = None
+    tags: Optional[List[str]] = None
+    avatar_base64: Optional[str] = None
+    avatar_filename: Optional[str] = None
+    updated_at: Optional[str] = None
+    base_updated_at: Optional[str] = None
+    force_overwrite: bool = False
+
+
+class CharacterSyncItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    name: Optional[str] = None
+    author: Optional[str] = None
+    description: Optional[str] = None
+    personality: Optional[str] = None
+    scenario: Optional[str] = None
+    first_mes: Optional[str] = None
+    mes_example: Optional[str] = None
+    visual_dna: Optional[str] = None
+    scenery_dna: Optional[str] = None
+    system_prompt: Optional[str] = None
+    is_male: Optional[bool] = None
+    tags: Optional[List[str]] = None
+    avatar_base64: Optional[str] = None
+    avatar_filename: Optional[str] = None
+    updated_at: Optional[str] = None
+    base_updated_at: Optional[str] = None
+    deleted: bool = False
+    force_overwrite: bool = False
+
+
+class CharacterSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    characters: List[CharacterSyncItem] = Field(default_factory=list)
+    resolution: Literal["manual", "prefer_client", "prefer_server"] = "manual"
+
+
+class CharacterMutationResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    success: bool = True
+    character_id: str
+    message: str = ""
+    character: Optional[CharacterSummary] = None
+    conflicts: List[SyncConflictItem] = Field(default_factory=list)
+
+
+class CharacterSyncResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    success: bool = True
+    added_count: int = 0
+    updated_count: int = 0
+    deleted_count: int = 0
+    conflicts: List[SyncConflictItem] = Field(default_factory=list)
+    characters: List[CharacterSummary] = Field(default_factory=list)
+    deleted_ids: List[str] = Field(default_factory=list)
+
 

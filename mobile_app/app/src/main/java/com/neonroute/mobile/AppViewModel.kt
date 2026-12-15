@@ -11,7 +11,13 @@ import com.neonroute.mobile.data.ApiHttpException
 import com.neonroute.mobile.data.ArtGalleryItemDto
 import com.neonroute.mobile.data.ArtModelItemDto
 import com.neonroute.mobile.data.ArtProgressResponse
+import com.neonroute.mobile.data.AssistantUserSyncItemDto
+import com.neonroute.mobile.data.CachedAssistantUser
+import com.neonroute.mobile.data.CachedCharacterEntry
+import com.neonroute.mobile.data.CachedUserPersona
 import com.neonroute.mobile.data.CharacterSummaryDto
+import com.neonroute.mobile.data.CharacterSyncItemDto
+import com.neonroute.mobile.data.CharacterSyncRequestDto
 import com.neonroute.mobile.data.ChatMessageDto
 import com.neonroute.mobile.data.CloudConfigHelpers
 import com.neonroute.mobile.data.CloudDirectClient
@@ -24,18 +30,25 @@ import com.neonroute.mobile.data.GenerateArtRequest
 import com.neonroute.mobile.data.ImageActions
 import com.neonroute.mobile.data.LocalSessionCache
 import com.neonroute.mobile.data.NeonRouteApi
+import com.neonroute.mobile.data.ProfileSyncRequestDto
 import com.neonroute.mobile.data.RegenerateRequest
 import com.neonroute.mobile.data.RoutingMode
+import com.neonroute.mobile.data.RpProfileSyncSettingsDto
 import com.neonroute.mobile.data.RpgParsedPayload
 import com.neonroute.mobile.data.SendMessageRequest
+import com.neonroute.mobile.data.SessionCastResponseDto
 import com.neonroute.mobile.data.SessionDetailResponse
 import com.neonroute.mobile.data.SessionSummaryDto
 import com.neonroute.mobile.data.SseChatEvent
+import com.neonroute.mobile.data.SyncConflictItemDto
 import com.neonroute.mobile.data.SyncSessionMessageDto
 import com.neonroute.mobile.data.SyncSessionRequest
 import com.neonroute.mobile.data.SystemStatusResponse
 import com.neonroute.mobile.data.UnauthorizedException
+import com.neonroute.mobile.data.UserKnowledgeSummaryDto
+import com.neonroute.mobile.data.UserPersonaSyncItemDto
 import com.neonroute.mobile.data.VoiceAudioManager
+import com.neonroute.mobile.ui.components.syncConflictKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -84,6 +97,14 @@ data class MainUiState(
     val activeArtModelId: String = "auto",
     val isSwitchingArtModel: Boolean = false,
     val characters: List<CharacterSummaryDto> = emptyList(),
+    val activeChatMode: String = "assistant",
+    val assistantUser: CachedAssistantUser = CachedAssistantUser(),
+    val rpPersonas: List<CachedUserPersona> = listOf(CachedUserPersona()),
+    val activePersonaId: String = "persona_default",
+    val userKnowledge: UserKnowledgeSummaryDto = UserKnowledgeSummaryDto(),
+    val activeSessionCast: SessionCastResponseDto? = null,
+    val pendingSyncConflicts: List<SyncConflictItemDto> = emptyList(),
+    val isResolvingConflicts: Boolean = false,
     val galleryItems: List<ArtGalleryItemDto> = emptyList(),
     val systemStatus: SystemStatusResponse? = null,
     val attachedDocuments: List<DocumentUploadResponse> = emptyList(),
@@ -92,7 +113,8 @@ data class MainUiState(
 )
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
-    val connectionStore = ConnectionStore(application)
+    val connectionStore: ConnectionStore =
+        (application as? NeonRouteApplication)?.connectionStore ?: ConnectionStore(application)
     val sessionCache = LocalSessionCache(application)
     val voiceManager = VoiceAudioManager(application)
     val cloudClient = CloudDirectClient()
@@ -108,7 +130,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             cloudSettings = initialCloud,
             selectedAspectRatio = initialCloud.cloudImageAspectRatio.ifBlank { "auto" },
             sessions = initialCachedSnapshot.sessions,
-            pendingSyncCount = sessionCache.getPendingSyncEntries().size,
+            characters = initialCachedSnapshot.characters.filterNot { it.deleted }.map { it.toSummaryDto() },
+            activeChatMode = sessionCache.getActiveChatMode(),
+            assistantUser = initialCachedSnapshot.assistantUser,
+            rpPersonas = initialCachedSnapshot.rpPersonas.filterNot { it.deleted },
+            activePersonaId = initialCachedSnapshot.activePersonaId,
+            userKnowledge = initialCachedSnapshot.userKnowledge,
+            pendingSyncCount = computePendingSyncCount(),
             syncStatusText = when {
                 initialCloud.routingMode == RoutingMode.DIRECT_CLOUD -> "Автономный облачный режим"
                 initialConfig != null -> "Проверка связи с ПК..."
@@ -123,8 +151,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         connectionStore = connectionStore,
         onUnauthorized = { handlePcUnauthorized() },
     )
-
-    val imageLoader = api.createImageLoader(application)
 
     private var streamJob: Job? = null
     private var eventsJob: Job? = null
@@ -433,6 +459,114 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun computePendingSyncCount(): Int {
+        val snap = sessionCache.getSnapshot()
+        val sessCount = sessionCache.getPendingSyncEntries().size
+        val profileCount = (if (snap.assistantUser.pendingSync) 1 else 0) +
+            (if (snap.activePersonaPendingSync) 1 else 0) +
+            snap.rpPersonas.count { it.pendingSync }
+        val charCount = snap.characters.count { it.pendingSync }
+        return sessCount + profileCount + charCount
+    }
+
+    private fun refreshCachedProfileAndCharactersState() {
+        val snap = sessionCache.getSnapshot()
+        _uiState.update {
+            it.copy(
+                activeChatMode = sessionCache.getActiveChatMode(),
+                assistantUser = snap.assistantUser,
+                rpPersonas = snap.rpPersonas.filterNot { p -> p.deleted },
+                activePersonaId = snap.activePersonaId,
+                userKnowledge = snap.userKnowledge,
+                characters = snap.characters.filterNot { c -> c.deleted }.map { c -> c.toSummaryDto() },
+                pendingSyncCount = computePendingSyncCount(),
+            )
+        }
+    }
+
+    fun setActiveChatMode(mode: String) {
+        val norm = if (mode.equals("roleplay", ignoreCase = true)) "roleplay" else "assistant"
+        sessionCache.setActiveChatMode(norm)
+        _uiState.update { it.copy(activeChatMode = norm) }
+        if (shouldUsePcServer()) {
+            viewModelScope.launch {
+                runCatching { api.setMode(norm) }.onSuccess { res ->
+                    val label = if (res.activeMode == "roleplay") "РП-чат" else "Ассистент"
+                    _uiState.update { it.copy(snackbarMessage = "Режим ПК и APK: $label") }
+                }
+            }
+        }
+    }
+
+    fun saveLocalAssistantProfile(name: String, bio: String, localAvatarPath: String? = null) {
+        sessionCache.saveLocalAssistantUser(name = name, bio = bio, localAvatarPath = localAvatarPath)
+        refreshCachedProfileAndCharactersState()
+        if (shouldUsePcServer()) {
+            viewModelScope.launch {
+                val resolved = connectionStore.config.value?.activeBaseUrl.orEmpty()
+                if (resolved.isNotEmpty()) syncPendingSessionsAndCloudInternal(resolved)
+            }
+        }
+    }
+
+    fun saveLocalPersona(persona: CachedUserPersona, setAsActive: Boolean = false) {
+        sessionCache.saveLocalPersona(persona, markPendingSync = true)
+        if (setAsActive) {
+            sessionCache.setActivePersona(persona.id)
+        }
+        refreshCachedProfileAndCharactersState()
+        if (shouldUsePcServer()) {
+            viewModelScope.launch {
+                val resolved = connectionStore.config.value?.activeBaseUrl.orEmpty()
+                if (resolved.isNotEmpty()) syncPendingSessionsAndCloudInternal(resolved)
+            }
+        }
+    }
+
+    fun deleteLocalPersona(personaId: String) {
+        sessionCache.deleteLocalPersona(personaId)
+        refreshCachedProfileAndCharactersState()
+        if (shouldUsePcServer()) {
+            viewModelScope.launch {
+                val resolved = connectionStore.config.value?.activeBaseUrl.orEmpty()
+                if (resolved.isNotEmpty()) syncPendingSessionsAndCloudInternal(resolved)
+            }
+        }
+    }
+
+    fun selectActivePersona(personaId: String) {
+        sessionCache.setActivePersona(personaId)
+        refreshCachedProfileAndCharactersState()
+        if (shouldUsePcServer()) {
+            viewModelScope.launch {
+                val resolved = connectionStore.config.value?.activeBaseUrl.orEmpty()
+                if (resolved.isNotEmpty()) syncPendingSessionsAndCloudInternal(resolved)
+            }
+        }
+    }
+
+    fun saveLocalCharacter(entry: CachedCharacterEntry) {
+        sessionCache.saveLocalCharacter(entry, markPendingSync = true)
+        refreshCachedProfileAndCharactersState()
+        if (shouldUsePcServer()) {
+            viewModelScope.launch {
+                val resolved = connectionStore.config.value?.activeBaseUrl.orEmpty()
+                if (resolved.isNotEmpty()) syncPendingSessionsAndCloudInternal(resolved)
+            }
+        }
+    }
+
+    fun deleteLocalCharacter(characterId: String) {
+        sessionCache.deleteLocalCharacter(characterId)
+        refreshCachedProfileAndCharactersState()
+        if (shouldUsePcServer()) {
+            viewModelScope.launch {
+                val resolved = connectionStore.config.value?.activeBaseUrl.orEmpty()
+                if (resolved.isNotEmpty()) syncPendingSessionsAndCloudInternal(resolved)
+            }
+        }
+    }
+
     private suspend fun syncPendingSessionsAndCloudInternal(resolvedUrl: String) {
         _uiState.update { it.copy(isSyncingCloud = true) }
         val hostLabel = extractHostLabel(resolvedUrl)
@@ -493,19 +627,304 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        val leftPending = sessionCache.getPendingSyncEntries().size
+        val collectedConflicts = mutableListOf<SyncConflictItemDto>()
+        var profileSynced = false
+        var charsSynced = false
+
+        runCatching {
+            val profileConflicts = syncProfileWithServerInternal(forceSelectedKeys = null)
+            collectedConflicts += profileConflicts
+            profileSynced = true
+        }
+
+        runCatching {
+            val charConflicts = syncCharactersWithServerInternal(forceSelectedKeys = null)
+            collectedConflicts += charConflicts
+            charsSynced = true
+        }
+
+        refreshCachedProfileAndCharactersState()
+        val leftPending = computePendingSyncCount()
         val statusParts = mutableListOf("Подключено к ПК: $hostLabel")
-        if (memorySynced) statusParts.add("Память обновлена")
-        if (syncedOkCount > 0) statusParts.add("Синхр. чатов: $syncedOkCount")
+        if (memorySynced || profileSynced) statusParts.add("Профиль/память обновлены")
+        if (charsSynced) statusParts.add("Персонажи синхр.")
+        if (syncedOkCount > 0) statusParts.add("Чатов: $syncedOkCount")
         if (leftPending > 0) statusParts.add("В очереди: $leftPending")
 
         _uiState.update {
             it.copy(
                 isSyncingCloud = false,
                 pendingSyncCount = leftPending,
+                pendingSyncConflicts = collectedConflicts,
                 syncStatusText = statusParts.joinToString(" • "),
             )
         }
+    }
+
+    private suspend fun syncProfileWithServerInternal(
+        forceSelectedKeys: Set<String>?,
+    ): List<SyncConflictItemDto> {
+        val snap = sessionCache.getSnapshot()
+        val hasLocalPending = snap.assistantUser.pendingSync ||
+            snap.activePersonaPendingSync ||
+            snap.rpPersonas.any { it.pendingSync }
+
+        if (!hasLocalPending && forceSelectedKeys == null) {
+            val serverProfile = api.getProfile()
+            sessionCache.applyServerProfile(serverProfile, preservePendingLocal = true)
+            return emptyList()
+        }
+
+        val asstForceFields = mutableListOf<String>()
+        if (forceSelectedKeys != null) {
+            if ("assistant_user::assistant_user::name" in forceSelectedKeys) asstForceFields += "name"
+            if ("assistant_user::assistant_user::bio" in forceSelectedKeys) asstForceFields += "bio"
+        }
+
+        val asstItem = if (snap.assistantUser.pendingSync) {
+            val avB64 = withContext(Dispatchers.IO) { encodeLocalFilePath(snap.assistantUser.avatarPath) }
+            AssistantUserSyncItemDto(
+                name = snap.assistantUser.name,
+                bio = snap.assistantUser.bio,
+                avatarBase64 = avB64?.first,
+                avatarFilename = avB64?.second,
+                updatedAt = snap.assistantUser.updatedAt.ifBlank { null },
+                baseUpdatedAt = snap.assistantUser.baseUpdatedAt,
+                forceFields = asstForceFields,
+            )
+        } else null
+
+        val pendingPersonas = snap.rpPersonas.filter { it.pendingSync }
+        val personaItems = withContext(Dispatchers.IO) {
+            pendingPersonas.map { p ->
+                val forceWhole = forceSelectedKeys != null && forceSelectedKeys.any {
+                    it.startsWith("rp_persona::${p.id}::")
+                }
+                val forceFields = if (forceSelectedKeys != null) {
+                    forceSelectedKeys
+                        .filter { it.startsWith("rp_persona::${p.id}::") }
+                        .map { it.substringAfterLast("::") }
+                } else emptyList()
+                val avB64 = if (!p.deleted) encodeLocalFilePath(p.avatarPath) else null
+                UserPersonaSyncItemDto(
+                    id = p.id,
+                    name = p.name,
+                    gender = p.gender,
+                    bio = p.bio,
+                    personality = p.personality,
+                    backstory = p.backstory,
+                    inventory = p.inventory,
+                    visualDna = p.visualDna,
+                    outfit = p.outfit,
+                    avatarBase64 = avB64?.first,
+                    avatarFilename = avB64?.second,
+                    updatedAt = p.updatedAt.ifBlank { null },
+                    baseUpdatedAt = p.baseUpdatedAt,
+                    deleted = p.deleted,
+                    forceOverwrite = forceWhole,
+                    forceFields = forceFields,
+                )
+            }
+        }
+
+        val rpSync = if (personaItems.isNotEmpty() || snap.activePersonaPendingSync) {
+            RpProfileSyncSettingsDto(
+                activePersonaId = snap.activePersonaId,
+                activePersonaUpdatedAt = snap.activePersonaUpdatedAt.ifBlank { null },
+                activePersonaBaseUpdatedAt = snap.activePersonaBaseUpdatedAt,
+                personas = personaItems,
+            )
+        } else null
+
+        val resp = api.syncProfile(
+            ProfileSyncRequestDto(
+                assistantUser = asstItem,
+                rpSettings = rpSync,
+                resolution = "manual",
+            )
+        )
+
+        val conflictEntityIds = resp.conflicts.map { it.entityId }.toSet()
+        val clearAsst = snap.assistantUser.pendingSync && "assistant_user" !in conflictEntityIds
+        val clearedPersonaIds = pendingPersonas
+            .map { it.id }
+            .filterNot { it in conflictEntityIds }
+            .toSet()
+
+        sessionCache.clearPendingFlagsForEntities(
+            clearAssistantUser = clearAsst,
+            personaIds = clearedPersonaIds,
+        )
+        sessionCache.applyServerProfile(
+            resp.profile,
+            preservePendingLocal = resp.conflicts.isNotEmpty(),
+        )
+        return resp.conflicts
+    }
+
+    private suspend fun syncCharactersWithServerInternal(
+        forceSelectedKeys: Set<String>?,
+    ): List<SyncConflictItemDto> {
+        val pendingChars = sessionCache.getPendingCharacters()
+        if (pendingChars.isEmpty() && forceSelectedKeys == null) {
+            val serverChars = api.listCharacters()
+            sessionCache.applyServerCharacters(serverChars, preservePendingLocal = true)
+            return emptyList()
+        }
+
+        val syncItems = withContext(Dispatchers.IO) {
+            pendingChars.map { c ->
+                val forceChar = forceSelectedKeys != null && forceSelectedKeys.any {
+                    it.startsWith("character::${c.id}::")
+                }
+                val avB64 = if (!c.deleted) encodeLocalFilePath(c.localAvatarPath) else null
+                CharacterSyncItemDto(
+                    id = c.id,
+                    name = c.name,
+                    author = c.author,
+                    description = c.description,
+                    personality = c.personality,
+                    scenario = c.scenario,
+                    firstMes = c.firstMes,
+                    mesExample = c.mesExample,
+                    visualDna = c.visualDna,
+                    sceneryDna = c.sceneryDna,
+                    systemPrompt = c.systemPrompt,
+                    isMale = c.isMale,
+                    tags = c.tags,
+                    avatarBase64 = avB64?.first,
+                    avatarFilename = avB64?.second,
+                    updatedAt = c.updatedAt.ifBlank { null },
+                    baseUpdatedAt = c.baseUpdatedAt,
+                    deleted = c.deleted,
+                    forceOverwrite = forceChar,
+                )
+            }
+        }
+
+        val resp = api.syncCharacters(
+            CharacterSyncRequestDto(characters = syncItems, resolution = "manual")
+        )
+        val conflictIds = resp.conflicts.map { it.entityId }.toSet()
+        val clearedCharIds = pendingChars.map { it.id }.filterNot { it in conflictIds }.toSet()
+        sessionCache.clearPendingFlagsForEntities(characterIds = clearedCharIds)
+        sessionCache.applyServerCharacters(
+            serverCharacters = resp.characters,
+            deletedIds = resp.deletedIds,
+            preservePendingLocal = resp.conflicts.isNotEmpty(),
+        )
+        return resp.conflicts
+    }
+
+    fun resolveSyncConflicts(selectedKeys: Set<String>) {
+        val currentConflicts = _uiState.value.pendingSyncConflicts
+        if (currentConflicts.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isResolvingConflicts = true) }
+            try {
+                val hasProfileConflicts = currentConflicts.any {
+                    it.entityType == "assistant_user" || it.entityType == "rp_persona" || it.entityType == "user_knowledge"
+                }
+                val hasCharConflicts = currentConflicts.any { it.entityType == "character" }
+                val remaining = mutableListOf<SyncConflictItemDto>()
+
+                if (hasProfileConflicts) {
+                    val unselectedProfileIds = currentConflicts
+                        .filter { it.entityType == "rp_persona" && syncConflictKey(it) !in selectedKeys }
+                        .map { it.entityId }
+                        .toSet()
+                    val unselectedAsst = currentConflicts
+                        .any { it.entityType == "assistant_user" && syncConflictKey(it) !in selectedKeys } &&
+                        currentConflicts.none { it.entityType == "assistant_user" && syncConflictKey(it) in selectedKeys }
+                    if (unselectedAsst || unselectedProfileIds.isNotEmpty()) {
+                        sessionCache.clearPendingFlagsForEntities(
+                            clearAssistantUser = unselectedAsst,
+                            personaIds = unselectedProfileIds,
+                        )
+                    }
+                    remaining += syncProfileWithServerInternal(forceSelectedKeys = selectedKeys)
+                    if (remaining.none { it.entityType == "assistant_user" || it.entityType == "rp_persona" }) {
+                        sessionCache.clearPendingFlagsForEntities(
+                            clearAssistantUser = true,
+                            personaIds = currentConflicts.filter { it.entityType == "rp_persona" }.map { it.entityId }.toSet(),
+                        )
+                        sessionCache.applyServerProfile(api.getProfile(), preservePendingLocal = false)
+                    }
+                }
+
+                if (hasCharConflicts) {
+                    val unselectedCharIds = currentConflicts
+                        .filter { it.entityType == "character" && syncConflictKey(it) !in selectedKeys }
+                        .map { it.entityId }
+                        .toSet()
+                    if (unselectedCharIds.isNotEmpty()) {
+                        sessionCache.clearPendingFlagsForEntities(characterIds = unselectedCharIds)
+                    }
+                    remaining += syncCharactersWithServerInternal(forceSelectedKeys = selectedKeys)
+                    if (remaining.none { it.entityType == "character" }) {
+                        sessionCache.clearPendingFlagsForEntities(
+                            characterIds = currentConflicts.filter { it.entityType == "character" }.map { it.entityId }.toSet(),
+                        )
+                        sessionCache.applyServerCharacters(api.listCharacters(), preservePendingLocal = false)
+                    }
+                }
+
+                refreshCachedProfileAndCharactersState()
+                _uiState.update {
+                    it.copy(
+                        isResolvingConflicts = false,
+                        pendingSyncConflicts = remaining,
+                        snackbarMessage = if (remaining.isEmpty()) "Конфликты синхронизации разрешены" else "Остались неразрешённые конфликты",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isResolvingConflicts = false,
+                        snackbarMessage = "Ошибка разрешения конфликтов: ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissSyncConflictsKeepServer() {
+        val currentConflicts = _uiState.value.pendingSyncConflicts
+        if (currentConflicts.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isResolvingConflicts = true) }
+            runCatching {
+                val clearAsst = currentConflicts.any { it.entityType == "assistant_user" }
+                val personaIds = currentConflicts.filter { it.entityType == "rp_persona" }.map { it.entityId }.toSet()
+                val charIds = currentConflicts.filter { it.entityType == "character" }.map { it.entityId }.toSet()
+                sessionCache.clearPendingFlagsForEntities(
+                    clearAssistantUser = clearAsst,
+                    personaIds = personaIds,
+                    characterIds = charIds,
+                )
+                if (shouldUsePcServer()) {
+                    sessionCache.applyServerProfile(api.getProfile(), preservePendingLocal = false)
+                    sessionCache.applyServerCharacters(api.listCharacters(), preservePendingLocal = false)
+                }
+            }
+            refreshCachedProfileAndCharactersState()
+            _uiState.update {
+                it.copy(
+                    isResolvingConflicts = false,
+                    pendingSyncConflicts = emptyList(),
+                    snackbarMessage = "Оставлена версия ПК",
+                )
+            }
+        }
+    }
+
+    private fun encodeLocalFilePath(rawPath: String?): Pair<String, String>? {
+        val clean = rawPath?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        val path = if (clean.startsWith("file://")) Uri.parse(clean).path.orEmpty() else clean
+        val f = File(path)
+        if (!f.isFile || f.length() <= 0L) return null
+        return Base64.encodeToString(f.readBytes(), Base64.NO_WRAP) to f.name
     }
 
     private fun encodeLocalImageIfNeeded(imageUrl: String?): Pair<String, String>? {
@@ -622,11 +1041,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             stopArtProgressPolling()
             val cached = sessionCache.getCachedSessionDetail(sessionId)
             if (cached != null) {
+                val cachedCast = if (cached.mode == "roleplay") sessionCache.getSessionCast(sessionId) else null
                 _uiState.update {
                     it.copy(
                         activeSession = cached,
                         messages = cached.messages,
                         sceneBackgroundUrl = if (cached.mode == "roleplay") cached.sceneBackgroundUrl else null,
+                        activeSessionCast = cachedCast,
                         artStatusBanner = null,
                         artProgress = null,
                         attachedDocuments = emptyList(),
@@ -661,6 +1082,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 refreshArtModels(detail.id)
                 if (detail.mode != "roleplay") {
                     refreshLlmModels(detail.mode)
+                } else {
+                    refreshSessionCast(detail.id)
                 }
                 subscribeToSessionEvents(sessionId)
             } catch (_: UnauthorizedException) {
@@ -979,6 +1402,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val cloud = connectionStore.cloudSettings.value
+        val snap = sessionCache.getSnapshot()
+        val activePersona = sessionCache.getActivePersona()
+        val cachedSess = snap.sessionDetails[sessionId]
+        val charId = cachedSess?.characterId
+        val activeChar = if (mode.equals("roleplay", ignoreCase = true) && !charId.isNullOrBlank()) {
+            snap.characters.firstOrNull { !it.deleted && it.id == charId }?.toSummaryDto()
+        } else null
         val flow = cloudClient.streamChat(
             history = historyIncludingUser,
             mode = mode,
@@ -987,6 +1417,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             baseUrl = cloud.cloudLlmBaseUrl,
             apiKey = cloud.activeLlmApiKey,
             modelId = cloud.cloudLlmModelId,
+            userName = snap.assistantUser.name,
+            userBio = snap.assistantUser.bio,
+            activePersona = activePersona,
+            characterCard = activeChar,
         )
         collectChatStream(sessionId, placeholderId, flow, isCloudDirect = true, historyBeforeReply = historyIncludingUser)
     }
@@ -1636,12 +2070,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshSessionCast(sessionId: String? = _uiState.value.activeSession?.id) {
+        val sid = sessionId?.takeIf { it.isNotBlank() } ?: return
+        if (!shouldUsePcServer()) {
+            _uiState.update { it.copy(activeSessionCast = sessionCache.getSessionCast(sid)) }
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                val cast = api.getSessionCast(sid)
+                sessionCache.saveSessionCast(sid, cast)
+                if (_uiState.value.activeSession?.id == sid) {
+                    _uiState.update { it.copy(activeSessionCast = cast) }
+                }
+            }
+        }
+    }
+
     fun refreshCharacters() {
-        if (!shouldUsePcServer()) return
+        if (!shouldUsePcServer()) {
+            _uiState.update { it.copy(characters = sessionCache.getCharacterSummaries()) }
+            return
+        }
         viewModelScope.launch {
             runCatching {
                 val list = api.listCharacters()
-                _uiState.update { it.copy(characters = list) }
+                sessionCache.applyServerCharacters(list, preservePendingLocal = true)
+                _uiState.update { it.copy(characters = sessionCache.getCharacterSummaries()) }
             }
         }
     }
