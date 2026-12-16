@@ -126,22 +126,72 @@ def test_task_lifecycle_translation_guards_and_cached_greeting(qapp):
         host.deleteLater()
 
 
-def test_engineer_controller_ephemeral_doc_and_mode_check(qapp):
+def test_engineer_controller_mode_dispatch_and_text_finish(qapp):
     class DummyEngHost(QWidget, EngineerControllerMixin):
         def __init__(self):
             super().__init__()
-            self.current_session = {"mode": "engineer"}
+            self.current_session = {"id": "sess_ctrl", "mode": "engineer", "messages": []}
             self.btn_engine_mode = MagicMock()
             self.btn_engine_mode.isChecked.return_value = True
+            self._active_tasks = {}
+            self.task_queue = MagicMock()
+            self._status = MagicMock()
+            self.app_config = {}
+            self.lm_client = MagicMock()
+            self.messages_appended = []
+            self.synced = []
+
+        def statusBar(self):
+            return self._status
+
+        def _append_message(self, sender, text, is_user=False, avatar_path=None):
+            self.messages_appended.append((sender, text, is_user))
+            return MagicMock()
+
+        def _sync_turn(self, role, content, replace_last=False):
+            self.synced.append((role, content, replace_last))
+
+        def _scroll_to_bottom(self):
+            pass
 
     host = DummyEngHost()
     try:
         assert host.is_engineer_mode_active() is True
         assert host._is_engineering_session() is True
-        assert host._is_ephemeral_doc_request("сделай excel таблицу") is True
-        assert host._is_ephemeral_doc_request("напиши веб-сервер на fastapi") is False
+        assert not hasattr(host, "_is_ephemeral_doc_request")
+
+        # Эвристики (например "отчёт" / "аудит") не подменяют явно переданный is_analysis
+        ok = host._dispatch_ephemeral_doc_worker(
+            task_prompt="Подготовь отчёт по аудиту services/assistant_prompt_builder.py",
+            is_analysis=True,
+        )
+        assert ok is True
+        t1 = host.task_queue.enqueue.call_args[0][0]
+        assert t1.kwargs["is_analysis"] is True
+        assert t1.metadata["is_analysis"] is True
+        assert t1.metadata["is_ephemeral_doc"] is True
+        assert "assistant_prompt_builder.py" in t1.kwargs["hint"]
+
+        ok2 = host._dispatch_ephemeral_doc_worker(
+            task_prompt="Проанализируй services/assistant_prompt_builder.py",
+            is_analysis=False,
+        )
+        assert ok2 is True
+        t2 = host.task_queue.enqueue.call_args[0][0]
+        assert t2.kwargs["is_analysis"] is False
+
+        # Штатный текстовый финал (success=True, artifact_path=None, is_analysis=False)
+        task_fin = MagicMock()
+        task_fin.metadata = {"is_analysis": False, "bubble": None}
+        host._handle_engineer_task_finished(
+            task_fin,
+            {"success": True, "artifact_path": None, "summary": "Аудит завершён: замечаний нет.", "stderr": ""},
+        )
+        fin_text = host.messages_appended[-1][1]
+        assert "Не удалось выполнить задачу" not in fin_text
+        assert "Аудит завершён" in fin_text
+
         host.current_session = {"mode": "assistant"}
         assert host._is_engineering_session() is False
-        assert host._is_ephemeral_doc_request("сделай excel таблицу") is False
     finally:
         host.deleteLater()

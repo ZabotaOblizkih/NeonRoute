@@ -83,12 +83,14 @@ class EngineerPlanner:
             sys_prompt = get_engineer_system_prompt(artifact_format="cli", is_analysis=True)
             ana_target = "main.py"
             ana_planned: List[str] = []
-            m_hint = re.search(r'([\w\-]+\.(?:pyw?|xlsx|docx|pdf|csv|json|md|txt))', f"{context_hint} {task_prompt}", re.IGNORECASE)
+            m_hint = re.search(r'([\w\-./\\]+\.(?:pyw?|xlsx|docx|pdf|csv|json|md|txt))', f"{context_hint} {task_prompt}", re.IGNORECASE)
             if m_hint:
-                ana_target = Path(m_hint.group(1)).name.strip()
+                raw_t = m_hint.group(1).strip().replace("\\", "/")
+                ana_target = raw_t if "/" in raw_t else Path(raw_t).name
                 ana_planned = [ana_target]
-            elif context_hint and "." in Path(context_hint).name and len(Path(context_hint).name) < 80:
-                ana_target = Path(context_hint).name.strip()
+            elif context_hint and "." in Path(context_hint).name and len(context_hint.strip()) < 160:
+                raw_c = context_hint.strip().replace("\\", "/")
+                ana_target = raw_c if "/" in raw_c else Path(raw_c).name
                 ana_planned = [ana_target]
             return ArchitectPlan(
                 artifact_format="cli",

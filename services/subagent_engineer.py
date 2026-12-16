@@ -520,6 +520,59 @@ class SubagentEngineer:
         last_turn_diff = ""
         has_sent_start_status = False
 
+        extra_read_files: set[Path] = set(SandboxManager.get_extra_read_files())
+        is_audit_intent = bool(is_analysis or getattr(plan, "intent", None) in ("review", "analysis"))
+        if is_audit_intent and not extra_read_files:
+            repo_cands: List[str] = []
+            for raw_c in (context_hint, getattr(plan, "target_artifact", None), getattr(plan, "target_file", None)):
+                if raw_c and str(raw_c).strip() and str(raw_c).strip() not in repo_cands:
+                    repo_cands.append(str(raw_c).strip())
+            for m_p in re.findall(r'([\w\-./\\]+\.(?:pyw?|md|txt|json|csv|xlsx|docx|pdf))', task_prompt or "", re.IGNORECASE):
+                if m_p not in repo_cands:
+                    repo_cands.append(m_p)
+            for cand in repo_cands:
+                ws_cand = (ws_dir / Path(cand).name)
+                if ws_cand.is_file() or (ws_dir / cand.replace("\\", "/")).is_file():
+                    continue
+                resolved_repo = SandboxManager.resolve_repo_target(cand)
+                if resolved_repo is not None:
+                    extra_read_files.add(resolved_repo)
+                    break
+
+        if extra_read_files and not file_context:
+            from config import BASE_DIR
+            base_root = BASE_DIR.resolve()
+            repo_blocks: List[str] = []
+            for ef in sorted(extra_read_files):
+                try:
+                    rel_lbl = ef.relative_to(base_root).as_posix()
+                except Exception:
+                    rel_lbl = ef.name
+                try:
+                    raw_ef = ef.read_text(encoding="utf-8", errors="ignore")
+                    ef_lines = len(raw_ef.splitlines())
+                    if ef.suffix.lower() in (".py", ".pyw"):
+                        ef_skel = ASTSkeletonizer.skeletonize(raw_ef)
+                        repo_blocks.append(
+                            f"\n\n[КОНТЕКСТ ЦЕЛЕВОГО ФАЙЛА РЕПОЗИТОРИЯ (READ-ONLY): {rel_lbl} (всего {ef_lines} строк)]\n"
+                            f"```python\n{ef_skel}\n```\n"
+                            f"Для детального анализа используй <<TOOL:read_file filename=\"{rel_lbl}\" start_line=\"1\" max_lines=\"200\">>."
+                        )
+                    else:
+                        repo_blocks.append(
+                            f"\n\n[ЦЕЛЕВОЙ ФАЙЛ РЕПОЗИТОРИЯ (READ-ONLY): {rel_lbl} (всего {ef_lines} строк)]"
+                        )
+                except Exception as _e_ef:
+                    logger.warning(f"SubagentEngineer: не удалось проинспектировать repo-файл {ef}: {_e_ef}")
+            if repo_blocks:
+                repo_ctx_str = "".join(repo_blocks)
+                if isinstance(messages[1]["content"], list):
+                    for item in messages[1]["content"]:
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            item["text"] += repo_ctx_str
+                else:
+                    messages[1]["content"] += repo_ctx_str
+
         # === ВЕТКА ИНСПЕКЦИИ / REVIEW / GIT (БЕЗ ПЕРЕЗАПИСИ КОДА) ===
         # === ВЕТКА ИНСПЕКЦИИ / REVIEW / GIT (Делегировано в ReviewPipeline) ===
         _t_low = (task_prompt or "").lower()
@@ -795,7 +848,7 @@ class SubagentEngineer:
                 has_prior_read_only_actions = True
                 obs_chunks: List[str] = []
                 ro_mode = "analysis" if is_analysis else "engineer"
-                with SandboxManager.session_scope(active_sid):
+                with SandboxManager.session_scope(active_sid, extra_read_files=extra_read_files if extra_read_files else None):
                     for tc in read_only_calls:
                         ro_res = ToolEngine.execute_tool_call(tc, session_id=active_sid, mode=ro_mode)
                         status_lbl = "OK" if ro_res.success else "ERR"

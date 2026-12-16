@@ -235,174 +235,86 @@ class EngineerControllerMixin:
                         line_num = 0
                 inspector.show_error(Path(script_path).name, line_num, msg)
 
-    def _is_ephemeral_doc_request(self, user_query: str, has_vision: bool = False) -> bool:
-        if not self.is_engineer_mode_active():
-            return False
-        if has_vision or getattr(self, "current_mode", "assistant") == "roleplay":
-            return False
-        lower_t = (user_query or "").lower().strip()
-        if lower_t.startswith(('!art', '!арт', '!img', '!картинка')):
-            return False
-        from services.engineer_context import EngineerContext
-        return EngineerContext.detect_document_intent(user_query)["is_doc"]
-
     def _dispatch_ephemeral_doc_worker(
         self,
         task_prompt: str,
         attached_files: Optional[List[Path]] = None,
-        image_path: Optional[str] = None
+        image_path: Optional[str] = None,
+        is_analysis: Optional[bool] = None,
+        **kwargs,
     ) -> bool:
+        from config import BASE_DIR
         from ui.controllers.chat_flow_controller import _resolve_target_image
+        if is_analysis is None:
+            is_analysis = bool(kwargs.get("is_analysis", getattr(self, "_engineer_read_only_mode", False)))
+        else:
+            is_analysis = bool(is_analysis)
+
         if not image_path:
             has_image_attached = bool(attached_files and any(Path(f).suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp') for f in attached_files))
             has_mockup_keyword = any(k in task_prompt.lower() for k in ("макет", "скриншот", "картинк", "рисунок", "по фото", "образц"))
             if has_image_attached or has_mockup_keyword:
                 image_path = _resolve_target_image(task_prompt)
 
-        context_hint = ""
-        if attached_files:
-            context_hint = Path(attached_files[-1]).name
-        elif self.current_session and self.current_session.get("messages"):
-            for m in reversed(self.current_session["messages"]):
-                fps = m.get("file_paths", [])
-                if fps:
-                    context_hint = Path(fps[-1]).name
-                    break
-
-        if image_path and not context_hint:
-            context_hint = f"Макет: {Path(image_path).name}"
-
         active_sid = self.current_session.get("id") if getattr(self, "current_session", None) else None
         # Не меняем глобальное состояние SandboxManager в UI-потоке до старта воркера
         ws_dir = SandboxManager.get_workspace_dir()
-        target_path = None
-        doc_name = ""
-        action_name = ""
-        is_analysis = False
+        base_root = BASE_DIR.resolve()
+        context_hint = ""
 
-        from services.engineer_context import EngineerContext
-        doc_intent = EngineerContext.detect_document_intent(task_prompt)
-        is_doc_task = doc_intent["is_doc"]
-        lower_prompt = task_prompt.lower()
-
-        # 1. Поиск вложенного изображения (макета)
         if image_path:
-            action_name = f"🎨 Создание по макету «{Path(image_path).name}»"
             context_hint = f"Макет: {Path(image_path).name}"
-
-        # 2. Приоритетная обработка генерации таблиц, отчетов и офисных документов (без перезаписи намерений)
-        elif is_doc_task:
-            m_file = re.search(r'\b([a-zA-Z0-9_\-а-яА-ЯёЁ]+\.(?:xlsx|docx|doc|pdf|csv))\b', task_prompt, re.I)
-            if m_file:
-                doc_name = m_file.group(1)
-                if (ws_dir / doc_name).is_file():
-                    target_path = ws_dir / doc_name
-
-            target_exists = target_path is not None and target_path.is_file()
-            is_modifying = any(k in lower_prompt for k in ("обнови", "добавь в", "измени", "исправь", "дополни", "переделай"))
-
-            if target_exists and is_modifying:
-                ext = target_path.suffix.lower()
-                if ext in ('.xlsx', '.xls', '.csv'):
-                    action_name = f"📊 Обновление таблицы «{doc_name}»"
-                else:
-                    action_name = f"📝 Модификация документа «{doc_name}»"
-                context_hint = doc_name
-            elif doc_name:
-                ext = Path(doc_name).suffix.lower()
-                if ext in ('.xlsx', '.xls', '.csv'):
-                    action_name = f"📊 Создание таблицы «{doc_name}»"
-                else:
-                    action_name = f"📝 Создание документа «{doc_name}»"
-                context_hint = doc_name
-            else:
-                if doc_intent["is_excel"]:
-                    action_name = "📊 Создание таблицы (Excel)"
-                elif doc_intent["is_word"]:
-                    if any(k in lower_prompt for k in ("отчет", "отчёт")):
-                        action_name = "📊 Формирование отчета"
-                    else:
-                        action_name = "📝 Создание документа (Word)"
-                else:
-                    action_name = "📄 Генерация документа"
-                context_hint = ""
-            is_analysis = False
-
-        # 3. Анализ Traceback и ошибок рантайма (Zero-Guesswork)
-        elif any(k in lower_prompt for k in ("traceback", "exception")) or (
-            any(k in lower_prompt for k in ("error", "ошибк")) and re.search(r'File\s+["\'][^"\']+["\'],\s+line\s+\d+', task_prompt, re.I)
-        ):
-            m_tb = re.search(r'File\s+["\']([^"\']+\.(?:pyw?|py))["\'],\s+line\s+(\d+)', task_prompt, re.I)
-            m_err = re.search(r'\b([A-Z][a-zA-Z0-9]*(?:Error|Exception|Warning))\b', task_prompt)
-            err_type = m_err.group(1) if m_err else "Сбой"
-            tb_file = Path(m_tb.group(1)).name if m_tb else ""
-            if not tb_file:
-                m_f = re.search(r'\b([a-zA-Z0-9_\-]+\.(?:pyw?|py|xlsx|docx))\b', task_prompt, re.I)
-                tb_file = m_f.group(1) if m_f else ""
-
-            if tb_file and (ws_dir / tb_file).is_file():
-                target_path = ws_dir / tb_file
-                doc_name = tb_file
-                action_name = f"🐞 Отладка: {err_type} в {tb_file}"
-                context_hint = tb_file
-            else:
-                action_name = f"🐞 Отладка: {err_type}"
-                context_hint = tb_file or context_hint or ""
-
-        # 4. Поиск файлов по содержимому (Discovery)
-        elif any(dm in lower_prompt for dm in ("найди файл", "в каком файле", "поищи файл", "где упомина", "в каких документах")):
-            action_name = "🔍 Поиск файлов по содержимому"
-            context_hint = "РЕЖИМ ПОИСКА: найди файлы и выведи краткие совпадения."
-            is_analysis = True
-
-        # 5. Анализ существующего файла (Read-Only)
-        elif any(av in lower_prompt for av in ("что делает", "проанализируй", "разбери код", "прочитай файл", "покажи содержимое")) and not any(cg in lower_prompt for cg in ("создай", "сделай", "сформируй", "напиши", "построй")):
-            m_file = re.search(r'\b([a-zA-Z0-9_\-а-яА-ЯёЁ]+\.(?:xlsx|docx|doc|pdf|csv|py|pyw))\b', task_prompt, re.I)
-            doc_name = m_file.group(1) if m_file else ""
-            if doc_name and (ws_dir / doc_name).is_file():
-                target_path = ws_dir / doc_name
-            action_name = f"📖 Анализ данных «{doc_name or 'файла'}»"
-            context_hint = f"{doc_name} (РЕЖИМ ЧТЕНИЯ)" if doc_name else ""
-            is_analysis = True
-
-        # 6. Стандартная работа с файлом или новый проект
+            action_name = f"🎨 Создание по макету «{Path(image_path).name}»"
         else:
-            m_file = re.search(r'\b([a-zA-Z0-9_\-а-яА-ЯёЁ]+\.(?:xlsx|docx|doc|pdf|csv|py|pyw))\b', task_prompt, re.I)
-            if m_file:
-                doc_name = m_file.group(1)
-                if (ws_dir / doc_name).is_file():
-                    target_path = ws_dir / doc_name
+            if attached_files:
+                att_p = Path(attached_files[-1])
+                repo_p = SandboxManager.resolve_repo_target(str(att_p))
+                if repo_p is not None and ws_dir.resolve() not in repo_p.parents:
+                    try:
+                        context_hint = repo_p.relative_to(base_root).as_posix()
+                    except Exception:
+                        context_hint = att_p.name
+                else:
+                    context_hint = att_p.name
 
-            # Проверка существующих файлов в workspace строго по границам слова
-            if not target_path and ws_dir.exists():
+            if not context_hint:
+                m_file = re.search(r'(?<![\w\-./\\])([a-zA-Z0-9_\-а-яА-ЯёЁ./\\]+\.(?:xlsx|docx|doc|pdf|csv|py|pyw|json|md|txt))\b', task_prompt, re.I)
+                if m_file:
+                    raw_cand = m_file.group(1).strip()
+                    norm_cand = raw_cand.replace("\\", "/").lstrip("./")
+                    if (ws_dir / norm_cand).is_file():
+                        context_hint = norm_cand
+                    elif (ws_dir / Path(norm_cand).name).is_file():
+                        context_hint = Path(norm_cand).name
+                    else:
+                        repo_p = SandboxManager.resolve_repo_target(norm_cand)
+                        if repo_p is not None:
+                            try:
+                                context_hint = repo_p.relative_to(base_root).as_posix()
+                            except Exception:
+                                context_hint = Path(norm_cand).name
+                        else:
+                            context_hint = Path(norm_cand).name
+
+            if not context_hint and ws_dir.exists():
                 for f in ws_dir.iterdir():
                     if f.is_file() and f.suffix.lower() in ('.docx', '.xlsx', '.py', '.pyw'):
                         if re.search(r'\b' + re.escape(f.name) + r'\b', task_prompt, re.I) or \
                            (len(f.stem) >= 4 and re.search(r'\b' + re.escape(f.stem) + r'\b', task_prompt, re.I)):
-                            target_path = f
-                            doc_name = f.name
+                            context_hint = f.name
                             break
 
-            target_exists = target_path is not None and target_path.is_file()
+            if not context_hint and getattr(self, "current_session", None) and self.current_session.get("messages"):
+                for m in reversed(self.current_session["messages"]):
+                    fps = m.get("file_paths", [])
+                    if fps:
+                        context_hint = Path(fps[-1]).name
+                        break
 
-            if target_exists:
-                ext = target_path.suffix.lower()
-                if ext in ('.py', '.pyw'):
-                    action_name = f"⚡ Доработка: «{doc_name}»"
-                elif ext == '.xlsx':
-                    action_name = f"📊 Обновление таблицы «{doc_name}»"
-                else:
-                    action_name = f"📝 Модификация «{doc_name}»"
-                context_hint = doc_name
-            elif doc_name:
-                ext = Path(doc_name).suffix.lower()
-                if ext in ('.py', '.pyw'):
-                    action_name = f"🛠️ Создание скрипта «{doc_name}»"
-                elif ext == '.xlsx':
-                    action_name = f"📊 Создание таблицы «{doc_name}»"
-                else:
-                    action_name = f"📝 Создание документа «{doc_name}»"
-                context_hint = doc_name
+            if is_analysis:
+                action_name = f"🔍 Анализ «{Path(context_hint).name}»" if context_hint else "🔍 Анализ проекта"
+            elif context_hint:
+                action_name = f"🛠️ Задача: «{Path(context_hint).name}»"
             else:
                 first_sentence = re.split(r'[.!?\n]', task_prompt.strip())[0].strip()
                 first_clean = re.sub(r'^[#*_\-\s]+', '', first_sentence).strip()
@@ -411,7 +323,6 @@ class EngineerControllerMixin:
                 else:
                     short_subj = first_clean.rstrip(' ,:.-')
                 action_name = f"🛠️ Задача: «{short_subj or 'Новый проект'}»"
-                context_hint = ""
 
         session_history = []
         if self.current_session and self.current_session.get("messages"):
@@ -878,7 +789,7 @@ class EngineerControllerMixin:
                         target_msg["elapsed_time"] = bubble.timer_lbl.text()
                     if hasattr(self, "_save_current_session"):
                         self._save_current_session()
-        elif is_analysis:
+        elif is_analysis or (success and not artifact_path):
             if not success and (stderr or "Ошибка" in summary):
                 err_output = res.get("stderr") or stderr or ""
                 err_msg = summary or err_output or "Неизвестная ошибка"
@@ -890,9 +801,10 @@ class EngineerControllerMixin:
                     b.add_console_spoiler(title=spoiler_title, output=err_output, is_error=True)
                 self._sync_turn(role="assistant", content=fin_text, replace_last=True)
             else:
+                text_out = (summary or res.get("message") or res.get("stdout") or "").strip()
                 avatar = self._get_current_avatar_path() if hasattr(self, "_get_current_avatar_path") else None
-                self._append_message("Элария", summary, is_user=False, avatar_path=avatar)
-                self._sync_turn(role="assistant", content=summary, replace_last=True)
+                self._append_message("Элария", text_out, is_user=False, avatar_path=avatar)
+                self._sync_turn(role="assistant", content=text_out, replace_last=True)
         else:
             err_output = res.get("stderr") or stderr or ""
             fin_text = f"⚠️ Не удалось выполнить задачу: {summary or err_output}"

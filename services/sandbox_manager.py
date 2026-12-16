@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Set, Optional, Union, Tuple, List
+from typing import Set, Optional, Union, Tuple, List, Iterable
 from dataclasses import dataclass
 
 from config import BASE_DIR, WORKSPACE_DIR, OUTPUTS_DIR, FORGE_ROOT_DIR
@@ -59,6 +59,7 @@ class SandboxManager:
     _active_session_id: Optional[str] = None
     active_session_id: Optional[str] = None
     _housekeeping_done: bool = False
+    _extra_read_files: Set[Path] = set()
 
     def __init__(self, workspace_dir: Optional[Union[str, Path]] = None):
         if workspace_dir is not None:
@@ -80,14 +81,112 @@ class SandboxManager:
         return cls._active_session_id
 
     @classmethod
+    def _is_safe_extra_read_file(cls, path_obj: Path) -> bool:
+        try:
+            resolved = Path(path_obj).resolve()
+        except Exception:
+            return False
+        if not resolved.is_file():
+            return False
+        resolved_str = str(resolved).lower()
+        for sys_dir in ("c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata"):
+            if resolved_str == sys_dir or resolved_str.startswith(sys_dir + "\\") or resolved_str.startswith(sys_dir + "/"):
+                return False
+        sensitive_parts = {".ssh", ".git", ".env"}
+        for part in resolved.parts:
+            part_clean = part.strip().lower()
+            if part_clean in sensitive_parts or cls.is_ignored_directory(part_clean):
+                return False
+            if part_clean.startswith(".env"):
+                return False
+        return True
+
+    @classmethod
+    def set_extra_read_files(cls, files: Optional[Iterable[Union[str, Path]]]) -> None:
+        safe_set: Set[Path] = set()
+        if files:
+            for item in files:
+                if not item:
+                    continue
+                try:
+                    cand = Path(item).resolve()
+                except Exception:
+                    continue
+                if cls._is_safe_extra_read_file(cand):
+                    safe_set.add(cand)
+        cls._extra_read_files = safe_set
+
+    @classmethod
+    def get_extra_read_files(cls) -> Set[Path]:
+        return set(cls._extra_read_files)
+
+    @classmethod
+    def resolve_repo_target(cls, target_hint: str) -> Optional[Path]:
+        """Безопасно находит единичный целевой файл внутри BASE_DIR (вне workspace) для read-only аудита."""
+        if not target_hint or not str(target_hint).strip():
+            return None
+        raw = str(target_hint).strip().strip("'\"`")
+        if ".." in Path(raw.replace("\\", "/")).parts:
+            return None
+        base_root = BASE_DIR.resolve()
+        p_raw = Path(raw)
+        if p_raw.is_absolute():
+            try:
+                cand = p_raw.resolve()
+                cand.relative_to(base_root)
+                if cls._is_safe_extra_read_file(cand):
+                    return cand
+            except Exception:
+                return None
+            return None
+
+        norm_rel = raw.replace("\\", "/").lstrip("./")
+        if "/" in norm_rel:
+            try:
+                cand = (base_root / norm_rel).resolve()
+                cand.relative_to(base_root)
+                if cls._is_safe_extra_read_file(cand):
+                    return cand
+            except Exception:
+                return None
+            return None
+
+        skip_roots = {WORKSPACE_DIR.resolve(), (base_root / "pytest_airgap_sandbox").resolve()}
+        skip_dir_names = set(cls.IGNORE_DIRS) | {".venv", "venv", "pytest_airgap_sandbox", "workspace", "logs", "outputs", "exports"}
+        target_lower = Path(norm_rel).name.lower()
+        matches: List[Path] = []
+        for root_str, dir_names, file_names in os.walk(base_root):
+            cur_root = Path(root_str).resolve()
+            if any(cur_root == sr or sr in cur_root.parents for sr in skip_roots):
+                dir_names[:] = []
+                continue
+            dir_names[:] = [d for d in dir_names if d.lower() not in skip_dir_names and not d.startswith(".")]
+            for fn in file_names:
+                if fn.lower() == target_lower:
+                    cand = (cur_root / fn).resolve()
+                    if cls._is_safe_extra_read_file(cand):
+                        matches.append(cand)
+                        if len(matches) > 1:
+                            return None
+        return matches[0] if len(matches) == 1 else None
+
+    @classmethod
     @contextmanager
-    def session_scope(cls, session_id: Optional[str]):
+    def session_scope(
+        cls,
+        session_id: Optional[str],
+        extra_read_files: Optional[Iterable[Union[str, Path]]] = None,
+    ):
         """Безопасный контекстный менеджер: активирует сессию и гарантированно возвращает исходную при выходе."""
         prev_sid = cls._active_session_id
+        prev_extra = set(cls._extra_read_files)
         cls.set_active_session_id(session_id)
+        if extra_read_files is not None:
+            cls.set_extra_read_files(extra_read_files)
         try:
             yield
         finally:
+            cls._extra_read_files = prev_extra
             cls.set_active_session_id(prev_sid)
 
     IGNORE_DIRS: Set[str] = {
@@ -998,6 +1097,7 @@ class SandboxManager:
         path_str: str,
         session_id: Optional[str] = None,
         mode: Optional[str] = None,
+        allow_extra_read: bool = False,
     ) -> Path:
         if not path_str or not str(path_str).strip():
             raise FileNotFoundError("Ошибка: Имя файла не указано.")
@@ -1011,16 +1111,44 @@ class SandboxManager:
 
         active_sid = str(session_id).strip() if session_id else cls._active_session_id
         session_dir = (OUTPUTS_DIR / "sessions" / active_sid).resolve() if (active_sid and mode_norm not in ("engineer", "analysis")) else None
+        extra_files = set(cls._extra_read_files) if (allow_extra_read and mode_norm in ("analysis", "engineer", None)) else set()
+
+        def _match_extra_file(rel_candidate: str) -> Optional[Path]:
+            if not extra_files:
+                return None
+            cand_norm = rel_candidate.replace("\\", "/").lstrip("./").lower()
+            if not cand_norm:
+                return None
+            base_root = BASE_DIR.resolve()
+            exact_hits: List[Path] = []
+            name_hits: List[Path] = []
+            for ef in extra_files:
+                try:
+                    rel_posix = ef.relative_to(base_root).as_posix().lower()
+                except Exception:
+                    rel_posix = ef.as_posix().lower()
+                if rel_posix == cand_norm or rel_posix.endswith("/" + cand_norm):
+                    exact_hits.append(ef)
+                elif "/" not in cand_norm and ef.name.lower() == cand_norm:
+                    name_hits.append(ef)
+            if len(exact_hits) == 1:
+                return exact_hits[0]
+            if len(name_hits) == 1:
+                return name_hits[0]
+            return None
 
         if not p.is_absolute():
             clean_rel = cls.clean_workspace_filename(raw)
             ws_cand = (workspace / clean_rel).resolve()
             sess_cand = (session_dir / clean_rel).resolve() if session_dir else None
+            extra_cand = _match_extra_file(raw) or _match_extra_file(clean_rel)
 
             if ws_cand.is_file():
                 resolved = ws_cand
             elif sess_cand and sess_cand.is_file():
                 resolved = sess_cand
+            elif extra_cand is not None:
+                resolved = extra_cand
             else:
                 def get_base_stems(name_str: str) -> Set[str]:
                     stems = {name_str.lower()}
@@ -1036,7 +1164,7 @@ class SandboxManager:
                 stem_matches = [
                     f for f in workspace.iterdir()
                     if f.is_file() and (get_base_stems(f.name) & target_stems)
-                ]
+                ] if workspace.exists() else []
                 if not stem_matches and session_dir and session_dir.exists():
                     stem_matches = [
                         f for f in session_dir.iterdir()
@@ -1069,14 +1197,15 @@ class SandboxManager:
 
         allowed_roots = cls.get_allowed_read_roots(session_id=active_sid, mode=mode_norm)
 
-        is_allowed = False
-        for root in allowed_roots:
-            try:
-                resolved.relative_to(root)
-                is_allowed = True
-                break
-            except ValueError:
-                continue
+        is_allowed = bool(allow_extra_read and resolved in extra_files)
+        if not is_allowed:
+            for root in allowed_roots:
+                try:
+                    resolved.relative_to(root)
+                    is_allowed = True
+                    break
+                except ValueError:
+                    continue
 
         if not is_allowed:
             raise PermissionError("Ошибка: Доступ к системному пути запрещен политикой безопасности песочницы.")

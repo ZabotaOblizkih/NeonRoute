@@ -473,6 +473,7 @@ class ToolEngine:
                 filename,
                 session_id=session_id,
                 mode=mode_norm,
+                allow_extra_read=True,
             )
             content = None
             for enc in ("utf-8", "cp1251", "utf-8-sig"):
@@ -733,7 +734,7 @@ class ToolEngine:
 
     def get_ast_skeleton(cls, filename: str, session_id: Optional[str] = None, mode: Optional[str] = None) -> ToolResult:
         try:
-            target_path = SandboxManager.validate_read_file_path(filename, session_id=session_id, mode=mode)
+            target_path = SandboxManager.validate_read_file_path(filename, session_id=session_id, mode=mode, allow_extra_read=True)
             with open(target_path, "r", encoding="utf-8") as f:
                 source_code = f.read()
             skeleton_text = ASTSkeletonizer.skeletonize(source_code)
