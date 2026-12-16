@@ -57,6 +57,7 @@ class EngineerResponseParser:
         planned_files: List[str],
         file_backups: Dict[str, str],
         is_analysis: bool = False,
+        has_prior_read_only_actions: bool = False,
     ) -> ParsedTurnActions:
         actions = ParsedTurnActions()
         response_text = str(response_text or "")
@@ -92,7 +93,6 @@ class EngineerResponseParser:
             if fn and cnt:
                 actions.write_blocks.append((fn, cnt))
 
-        patch_blocks = []
         patch_pattern = r'<<TOOL:patch_file\s+(?:filename|path|file)=["\'](?P<filename>[^"\']+)["\'](?:\s+[^>\r\n]+?)?\s*>>?[\r\n]*(?P<body>.*?)(?:<<?/+TOOL(?::patch_file)?>>?|`+/+TOOL(?::patch_file)?`+|$)'
         for m in re.finditer(patch_pattern, response_text, flags=re.DOTALL | re.IGNORECASE):
             fn = m.group("filename").strip().strip("'\"`")
@@ -100,8 +100,6 @@ class EngineerResponseParser:
             if fn and body:
                 actions.patch_blocks.append((fn, body))
 
-        replace_blocks = []
-        git_checkpoint_results = []
         found_cp_tc = False
         for tc in tool_calls:
             t_name = (tc.name or "").strip().lower()
@@ -113,7 +111,7 @@ class EngineerResponseParser:
                 cnt = tc.params.get("content") or tc.body or ""
                 if fn and cnt:
                     actions.write_blocks.append((fn, cnt))
-            elif not patch_blocks and tc.name == "patch_file":
+            elif not actions.patch_blocks and tc.name == "patch_file":
                 fn = tc.params.get("filename") or ""
                 body = tc.body or tc.params.get("diff") or ""
                 if fn and body:
@@ -181,25 +179,18 @@ class EngineerResponseParser:
                 c_res = ToolEngine.execute_tool_call(tc)
                 actions.git_checkpoint_results.append(c_res.output)
 
-        if not actions.write_blocks and not patch_blocks and git_checkpoint_results:
-            summary_out = "\n".join(git_checkpoint_results)
-            logger.info(f"✅ [GitSandbox] Чекпоинт зафиксирован: {summary_out}")
-            return {
-                "success": True,
-                "artifact_path": None,
-                "file_name": "",
-                "stdout": summary_out,
-                "stderr": "",
-                "summary": f"Чекпоинт успешно зафиксирован:\n{summary_out}",
-                "artifact_format": getattr(plan, "artifact_format", None),
-                "artifact_type": getattr(plan, "artifact_type", None),
-                "target_artifact": target_artifact,
-                "verification_script": verification_script,
-                "verification_passed": False
-            }
+        plan_intent = (getattr(plan, "intent", "") or "").strip().lower() if plan is not None else ""
+        has_explicit_mutating_tag = bool(
+            re.search(r'<<TOOL:\s*(?:write_file|patch_file|replace_symbol)\b', response_text, re.IGNORECASE)
+        )
+        skip_md_fallback = (
+            is_analysis
+            or plan_intent in ("review", "analysis")
+            or ((has_prior_read_only_actions or bool(actions.read_only_calls)) and not has_explicit_mutating_tag)
+        )
 
         # 1.5. Fallback-перехватчик точечной правки AST (replace_symbol) для файлов > 250 строк
-        if not actions.write_blocks and not actions.patch_blocks and not actions.replace_blocks:
+        if not skip_md_fallback and not actions.write_blocks and not actions.patch_blocks and not actions.replace_blocks:
             cand_target = target_artifact or getattr(plan, "target_file", None) or getattr(plan, "target_artifact", None) or context_hint
             if not cand_target:
                 m_pys = re.findall(r'\b([\w\-]+\.pyw?)\b', f"{task_prompt} {context_hint}")
@@ -277,7 +268,7 @@ class EngineerResponseParser:
                                             logger.warning(f"[SubagentEngineer] Fallback-перехватчик replace_symbol (Markdown) сбой: {actions.last_error}")
 
         # 2. Полный Fallback-парсер (если модель опустила теги инструментов)
-        if not actions.write_blocks and not actions.patch_blocks and not actions.replace_blocks:
+        if not skip_md_fallback and not actions.write_blocks and not actions.patch_blocks and not actions.replace_blocks:
             def _has_py_indicators(code: str) -> bool:
                 if not code or not code.strip():
                     return False
@@ -449,15 +440,14 @@ class EngineerResponseParser:
             c_before = len(clean_blocks)
             p_before = len(actions.patch_blocks)
             clean_blocks = [(fn, cnt) for fn, cnt in clean_blocks if Path(fn).name.lower() != vs_name]
-            patch_blocks = [(fn, body) for fn, body in patch_blocks if Path(fn).name.lower() != vs_name]
-            if len(clean_blocks) < c_before or len(patch_blocks) < p_before:
+            actions.patch_blocks = [(fn, body) for fn, body in actions.patch_blocks if Path(fn).name.lower() != vs_name]
+            if len(clean_blocks) < c_before or len(actions.patch_blocks) < p_before:
                 logger.warning(f"🛡️ [Verification Freeze] Попытка модификации проверочного скрипта '{verification_script}' заблокирована на ходе {turn}.")
         elif allow_turn2_revision and verification_script:
             vs_name = Path(verification_script).name.lower()
-            revised = any(Path(fn).name.lower() == vs_name for fn, _ in clean_blocks) or any(Path(fn).name.lower() == vs_name for fn, _ in patch_blocks)
+            revised = any(Path(fn).name.lower() == vs_name for fn, _ in clean_blocks) or any(Path(fn).name.lower() == vs_name for fn, _ in actions.patch_blocks)
             if revised:
                 logger.info(f"🔄 [Verification Freeze] Разрешена однократная ревизия проверочного скрипта '{verification_script}' на ходе 2.")
 
-        write_blocks = clean_blocks
         actions.write_blocks = clean_blocks
         return actions

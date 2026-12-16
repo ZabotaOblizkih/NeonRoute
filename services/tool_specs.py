@@ -57,7 +57,7 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         mutating=False,
         allowed_modes={"analysis", "engineer"},
         prompt_signature='- Чтение документа: <<TOOL:read_document path="...">>',
-        exposed_in_prompt_modes={"analysis"},
+        exposed_in_prompt_modes={"analysis", "engineer"},
     ),
     "find_files": ToolSpec(
         name="find_files",
@@ -78,7 +78,7 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         mutating=False,
         allowed_modes={"analysis", "engineer"},
         prompt_signature='- Сводка папки: <<TOOL:summarize_folder path="...">>',
-        exposed_in_prompt_modes={"analysis"},
+        exposed_in_prompt_modes={"analysis", "engineer"},
     ),
     "copy_file": ToolSpec(
         name="copy_file",

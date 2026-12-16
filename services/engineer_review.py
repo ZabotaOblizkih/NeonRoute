@@ -23,7 +23,10 @@ class ReviewPipeline:
         context_length: int = 28672,
         gpu_ratio: float = 0.90
     ) -> Dict[str, Any]:
-        from services.git_sandbox import GitSandbox
+        try:
+            from services.git_sandbox import GitSandbox
+        except ImportError:
+            from services.git_sandbox import GitSandboxManager as GitSandbox
 
         target_fn = getattr(plan, "target_artifact", None) or "main.py"
         target_file = ws_dir / target_fn

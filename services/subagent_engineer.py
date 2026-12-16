@@ -337,6 +337,28 @@ class SubagentEngineer:
         patch_blocks: List[Tuple[str, str]] = []
         replace_blocks: List[str] = []
         file_backups: Dict[str, str] = {}
+        has_prior_read_only_actions = False
+        has_any_mutating_actions = False
+
+        def _build_retry_messages(cur_msgs: List[Dict[str, str]], assistant_msg: str, user_msg: str) -> List[Dict[str, str]]:
+            preserved: List[Dict[str, str]] = []
+            tail = cur_msgs[2:]
+            idx = 0
+            while idx < len(tail):
+                m_cur = tail[idx]
+                c_cur = str(m_cur.get("content", ""))
+                if m_cur.get("role") == "user" and ("Результаты инспекции" in c_cur):
+                    if idx > 0 and tail[idx - 1].get("role") == "assistant" and tail[idx - 1] not in preserved:
+                        preserved.append(tail[idx - 1])
+                    preserved.append(m_cur)
+                idx += 1
+            return [
+                cur_msgs[0],
+                cur_msgs[1],
+                *preserved[-4:],
+                {"role": "assistant", "content": assistant_msg},
+                {"role": "user", "content": user_msg},
+            ]
 
         def _build_goal_anchor(extra_instruction: str = "") -> str:
             anchor = (
@@ -500,7 +522,9 @@ class SubagentEngineer:
 
         # === ВЕТКА ИНСПЕКЦИИ / REVIEW / GIT (БЕЗ ПЕРЕЗАПИСИ КОДА) ===
         # === ВЕТКА ИНСПЕКЦИИ / REVIEW / GIT (Делегировано в ReviewPipeline) ===
-        if plan.intent == "review":
+        _t_low = (task_prompt or "").lower()
+        _is_git_review = any(k in _t_low for k in ("коммит", "комит", "закоммит", "закомит", "commit", "чекпоинт", "гит", "git", "diff", "дифф"))
+        if plan.intent == "review" and _is_git_review:
             return ReviewPipeline.run(
                 plan=plan,
                 task_prompt=task_prompt,
@@ -515,12 +539,19 @@ class SubagentEngineer:
         # === ДВУХФАЗНЫЙ CODE-FIRST TDD ПАЙПЛАЙН (NEW_MODULE / INCREMENTAL_FEATURE) ===
         # Управление режимом TDD через архетип (вместо старого блэклиста):
         is_tdd_mode = (
-            getattr(plan, "task_type", None) in ("NEW_MODULE", "INCREMENTAL_FEATURE")
-            and getattr(plan, "interface_spec", None)
-            and skill_id == "pure_logic_tdd"
-            and getattr(plan, "artifact_format", None) in ("module", "pure_logic_tdd")
-            and getattr(plan, "artifact_format", None) not in ("pygame", "tkinter", "excel", "word", "cli")
-        ) or kwargs.get("enable_tdd", False)
+            not is_analysis
+            and getattr(plan, "intent", None) not in ("review", "analysis")
+            and (
+                (
+                    getattr(plan, "task_type", None) in ("NEW_MODULE", "INCREMENTAL_FEATURE")
+                    and getattr(plan, "interface_spec", None)
+                    and skill_id == "pure_logic_tdd"
+                    and getattr(plan, "artifact_format", None) in ("module", "pure_logic_tdd")
+                    and getattr(plan, "artifact_format", None) not in ("pygame", "tkinter", "excel", "word", "cli")
+                )
+                or bool(kwargs.get("enable_tdd", False))
+            )
+        )
         if is_tdd_mode:
             logger.info(f"🧪 [Code-First TDD] Активирован двухфазный пайплайн для {plan.task_type} ({plan.target_file or plan.target_artifact})")
             tdd_th_handler, tdd_th_finalize = make_thought_stream_handler(None, phase="worker")
@@ -692,6 +723,7 @@ class SubagentEngineer:
                 planned_files=planned_files,
                 file_backups=file_backups,
                 is_analysis=is_analysis,
+                has_prior_read_only_actions=has_prior_read_only_actions,
             )
             write_blocks = parsed_actions.write_blocks
             patch_blocks = parsed_actions.patch_blocks
@@ -740,8 +772,27 @@ class SubagentEngineer:
                 }
 
             has_run_scripts = False if is_analysis else bool(re.search(r'<<TOOL:run_script', response_text, re.IGNORECASE))
-            if read_only_calls and not (write_blocks or patch_blocks or replace_blocks or has_run_scripts):
+            has_mutating_turn = bool(write_blocks or patch_blocks or replace_blocks or has_run_scripts)
+
+            if git_checkpoint_results and not (has_mutating_turn or read_only_calls):
+                summary_out = "\n".join(git_checkpoint_results)
+                return {
+                    "success": True,
+                    "artifact_path": None,
+                    "file_name": "",
+                    "stdout": summary_out,
+                    "stderr": "",
+                    "summary": f"Чекпоинт успешно зафиксирован:\n{summary_out}",
+                    "artifact_format": self.artifact_format,
+                    "artifact_type": self.artifact_type,
+                    "target_artifact": target_artifact,
+                    "verification_script": self.verification_script,
+                    "verification_passed": False,
+                }
+
+            if read_only_calls:
                 consecutive_no_action_turns = 0
+                has_prior_read_only_actions = True
                 obs_chunks: List[str] = []
                 ro_mode = "analysis" if is_analysis else "engineer"
                 with SandboxManager.session_scope(active_sid):
@@ -752,21 +803,31 @@ class SubagentEngineer:
                 obs_text = "\n\n".join(obs_chunks)
                 collected_analysis_outputs.append(obs_text)
                 stdout = "\n\n".join(collected_analysis_outputs)
-                if turn < max_turns:
-                    messages.append({"role": "assistant", "content": response_text})
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            f"Результаты инспекции:\n{obs_text}\n\n"
-                            "Продолжай: при необходимости вызови следующий инструмент чтения или дай итоговый ответ."
-                        ),
-                    })
-                    continue
-                if is_analysis:
-                    loop_succeeded = True
-                    break
+                messages.append({"role": "assistant", "content": response_text})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"Результаты инспекции:\n{obs_text}\n\n"
+                        "Продолжай: при необходимости вызови следующий инструмент или дай итоговый ответ."
+                    ),
+                })
+                if not has_mutating_turn:
+                    if turn < max_turns:
+                        continue
+                    if is_analysis or getattr(plan, "intent", None) in ("review", "analysis") or not has_any_mutating_actions:
+                        loop_succeeded = True
+                        break
 
-            if is_analysis and not read_only_calls:
+            if has_mutating_turn:
+                has_any_mutating_actions = True
+
+            plan_intent_val = (getattr(plan, "intent", "") or "").strip().lower()
+            allow_text_finish = (
+                is_analysis
+                or plan_intent_val in ("review", "analysis")
+                or (has_prior_read_only_actions and not has_any_mutating_actions and not parsed_actions.last_error)
+            )
+            if not read_only_calls and not has_mutating_turn and allow_text_finish:
                 clean_answer = TextRegexFilter.strip_thought_blocks(
                     ToolEngine.strip_tool_tags(response_text)
                 ).strip()
@@ -779,7 +840,7 @@ class SubagentEngineer:
                     "summary": clean_answer,
                 }
 
-            has_any_actions = bool(write_blocks or patch_blocks or replace_blocks or has_run_scripts)
+            has_any_actions = has_mutating_turn
 
             if not has_any_actions:
                 consecutive_no_action_turns += 1
@@ -832,12 +893,7 @@ class SubagentEngineer:
                         f"<</TOOL:write_file>>"
                     )
                     retry_msg += "\n\nВАЖНО: Не пиши текстовых подтверждений согласия без кода! Сразу выведи полный исправленный код внутри блока <<TOOL:write_file filename=\"...\">> и вызови <<TOOL:run_script filename=\"...\">>."
-                    messages = [
-                        messages[0],
-                        messages[1],
-                        {"role": "assistant", "content": assistant_draft},
-                        {"role": "user", "content": _build_goal_anchor(retry_msg)}
-                    ]
+                    messages = _build_retry_messages(messages, assistant_draft, _build_goal_anchor(retry_msg))
                     continue
                 else:
                     break
@@ -1117,12 +1173,7 @@ class SubagentEngineer:
                         f"<</TOOL:write_file>>"
                     )
 
-                    messages = [
-                        messages[0],
-                        messages[1],
-                        {"role": "assistant", "content": assistant_draft},
-                        {"role": "user", "content": clean_user_prompt}
-                    ]
+                    messages = _build_retry_messages(messages, assistant_draft, clean_user_prompt)
                     continue
                 else:
                     break
@@ -1163,12 +1214,7 @@ class SubagentEngineer:
                         f"и верни корректный код через <<TOOL:write_file filename=\"{target_entry_file or filename}\">>."
                     )
                     clean_user_prompt = _build_goal_anchor(diag_msg)
-                    messages = [
-                        messages[0],
-                        messages[1],
-                        {"role": "assistant", "content": "Понял, исправляю синтаксическую ошибку в коде."},
-                        {"role": "user", "content": clean_user_prompt}
-                    ]
+                    messages = _build_retry_messages(messages, "Понял, исправляю синтаксическую ошибку в коде.", clean_user_prompt)
                     continue
                 else:
                     return {
@@ -1263,12 +1309,7 @@ class SubagentEngineer:
                         patch_msg += f"[АКТУАЛЬНЫЙ КОД {filename} НА ДИСКЕ]:\n```python\n{file_on_disk}\n```\n\n"
                     patch_msg += f"Сверь строки из SEARCH с актуальным кодом на диске либо верни полный файл через <<TOOL:write_file filename=\"{filename}\">>."
 
-                    messages = [
-                        messages[0],
-                        messages[1],
-                        {"role": "assistant", "content": f"Понял, исправляю ошибку применения патча в {filename}."},
-                        {"role": "user", "content": _build_goal_anchor(patch_msg)}
-                    ]
+                    messages = _build_retry_messages(messages, f"Понял, исправляю ошибку применения патча в {filename}.", _build_goal_anchor(patch_msg))
                     continue
                 else:
                     break
@@ -1288,10 +1329,18 @@ class SubagentEngineer:
                 if (ws_dir / vs_name).is_file() or any(Path(fn).name.lower() == vs_name.lower() for fn, _ in write_blocks):
                     script_to_run = vs_name
 
-            # Если задача спроектирована как библиотечный модуль без верификатора — не запускаем его вхолостую
+            # Если задача спроектирована как библиотечный модуль (или точечно пропатченный модуль без __main__) без верификатора — не запускаем его вхолостую
             if not script_to_run:
-                if artifact_format == "module" and not (self.active_verification_script or self.verification_script):
-                    target_file_name = target_artifact or target_entry_file or (write_blocks[0][0] if write_blocks else (patch_blocks[0][0] if patch_blocks else (replace_blocks[0] if replace_blocks else "module.py")))
+                _cand_fn = target_artifact or target_entry_file or (write_blocks[0][0] if write_blocks else (patch_blocks[0][0] if patch_blocks else (replace_blocks[0] if replace_blocks else "module.py")))
+                _is_patched_lib = False
+                if not write_blocks and (patch_blocks or replace_blocks) and _cand_fn.lower().endswith((".py", ".pyw")):
+                    _cand_p = ws_dir / Path(_cand_fn).name
+                    if _cand_p.is_file():
+                        _cand_txt = _cand_p.read_text(encoding="utf-8", errors="ignore")
+                        if "__main__" not in _cand_txt and not any(g in _cand_txt for g in ("pygame", "tkinter", "customtkinter")):
+                            _is_patched_lib = True
+                if (artifact_format == "module" or _is_patched_lib) and not (self.active_verification_script or self.verification_script):
+                    target_file_name = _cand_fn
                     target_p = ws_dir / Path(target_file_name).name
                     logger.info(f"✅ [Модуль] Библиотечный файл '{target_file_name}' успешно пропатчен/сохранён и прошёл AST-валидацию (автономный запуск не требуется).")
                     return {
@@ -1997,12 +2046,7 @@ class SubagentEngineer:
                             f"и повторно запусти скрипт верификации через <<TOOL:run_script filename=\"{self.active_verification_script or script_to_run}\">>."
                         )
 
-                        messages = [
-                            messages[0],
-                            messages[1],
-                            {"role": "assistant", "content": f"Понял, устраняю ошибку верификатора в {script_to_run}."},
-                            {"role": "user", "content": _build_goal_anchor(diag_body)}
-                        ]
+                        messages = _build_retry_messages(messages, f"Понял, устраняю ошибку верификатора в {script_to_run}.", _build_goal_anchor(diag_body))
                         continue
                     else:
                         break

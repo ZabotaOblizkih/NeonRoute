@@ -81,20 +81,30 @@ class EngineerPlanner:
         # Для режима анализа вызов Архитектора пропускается
         if is_analysis:
             sys_prompt = get_engineer_system_prompt(artifact_format="cli", is_analysis=True)
+            ana_target = "main.py"
+            ana_planned: List[str] = []
+            m_hint = re.search(r'([\w\-]+\.(?:pyw?|xlsx|docx|pdf|csv|json|md|txt))', f"{context_hint} {task_prompt}", re.IGNORECASE)
+            if m_hint:
+                ana_target = Path(m_hint.group(1)).name.strip()
+                ana_planned = [ana_target]
+            elif context_hint and "." in Path(context_hint).name and len(Path(context_hint).name) < 80:
+                ana_target = Path(context_hint).name.strip()
+                ana_planned = [ana_target]
             return ArchitectPlan(
                 artifact_format="cli",
                 artifact_type="cli_tool",
-                target_artifact="main.py",
+                target_artifact=ana_target,
                 verification_script=None,
-                target_entry_file="main.py",
-                plan_desc="",
+                target_entry_file=ana_target,
+                plan_desc=f"Read-only анализ: {ana_target}",
                 is_maintenance=False,
                 is_ephemeral=False,
-                plan_content="",
+                plan_content=f"### РЕЖИМ READ-ONLY АНАЛИЗА (Целевой объект: {ana_target})",
                 system_prompt=sys_prompt,
-                planned_files=[],
-                task_type="INCREMENTAL_FEATURE",
-                target_file="main.py",
+                planned_files=ana_planned,
+                intent="analysis",
+                task_type="ANALYSIS",
+                target_file=ana_target,
                 interface_spec={}
             )
 
@@ -314,10 +324,11 @@ class EngineerPlanner:
                 else:
                     skill_id = "pure_logic_tdd"
             intent = str(data.get("intent") or "new").strip().lower()
-            if raw_task_type == "INCREMENTAL_FEATURE":
-                intent = "maintenance"
-            elif raw_task_type == "NEW_MODULE":
-                intent = "new"
+            if intent not in ("review", "analysis"):
+                if raw_task_type == "INCREMENTAL_FEATURE":
+                    intent = "maintenance"
+                elif raw_task_type == "NEW_MODULE":
+                    intent = "new"
             target_artifact = data.get("target_file") or data.get("target_artifact")
             if not target_artifact:
                 m_py = re.findall(r'[\w\-]+\.py', task_prompt)
@@ -375,15 +386,16 @@ class EngineerPlanner:
         }
         artifact_type = TYPE_MAPPING.get(artifact_format, artifact_format)
 
+        hint_matches_ws = False
         if context_hint:
             hint_name = Path(context_hint).name.strip()
             if hint_name.endswith((".py", ".pyw", ".xlsx", ".docx")) and (ws_dir / hint_name).is_file():
                 target_artifact = hint_name
-                is_maintenance = True
-            else:
-                is_maintenance = (intent == "maintenance" and bool(ws_files))
-        else:
-            is_maintenance = (intent == "maintenance" and bool(ws_files))
+                hint_matches_ws = True
+
+        is_maintenance = (not is_analysis) and (intent not in ("review", "analysis")) and (
+            intent == "maintenance" and (bool(ws_files) or hint_matches_ws)
+        )
 
         target_entry_file = verification_script or target_artifact
         system_prompt = get_engineer_system_prompt(
@@ -392,10 +404,10 @@ class EngineerPlanner:
             injected_worker_rules=router.skills.get(skill_id, {}).get("worker_rules", "")
         )
 
-        if intent == "review":
+        if intent in ("review", "analysis"):
             is_maintenance = False
-            intent_val = "review"
-            task_type = "INCREMENTAL_FEATURE"
+            intent_val = intent
+            task_type = "ANALYSIS" if intent == "analysis" else "REVIEW"
         elif is_maintenance or raw_task_type == "INCREMENTAL_FEATURE":
             is_maintenance = True
             intent_val = "maintenance"
@@ -404,8 +416,8 @@ class EngineerPlanner:
             intent_val = "new"
             task_type = "NEW_MODULE"
         target_file = target_artifact
-        if context_hint and target_artifact == Path(context_hint).name.strip():
-            logger.info(f"🔒 [Архитектор] Принудительно зафиксирован целевой файл доработки из контекста: {target_artifact}")
+        if context_hint and target_artifact == Path(context_hint).name.strip() and intent_val not in ("review", "analysis"):
+            logger.info(f"🔒 [Архитектор] Зафиксирован целевой файл из контекста: {target_artifact}")
 
         logger.info(
             f"📐 [Архитектор] Результат: artifact_format={artifact_format}, intent={intent_val}, "
@@ -418,8 +430,8 @@ class EngineerPlanner:
         file_context = EngineerContext.inspect_workspace_file(
             task_prompt=task_prompt,
             context_hint=context_hint,
-            is_new_intent=(not is_maintenance),
-            target_file=target_entry_file if is_maintenance else None
+            is_new_intent=(intent_val == "new"),
+            target_file=target_entry_file if intent_val in ("maintenance", "review", "analysis") else None
         )
 
         planned_files: List[str] = []
@@ -441,9 +453,8 @@ class EngineerPlanner:
             plan_content = f"{fail_context}\n\n{plan_content}"
 
         run_instruction = (
-            f"запусти скрипт верификации через <<TOOL:run_script filename=\"{verification_script}\">>."
-            if verification_script else
-            f"запусти главную точку входа через <<TOOL:run_script filename=\"{target_artifact}\">>."
+            f"При необходимости проверь изменения запуском \"{verification_script}\"."
+            if verification_script else ""
         )
 
         target_file_path = (ws_dir / target_artifact) if ws_dir and target_artifact else None
@@ -532,51 +543,31 @@ class EngineerPlanner:
                     ctx_after = "".join(raw_lines[e_idx : min(len(raw_lines), e_idx + 10)])
 
                     plan_content += (
-                        f"\n\nПлан утверждён (Крупный файл {target_artifact}: {target_lines_count} строк > 250 строк).\n"
-                        f"РЕГЛАМЕНТ ТОЧЕЧНОЙ МОДИФИКАЦИИ УЗЛА '{matched_node.name}':\n\n"
+                        f"\n\nКонтекст крупного файла {target_artifact} ({target_lines_count} строк > 250), релевантный узел '{matched_node.name}':\n\n"
                         f"--- УРОВЕНЬ 1 (Импорты модуля) ---\n```python\n{imports_block}\n```\n\n"
                         f"--- УРОВЕНЬ 2 (Каркас класса) ---\n```python\n{class_skeleton}\n```\n\n"
                         f"--- УРОВЕНЬ 3 (Срез узла с окружением ±10 строк) ---\n"
                         f"[ОКРУЖЕНИЕ ДО УЗЛА]:\n```python\n{ctx_before}```\n\n"
                         f"[ЦЕЛЕВОЙ УЗЕЛ НА ДИСКЕ (строки {matched_node.lineno}-{e_idx})]:\n```python\n{node_code}```\n\n"
-                        f"[ОКРУЖЕНИЕ ПОСЛЕ УЗЛА]:\n```python\n{ctx_after}```\n\n"
-                        f"ВНИМАНИЕ: Полная перезапись файла запрещена!\n"
-                        f"1. ФАЗА 1 (ДИАГНОЗ): 1–2 строки текстового анализа ошибки.\n"
-                        f"2. ФАЗА 2 (КОД): вызов инструмента точечной замены:\n"
-                        f"   <<TOOL:replace_symbol filename=\"{target_artifact}\" name=\"{matched_node.name}\">>\n"
-                        f"   новый_код_узла_с_отступами (или DELETED для удаления)\n"
-                        f"   <</TOOL:replace_symbol>>\n"
-                        f"3. {run_instruction}"
+                        f"[ОКРУЖЕНИЕ ПОСЛЕ УЗЛА]:\n```python\n{ctx_after}```\n"
+                        + (f"\n{run_instruction}" if run_instruction else "")
                     )
                 else:
                     if file_context:
-                        plan_content += f"\n\nТекущий код файлов для доработки:\n{file_context}"
-                    plan_content += (
-                        f"\n\nПлан утверждён (Режим: Крупный файл, {target_lines_count} строк > порога 250 строк).\n"
-                        f"ВНИМАНИЕ: Полная перезапись файла запрещена! "
-                        f"Используй <<TOOL:replace_symbol filename=\"{target_artifact}\" name=\"<имя_узла>\">> для точечной правки.\n"
-                        f"{run_instruction}"
-                    )
+                        plan_content += f"\n\nКонтекст файла {target_artifact} ({target_lines_count} строк):\n{file_context}"
+                    if run_instruction:
+                        plan_content += f"\n\n{run_instruction}"
             except Exception as e:
                 logger.warning(f"Ошибка AST-локализации узла в планировщике: {e}")
                 if file_context:
-                    plan_content += f"\n\nТекущий код файлов для доработки:\n{file_context}"
-                plan_content += f"\n\nПлан утверждён. {run_instruction}"
-        elif is_maintenance:
+                    plan_content += f"\n\nКонтекст файла {target_artifact}:\n{file_context}"
+        elif is_maintenance or intent_val in ("review", "analysis"):
             if file_context:
-                plan_content += f"\n\nТекущий код файлов для доработки:\n{file_context}"
-            plan_content += (
-                f"\n\nПлан утверждён. Приступай к двухфазной доработке файла {target_artifact} ({target_lines_count} строк <= 250 строк):\n"
-                f"1. ФАЗА 1: Краткий текстовый диагноз (в какой функции баг / что конкретно меняется).\n"
-                f"2. ФАЗА 2: Полная сборка монолитного файла через <<TOOL:write_file filename=\"{target_artifact}\">> (без заглушек и без номеров строк).\n"
-                f"3. {run_instruction}"
-            )
+                plan_content += f"\n\nКонтекст файла {target_artifact}:\n{file_context}"
+            if run_instruction and is_maintenance:
+                plan_content += f"\n\n{run_instruction}"
         else:
-            plan_content += (
-                "\n\nПлан утверждён. Приступай к реализации (Фаза 2: Инженер). "
-                "Создай все спроектированные файлы строго согласно плану через отдельные блоки <<TOOL:write_file filename=\"...\">> "
-                f"и {run_instruction}"
-            )
+            plan_content += "\n\nПлан утверждён. Самостоятельно выбери нужные инструменты для реализации и проверки результата." + (f" {run_instruction}" if run_instruction else "")
 
         plan = ArchitectPlan(
             artifact_format=artifact_format,
@@ -600,16 +591,15 @@ class EngineerPlanner:
         )
         plan.skill_id = skill_id
 
-        # 4. IntentOverrideGuard: защита от ложного maintenance на чистом каталоге
+        # 4. IntentOverrideGuard: защита от ложного maintenance на чистом каталоге (не трогает review/analysis)
         target_name = getattr(plan, "target_artifact", None) or getattr(plan, "target_file", None)
-        if target_name and ws_dir:
+        if getattr(plan, "intent", None) == "maintenance" and target_name and ws_dir:
             target_path = ws_dir / target_name
             if not target_path.is_file() or target_path.stat().st_size == 0:
-                if getattr(plan, "intent", None) != "new" or getattr(plan, "task_type", None) != "NEW_MODULE":
-                    logger.warning(f"🛡️ [IntentOverrideGuard] Файл '{target_name}' отсутствует. Оверрайд intent -> 'new', task_type -> 'NEW_MODULE'")
-                    plan.intent = "new"
-                    plan.is_maintenance = False
-                    plan.task_type = "NEW_MODULE"
+                logger.warning(f"🛡️ [IntentOverrideGuard] Файл '{target_name}' отсутствует. Оверрайд intent -> 'new', task_type -> 'NEW_MODULE'")
+                plan.intent = "new"
+                plan.is_maintenance = False
+                plan.task_type = "NEW_MODULE"
 
         return plan 
 

@@ -97,7 +97,7 @@ def get_engineer_system_prompt(
 
     role_block = (
         "### РОЛЬ И ЦЕЛЬ\n"
-        "Ты — ведущий инженер-разработчик NeonRoute. Реализуй файлы строго по плану и контрактам."
+        "Ты — ведущий инженер NeonRoute. Реализуй и анализируй код строго по плану."
     )
     code_rules = (
         "### ПРАВИЛА КОДА\n"
@@ -105,8 +105,13 @@ def get_engineer_system_prompt(
         "2. Сохраняй классы и сигнатуры из interface_spec; каждый объявленный метод должен вызываться.\n"
         "3. Не импортируй локальные модули, не созданные в этом ответе через <<TOOL:write_file>>."
     )
+    tool_strategy = (
+        "### СТРАТЕГИЯ\n"
+        "- Аудит/вопрос: только чтение, финал текстом без правок.\n"
+        "- Код: изучи файл чтением, затем меняй."
+    )
     tools_block = f"### ИНСТРУМЕНТЫ\n{render_tools_prompt('engineer')}"
-    parts = [role_block, _ENGINEER_INVARIANTS]
+    parts = [role_block, _ENGINEER_INVARIANTS, tool_strategy]
     if rules_block:
         parts.append(rules_block)
     parts.extend([code_rules, tools_block])
