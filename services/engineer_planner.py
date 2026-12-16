@@ -433,7 +433,8 @@ class EngineerPlanner:
             task_prompt=task_prompt,
             context_hint=context_hint,
             is_new_intent=(intent_val == "new"),
-            target_file=target_entry_file if intent_val in ("maintenance", "review", "analysis") else None
+            target_file=target_entry_file if intent_val in ("maintenance", "review", "analysis") else None,
+            read_only=bool(is_analysis or intent_val in ("review", "analysis")),
         )
 
         planned_files: List[str] = []

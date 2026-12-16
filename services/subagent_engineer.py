@@ -164,7 +164,7 @@ class SubagentEngineer:
         system_prompt = get_engineer_system_prompt(artifact_format="cli", is_analysis=is_analysis)
 
         # Вызов пре-инспектора контекста (для режима анализа)
-        file_context = SubagentEngineer._inspect_workspace_file(task_prompt, context_hint, is_new_intent=False) if is_analysis else None
+        file_context = SubagentEngineer._inspect_workspace_file(task_prompt, context_hint, is_new_intent=False, read_only=True) if is_analysis else None
 
         client = lm_client
         if client is None:
@@ -493,6 +493,9 @@ class SubagentEngineer:
         declared_entry_file = plan.verification_script if plan.verification_script else (None if getattr(plan, "artifact_format", None) == "module" else plan.target_artifact)
         verification_passed = False
 
+        effective_is_analysis = bool(is_analysis or getattr(plan, "intent", None) in ("review", "analysis"))
+        is_analysis = effective_is_analysis
+
         # При подготовке системного промпта рабочего:
         skill_id = getattr(plan, "skill_id", "pure_logic_tdd")
         if getattr(plan, "artifact_format", None) in ("module", "pure_logic_tdd"):
@@ -504,18 +507,31 @@ class SubagentEngineer:
         # Формируем системный промпт инженера с правилами архетипа (или Read-Only аудитора)
         system_prompt = get_engineer_system_prompt(
             artifact_format=plan.artifact_format,
-            is_analysis=is_analysis,
-            injected_worker_rules="" if is_analysis else worker_rules,
+            is_analysis=effective_is_analysis,
+            injected_worker_rules="" if effective_is_analysis else worker_rules,
         )
         collected_analysis_outputs: List[str] = []
         messages[0]["content"] = system_prompt
-        if plan.plan_content:
+        plan_to_append = plan.plan_content or ""
+        if effective_is_analysis:
+            for bad_hint in (
+                "Внимание: используй существующие сигнатуры и архитектуру классов.",
+                "Внимание: строго сохраняй существующие имена атрибутов, классов и логику при модификации.",
+                "Внимание: используй существующие классы и функции этого модуля при работе с кодом.",
+            ):
+                plan_to_append = plan_to_append.replace(bad_hint, "")
+            if "без генерации кода файла" not in plan_to_append:
+                plan_to_append = (
+                    plan_to_append.rstrip()
+                    + "\n\nПроведи аудит через <<TOOL:read_file>> по нужным диапазонам строк и выдай текстовый отчёт без генерации кода файла."
+                )
+        if plan_to_append:
             if isinstance(messages[1]["content"], list):
                 for item in messages[1]["content"]:
                     if isinstance(item, dict) and item.get("type") == "text":
-                        item["text"] += plan.plan_content
+                        item["text"] += plan_to_append
             else:
-                messages[1]["content"] += plan.plan_content
+                messages[1]["content"] += plan_to_append
 
         last_turn_diff = ""
         has_sent_start_status = False
@@ -556,7 +572,7 @@ class SubagentEngineer:
                         repo_blocks.append(
                             f"\n\n[КОНТЕКСТ ЦЕЛЕВОГО ФАЙЛА РЕПОЗИТОРИЯ (READ-ONLY): {rel_lbl} (всего {ef_lines} строк)]\n"
                             f"```python\n{ef_skel}\n```\n"
-                            f"Для детального анализа используй <<TOOL:read_file filename=\"{rel_lbl}\" start_line=\"1\" max_lines=\"200\">>."
+                            f"Проведи аудит через <<TOOL:read_file filename=\"{rel_lbl}\" start_line=\"1\" max_lines=\"200\">> по нужным диапазонам строк и выдай текстовый отчёт без генерации кода файла."
                         )
                     else:
                         repo_blocks.append(
@@ -891,6 +907,7 @@ class SubagentEngineer:
                     "stdout": "\n\n".join(collected_analysis_outputs),
                     "stderr": "",
                     "summary": clean_answer,
+                    "is_analysis": bool(is_analysis),
                 }
 
             has_any_actions = has_mutating_turn

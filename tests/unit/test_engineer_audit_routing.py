@@ -94,3 +94,88 @@ def test_subagent_audit_repo_file_injects_ast_and_reads_without_copying(isolated
     ws_proj = isolated_ws_session / "projects" / "sess_audit"
     assert not (ws_proj / "assistant_prompt_builder.py").exists()
     assert "AssistantPromptBuilder" in str(captured_msgs[0][1]["content"])
+def test_inspect_workspace_file_read_only_omits_codegen_directives(isolated_ws_session):
+    """inspect_workspace_file(read_only=True) не добавляет директивы кодогенерации для крупных файлов."""
+    from services.engineer_context import EngineerContext
+
+    big_code = "\n".join(f"def fn_{i}(x):\n    return x + {i}\n" for i in range(240))
+    target = isolated_ws_session / "assistant_prompt_builder.py"
+    target.write_text(big_code, encoding="utf-8")
+
+    ctx = EngineerContext.inspect_workspace_file(
+        task_prompt="Проведи аудит assistant_prompt_builder.py",
+        context_hint="assistant_prompt_builder.py",
+        is_new_intent=False,
+        target_file="assistant_prompt_builder.py",
+        read_only=True,
+    )
+    assert ctx is not None
+    assert "Внимание: используй существующие сигнатуры и архитектуру классов." not in ctx
+    assert "Внимание: строго сохраняй существующие имена атрибутов" not in ctx
+    assert "read_file" in ctx
+    assert "без генерации кода файла" in ctx
+
+
+def test_review_plan_forces_strict_readonly_worker_and_blocks_code_validator(isolated_ws_session):
+    """При is_analysis=False и plan.intent='review' воркер переводится в read-only и не пускает код в CodeValidator."""
+    from unittest.mock import patch
+    from services.engineer_planner import ArchitectPlan
+
+    big_code = "\n".join(f"def fn_{i}(x):\n    return x + {i}\n" for i in range(240))
+    target = isolated_ws_session / "assistant_prompt_builder.py"
+    target.write_text(big_code, encoding="utf-8")
+
+    captured_calls = []
+    turns = iter([
+        '<<TOOL:write_file filename="assistant_prompt_builder.py">>\ndef broken(:\n<</TOOL:write_file>>',
+        '<<TOOL:read_file filename="assistant_prompt_builder.py" start_line="1" max_lines="40">>',
+        "Аудит завершён: проверены функции fn_0..fn_239.",
+    ])
+
+    def fake_chat(**kwargs):
+        captured_calls.append(kwargs.get("messages", []))
+        return next(turns)
+
+    mock_client = MagicMock()
+    mock_client.chat_completion.side_effect = fake_chat
+
+    bad_plan_content = (
+        "\n\n### УТВЕРЖДЁННЫЙ АРХИТЕКТУРНЫЙ ПЛАН (Intent: review):\n"
+        "Внимание: используй существующие сигнатуры и архитектуру классов.\n"
+        "Внимание: строго сохраняй существующие имена атрибутов, классов и логику при модификации."
+    )
+    fake_plan = ArchitectPlan(
+        artifact_format="cli",
+        artifact_type="cli_tool",
+        target_artifact="assistant_prompt_builder.py",
+        target_entry_file="assistant_prompt_builder.py",
+        plan_desc="Аудит assistant_prompt_builder.py",
+        is_maintenance=False,
+        is_ephemeral=False,
+        plan_content=bad_plan_content,
+        intent="review",
+        task_type="REVIEW",
+        target_file="assistant_prompt_builder.py",
+    )
+
+    with patch("services.subagent_engineer.EngineerPlanner.plan_architecture", return_value=fake_plan), \
+         patch("services.subagent_engineer.CodeValidator.validate_python_syntax", side_effect=AssertionError("CodeValidator must NOT be called")):
+        res = SubagentEngineer.run_worker(
+            task_prompt="Проведи аудит assistant_prompt_builder.py",
+            context_hint="assistant_prompt_builder.py",
+            is_analysis=False,
+            lm_client=mock_client,
+            model_id="mock-model",
+        )
+
+    sys_prompt = captured_calls[0][0]["content"]
+    user_prompt = str(captured_calls[0][1]["content"])
+    for forbidden in ("write_file", "patch_file", "replace_symbol", "run_script"):
+        assert forbidden not in sys_prompt
+    assert "Внимание: используй существующие сигнатуры и архитектуру классов." not in user_prompt
+    assert "Внимание: строго сохраняй существующие имена атрибутов" not in user_prompt
+    assert "read_file" in user_prompt
+    assert res["success"] is True
+    assert res["artifact_path"] is None
+    assert res.get("is_analysis") is True
+    assert target.read_text(encoding="utf-8") == big_code

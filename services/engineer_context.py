@@ -279,7 +279,8 @@ class EngineerContext:
         context_hint: str = "",
         is_new_intent: bool = False,
         target_file: Optional[str] = None,
-        max_lines: int = MAX_FULL_CODE_LINES
+        max_lines: int = MAX_FULL_CODE_LINES,
+        read_only: bool = False,
     ) -> Optional[str]:
         """Сбор файлового контекста с порогом AST-скелетирования для файлов > max_lines строк."""
         if is_new_intent or EngineerContext.is_document_task(f"{task_prompt} {context_hint}"):
@@ -357,17 +358,27 @@ class EngineerContext:
                 line_count = len(lines)
 
                 if line_count <= max_lines:
+                    tail_note = (
+                        f"Проведи аудит через <<TOOL:read_file filename=\"{target_path.name}\" start_line=\"1\" max_lines=\"200\">> по нужным диапазонам строк и выдай текстовый отчёт без генерации кода файла."
+                        if read_only else
+                        "Внимание: строго сохраняй существующие имена атрибутов, классов и логику при модификации."
+                    )
                     blocks.append(
                         f"\n\n[ТЕКУЩАЯ ВЕРСИЯ ФАЙЛА НА ДИСКЕ: {target_path.name} ({line_count} строк)]\n"
                         f"```python\n{content}\n```\n"
-                        f"Внимание: строго сохраняй существующие имена атрибутов, классов и логику при модификации."
+                        f"{tail_note}"
                     )
                 else:
                     skel = ASTSkeletonizer.skeletonize(content)
+                    tail_note = (
+                        f"Проведи аудит через <<TOOL:read_file filename=\"{target_path.name}\" start_line=\"1\" max_lines=\"200\">> по нужным диапазонам строк и выдай текстовый отчёт без генерации кода файла."
+                        if read_only else
+                        "Внимание: используй существующие сигнатуры и архитектуру классов."
+                    )
                     blocks.append(
                         f"\n\n[АРХИТЕКТУРНЫЙ СКЕЛЕТ ФАЙЛА: {target_path.name} (всего {line_count} строк)]\n"
                         f"```python\n{skel}\n```\n"
-                        f"Внимание: используй существующие сигнатуры и архитектуру классов."
+                        f"{tail_note}"
                     )
             except Exception as e:
                 logger.warning(f"Ошибка инспекции файла {target_path.name}: {e}")
@@ -377,10 +388,15 @@ class EngineerContext:
             try:
                 dep_content = dep_path.read_text(encoding="utf-8", errors="ignore")
                 skel = ASTSkeletonizer.skeletonize(dep_content)
+                dep_note = (
+                    "Для проверки деталей используй read_file без изменения файлов."
+                    if read_only else
+                    "Внимание: используй существующие классы и функции этого модуля при работе с кодом."
+                )
                 blocks.append(
                     f"\n\n[АРХИТЕКТУРНЫЙ СКЕЛЕТ СВЯЗАННОГО МОДУЛЯ: {dep_path.name}]\n"
                     f"```python\n{skel}\n```\n"
-                    f"Внимание: используй существующие классы и функции этого модуля при работе с кодом."
+                    f"{dep_note}"
                 )
             except Exception as e:
                 logger.warning(f"Ошибка инспекции зависимого модуля {dep_path.name}: {e}")
