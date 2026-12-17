@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -217,8 +218,8 @@ def _start_hanging_upstream():
 
 
 @pytest.mark.skipif(
-    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
-    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+    not (os.environ.get("DSH_INSTALL_DIR") and (os.environ.get("DSH_NODE_EXECUTABLE") or shutil.which("node"))),
+    reason="DSH runtime 0.3.0-rc.3 не установлен в окружении",
 )
 def test_dsh_base_cycle_executes_read_tool_through_loopback_gateway(
     tmp_path,
@@ -312,8 +313,8 @@ def test_dsh_base_cycle_executes_read_tool_through_loopback_gateway(
 
 
 @pytest.mark.skipif(
-    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
-    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+    not (os.environ.get("DSH_INSTALL_DIR") and (os.environ.get("DSH_NODE_EXECUTABLE") or shutil.which("node"))),
+    reason="DSH runtime 0.3.0-rc.3 не установлен в окружении",
 )
 def test_dsh_user_question_round_trip(tmp_path, monkeypatch):
     question_options = [
@@ -393,8 +394,8 @@ def test_dsh_user_question_round_trip(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(
-    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
-    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+    not (os.environ.get("DSH_INSTALL_DIR") and (os.environ.get("DSH_NODE_EXECUTABLE") or shutil.which("node"))),
+    reason="DSH runtime 0.3.0-rc.3 не установлен в окружении",
 )
 def test_dsh_approval_rejection_round_trip(tmp_path, monkeypatch):
     upstream, upstream_thread, _ = _start_single_tool_upstream(
@@ -456,8 +457,8 @@ def test_dsh_approval_rejection_round_trip(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(
-    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
-    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+    not (os.environ.get("DSH_INSTALL_DIR") and (os.environ.get("DSH_NODE_EXECUTABLE") or shutil.which("node"))),
+    reason="DSH runtime 0.3.0-rc.3 не установлен в окружении",
 )
 def test_dsh_native_tool_error_is_returned_to_model(tmp_path, monkeypatch):
     """Ошибка штатного инструмента DSH возвращается модели как tool result."""
@@ -516,8 +517,8 @@ def test_dsh_native_tool_error_is_returned_to_model(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(
-    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
-    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+    not (os.environ.get("DSH_INSTALL_DIR") and (os.environ.get("DSH_NODE_EXECUTABLE") or shutil.which("node"))),
+    reason="DSH runtime 0.3.0-rc.3 не установлен в окружении",
 )
 def test_dsh_approval_allowed_once_executes_native_tool(tmp_path, monkeypatch):
     """Штатное разрешение DSH 'allowed-once' действительно исполняет инструмент."""
@@ -581,8 +582,8 @@ def test_dsh_approval_allowed_once_executes_native_tool(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(
-    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
-    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+    not (os.environ.get("DSH_INSTALL_DIR") and (os.environ.get("DSH_NODE_EXECUTABLE") or shutil.which("node"))),
+    reason="DSH runtime 0.3.0-rc.3 не установлен в окружении",
 )
 def test_dsh_runtime_cancel_closes_gateway_and_process(tmp_path, monkeypatch):
     upstream, upstream_thread, state = _start_hanging_upstream()

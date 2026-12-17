@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -26,7 +27,8 @@ from services.lm_studio import LMStudioClient
 
 logger = logging.getLogger("NeonRoute.DshAgentRuntime")
 
-DSH_EXPECTED_VERSION = "0.3.0-rc.2"
+DSH_EXPECTED_VERSION = "0.3.0-rc.3"
+DSH_COMPATIBLE_VERSION_PREFIX = "0.3.0-rc."
 DSH_DEFAULT_PROFILE = "sdk"
 DSH_PROVIDER = "neonroute"
 DSH_MODEL_ID = "neonroute-engineer"
@@ -57,11 +59,15 @@ def _windows_hidden_kwargs() -> Dict[str, Any]:
     }
 
 
-def _dsh_cli_args(node_executable: str, cli_path: Path, *extra_args: str) -> list[str]:
-    args = [node_executable]
+def _is_electron_runtime(node_executable: str, cli_path: Path) -> bool:
     cli_norm = str(cli_path).replace("/", "\\").lower()
     exe_name = Path(node_executable).name.lower()
-    if "dsh-desktop-host" in cli_norm or exe_name == "deepseek harness.exe":
+    return "dsh-desktop-host" in cli_norm or exe_name == "deepseek harness.exe"
+
+
+def _dsh_cli_args(node_executable: str, cli_path: Path, *extra_args: str) -> list[str]:
+    args = [node_executable]
+    if _is_electron_runtime(node_executable, cli_path):
         args.append("--expose-internals")
     args.append(str(cli_path))
     args.extend(extra_args)
@@ -76,21 +82,31 @@ def _resolve_dsh_paths(
     node = str(dsh_node_executable or os.environ.get("DSH_NODE_EXECUTABLE") or "").strip()
     if not str(install) or not install.parts:
         raise DshRuntimeError(
-            "Не задан DSH_INSTALL_DIR. Невозможно подключить зафиксированный DSH 0.3.0-rc.2."
+            f"Не задан DSH_INSTALL_DIR. Невозможно подключить DSH {DSH_EXPECTED_VERSION}."
         )
 
+    direct_cli = install / "lib" / "bin.js"
+    npm_cli = install / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
     desktop_cli = install / "resources" / "app.asar" / "dsh" / "node_modules" / "@deepseek-ai" / "dsh-desktop-host" / "lib" / "cli.js"
     desktop_exe = install / "DeepSeek Harness.exe"
-    if (install / "resources" / "app.asar").is_file():
+
+    if direct_cli.is_file():
+        cli_path = direct_cli
+    elif npm_cli.is_file():
+        cli_path = npm_cli
+    elif (install / "resources" / "app.asar").is_file():
         cli_path = desktop_cli
         if not node and desktop_exe.exists():
             node = str(desktop_exe)
     else:
-        cli_path = install / "lib" / "bin.js"
+        cli_path = direct_cli
+
+    if not node:
+        node = shutil.which("node") or ""
 
     if not node:
         raise DshRuntimeError(
-            "Не задан DSH_NODE_EXECUTABLE. Невозможно запустить DSH-рантайм."
+            "Не задан DSH_NODE_EXECUTABLE и node не найден в PATH. Невозможно запустить DSH-рантайм."
         )
     return node, cli_path
 
@@ -103,7 +119,10 @@ def _dsh_version(node_executable: str, cli_path: Path, cwd: Path) -> str:
         return cached
 
     env = os.environ.copy()
-    env["ELECTRON_RUN_AS_NODE"] = "1"
+    if _is_electron_runtime(node_executable, cli_path):
+        env["ELECTRON_RUN_AS_NODE"] = "1"
+    else:
+        env.pop("ELECTRON_RUN_AS_NODE", None)
     try:
         completed = subprocess.run(
             _dsh_cli_args(node_executable, cli_path, "--version"),
@@ -125,7 +144,7 @@ def _dsh_version(node_executable: str, cli_path: Path, cwd: Path) -> str:
         raise DshRuntimeError(
             f"DSH не подтвердил версию (код {completed.returncode}): {detail or 'нет вывода'}"
         )
-    if version != DSH_EXPECTED_VERSION:
+    if version != DSH_EXPECTED_VERSION and not version.startswith(DSH_COMPATIBLE_VERSION_PREFIX):
         raise DshRuntimeError(
             f"Требуется DSH {DSH_EXPECTED_VERSION}, обнаружен {version}."
         )
@@ -334,7 +353,7 @@ class DshAgentRuntime:
             context_window = min(int(context_window), HARDWARE_MAX_CONTEXT_LENGTH)
         return max(1, context_window), max_tokens
 
-    def _write_profile(self, context_window: int, max_tokens: int) -> None:
+    def _write_profile(self, context_window: int, max_tokens: int) -> Path:
         profile_dir = self._dsh_home / "profiles" / self._profile_name
         profile_dir.mkdir(parents=True, exist_ok=True)
 
@@ -367,11 +386,16 @@ class DshAgentRuntime:
             "            name: NeonRoute Engineer\n"
             f"            contextWindow: {context_window}\n"
         )
-        (profile_dir / "cordis.patch.yml").write_text(patch, encoding="utf-8")
+        patch_path = profile_dir / "cordis.patch.yml"
+        patch_path.write_text(patch, encoding="utf-8")
+        return patch_path
 
     def _process_env(self) -> Dict[str, str]:
         env = os.environ.copy()
-        env["ELECTRON_RUN_AS_NODE"] = "1"
+        if _is_electron_runtime(self._node_executable, self._cli_path):
+            env["ELECTRON_RUN_AS_NODE"] = "1"
+        else:
+            env.pop("ELECTRON_RUN_AS_NODE", None)
         env["DSH_HOME"] = str(self._dsh_home)
         env["DSH_PROFILE"] = self._profile_name
         env["NEONROUTE_DSH_TOKEN"] = self._gateway.token
@@ -402,12 +426,14 @@ class DshAgentRuntime:
 
         try:
             context_window, max_tokens = self._resolve_generation_profile()
-            self._write_profile(context_window, max_tokens)
+            patch_path = self._write_profile(context_window, max_tokens)
             self._process = subprocess.Popen(
                 [
                     *_dsh_cli_args(self._node_executable, self._cli_path),
                     "--profile",
                     self._profile_name,
+                    "--patch",
+                    str(patch_path),
                 ],
                 cwd=str(self._workspace),
                 env=self._process_env(),
