@@ -634,10 +634,44 @@ class EngineerTaskCardWidget(QWidget):
         self.files_layout.setContentsMargins(0, 0, 0, 0)
         self.files_layout.setSpacing(4)
 
-        # Заголовок ленты шагов
+        # Спойлер для свертывания списка шагов/команд
+        self._steps_collapsed = True
+        stepper_header = QHBoxLayout()
+        stepper_header.setContentsMargins(0, 0, 0, 0)
+        stepper_header.setSpacing(6)
+
         self.stepper_title = CaptionLabel("Выполнение шагов:", self.files_container)
         self.stepper_title.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600; background: transparent;")
-        self.files_layout.addWidget(self.stepper_title)
+        stepper_header.addWidget(self.stepper_title)
+
+        self.steps_count_label = CaptionLabel("", self.files_container)
+        self.steps_count_label.setStyleSheet("color: #64748B; font-size: 11px; background: transparent;")
+        stepper_header.addWidget(self.steps_count_label)
+
+        stepper_header.addStretch()
+
+        self.steps_toggle_btn = PillPushButton("Развернуть", self.files_container)
+        self.steps_toggle_btn.setFixedSize(76, 20)
+        self.steps_toggle_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.steps_toggle_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(56, 189, 248, 0.10); color: #38BDF8; "
+            "border: 1px solid rgba(56, 189, 248, 0.20); border-radius: 10px; "
+            "font-size: 10px; font-weight: 600; padding: 1px 6px; } "
+            "QPushButton:hover { background-color: rgba(56, 189, 248, 0.22); color: #FFFFFF; }"
+        )
+        self.steps_toggle_btn.clicked.connect(self.toggle_steps_spoiler)
+        stepper_header.addWidget(self.steps_toggle_btn)
+
+        self.files_layout.addLayout(stepper_header)
+
+        self.steps_body_widget = QFrame(self.files_container)
+        self.steps_body_widget.setObjectName("EngineerStepsSpoilerBody")
+        self.steps_body_widget.setStyleSheet("background: transparent; border: none;")
+        self.steps_body_layout = QVBoxLayout(self.steps_body_widget)
+        self.steps_body_layout.setContentsMargins(0, 0, 0, 0)
+        self.steps_body_layout.setSpacing(4)
+        self.steps_body_widget.setVisible(False)
+        self.files_layout.addWidget(self.steps_body_widget)
 
         self.card_layout.addWidget(self.files_container)
         self.files_container.setVisible(False)
@@ -984,13 +1018,37 @@ class EngineerTaskCardWidget(QWidget):
             on_run=on_run,
             action_text=action_text,
             status=status,
-            parent=self.files_container
+            parent=self.steps_body_widget
         )
         self._file_badges[key] = badge
-        self.files_layout.addWidget(badge)
+        self.steps_body_layout.addWidget(badge)
+        self._refresh_steps_spoiler_meta()
         self.files_container.setVisible(True)
         self._update_bubble_geometry()
         return badge
+
+    def _refresh_steps_spoiler_meta(self):
+        if sip.isdeleted(self):
+            return
+        total = len(getattr(self, "_file_badges", {}))
+        if hasattr(self, "steps_count_label") and self.steps_count_label is not None:
+            self.steps_count_label.setText(f"({total})" if total > 0 else "")
+        if hasattr(self, "steps_toggle_btn") and self.steps_toggle_btn is not None:
+            self.steps_toggle_btn.setText(
+                "Развернуть"
+                if getattr(self, "_steps_collapsed", True)
+                else "Свернуть"
+            )
+
+    def toggle_steps_spoiler(self):
+        if sip.isdeleted(self):
+            return
+        collapsed = not getattr(self, "_steps_collapsed", True)
+        self._steps_collapsed = collapsed
+        if hasattr(self, "steps_body_widget") and self.steps_body_widget is not None:
+            self.steps_body_widget.setVisible(not collapsed)
+        self._refresh_steps_spoiler_meta()
+        self._update_bubble_geometry()
 
     def add_console_spoiler(
         self,
@@ -1018,6 +1076,22 @@ class EngineerTaskCardWidget(QWidget):
         """Безопасный no-op: аватарка полностью демонтирована в режиме инженера."""
         if sip.isdeleted(self):
             return
+
+    def set_final_summary(self, text: str):
+        """??????? ???????? ????? ?????? ? ???????? ???? ???????? (summary_browser)."""
+        if sip.isdeleted(self):
+            return
+        clean_t = (text or "").strip()
+        self.raw_text = clean_t
+        self.original_text = clean_t
+        if hasattr(self, "spoiler") and self.spoiler is not None:
+            try:
+                if hasattr(self.spoiler, "is_collapsed") and not self.spoiler.is_collapsed:
+                    self.spoiler.set_collapsed(True, status="? ??????")
+            except Exception:
+                pass
+        self._set_summary_text(clean_t)
+        self._update_bubble_geometry()
 
     def mark_completed(self):
         """Переводит карточку задачи в статус успешного завершения."""

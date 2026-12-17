@@ -1,4 +1,4 @@
-"""UI-мост между DSH SDK-событиями и существующими виджетами «Инженера»."""
+﻿"""UI-мост между DSH SDK-событиями и существующими виджетами «Инженера»."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtWidgets import QDialog
 
 
@@ -38,6 +38,10 @@ class DshEngineerControllerMixin:
         self._dsh_turn_failed = False
         self._dsh_tool_steps: Dict[str, Any] = {}
         self._dsh_tool_calls: Dict[str, Dict[str, Any]] = {}
+        self._dsh_recorded_steps: Dict[str, Dict[str, Any]] = {}
+        self._dsh_stream_target_text: str = ""
+        self._dsh_stream_rendered_len: int = 0
+        self._dsh_stream_timer: Optional[QTimer] = None
         self._dsh_started_sessions: set[str] = set()
         self._dsh_pending_host_requests: Dict[str, Dict[str, Any]] = {}
         self._dsh_pending_host_lock = threading.Lock()
@@ -72,9 +76,13 @@ class DshEngineerControllerMixin:
         try:
             from services.sandbox_manager import SandboxManager
 
-            workspace = SandboxManager.get_workspace_dir()
-            workspace.mkdir(parents=True, exist_ok=True)
             SandboxManager.set_active_session_id(session_id)
+            workspace = SandboxManager.get_workspace_dir(create=True)
+            try:
+                from services.git_sandbox import GitSandboxManager
+                GitSandboxManager.init_repo(workspace)
+            except Exception as git_exc:
+                logger.warning(f"[DSH-Controller] Не удалось инициализировать Git в песочнице {workspace}: {git_exc}")
         except Exception as exc:
             logger.error(f"[DSH-Controller] Не удалось получить workspace: {exc}")
             self._dsh_report_dispatch_error(f"не удалось подготовить рабочую папку: {exc}")
@@ -92,6 +100,14 @@ class DshEngineerControllerMixin:
         self._dsh_turn_failed = False
         self._dsh_tool_steps = {}
         self._dsh_tool_calls = {}
+        self._dsh_recorded_steps = {}
+        self._dsh_stream_target_text = ""
+        self._dsh_stream_rendered_len = 0
+        if getattr(self, "_dsh_stream_timer", None) is not None:
+            try:
+                self._dsh_stream_timer.stop()
+            except Exception:
+                pass
         self._dsh_bubble = None
         self._dsh_ensure_bubble()
         self._set_dsh_busy(True)
@@ -413,9 +429,12 @@ class DshEngineerControllerMixin:
                 self._dsh_turn_failed = False
                 self._dsh_ensure_bubble()
                 return
-
             if event_type == "assistant/message":
                 message = data.get("message") if isinstance(data.get("message"), dict) else {}
+                _c_list = message.get("content") if isinstance(message.get("content"), list) else []
+                _b_types = [b.get("type") for b in _c_list if isinstance(b, dict)]
+                _raw_prev = str(message.get("text") or message.get("reasoning") or message.get("reasoning_content") or "")[:120]
+                logger.info(f"[DSH-Diag] assistant/message blocks={_b_types} msg_keys={list(message.keys())} stream={data.get('stream')!r} preview={_raw_prev!r}")
                 content = message.get("content") if isinstance(message.get("content"), list) else []
                 for block in content:
                     if not isinstance(block, dict):
@@ -457,26 +476,78 @@ class DshEngineerControllerMixin:
         except Exception as exc:
             logger.debug(f"[DSH-Controller] Не удалось добавить reasoning: {exc}")
 
-    def _dsh_append_text(self, text: str) -> None:
-        clean = text.strip()
-        if not clean:
+    def _dsh_ensure_stream_timer(self) -> QTimer:
+        timer = getattr(self, "_dsh_stream_timer", None)
+        if timer is None:
+            parent_obj = self if hasattr(self, "blockSignals") else None
+            timer = QTimer(parent_obj)
+            timer.setInterval(35)
+            timer.timeout.connect(self._dsh_flush_stream_step)
+            self._dsh_stream_timer = timer
+        return timer
+
+    @staticmethod
+    def _dsh_next_phrase_end(text: str, start: int, max_step: int = 24) -> int:
+        n = len(text)
+        if start >= n:
+            return n
+        limit = min(n, start + max_step)
+        for sep in ("\n", ". ", "! ", "? ", "; ", ", ", " "):
+            pos = text.rfind(sep, start + 1, limit + 1)
+            if pos != -1:
+                return pos + len(sep)
+        return limit
+
+    def _dsh_flush_stream_step(self, force: bool = False) -> None:
+        target = getattr(self, "_dsh_stream_target_text", "") or ""
+        rendered = int(getattr(self, "_dsh_stream_rendered_len", 0) or 0)
+        if rendered >= len(target):
+            timer = getattr(self, "_dsh_stream_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
             return
-        if self._dsh_final_text and not self._dsh_final_text.endswith(("\n", " ")):
-            self._dsh_final_text += "\n"
-        self._dsh_final_text += clean
-        bubble = self._dsh_ensure_bubble()
+        bubble = getattr(self, "_dsh_bubble", None) or self._dsh_ensure_bubble()
         if bubble is None:
             return
+        next_end = len(target) if force else self._dsh_next_phrase_end(target, rendered, max_step=24)
+        self._dsh_stream_rendered_len = next_end
+        partial = target[:next_end]
         try:
-            bubble.raw_text = self._dsh_final_text
-            bubble.original_text = self._dsh_final_text
-            if hasattr(bubble, "_set_summary_text"):
-                bubble._set_summary_text(self._dsh_final_text)
+            bubble.raw_text = partial
+            bubble.original_text = partial
+            if force and hasattr(bubble, "set_final_summary"):
+                bubble.set_final_summary(partial)
+            elif hasattr(bubble, "_set_summary_text"):
+                bubble._set_summary_text(partial)
+                if hasattr(bubble, "_update_bubble_geometry"):
+                    bubble._update_bubble_geometry()
             if hasattr(self, "_scroll_to_bottom"):
                 self._scroll_to_bottom()
         except Exception as exc:
-            logger.debug(f"[DSH-Controller] Не удалось обновить текст: {exc}")
+            logger.debug(f"[DSH-Controller] ?????? ???? ?????????: {exc}")
 
+    def _dsh_append_text(self, text: str) -> None:
+        if not text or not text.strip():
+            return
+        clean_block = text.strip()
+        prev = getattr(self, "_dsh_stream_target_text", "") or ""
+        if not prev:
+            merged_target = clean_block
+        elif clean_block.startswith(prev):
+            merged_target = clean_block
+        elif prev.endswith(clean_block):
+            merged_target = prev
+        else:
+            merged_target = f"{prev}\n\n{clean_block}"
+        self._dsh_stream_target_text = merged_target
+        self._dsh_final_text = merged_target
+        if self._dsh_stream_rendered_len > len(merged_target):
+            self._dsh_stream_rendered_len = 0
+        self._dsh_ensure_bubble()
+        timer = self._dsh_ensure_stream_timer()
+        if not timer.isActive():
+            timer.start()
+        self._dsh_flush_stream_step(force=False)
     def _dsh_finalize_thought(self) -> None:
         bubble = getattr(self, "_dsh_bubble", None)
         if bubble is None:
@@ -509,6 +580,12 @@ class DshEngineerControllerMixin:
         if bubble is None:
             return
         try:
+            self._dsh_recorded_steps[call_id] = {
+                "action_text": action_text,
+                "status": "running",
+                "file_path": str(file_path) if file_path else None,
+                "step_key": call_id,
+            }
             step = bubble.add_step(
                 action_text,
                 status="running",
@@ -560,16 +637,19 @@ class DshEngineerControllerMixin:
         )
         is_error = bool(message.get("isError"))
         output = self._dsh_message_text(message)
+        final_step_status = "error" if is_error else "completed"
+        if call_id in self._dsh_recorded_steps:
+            self._dsh_recorded_steps[call_id]["status"] = final_step_status
         step = self._dsh_tool_steps.get(call_id)
         if step is not None:
             try:
-                step.set_status("error" if is_error else "completed")
+                step.set_status(final_step_status)
             except Exception:
                 pass
         call_info = self._dsh_tool_calls.get(call_id) or {}
         tool_name = str(call_info.get("name") or "")
         shell_tools = ("pwsh", "powershell", "bash", "shell", "terminal")
-        if output and (is_error or tool_name in shell_tools):
+        if output and tool_name in shell_tools:
             bubble = self._dsh_ensure_bubble()
             if bubble is not None:
                 try:
@@ -604,6 +684,8 @@ class DshEngineerControllerMixin:
                 except Exception:
                     pass
             return
+        if hasattr(self, "_dsh_flush_stream_step"):
+            self._dsh_flush_stream_step(force=True)
         if self._dsh_final_text and not self._dsh_persisted_turn:
             try:
                 self._sync_turn(
@@ -613,6 +695,7 @@ class DshEngineerControllerMixin:
                     knowledge_sources=[],
                     thought={},
                     mode="assistant",
+                    steps=list(self._dsh_recorded_steps.values()),
                 )
                 self._dsh_persisted_turn = True
             except Exception as exc:

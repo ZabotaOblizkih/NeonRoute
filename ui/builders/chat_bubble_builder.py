@@ -210,6 +210,23 @@ class ChatBubbleBuilderMixin:
                 widget.set_scene_art_state(is_ready=True, cue_text=cue_t)
         if msg.get("knowledge_sources") and hasattr(widget, "set_knowledge_sources"):
             widget.set_knowledge_sources(msg.get("knowledge_sources"))
+        if msg.get("steps") and hasattr(widget, "add_step"):
+            for _st in msg.get("steps") or []:
+                if not isinstance(_st, dict):
+                    continue
+                _act = str(_st.get("action_text") or "").strip()
+                if not _act:
+                    continue
+                _fp_raw = _st.get("file_path")
+                _fp = Path(_fp_raw) if _fp_raw else None
+                widget.add_step(
+                    _act,
+                    status=str(_st.get("status") or "completed"),
+                    file_path=_fp,
+                    on_run=getattr(self, "_execute_workspace_script", None) if _fp else None,
+                    step_key=_st.get("step_key"),
+                )
+
         if msg.get("thought") and hasattr(widget, "set_thought_data"):
             if is_rp and hasattr(widget, "apply_thought_style"):
                 from services.thought_styles import resolve_thought_style

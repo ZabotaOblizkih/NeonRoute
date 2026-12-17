@@ -1,5 +1,54 @@
 # История изменений и релизов NeonRoute
 
+Патчлог: переход NeonRoute на автономный @deepseek-ai/dsh (0.3.0-rc.3)
+1. Рантайм DSH (services/dsh_agent_runtime.py)
+
+    Обновлена целевая версия: DSH_EXPECTED_VERSION = "0.3.0-rc.3", добавлена проверка совместимости по префиксу 0.3.0-rc.*.
+
+    Поддержан запуск автономного CLI (node.exe + lib/bin.js --profile sdk --patch <cordis.patch.yml>) без зависимости от десктопного DeepSeek Harness.exe:
+
+        добавлен каскад _resolve_dsh_paths с поиском lib/bin.js, node_modules/@deepseek-ai/dsh/lib/bin.js и фолбэком на resources/app.asar/.../dsh-desktop-host/lib/cli.js;
+
+        добавлен _default_dsh_install_dir() — при незаданном DSH_INSTALL_DIR автоматически подхватывает bin/dsh;
+
+        если DSH_NODE_EXECUTABLE не задан (и не используется Electron), подхватывается системный node через shutil.which("node");
+
+        добавлен _is_electron_runtime: флаги --expose-internals и ELECTRON_RUN_AS_NODE=1 применяются только для Electron и очищаются для обычного node.exe.
+
+    Профиль profiles/sdk/package.json и cordis.patch.yml пишется в UTF-8 без BOM и передаётся явно через --patch.
+
+    DshModelGateway и ui/controllers/dsh_engineer_controller.py сохранены без изменений (JSON-RPC контракт 0.3.0-rc.3 полностью совместим).
+
+2. Установщик и интеграция вsetup (scripts/download_dsh.py, scripts/setup_environment.py, install.bat)
+
+    Создан scripts/download_dsh.py (по аналогии с scripts/download_llama_server.py):
+
+        ставит @deepseek-ai/dsh@0.3.0-rc.3 (явный тег, без падения ETARGET) с --no-audit --no-fund в bin/dsh;
+
+        поддерживает --if-missing, --target-dir, --version, --skip-dsh (NEONROUTE_SKIP_DSH=1);
+
+        проверяет наличие node и npm в PATH, точку входа lib/bin.js и запуск --version, возвращает ненулевой код при ошибке.
+
+    В scripts/setup_environment.py добавлен шаг dsh (--step dsh, --with-dsh, --skip-dsh).
+
+    В install.bat добавлен этап [7/7] Checking DeepSeek Harness CLI (@deepseek-ai/dsh)... с поддержкой --skip-dsh / NEONROUTE_SKIP_DSH.
+
+3. Тесты и уборка (tests/integration/test_dsh_agent_runtime.py, scripts/)
+
+    В tests/integration/test_dsh_agent_runtime.py обновлён skipif: интеграционные тесты запускаются при наличии DSH_INSTALL_DIR и DSH_NODE_EXECUTABLE либо системного node в PATH.
+
+    Удалены временные скрипты из scripts/ (apply_dsh_patch.py, apply_step3_patch.py, test_dsh_sdk_stand.py, test_dsh_neonroute_live.py, verify_step3_stand.py).
+
+4. Проверки
+
+    py_compile (services/dsh_agent_runtime.py, scripts/download_dsh.py, scripts/setup_environment.py, tests/integration/test_dsh_agent_runtime.py): без ошибок.
+
+    pytest (на C:\NeonRoute\bin\dsh): 24 passed, 0 skipped (включая все 6 интеграционных тестов DshAgentRuntime).
+
+    Живой прогон режима «Инженер» (DshAgentRuntime -> DshModelGateway -> llama-server на Vulkan1, Qwen3.5-9B): выполнен вызов инструмента read, получены reasoning, tool_result и turn/end (completed).
+
+    Стенд установщика download_dsh.py: проверены установка в bin/dsh, идемпотентный --if-missing, --skip-dsh, отсутствие node/npm (exit=1) и ошибка npm (exit=1).
+
 1. Фаза 1: Свободный выбор инструментов, очистка парсера и смешанный цикл
 
     services/tool_specs.py

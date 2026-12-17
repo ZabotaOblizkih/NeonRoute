@@ -271,7 +271,8 @@ class ChatFlowControllerMixin:
         file_paths: Optional[List[Union[str, Path]]] = None,
         knowledge_sources: Optional[List[Dict[str, Any]]] = None,
         thought: Optional[Dict[str, Any]] = None,
-        mode: Optional[str] = None
+        mode: Optional[str] = None,
+        steps: Optional[List[Dict[str, Any]]] = None
     ) -> None:
         """
         Единый адаптер синхронизации состояния диалога (Single Source of Truth).
@@ -330,6 +331,8 @@ class ChatFlowControllerMixin:
                                 m["knowledge_sources"] = list(sources)
                             if t_data:
                                 m["thought"] = dict(t_data)
+                            if steps is not None:
+                                m["steps"] = [dict(s) for s in steps if isinstance(s, dict)]
                         updated = True
                         break
 
@@ -355,6 +358,8 @@ class ChatFlowControllerMixin:
                         msg_entry["knowledge_sources"] = list(sources)
                     if t_data:
                         msg_entry["thought"] = dict(t_data)
+                    if steps is not None:
+                        msg_entry["steps"] = [dict(s) for s in steps if isinstance(s, dict)]
                 messages.append(msg_entry)
 
             # Гарантируем персистентность структуры OpenAI-истории для LLM
