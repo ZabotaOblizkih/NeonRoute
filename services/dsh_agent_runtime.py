@@ -57,6 +57,17 @@ def _windows_hidden_kwargs() -> Dict[str, Any]:
     }
 
 
+def _dsh_cli_args(node_executable: str, cli_path: Path, *extra_args: str) -> list[str]:
+    args = [node_executable]
+    cli_norm = str(cli_path).replace("/", "\\").lower()
+    exe_name = Path(node_executable).name.lower()
+    if "dsh-desktop-host" in cli_norm or exe_name == "deepseek harness.exe":
+        args.append("--expose-internals")
+    args.append(str(cli_path))
+    args.extend(extra_args)
+    return args
+
+
 def _resolve_dsh_paths(
     dsh_install_dir: Optional[Path] = None,
     dsh_node_executable: Optional[str] = None,
@@ -67,11 +78,21 @@ def _resolve_dsh_paths(
         raise DshRuntimeError(
             "Не задан DSH_INSTALL_DIR. Невозможно подключить зафиксированный DSH 0.3.0-rc.2."
         )
+
+    desktop_cli = install / "resources" / "app.asar" / "dsh" / "node_modules" / "@deepseek-ai" / "dsh-desktop-host" / "lib" / "cli.js"
+    desktop_exe = install / "DeepSeek Harness.exe"
+    if (install / "resources" / "app.asar").is_file():
+        cli_path = desktop_cli
+        if not node and desktop_exe.exists():
+            node = str(desktop_exe)
+    else:
+        cli_path = install / "lib" / "bin.js"
+
     if not node:
         raise DshRuntimeError(
             "Не задан DSH_NODE_EXECUTABLE. Невозможно запустить DSH-рантайм."
         )
-    return node, install / "lib" / "bin.js"
+    return node, cli_path
 
 
 def _dsh_version(node_executable: str, cli_path: Path, cwd: Path) -> str:
@@ -85,7 +106,7 @@ def _dsh_version(node_executable: str, cli_path: Path, cwd: Path) -> str:
     env["ELECTRON_RUN_AS_NODE"] = "1"
     try:
         completed = subprocess.run(
-            [node_executable, str(cli_path), "--version"],
+            _dsh_cli_args(node_executable, cli_path, "--version"),
             cwd=str(cwd),
             env=env,
             capture_output=True,
@@ -384,8 +405,7 @@ class DshAgentRuntime:
             self._write_profile(context_window, max_tokens)
             self._process = subprocess.Popen(
                 [
-                    self._node_executable,
-                    str(self._cli_path),
+                    *_dsh_cli_args(self._node_executable, self._cli_path),
                     "--profile",
                     self._profile_name,
                 ],

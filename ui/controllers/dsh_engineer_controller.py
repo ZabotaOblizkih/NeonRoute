@@ -29,6 +29,7 @@ class DshEngineerControllerMixin:
         self._dsh_session_id: Optional[str] = None
         self._dsh_session_snapshot: Optional[Dict[str, Any]] = None
         self._dsh_runtime_session_id: Optional[str] = None
+        self._dsh_active_session_id: Optional[str] = None
         self._dsh_busy = False
         self._dsh_cancel_requested = False
         self._dsh_bubble = None
@@ -156,7 +157,13 @@ class DshEngineerControllerMixin:
                 with self._dsh_runtime_lock:
                     self._dsh_runtime = None
                 runtime = None
-            if runtime is not None and not runtime.is_running:
+            dsh_session_id = str(uuid.uuid4())
+            self._dsh_active_session_id = dsh_session_id
+
+            if runtime is not None and (
+                not runtime.is_running
+                or getattr(self, "_dsh_runtime_session_id", None) != dsh_session_id
+            ):
                 try:
                     runtime.stop()
                 except Exception:
@@ -178,30 +185,33 @@ class DshEngineerControllerMixin:
                 )
                 with self._dsh_runtime_lock:
                     self._dsh_runtime = runtime
-                self._dsh_runtime_session_id = session_id
             else:
                 runtime.configure_session(
                     session_snapshot,
                     fallback_model=fallback_model,
                 )
 
-            if not runtime.is_running:
+            self._dsh_runtime_session_id = dsh_session_id
+
+            if runtime is not None and not runtime.is_running:
                 runtime.start()
-                if session_id in self._dsh_started_sessions:
+                if dsh_session_id in self._dsh_started_sessions:
                     try:
-                        runtime.resume_session(session_id)
+                        runtime.resume_session(dsh_session_id)
                     except Exception as exc:
                         logger.warning(
                             f"[DSH-Controller] Не удалось восстановить DSH-сессию "
-                            f"{session_id}: {exc}"
+                            f"{dsh_session_id}: {exc}"
                         )
 
             if self._dsh_cancel_requested:
-                runtime.stop()
+                if runtime is not None:
+                    runtime.stop()
                 self._sig_dsh_run_finished.emit(session_id, {"cancelled": True})
                 return
 
-            runtime.prompt(session_id, prompt, timeout=3600.0)
+            runtime.prompt(dsh_session_id, prompt, timeout=3600.0)
+            self._dsh_started_sessions.add(dsh_session_id)
             self._dsh_started_sessions.add(session_id)
             self._sig_dsh_run_finished.emit(session_id, {"error": ""})
         except Exception as exc:
@@ -390,7 +400,8 @@ class DshEngineerControllerMixin:
 
     def _on_dsh_event(self, session_id: str, event: Any) -> None:
         self._ensure_dsh_state()
-        if session_id != getattr(self, "_dsh_session_id", None) or not isinstance(event, dict):
+        expected_sid = getattr(self, "_dsh_active_session_id", None) or getattr(self, "_dsh_session_id", None)
+        if session_id != expected_sid or not isinstance(event, dict):
             return
         event_type = str(event.get("type") or "")
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
