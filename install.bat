@@ -44,10 +44,10 @@ for /f "tokens=*" %%v in ('%PYTHON_EXE% --version 2^>^&1') do (
 :: 3. Create virtual environment for system Python fallback
 if exist "venv\Scripts\python.exe" (
     echo.
-    echo [1/6] Virtual environment .\venv already exists. Updating packages...
+    echo [1/7] Virtual environment .\venv already exists. Updating packages...
 ) else (
     echo.
-    echo [1/6] Creating virtual environment in .\venv ...
+    echo [1/7] Creating virtual environment in .\venv ...
     %PYTHON_EXE% -m venv venv
     if !ERRORLEVEL! NEQ 0 (
         echo [ERROR] Failed to create virtual environment.
@@ -65,7 +65,7 @@ for /f "tokens=*" %%v in ('"%PYTHON_BIN%" --version 2^>^&1') do (
 
 :: 4. Check pip (skip self-upgrade if pip already works to avoid Windows self-overwrite corruption)
 echo.
-echo [2/6] Checking pip...
+echo [2/7] Checking pip...
 "%PYTHON_BIN%" -m pip --version >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
     for /f "tokens=*" %%p in ('"%PYTHON_BIN%" -m pip --version 2^>^&1') do (
@@ -88,7 +88,7 @@ if %ERRORLEVEL% EQU 0 (
 
 :: 5. Install dependencies from requirements.txt (+ CPU voice stack)
 echo.
-echo [3/6] Installing dependencies from requirements.txt...
+echo [3/7] Installing dependencies from requirements.txt...
 set "SKIP_VOICE="
 if "%1"=="--skip-voice" set "SKIP_VOICE=1"
 if "%2"=="--skip-voice" set "SKIP_VOICE=1"
@@ -122,7 +122,7 @@ if not defined SKIP_PIP (
 
 :: 6. Create application shortcuts
 echo.
-echo [4/6] Creating application shortcuts...
+echo [4/7] Creating application shortcuts...
 set "SHORTCUT_ARGS="
 if "%1"=="--unattended" set "SHORTCUT_ARGS=--no-desktop"
 if "%2"=="--unattended" set "SHORTCUT_ARGS=--no-desktop"
@@ -133,7 +133,7 @@ if !ERRORLEVEL! NEQ 0 (
 
 :: 7. Check and download llama-server binary
 echo.
-echo [5/6] Checking llama-server engine...
+echo [5/7] Checking llama-server engine...
 set "SKIP_LLAMA="
 if "%1"=="--skip-llama" set "SKIP_LLAMA=1"
 if "%2"=="--skip-llama" set "SKIP_LLAMA=1"
@@ -152,13 +152,32 @@ if defined SKIP_LLAMA (
 
 :: 8. Check and download voice stack (CPU PyTorch / Silero TTS v5 / ASR / portable ffmpeg)
 echo.
-echo [6/6] Checking CPU voice stack and models: Silero TTS v5 / ASR / ffmpeg...
+echo [6/7] Checking CPU voice stack and models: Silero TTS v5 / ASR / ffmpeg...
 if defined SKIP_VOICE (
     echo [INFO] Voice stack installation skipped: --skip-voice / NEONROUTE_SKIP_VOICE.
 ) else (
     "%PYTHON_BIN%" scripts\setup_environment.py --step voice
     if !ERRORLEVEL! NEQ 0 (
         echo [WARNING] Voice stack installation encountered a warning, continuing...
+    )
+)
+
+
+:: 8b. Check and install DeepSeek Harness CLI (@deepseek-ai/dsh)
+echo.
+echo [7/7] Checking DeepSeek Harness CLI (@deepseek-ai/dsh)...
+set "SKIP_DSH="
+if "%1"=="--skip-dsh" set "SKIP_DSH=1"
+if "%2"=="--skip-dsh" set "SKIP_DSH=1"
+if "%3"=="--skip-dsh" set "SKIP_DSH=1"
+if defined NEONROUTE_SKIP_DSH set "SKIP_DSH=1"
+
+if defined SKIP_DSH (
+    echo [INFO] DeepSeek Harness CLI installation skipped.
+) else (
+    "%PYTHON_BIN%" scripts\setup_environment.py --step dsh
+    if !ERRORLEVEL! NEQ 0 (
+        echo [WARNING] DeepSeek Harness CLI installation skipped or failed, continuing...
     )
 )
 

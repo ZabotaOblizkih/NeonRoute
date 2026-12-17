@@ -74,15 +74,31 @@ def _dsh_cli_args(node_executable: str, cli_path: Path, *extra_args: str) -> lis
     return args
 
 
+def _default_dsh_install_dir() -> Optional[Path]:
+    try:
+        import config
+
+        candidate = Path(config.LOCAL_BIN_DIR) / "dsh"
+    except Exception:
+        candidate = Path(__file__).resolve().parent.parent / "bin" / "dsh"
+    if (candidate / "lib" / "bin.js").is_file() or (
+        candidate / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
+    ).is_file():
+        return candidate
+    return None
+
+
 def _resolve_dsh_paths(
     dsh_install_dir: Optional[Path] = None,
     dsh_node_executable: Optional[str] = None,
 ) -> tuple[str, Path]:
-    install = Path(dsh_install_dir or os.environ.get("DSH_INSTALL_DIR") or "")
+    raw_install = dsh_install_dir or os.environ.get("DSH_INSTALL_DIR") or _default_dsh_install_dir()
+    install = Path(raw_install) if raw_install else Path()
     node = str(dsh_node_executable or os.environ.get("DSH_NODE_EXECUTABLE") or "").strip()
-    if not str(install) or not install.parts:
+    if not str(raw_install or "").strip() or not install.parts:
         raise DshRuntimeError(
-            f"Не задан DSH_INSTALL_DIR. Невозможно подключить DSH {DSH_EXPECTED_VERSION}."
+            f"Не задан DSH_INSTALL_DIR и не найден автономный CLI в bin/dsh. "
+            f"Запустите scripts/download_dsh.py для установки DSH {DSH_EXPECTED_VERSION}."
         )
 
     direct_cli = install / "lib" / "bin.js"

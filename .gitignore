@@ -89,3 +89,5 @@ mobile_app/**/*.iml
 *.aab
 
 _audit_tmp/
+
+bin/

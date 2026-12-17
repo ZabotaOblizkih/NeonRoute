@@ -8,6 +8,7 @@ Steps:
   deps  - Install Python dependencies from requirements.txt (uses wheels/ if present)
   llama - Download bin/llama-server.exe via scripts/download_llama_server.py --if-missing
   voice - Install CPU PyTorch + requirements-voice.txt and download voice models + ffmpeg
+  dsh   - Install @deepseek-ai/dsh CLI into bin/dsh via scripts/download_dsh.py --if-missing
   all   - Run deps, plus optional llama (--with-llama) and voice (--with-voice)
 """
 
@@ -329,11 +330,32 @@ def run_step_voice(base_dir: Path, env: Dict[str, str]) -> Tuple[bool, int, str]
     return True, 0, "Установлено / загружено"
 
 
+
+def run_step_dsh(base_dir: Path, env: Dict[str, str]) -> Tuple[bool, int, str]:
+    dl_script = base_dir / "scripts" / "download_dsh.py"
+    if not dl_script.is_file():
+        msg = f"Скрипт установки @deepseek-ai/dsh не найден: {dl_script}"
+        print(f"[ERROR] {msg}", file=sys.stderr)
+        return False, 1, msg
+
+    print("[INFO] Проверка и установка @deepseek-ai/dsh CLI в bin/dsh ...")
+    rc = _run_subprocess([sys.executable, str(dl_script), "--if-missing"], base_dir, env)
+    if rc != 0:
+        msg = (
+            f"Не удалось установить @deepseek-ai/dsh (код {rc}). "
+            "Проверьте наличие Node.js / npm в PATH и доступ к registry.npmjs.org."
+        )
+        print(f"[ERROR] {msg}", file=sys.stderr)
+        return False, rc, msg
+
+    return True, 0, "Установлено"
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="NeonRoute unified environment setup CLI")
     parser.add_argument(
         "--step",
-        choices=("all", "deps", "llama", "voice"),
+        choices=("all", "deps", "llama", "voice", "dsh"),
         default="all",
         help="Setup step to execute (default: all)",
     )
@@ -344,8 +366,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--pid-file", type=str, default=None, help="Path to write active process PID during execution")
     parser.add_argument("--with-llama", action="store_true", help="Include llama-server download when --step all")
     parser.add_argument("--with-voice", action="store_true", help="Include CPU voice stack when --step all")
+    parser.add_argument("--with-dsh", action="store_true", help="Include @deepseek-ai/dsh CLI when --step all")
     parser.add_argument("--skip-llama", action="store_true", help="Skip llama-server download")
     parser.add_argument("--skip-voice", action="store_true", help="Skip voice stack installation")
+    parser.add_argument("--skip-dsh", action="store_true", help="Skip @deepseek-ai/dsh CLI installation")
     parser.add_argument("--no-pip", action="store_true", help="Skip pip install in deps step")
     args = parser.parse_args(argv)
 
@@ -357,6 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     skip_llama = args.skip_llama or os.environ.get("NEONROUTE_SKIP_LLAMA") == "1"
     skip_voice = args.skip_voice or os.environ.get("NEONROUTE_SKIP_VOICE") == "1"
+    skip_dsh = args.skip_dsh or os.environ.get("NEONROUTE_SKIP_DSH") == "1"
 
     def _run_selected() -> int:
         if args.step == "deps":
@@ -383,6 +408,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             _save_step_state(state_path, "voice", "ok" if ok else "error", rc, msg)
             return 0 if ok else (rc or 1)
 
+        if args.step == "dsh":
+            if skip_dsh:
+                _save_step_state(state_path, "dsh", "skipped", 0, "Пропущено пользователем")
+                return 0
+            ok, rc, msg = run_step_dsh(base_dir, env)
+            _save_step_state(state_path, "dsh", "ok" if ok else "error", rc, msg)
+            return 0 if ok else (rc or 1)
+
         # --step all
         if not args.no_pip:
             ok, rc, msg = run_step_deps(base_dir, env)
@@ -407,6 +440,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return rc or 1
         else:
             _save_step_state(state_path, "voice", "skipped", 0, "Пропущено")
+
+        if args.with_dsh and not skip_dsh:
+            ok, rc, msg = run_step_dsh(base_dir, env)
+            _save_step_state(state_path, "dsh", "ok" if ok else "error", rc, msg)
+            if not ok:
+                return rc or 1
+        else:
+            _save_step_state(state_path, "dsh", "skipped", 0, "Пропущено")
 
         return 0
 
