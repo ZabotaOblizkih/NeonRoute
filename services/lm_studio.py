@@ -1506,6 +1506,251 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             self._current_session = None
             self._active_response = None
 
+    def stream_agent_completion(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        model: Optional[str] = None,
+        context_length: Optional[int] = None,
+        gpu_ratio: str = "1.0",
+        mode: str = "engineer",
+        enable_thinking: Optional[bool] = None,
+        sampling_params: Optional[Dict[str, Any]] = None,
+        extra_payload: Optional[Dict[str, Any]] = None,
+        abort_event: Optional[threading.Event] = None,
+        purpose: Optional[str] = "dsh-agent",
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Низкоуровневый OpenAI-compatible streaming для агентного рантайма DSH.
+
+        Использует существующую оркестрацию NeonRoute (ensure_model_loaded,
+        выбор контекста/GPU, слот 0, параметры сэмплинга, model/cloud-маршрут),
+        но передаёт messages/tools/tool_choice без переписывания и возвращает
+        исходные SSE-чанки, включая delta.tool_calls.
+        """
+        from config import HARDWARE_MAX_CONTEXT_LENGTH, MASTER_MAX_RESPONSE_TOKENS, MODE_PROFILES
+        from services.assistant_flow import resolve_effective_thinking
+        from services.session_manager import get_effective_sampling_params
+        from utils.config_manager import ConfigManager, resolve_session_model
+
+        if abort_event is not None and abort_event.is_set():
+            raise InterruptedError(f"LLM call aborted ({purpose})")
+
+        app_cfg = ConfigManager.load_config()
+        requested_model = str(model or "").strip()
+        if not requested_model or _is_default_model_placeholder(requested_model):
+            requested_model = resolve_session_model(None, mode=mode, cfg=app_cfg)
+        if not requested_model:
+            raise ModelNotFoundError("engineer")
+
+        cloud_cfg = self._resolve_cloud_target(requested_model, app_cfg)
+        is_cloud = cloud_cfg is not None
+        if is_cloud:
+            active_model_id = cloud_cfg["model_id"]
+            target_ctx = int(context_length or cloud_cfg.get("context_length") or 65536)
+            has_pm_headless = False
+            endpoint = f"{cloud_cfg['base_url'].rstrip('/')}/chat/completions"
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Authorization": f"Bearer {cloud_cfg['api_key']}",
+            }
+            target_gpu = str(gpu_ratio)
+            req_timeout = (10.0, 180.0)
+        else:
+            has_pm_headless = bool(
+                self.process_manager
+                and hasattr(self.process_manager, "has_headless_server")
+                and self.process_manager.has_headless_server()
+            )
+            def_ctx = MODE_PROFILES.get(mode, {}).get("context_length", 14336)
+            target_ctx = self._resolve_target_context(
+                model_name=requested_model,
+                context_length=context_length,
+                m_key=mode,
+                app_cfg=app_cfg,
+                def_ctx=def_ctx,
+                has_pm_headless=has_pm_headless,
+            )
+            target_ctx = min(target_ctx, HARDWARE_MAX_CONTEXT_LENGTH)
+            target_gpu = str(gpu_ratio) if gpu_ratio is not None else "1.0"
+
+            if abort_event is not None and abort_event.is_set():
+                raise InterruptedError(f"LLM call aborted ({purpose})")
+
+            self.ensure_model_loaded(
+                preferred_model=requested_model,
+                context_length=target_ctx,
+                gpu_ratio=target_gpu,
+                is_engineer=str(mode).lower().startswith("eng"),
+            )
+            self._last_loaded_model_id = requested_model
+            active_model_id = requested_model
+            endpoint = f"{self.base_url}/chat/completions"
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            }
+            req_timeout = 180.0
+
+        if sampling_params is not None:
+            sampling = dict(sampling_params)
+        else:
+            sampling = get_effective_sampling_params(
+                mode=mode,
+                model_name=requested_model,
+                app_config=app_cfg,
+            )
+
+        if enable_thinking is None:
+            enable_thinking = resolve_effective_thinking(mode, requested_model)
+
+        payload: Dict[str, Any] = dict(extra_payload or {})
+        payload.update({
+            "model": active_model_id,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        })
+
+        def _copy_number(key: str, cast: Callable[[Any], Any]) -> None:
+            value = sampling.get(key)
+            if value is not None:
+                payload[key] = cast(value)
+
+        _copy_number("temperature", float)
+        _copy_number("top_p", float)
+        _copy_number("top_k", int)
+        _copy_number("min_p", float)
+        _copy_number("presence_penalty", float)
+        _copy_number("frequency_penalty", float)
+        _copy_number("repeat_penalty", float)
+        _copy_number("repetition_penalty", float)
+        _copy_number("dry_multiplier", float)
+        _copy_number("dry_base", float)
+        _copy_number("dry_allowed_length", int)
+        _copy_number("dry_penalty_last_n", int)
+        _copy_number("xtc_probability", float)
+        _copy_number("xtc_threshold", float)
+
+        if "repetition_penalty" not in payload and "repeat_penalty" in sampling:
+            payload["repetition_penalty"] = float(sampling["repeat_penalty"])
+        if "repeat_penalty" not in payload and "repetition_penalty" in sampling:
+            payload["repeat_penalty"] = float(sampling["repetition_penalty"])
+
+        raw_max_tokens = sampling.get("max_tokens")
+        if raw_max_tokens is not None:
+            max_tokens = max(1, min(int(raw_max_tokens), MASTER_MAX_RESPONSE_TOKENS))
+            payload["max_tokens"] = max_tokens
+            if not is_cloud:
+                payload["max_completion_tokens"] = max_tokens
+
+        if not is_cloud:
+            payload["cache_prompt"] = True
+            if has_pm_headless:
+                payload["id_slot"] = 0
+            if enable_thinking is not None:
+                payload["chat_template_kwargs"] = {
+                    "enable_thinking": bool(enable_thinking),
+                    "thinking": bool(enable_thinking),
+                }
+
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+
+        logger.info(
+            f"[DSH-MODEL] START purpose='{purpose}' | model='{active_model_id}' | "
+            f"ctx={target_ctx} | tools={len(tools) if tools is not None else 0} | "
+            f"tool_choice={tool_choice!r} | stream=True"
+        )
+
+        if abort_event is not None and abort_event.is_set():
+            raise InterruptedError(f"LLM call aborted ({purpose})")
+
+        try:
+            resp = self._persistent_session.post(
+                endpoint,
+                json=payload,
+                headers=headers,
+                stream=True,
+                timeout=req_timeout,
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Ошибка запроса к модели: {exc}") from exc
+
+        watcher_done = threading.Event()
+        watcher: Optional[threading.Thread] = None
+        try:
+            if resp.status_code != 200:
+                raw_err = (resp.text or "").strip().replace("\n", " ")[:500]
+                raise RuntimeError(f"HTTP {resp.status_code} от сервера модели: {raw_err}")
+
+            if abort_event is not None:
+                def _abort_watcher(local_resp: requests.Response = resp) -> None:
+                    while not watcher_done.is_set():
+                        if abort_event.wait(0.05):
+                            try:
+                                local_resp.close()
+                            except Exception:
+                                pass
+                            return
+
+                watcher = threading.Thread(
+                    target=_abort_watcher,
+                    daemon=True,
+                    name="LMSAgentAbortWatcher",
+                )
+                watcher.start()
+
+            for raw_line in resp.iter_lines(decode_unicode=False):
+                if abort_event is not None and abort_event.is_set():
+                    raise InterruptedError(f"LLM call aborted ({purpose})")
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str:
+                    continue
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except Exception as exc:
+                    raise RuntimeError(f"Некорректный SSE-чанк модели: {data_str[:200]}") from exc
+                if isinstance(chunk, dict) and chunk.get("error"):
+                    err_payload = chunk["error"]
+                    if isinstance(err_payload, dict):
+                        err_msg = err_payload.get("message") or err_payload.get("code") or "Unknown SSE error"
+                    else:
+                        err_msg = str(err_payload)
+                    raise RuntimeError(f"LLM stream error: {err_msg}")
+                yield chunk
+
+            if abort_event is not None and abort_event.is_set():
+                raise InterruptedError(f"LLM call aborted ({purpose})")
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if abort_event is not None and abort_event.is_set():
+                raise InterruptedError(f"LLM call aborted ({purpose})") from exc
+            raise
+        finally:
+            watcher_done.set()
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if watcher is not None:
+                watcher.join(timeout=0.2)
+
     def stream_chat_completion(
         self,
         messages: List[Dict[str, Any]],
