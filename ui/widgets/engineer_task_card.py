@@ -702,6 +702,14 @@ class EngineerTaskCardWidget(QWidget):
         self.card_layout.addWidget(self.summary_browser)
         self.summary_browser.setVisible(False)
 
+        self._summary_segments_container = QWidget(self.card)
+        self._summary_segments_layout = QVBoxLayout(self._summary_segments_container)
+        self._summary_segments_layout.setContentsMargins(0, 0, 0, 0)
+        self._summary_segments_layout.setSpacing(6)
+        self._summary_segments_container.setVisible(False)
+        self.card_layout.addWidget(self._summary_segments_container)
+        self._summary_segment_widgets = []
+
         outer_layout.addWidget(self.card)
 
     def _on_timer_tick(self):
@@ -1155,24 +1163,150 @@ class EngineerTaskCardWidget(QWidget):
     # Вспомогательные методы
     # -------------------------------------------------------------------------
 
+    def _clear_summary_segments(self):
+        widgets = getattr(self, "_summary_segment_widgets", None) or []
+        for _, w in widgets:
+            try:
+                w.setParent(None)
+                w.deleteLater()
+            except Exception:
+                pass
+        self._summary_segment_widgets = []
+
+    def _make_summary_text_segment(self) -> SelectableTextBrowser:
+        browser = SelectableTextBrowser(self._summary_segments_container)
+        browser.setReadOnly(True)
+        browser.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        browser.setOpenExternalLinks(False)
+        browser.setOpenLinks(False)
+        browser.setStyleSheet(f"""
+            QTextBrowser {{
+                background-color: transparent;
+                color: #F1F5F9;
+                border: none;
+                font-family: 'Inter', 'Segoe UI', sans-serif;
+                font-size: {self.font_size}px;
+                line-height: 1.30;
+                selection-background-color: #00F0FF;
+                selection-color: #000000;
+            }}
+        """)
+        return browser
+
     def _set_summary_text(self, text: str):
         clean_t = (text or "").strip()
         if not clean_t:
+            self._clear_summary_segments()
+            if hasattr(self, "_summary_segments_container"):
+                self._summary_segments_container.setFixedHeight(0)
+                self._summary_segments_container.setVisible(False)
             self.summary_browser.setFixedHeight(0)
             self.summary_browser.setVisible(False)
             return
 
-        self.summary_browser.setVisible(True)
-        html_content = self._markdown_to_html(clean_t)
-        self.summary_browser.setHtml(html_content)
+        from ui.components.code_block_widget import CodeBlockWidget, split_markdown_code_segments
+
+        segments = split_markdown_code_segments(clean_t)
+        has_code = any(kind == "code" for kind, _, _ in segments)
+
+        if not has_code and len(segments) <= 1:
+            self._clear_summary_segments()
+            if hasattr(self, "_summary_segments_container"):
+                self._summary_segments_container.setFixedHeight(0)
+                self._summary_segments_container.setVisible(False)
+            self.summary_browser.setVisible(True)
+            html_content = self._markdown_to_html(clean_t)
+            self.summary_browser.setHtml(html_content)
+            self._adjust_summary_height()
+            return
+
+        self.summary_browser.setFixedHeight(0)
+        self.summary_browser.setVisible(False)
+        self._summary_segments_container.setVisible(True)
+
+        existing_kinds = [k for k, _ in self._summary_segment_widgets]
+        new_kinds = [k for k, _, _ in segments]
+
+        if len(segments) >= len(self._summary_segment_widgets) and existing_kinds == new_kinds[: len(existing_kinds)]:
+            for idx in range(len(self._summary_segment_widgets)):
+                prev_kind, prev_w = self._summary_segment_widgets[idx]
+                _, seg_lang, seg_body = segments[idx]
+                if prev_kind == "text":
+                    prev_w.setHtml(self._markdown_to_html(seg_body))
+                elif hasattr(prev_w, "set_code"):
+                    prev_w.set_code(seg_body, seg_lang)
+
+            for idx in range(len(self._summary_segment_widgets), len(segments)):
+                seg_kind, seg_lang, seg_body = segments[idx]
+                if seg_kind == "text":
+                    w = self._make_summary_text_segment()
+                    w.setHtml(self._markdown_to_html(seg_body))
+                else:
+                    w = CodeBlockWidget(
+                        seg_body,
+                        seg_lang,
+                        font_size=self.font_size,
+                        parent=self._summary_segments_container,
+                    )
+                self._summary_segments_layout.addWidget(w)
+                self._summary_segment_widgets.append((seg_kind, w))
+        else:
+            self._clear_summary_segments()
+            for seg_kind, seg_lang, seg_body in segments:
+                if seg_kind == "text":
+                    w = self._make_summary_text_segment()
+                    w.setHtml(self._markdown_to_html(seg_body))
+                else:
+                    w = CodeBlockWidget(
+                        seg_body,
+                        seg_lang,
+                        font_size=self.font_size,
+                        parent=self._summary_segments_container,
+                    )
+                self._summary_segments_layout.addWidget(w)
+                self._summary_segment_widgets.append((seg_kind, w))
+
         self._adjust_summary_height()
 
     def _adjust_summary_height(self):
+        target_w = max(180, self.card.width() - 32)
+        if getattr(self, "_summary_segments_container", None) and self._summary_segments_container.isVisible():
+            total_h = 0
+            spacing = self._summary_segments_layout.spacing()
+            visible_count = 0
+            for kind, w in self._summary_segment_widgets:
+                if sip.isdeleted(w):
+                    continue
+                if kind == "text":
+                    doc = w.document()
+                    if doc:
+                        doc.setDocumentMargin(4)
+                        doc.setTextWidth(target_w)
+                        ideal_h = int(doc.documentLayout().documentSize().height())
+                        w.setFixedHeight(max(ideal_h + 10, 24))
+                    total_h += w.height()
+                else:
+                    w.setFixedWidth(target_w)
+                    if hasattr(w, "_adjust_height"):
+                        try:
+                            w._adjust_height()
+                        except Exception:
+                            w.adjustSize()
+                    else:
+                        w.adjustSize()
+                    total_h += max(w.sizeHint().height(), w.height())
+                visible_count += 1
+            if visible_count > 1:
+                total_h += spacing * (visible_count - 1)
+            self._summary_segments_container.setFixedHeight(max(total_h + 8, 24))
+            return
+
         doc = self.summary_browser.document()
         if not doc:
             return
         doc.setDocumentMargin(4)
-        target_w = max(180, self.card.width() - 32)
         doc.setTextWidth(target_w)
         ideal_h = int(doc.documentLayout().documentSize().height())
         self.summary_browser.setFixedHeight(max(ideal_h + 10, 24))
@@ -1238,29 +1372,103 @@ class EngineerTaskCardWidget(QWidget):
         return cleaned.strip()
 
     @staticmethod
-    def _markdown_to_html(text: str) -> str:
+    @staticmethod
+    def _format_http_link(url: str) -> str:
+        clean_url = url.strip()
+        return (
+            '<a href="' + clean_url + '" style="color:#60A5FA; text-decoration:underline;" '
+            'title="??????? ??????">' + clean_url + '</a>'
+        )
+
+    @classmethod
+    def _markdown_to_html(cls, text: str) -> str:
         if not text:
             return ""
-        norm = text.replace('\r\n', '\n')
-        escaped = html.escape(norm)
+        normalized_text = (
+            text.replace(chr(8232), "\n")
+            .replace(chr(8233), "\n")
+            .replace("\r\n", "\n")
+        )
+        escaped = html.escape(normalized_text)
 
         def code_block_sub(match):
             code = match.group(1)
-            return f"<pre style='background-color:#0B1120; border:1px solid #1E293B; border-radius:6px; padding:6px; color:#00F0FF; font-family:Consolas, monospace; white-space:pre-wrap;'>{code}</pre>"
-        escaped = re.sub(r'```(?:[a-zA-Z0-9_-]+)?\n(.*?)```', code_block_sub, escaped, flags=re.DOTALL)
+            return (
+                "<pre style='background-color:#080B11; border:1px solid #1E273A; "
+                "border-radius:6px; padding:8px; color:#00F0FF; "
+                "font-family:Consolas, monospace; white-space:pre-wrap; "
+                "word-break:break-word;'>" + code + "</pre>"
+            )
+
+        escaped = re.sub(
+            r"```(?:[a-zA-Z0-9_-]+)?\n(.*?)```",
+            code_block_sub,
+            escaped,
+            flags=re.DOTALL,
+        )
 
         from utils.markdown_table_parser import parse_markdown_tables_to_qt_html
         escaped = parse_markdown_tables_to_qt_html(escaped)
 
-        escaped = re.sub(r'`([^`]+)`', r"<code style='background-color:#1E293B; color:#38BDF8; padding:1px 4px; border-radius:4px; font-family:Consolas;'>\1</code>", escaped)
+        def inline_code_sub(match):
+            inner = match.group(1)
+            if re.fullmatch(r"https?://[^\s<>\[\]\"\'\)]+", inner.strip()):
+                return cls._format_http_link(inner.strip())
+            return (
+                "<code style='background-color:#141D2F; color:#7DD3FC; font-size:0.92em; "
+                "font-family:\"Cascadia Code\",\"JetBrains Mono\",Consolas,monospace;\'>"
+                "&#8239;" + inner + "&#8239;</code>"
+            )
 
-        escaped = re.sub(r'\*\*(.*?)\*\*', r"<strong>\1</strong>", escaped)
-        escaped = re.sub(r'\*([^*]+)\*', r"<em style='color:#38BDF8;'>\1</em>", escaped)
+        escaped = re.sub(r"`([^`]+)`", inline_code_sub, escaped)
 
         def path_link_sub(match):
             raw_path = match.group(1)
-            return f'<span style="color:#00F0FF; font-weight:600;">{raw_path}</span>'
-        escaped = re.sub(r'(?<!href=[\"\']file:///)((?:[a-zA-Z]:[\\/]|(?:workspace[\\/]))[^\s<>\[\]\"\'\)\(&;]+)', path_link_sub, escaped)
+            raw_path = re.sub(r"(&(?:#x27|#39|quot|amp|lt|gt);|[,.;:!?\"\'])*$", "", raw_path)
+            norm_path = raw_path.replace("\\", "/")
+            return (
+                '<a href="file:///' + norm_path + '" style="color:#60A5FA; text-decoration:none;" '
+                'title="??????? ? ??????????">' + raw_path + '</a>'
+            )
 
-        escaped = escaped.replace('\n', '<br>')
+        escaped = re.sub(
+            r"<a\b[^>]*>.*?</a>|(?<![a-zA-Z0-9_])((?:[a-zA-Z]:[\\/]|(?:workspace[\\/]))[^\s<>\[\]\"\'\)\(&;]+)",
+            lambda m: m.group(0) if m.group(1) is None else path_link_sub(m),
+            escaped,
+        )
+        escaped = re.sub(
+            r"<a\b[^>]*>.*?</a>|(https?://[^\s<>\[\]\"\'\)]+)",
+            lambda m: m.group(0) if m.group(1) is None else cls._format_http_link(m.group(1)),
+            escaped,
+        )
+
+        escaped = re.sub(r"\*\*(.*?)\*\*", lambda m: "<strong>" + m.group(1) + "</strong>", escaped)
+        escaped = re.sub(r"\*([^*]+)\*", lambda m: "<em style='color:#A78BFA;'>*" + m.group(1) + "*</em>", escaped)
+
+        escaped = re.sub(
+            r"^### (.*)$",
+            lambda m: "<h3 style='color:#93C5FD; font-size:1.03em; font-weight:600; margin-top:4px; margin-bottom:2px;'>" + m.group(1) + "</h3>",
+            escaped,
+            flags=re.MULTILINE,
+        )
+        escaped = re.sub(
+            r"^## (.*)$",
+            lambda m: "<h2 style='color:#F1F5F9; font-size:1.1em; font-weight:600; margin-top:6px; margin-bottom:2px;'>" + m.group(1) + "</h2>",
+            escaped,
+            flags=re.MULTILINE,
+        )
+        escaped = re.sub(
+            r"^# (.*)$",
+            lambda m: "<h1 style='color:#F8FAFC; font-size:1.2em; font-weight:700; margin-top:6px; margin-bottom:3px;'>" + m.group(1) + "</h1>",
+            escaped,
+            flags=re.MULTILINE,
+        )
+
+        escaped = re.sub(r"</h([123])>\n+", lambda m: "</h" + m.group(1) + ">", escaped)
+        escaped = escaped.replace("\n", "<br>")
+        return (
+            '<div style="font-family: \'Segoe UI Variable Text\', \'Segoe UI\', sans-serif; '
+            'line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: break-word; '
+            'word-break: break-word; margin: 0; padding: 0;">' + escaped + "</div>"
+        )
         return escaped
