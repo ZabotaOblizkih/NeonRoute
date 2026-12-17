@@ -27,6 +27,8 @@ class DshEngineerControllerMixin:
         self._dsh_runtime_lock = threading.RLock()
         self._dsh_worker_thread: Optional[threading.Thread] = None
         self._dsh_session_id: Optional[str] = None
+        self._dsh_session_snapshot: Optional[Dict[str, Any]] = None
+        self._dsh_runtime_session_id: Optional[str] = None
         self._dsh_busy = False
         self._dsh_cancel_requested = False
         self._dsh_bubble = None
@@ -62,6 +64,7 @@ class DshEngineerControllerMixin:
 
         current = getattr(self, "current_session", None)
         if not isinstance(current, dict) or not current.get("id"):
+            self._dsh_report_dispatch_error("нет активной инженерной сессии.")
             return False
         session_id = str(current.get("id"))
 
@@ -69,11 +72,19 @@ class DshEngineerControllerMixin:
             from services.sandbox_manager import SandboxManager
 
             workspace = SandboxManager.get_workspace_dir()
+            workspace.mkdir(parents=True, exist_ok=True)
+            SandboxManager.set_active_session_id(session_id)
         except Exception as exc:
             logger.error(f"[DSH-Controller] Не удалось получить workspace: {exc}")
+            self._dsh_report_dispatch_error(f"не удалось подготовить рабочую папку: {exc}")
             return False
 
         self._dsh_session_id = session_id
+        self._dsh_session_snapshot = dict(current)
+        fallback_model = (
+            getattr(self, "active_lms_model", "")
+            or str(current.get("model_id") or "")
+        )
         self._dsh_cancel_requested = False
         self._dsh_final_text = ""
         self._dsh_persisted_turn = False
@@ -86,7 +97,13 @@ class DshEngineerControllerMixin:
 
         worker = threading.Thread(
             target=self._run_dsh_prompt,
-            args=(session_id, str(task_prompt or ""), Path(workspace)),
+            args=(
+                session_id,
+                self._dsh_compose_prompt(task_prompt, attached_files, image_path),
+                Path(workspace),
+                self._dsh_session_snapshot,
+                fallback_model,
+            ),
             name="DSHEngineerPrompt",
             daemon=True,
         )
@@ -94,13 +111,51 @@ class DshEngineerControllerMixin:
         worker.start()
         return True
 
-    def _run_dsh_prompt(self, session_id: str, prompt: str, workspace: Path) -> None:
+    @staticmethod
+    def _dsh_compose_prompt(
+        task_prompt: str,
+        attached_files: Optional[List[Path]],
+        image_path: Optional[str],
+    ) -> str:
+        """Передаёт DSH пользовательский запрос и пути уже приложенных файлов."""
+        text = str(task_prompt or "").strip()
+        lines = [text] if text else []
+        if attached_files:
+            lines.append("Прикреплённые файлы:")
+            for item in attached_files:
+                try:
+                    lines.append(f"- {Path(item).resolve()}")
+                except Exception:
+                    lines.append(f"- {item}")
+        if image_path:
+            lines.append(f"Изображение-макет: {Path(image_path).resolve()}")
+        return "\n".join(lines)
+
+    def _run_dsh_prompt(
+        self,
+        session_id: str,
+        prompt: str,
+        workspace: Path,
+        session_snapshot: Optional[Dict[str, Any]],
+        fallback_model: str,
+    ) -> None:
         runtime = None
         try:
             from services.dsh_agent_runtime import DshAgentRuntime
 
             with self._dsh_runtime_lock:
                 runtime = self._dsh_runtime
+            if (
+                runtime is not None
+                and getattr(self, "_dsh_runtime_session_id", None) != session_id
+            ):
+                try:
+                    runtime.stop()
+                except Exception:
+                    pass
+                with self._dsh_runtime_lock:
+                    self._dsh_runtime = None
+                runtime = None
             if runtime is not None and not runtime.is_running:
                 try:
                     runtime.stop()
@@ -114,6 +169,8 @@ class DshEngineerControllerMixin:
                 runtime = DshAgentRuntime(
                     self.lm_client,
                     workspace=workspace,
+                    session=session_snapshot,
+                    fallback_model=fallback_model,
                     event_callback=self._dsh_emit_event,
                     status_callback=self._dsh_emit_status,
                     approval_handler=self._dsh_approval_handler,
@@ -121,11 +178,23 @@ class DshEngineerControllerMixin:
                 )
                 with self._dsh_runtime_lock:
                     self._dsh_runtime = runtime
+                self._dsh_runtime_session_id = session_id
+            else:
+                runtime.configure_session(
+                    session_snapshot,
+                    fallback_model=fallback_model,
+                )
 
             if not runtime.is_running:
                 runtime.start()
                 if session_id in self._dsh_started_sessions:
-                    runtime.resume_session(session_id)
+                    try:
+                        runtime.resume_session(session_id)
+                    except Exception as exc:
+                        logger.warning(
+                            f"[DSH-Controller] Не удалось восстановить DSH-сессию "
+                            f"{session_id}: {exc}"
+                        )
 
             if self._dsh_cancel_requested:
                 runtime.stop()
@@ -148,6 +217,22 @@ class DshEngineerControllerMixin:
                 session_id,
                 {"cancelled": True} if self._dsh_cancel_requested else {"error": message},
             )
+
+    def _dsh_report_dispatch_error(self, message: str) -> None:
+        try:
+            if hasattr(self, "_append_message") and callable(self._append_message):
+                self._append_message(
+                    "Элария",
+                    f"⚠️ DSH: {message}",
+                    is_user=False,
+                )
+        except Exception:
+            logger.debug("[DSH-Controller] Не удалось показать ошибку запуска DSH.")
+        try:
+            if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+                self.statusBar().showMessage(f"DSH: {message}", 5000)
+        except Exception:
+            pass
 
     def _set_dsh_busy(self, busy: bool) -> None:
         self._dsh_busy = bool(busy)
@@ -428,7 +513,12 @@ class DshEngineerControllerMixin:
     @staticmethod
     def _dsh_describe_tool(name: str, args: Dict[str, Any]) -> tuple[str, Optional[Path]]:
         file_path: Optional[Path] = None
-        raw_path = args.get("file_path") if isinstance(args.get("file_path"), str) else ""
+        raw_path = ""
+        for key in ("file_path", "path", "filename", "file"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                raw_path = value.strip()
+                break
         if raw_path:
             try:
                 candidate = Path(raw_path).expanduser()
@@ -467,7 +557,8 @@ class DshEngineerControllerMixin:
                 pass
         call_info = self._dsh_tool_calls.get(call_id) or {}
         tool_name = str(call_info.get("name") or "")
-        if output and (is_error or tool_name in ("pwsh", "bash", "terminal")):
+        shell_tools = ("pwsh", "powershell", "bash", "shell", "terminal")
+        if output and (is_error or tool_name in shell_tools):
             bubble = self._dsh_ensure_bubble()
             if bubble is not None:
                 try:
@@ -584,6 +675,7 @@ class DshEngineerControllerMixin:
         with self._dsh_runtime_lock:
             runtime = self._dsh_runtime
             self._dsh_runtime = None
+        self._dsh_runtime_session_id = None
         if runtime is None:
             return
         if synchronous:

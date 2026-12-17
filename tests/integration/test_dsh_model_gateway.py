@@ -354,6 +354,75 @@ def test_gateway_requires_token_streams_tools_and_ignores_generation_fields(
         _stop_upstream(server, thread, state)
 
 
+def test_gateway_applies_neonroute_session_generation_options(
+    lm_client_factory,
+    dsh_model_config,
+    monkeypatch,
+):
+    """Модель, thinking и sampling берутся из сессии NeonRoute, а не из DSH."""
+    chunks = [{"id": "c1", "choices": [{"delta": {"content": "ok"}}]}]
+    server, thread, state = _start_sse_upstream(chunks)
+    client = lm_client_factory(f"http://127.0.0.1:{server.server_address[1]}/v1")
+    ensure_calls = []
+    monkeypatch.setattr(
+        client,
+        "ensure_model_loaded",
+        lambda **kwargs: ensure_calls.append(kwargs) or True,
+    )
+    prepare_calls = []
+    gateway = DshModelGateway(
+        client,
+        prepare_task=lambda: prepare_calls.append(True),
+        model="session-engineer.gguf",
+        enable_thinking=False,
+        sampling_params={
+            "temperature": 0.31,
+            "top_p": 0.77,
+            "min_p": 0.02,
+            "max_tokens": 777,
+            "repeat_penalty": 1.03,
+            "dry_multiplier": 0.0,
+            "xtc_probability": 0.0,
+        },
+    )
+
+    try:
+        base_url = gateway.start()
+        response = requests.post(
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {gateway.token}"},
+            json={
+                "model": "dsht-local",
+                "messages": _messages(),
+                "stream": True,
+                "temperature": 1.9,
+                "max_tokens": 999999,
+                "reasoning_effort": "high",
+            },
+            timeout=10.0,
+        )
+        assert response.status_code == 200
+        response.close()
+    finally:
+        gateway.stop()
+        _stop_upstream(server, thread, state)
+
+    assert ensure_calls
+    assert ensure_calls[0]["preferred_model"] == "session-engineer.gguf"
+    assert ensure_calls[0]["is_engineer"] is True
+    assert prepare_calls == [True]
+    payload = state["payloads"][0]
+    assert payload["model"] == "session-engineer.gguf"
+    assert payload["temperature"] == pytest.approx(0.31)
+    assert payload["top_p"] == pytest.approx(0.77)
+    assert payload["max_tokens"] == 777
+    assert payload["chat_template_kwargs"] == {
+        "enable_thinking": False,
+        "thinking": False,
+    }
+    assert "reasoning_effort" not in payload
+
+
 def test_gateway_client_disconnect_cancels_upstream(
     lm_client_factory,
     dsh_model_config,

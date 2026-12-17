@@ -559,8 +559,27 @@ class ChatFlowControllerMixin:
                 self._save_current_session()
                 self._scroll_to_bottom()
 
-                if self._dispatch_ephemeral_doc_worker(task_prompt=user_text, attached_files=attached_copy, image_path=resolved_image_path):
+                dispatcher = getattr(self, "_dispatch_dsh_engineer_worker", None)
+                if dispatcher is None:
+                    self._append_message(
+                        "Элария",
+                        "⚠️ DSH-диспетчер недоступен; старый инженерный конвейер отключён.",
+                        is_user=False,
+                        is_error=True,
+                    )
                     return
+                if not dispatcher(
+                    task_prompt=user_text,
+                    attached_files=attached_copy,
+                    image_path=resolved_image_path,
+                ):
+                    self._append_message(
+                        "Элария",
+                        "⚠️ Не удалось запустить DSH-агента для этой задачи.",
+                        is_user=False,
+                        is_error=True,
+                    )
+                return
 
             # 3. ИНАЧЕ (обычный диалоговый режим чата, например вопросы "что на картинке?", "опиши скриншот"):
             vision_content: Optional[List[Dict[str, Any]]] = None
@@ -704,8 +723,26 @@ class ChatFlowControllerMixin:
             if is_eng_active:
                 if self.chat_history and self.chat_history[-1]["role"] == "user":
                     self.chat_history[-1]["content"] = user_text or user_query
-                if self._dispatch_ephemeral_doc_worker(task_prompt=user_text or user_query, attached_files=attached_copy):
+                dispatcher = getattr(self, "_dispatch_dsh_engineer_worker", None)
+                if dispatcher is None:
+                    self._append_message(
+                        "Элария",
+                        "⚠️ DSH-диспетчер недоступен; старый инженерный конвейер отключён.",
+                        is_user=False,
+                        is_error=True,
+                    )
                     return
+                if not dispatcher(
+                    task_prompt=user_text or user_query,
+                    attached_files=attached_copy,
+                ):
+                    self._append_message(
+                        "Элария",
+                        "⚠️ Не удалось запустить DSH-агента для этой задачи.",
+                        is_user=False,
+                        is_error=True,
+                    )
+                return
 
             # Если сформирован мультимодальный контент (Vision анализ скриншота/изображения), 
             # передаем задачу с сохранением активного режима (RP vs Assistant)
@@ -1666,6 +1703,18 @@ class ChatFlowControllerMixin:
         return self._handle_assistant_llm_response(text)
 
     def _handle_engineering_llm_flow(self, text: str):
+        """Текстовый рендер ответа Инженера; инструменты исполняет только DSH."""
+        from services.regex_filter import TextRegexFilter
+
+        clean_text = TextRegexFilter.process_output(text, format_dialogue_dashes=False).strip()
+        if self._turn_bubble is not None:
+            try:
+                self._turn_bubble.set_text(clean_text)
+            except RuntimeError:
+                pass
+        self._sync_turn(role="assistant", content=clean_text, replace_last=True)
+
+    def _handle_legacy_engineering_llm_flow(self, text: str):
         """Изолированная обработка ответа LLM для инженерного режима."""
         from services.tool_engine import ToolEngine
         from services.sandbox_manager import SandboxManager

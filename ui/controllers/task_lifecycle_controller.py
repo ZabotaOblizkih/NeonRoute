@@ -264,9 +264,25 @@ class TaskLifecycleMixin:
                 locals().get("is_excel", False),
                 locals().get("is_word", False),
             )
-            if hasattr(self, "_dispatch_ephemeral_doc_worker"):
-                if self._dispatch_ephemeral_doc_worker(task_prompt=prompt, attached_files=attached_files):
-                    return
+            if hasattr(self, "_dispatch_dsh_engineer_worker"):
+                if not self._dispatch_dsh_engineer_worker(
+                    task_prompt=prompt,
+                    attached_files=attached_files,
+                ):
+                    self._append_message(
+                        "Элария",
+                        "⚠️ Не удалось запустить DSH-агента для этой задачи.",
+                        is_user=False,
+                        is_error=True,
+                    )
+                return
+            self._append_message(
+                "Элария",
+                "⚠️ DSH-диспетчер недоступен; старый инженерный конвейер отключён.",
+                is_user=False,
+                is_error=True,
+            )
+            return
 
         # 3. Assistant Mode: Изолированный контроллер Ассистента (Элария)
         from services.engineer_context import EngineerContext

@@ -135,6 +135,11 @@ class DshAgentRuntime:
         gpu_ratio: str = "1.0",
         model_id: str = DSH_MODEL_ID,
         provider: str = DSH_PROVIDER,
+        session: Optional[Dict[str, Any]] = None,
+        local_model: Optional[str] = None,
+        enable_thinking: Optional[bool] = None,
+        sampling_params: Optional[Dict[str, Any]] = None,
+        fallback_model: str = "",
         event_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         status_callback: Optional[Callable[[str, str], None]] = None,
         approval_handler: Optional[Callable[[Dict[str, Any]], str]] = None,
@@ -163,6 +168,12 @@ class DshAgentRuntime:
         self._question_handler = question_handler
         self._initialize_timeout = initialize_timeout
         self._lm_client = lm_client
+        self._generation_lock = threading.Lock()
+        self._local_model = str(local_model or "").strip() or None
+        self._enable_thinking = enable_thinking
+        self._sampling_params = (
+            dict(sampling_params) if isinstance(sampling_params, dict) else None
+        )
         self._node_executable, self._cli_path = _resolve_dsh_paths(
             dsh_install_dir,
             dsh_node_executable,
@@ -173,6 +184,9 @@ class DshAgentRuntime:
             mode=mode,
             gpu_ratio=gpu_ratio,
             prepare_task=gateway_prepare_task,
+            model=self._local_model,
+            enable_thinking=self._enable_thinking,
+            sampling_params=self._sampling_params,
         )
         self._process: Optional[subprocess.Popen] = None
         self._stdout_thread: Optional[threading.Thread] = None
@@ -187,6 +201,9 @@ class DshAgentRuntime:
         self._stderr_lock = threading.Lock()
         self._initialized = False
 
+        if isinstance(session, dict):
+            self.configure_session(session, fallback_model=fallback_model)
+
     @property
     def workspace(self) -> Path:
         return self._workspace
@@ -200,6 +217,55 @@ class DshAgentRuntime:
         return self._gateway
 
     @property
+    def local_model(self) -> Optional[str]:
+        with self._generation_lock:
+            return self._local_model
+
+    def configure_session(
+        self,
+        session: Optional[Dict[str, Any]],
+        *,
+        fallback_model: str = "",
+    ) -> None:
+        """Фиксирует модель, thinking и sampling текущей сессии NeonRoute."""
+        from services.session_manager import get_effective_sampling_params
+        from utils.config_manager import (
+            ConfigManager,
+            resolve_session_model,
+            resolve_session_thinking_override,
+        )
+
+        app_cfg = ConfigManager.load_config() or {}
+        sess = session if isinstance(session, dict) else {}
+        model = resolve_session_model(
+            sess,
+            mode=self._mode,
+            cfg=app_cfg,
+            fallback_model=fallback_model,
+        )
+        thinking = resolve_session_thinking_override(sess, model)
+        sampling = get_effective_sampling_params(
+            mode=self._mode,
+            model_name=model,
+            session=sess,
+            app_config=app_cfg,
+        )
+        with self._generation_lock:
+            self._local_model = str(model or "").strip() or None
+            self._enable_thinking = thinking
+            self._sampling_params = dict(sampling) if isinstance(sampling, dict) else None
+            local_model = self._local_model
+            enable_thinking = self._enable_thinking
+            sampling_params = (
+                dict(self._sampling_params) if self._sampling_params else None
+            )
+        self._gateway.configure_generation(
+            model=local_model,
+            enable_thinking=enable_thinking,
+            sampling_params=sampling_params,
+        )
+
+    @property
     def is_running(self) -> bool:
         proc = self._process
         return bool(self._initialized and proc is not None and proc.poll() is None)
@@ -210,12 +276,17 @@ class DshAgentRuntime:
         from utils.config_manager import ConfigManager, resolve_session_model
 
         app_cfg = ConfigManager.load_config()
-        model = resolve_session_model(None, mode=self._mode, cfg=app_cfg)
-        sampling = get_effective_sampling_params(
-            mode=self._mode,
-            model_name=model,
-            app_config=app_cfg,
-        )
+        with self._generation_lock:
+            model = self._local_model
+            sampling = dict(self._sampling_params) if self._sampling_params else None
+        if not model:
+            model = resolve_session_model(None, mode=self._mode, cfg=app_cfg)
+        if sampling is None:
+            sampling = get_effective_sampling_params(
+                mode=self._mode,
+                model_name=model,
+                app_config=app_cfg,
+            )
         max_tokens = min(
             int(sampling.get("max_tokens") or MASTER_MAX_RESPONSE_TOKENS),
             MASTER_MAX_RESPONSE_TOKENS,
@@ -233,7 +304,7 @@ class DshAgentRuntime:
             )
             context_window = self._lm_client._resolve_target_context(
                 model_name=model,
-                context_length=None,
+                context_length=sampling.get("context_length"),
                 m_key=self._mode,
                 app_cfg=app_cfg,
                 def_ctx=MODE_PROFILES.get(self._mode, {}).get("context_length", 14336),

@@ -363,7 +363,7 @@ def test_enqueue_assistant_rp_chat_and_engineer_use_per_chat_model_and_thinking(
     assert t_gen.kwargs["model"] == "DeepSeek-R1-Distill-Qwen-7B.gguf"
     assert t_gen.kwargs["enable_thinking"] is False
 
-    # Engineer ephemeral doc worker
+    # Engineer active dispatch: DSH owns the agent loop, legacy task queue is not used.
     monkeypatch.setattr(
         "services.sandbox_manager.SandboxManager.get_workspace_dir",
         staticmethod(lambda *a, **kw: tmp_path / "ws"),
@@ -376,12 +376,14 @@ def test_enqueue_assistant_rp_chat_and_engineer_use_per_chat_model_and_thinking(
         "model_id": "Qwen3-Coder-30B-Q4_K_M.gguf",
         "thinking_enabled": False,
     }
+    enqueue_calls_before = ctrl.task_queue.enqueue.call_count
+    dsh_dispatch = MagicMock(return_value=True)
+    ctrl._dispatch_dsh_engineer_worker = dsh_dispatch
     dispatched = ctrl._dispatch_ephemeral_doc_worker(task_prompt="Сделай скрипт report.py")
     assert dispatched is True
-    t_eng = ctrl.task_queue.enqueue.call_args_list[-1].args[0]
-    assert t_eng.metadata["model"] == "Qwen3-Coder-30B-Q4_K_M.gguf"
-    assert t_eng.kwargs["model_id"] == "Qwen3-Coder-30B-Q4_K_M.gguf"
-    assert t_eng.kwargs["enable_thinking"] is False
+    dsh_dispatch.assert_called_once()
+    assert dsh_dispatch.call_args.kwargs["task_prompt"] == "Сделай скрипт report.py"
+    assert ctrl.task_queue.enqueue.call_count == enqueue_calls_before
 
 
 def test_busy_guard_and_streaming_isolation_across_chat_switches(tmp_path, monkeypatch, qapp):

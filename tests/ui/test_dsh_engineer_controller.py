@@ -357,3 +357,59 @@ def test_dsh_cancel_stops_runtime_and_pending_requests():
     assert runtime.stopped.wait(timeout=2.0)
     assert pending["event"].is_set()
     assert pending["result"] == "cancelled"
+
+
+def test_dsh_dispatch_creates_workspace_and_passes_session_snapshot(monkeypatch, tmp_path):
+    window = _FakeWindow()
+    window.current_session = {
+        "id": "session-2",
+        "mode": "engineer",
+        "type": "engineering",
+        "is_custom_model": True,
+        "model_id": "engineer-session.gguf",
+    }
+    window.active_lms_model = "engineer-session.gguf"
+    workspace = tmp_path / "project"
+    monkeypatch.setattr(
+        "services.sandbox_manager.SandboxManager.get_workspace_dir",
+        staticmethod(lambda *args, **kwargs: workspace),
+    )
+    started = {}
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), name=None, daemon=None):
+            started["target"] = target
+            started["args"] = args
+            started["name"] = name
+
+        def start(self):
+            started["started"] = True
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(
+        "ui.controllers.dsh_engineer_controller.threading.Thread",
+        FakeThread,
+    )
+
+    ok = window._dispatch_dsh_engineer_worker(
+        "Сделай отчёт",
+        attached_files=[tmp_path / "report.docx"],
+        image_path=str(tmp_path / "mockup.png"),
+    )
+
+    assert ok is True
+    assert workspace.is_dir()
+    assert started["started"] is True
+    assert started["name"] == "DSHEngineerPrompt"
+    session_id, prompt, ws, snapshot, fallback = started["args"]
+    assert session_id == "session-2"
+    assert "Сделай отчёт" in prompt
+    assert str((tmp_path / "report.docx").resolve()) in prompt
+    assert str((tmp_path / "mockup.png").resolve()) in prompt
+    assert ws == workspace
+    assert snapshot["model_id"] == "engineer-session.gguf"
+    assert fallback == "engineer-session.gguf"
+    assert window.is_busy is True
+    SandboxManager.set_active_session_id(None)

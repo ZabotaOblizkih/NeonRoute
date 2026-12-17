@@ -19,6 +19,7 @@ from ui.controllers.header_controller import HeaderStateController
 from ui.controllers.search_controller import ChatSearchMixin
 from ui.controllers.task_lifecycle_controller import TaskLifecycleMixin
 from ui.controllers.engineer_controller import EngineerControllerMixin
+from ui.controllers.chat_flow_controller import ChatFlowControllerMixin
 
 
 @pytest.fixture(scope="session")
@@ -126,7 +127,7 @@ def test_task_lifecycle_translation_guards_and_cached_greeting(qapp):
         host.deleteLater()
 
 
-def test_engineer_controller_mode_dispatch_and_text_finish(qapp):
+def test_engineer_controller_delegates_active_dispatch_to_dsh(qapp):
     class DummyEngHost(QWidget, EngineerControllerMixin):
         def __init__(self):
             super().__init__()
@@ -140,6 +141,7 @@ def test_engineer_controller_mode_dispatch_and_text_finish(qapp):
             self.lm_client = MagicMock()
             self.messages_appended = []
             self.synced = []
+            self.dsh_calls = []
 
         def statusBar(self):
             return self._status
@@ -154,44 +156,97 @@ def test_engineer_controller_mode_dispatch_and_text_finish(qapp):
         def _scroll_to_bottom(self):
             pass
 
+        def _dispatch_dsh_engineer_worker(self, **kwargs):
+            self.dsh_calls.append(kwargs)
+            return True
+
     host = DummyEngHost()
     try:
         assert host.is_engineer_mode_active() is True
         assert host._is_engineering_session() is True
         assert not hasattr(host, "_is_ephemeral_doc_request")
 
-        # Эвристики (например "отчёт" / "аудит") не подменяют явно переданный is_analysis
+        # Устаревшая точка входа больше не запускает старый конвейер, а делегирует в DSH.
         ok = host._dispatch_ephemeral_doc_worker(
             task_prompt="Подготовь отчёт по аудиту services/assistant_prompt_builder.py",
             is_analysis=True,
         )
         assert ok is True
-        t1 = host.task_queue.enqueue.call_args[0][0]
-        assert t1.kwargs["is_analysis"] is True
-        assert t1.metadata["is_analysis"] is True
-        assert t1.metadata["is_ephemeral_doc"] is True
-        assert "assistant_prompt_builder.py" in t1.kwargs["hint"]
+        assert host.dsh_calls[-1]["task_prompt"].startswith("Подготовь отчёт")
+        assert host.dsh_calls[-1]["is_analysis"] is True
+        host.task_queue.enqueue.assert_not_called()
 
         ok2 = host._dispatch_ephemeral_doc_worker(
             task_prompt="Проанализируй services/assistant_prompt_builder.py",
             is_analysis=False,
         )
         assert ok2 is True
-        t2 = host.task_queue.enqueue.call_args[0][0]
-        assert t2.kwargs["is_analysis"] is False
-
-        # Штатный текстовый финал (success=True, artifact_path=None, is_analysis=False)
-        task_fin = MagicMock()
-        task_fin.metadata = {"is_analysis": False, "bubble": None}
-        host._handle_engineer_task_finished(
-            task_fin,
-            {"success": True, "artifact_path": None, "summary": "Аудит завершён: замечаний нет.", "stderr": ""},
-        )
-        fin_text = host.messages_appended[-1][1]
-        assert "Не удалось выполнить задачу" not in fin_text
-        assert "Аудит завершён" in fin_text
+        assert host.dsh_calls[-1]["is_analysis"] is False
+        host.task_queue.enqueue.assert_not_called()
 
         host.current_session = {"mode": "assistant"}
         assert host._is_engineering_session() is False
     finally:
         host.deleteLater()
+
+
+def test_engineer_text_flow_no_longer_parses_tool_protocol(qapp):
+    class DummyEngFlowHost(ChatFlowControllerMixin):
+        def __init__(self):
+            self.current_session = {"id": "sess_flow", "messages": []}
+            self.current_mode = "engineer"
+            self.chat_history = []
+            self._turn_bubble = MagicMock()
+            self._is_post_tool_synthesis = False
+            self._synthesis_first_chunk = False
+            self._tool_loop_count = 0
+            self._script_executed_this_turn = False
+            self._tool_executed_this_turn = False
+            self.synced = []
+
+        def _sync_turn(self, role, content, replace_last=False):
+            self.synced.append((role, content, replace_last))
+
+    host = DummyEngFlowHost()
+    with patch("services.tool_engine.ToolEngine.write_file") as write_mock, patch(
+        "services.tool_engine.ToolEngine.run_script"
+    ) as run_mock:
+        host._handle_engineering_llm_flow(
+            "<<TOOL:write_file filename='x.py'>>print(1)\n```python\nprint(2)\n```"
+        )
+    write_mock.assert_not_called()
+    run_mock.assert_not_called()
+    assert host.synced
+    assert host.synced[-1][0] == "assistant"
+    assert "print(2)" in host.synced[-1][1]
+
+
+def test_route_and_enqueue_engineer_uses_dsh_only(qapp):
+    class DummyRouteHost(TaskLifecycleMixin):
+        def __init__(self):
+            self.current_mode = "assistant"
+            self.current_session = {"id": "sess_route", "mode": "engineer", "type": "engineering"}
+            self.is_busy = False
+            self.task_queue = MagicMock()
+            self.dsh_calls = []
+            self._status = MagicMock()
+
+        def is_engineer_mode_active(self):
+            return True
+
+        def _dispatch_dsh_engineer_worker(self, **kwargs):
+            self.dsh_calls.append(kwargs)
+            return True
+
+        def _append_message(self, *args, **kwargs):
+            return MagicMock()
+
+        def statusBar(self):
+            return self._status
+
+    host = DummyRouteHost()
+    host._route_and_enqueue("Сделай отчёт по проекту", attached_files=[])
+
+    assert host.dsh_calls
+    assert host.dsh_calls[-1]["task_prompt"] == "Сделай отчёт по проекту"
+    host.task_queue.enqueue.assert_not_called()

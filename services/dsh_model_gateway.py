@@ -86,6 +86,9 @@ class DshModelGateway:
         mode: str = "engineer",
         gpu_ratio: str = "1.0",
         prepare_task: Optional[Callable[[], None]] = None,
+        model: Optional[str] = None,
+        enable_thinking: Optional[bool] = None,
+        sampling_params: Optional[Dict[str, Any]] = None,
     ) -> None:
         self._lm_client = lm_client
         self._mode = mode
@@ -93,6 +96,10 @@ class DshModelGateway:
         self._token = (token or "").strip() or secrets.token_urlsafe(32)
         self._requested_port = int(port)
         self._prepare_task = prepare_task if prepare_task is not None else _default_prepare_task
+        self._generation_lock = threading.Lock()
+        self._model = str(model or "").strip() or None
+        self._enable_thinking = enable_thinking
+        self._sampling_params = dict(sampling_params) if isinstance(sampling_params, dict) else None
 
         self._app = self._build_app()
         self._server: Optional[uvicorn.Server] = None
@@ -121,6 +128,26 @@ class DshModelGateway:
     def is_running(self) -> bool:
         thread = self._thread
         return bool(thread is not None and thread.is_alive())
+
+    def configure_generation(
+        self,
+        *,
+        model: Optional[str],
+        enable_thinking: Optional[bool],
+        sampling_params: Optional[Dict[str, Any]],
+    ) -> None:
+        """Обновляет параметры генерации, которыми владеет NeonRoute."""
+        with self._generation_lock:
+            self._model = str(model or "").strip() or None
+            self._enable_thinking = enable_thinking
+            self._sampling_params = (
+                dict(sampling_params) if isinstance(sampling_params, dict) else None
+            )
+
+    def _snapshot_generation(self) -> tuple[Optional[str], Optional[bool], Optional[Dict[str, Any]]]:
+        with self._generation_lock:
+            sampling = dict(self._sampling_params) if self._sampling_params else None
+            return self._model, self._enable_thinking, sampling
 
     def _build_app(self) -> FastAPI:
         app = FastAPI(
@@ -229,13 +256,25 @@ class DshModelGateway:
         def _producer() -> None:
             try:
                 self._prepare_task()
+                model, enable_thinking, sampling_params = self._snapshot_generation()
+                context_length = None
+                if isinstance(sampling_params, dict):
+                    raw_ctx = sampling_params.get("context_length")
+                    if raw_ctx is not None:
+                        try:
+                            context_length = int(raw_ctx)
+                        except (TypeError, ValueError):
+                            context_length = None
                 for chunk in self._lm_client.stream_agent_completion(
                     messages,
                     tools=tools,
                     tool_choice=tool_choice,
-                    context_length=None,
+                    model=model,
+                    context_length=context_length,
                     gpu_ratio=self._gpu_ratio,
                     mode=self._mode,
+                    enable_thinking=enable_thinking,
+                    sampling_params=sampling_params,
                     extra_payload=extra_payload,
                     abort_event=abort_event,
                     purpose="dsh-agent",

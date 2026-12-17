@@ -33,10 +33,6 @@ CODE_CREATE_TRIGGERS = [
     "положи в песочницу", "закинь в файл", "сохрани это", "write script", 
     "create script", "write code", "save to file", "make a script", "write python"
 ]
-try:
-    from services.subagent_engineer import MINI_ANTIGRAVITY_SYSTEM_PROMPT
-except ImportError:
-    MINI_ANTIGRAVITY_SYSTEM_PROMPT = ""
 
 
 @dataclass
@@ -1343,4 +1339,3 @@ class SandboxManager:
             return False, type(e).__name__, str(e), None
 
         return True, "", "AST-синтаксис корректен, модуль успешно инициализирован.", None
-

@@ -3,6 +3,7 @@ import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -13,6 +14,40 @@ from services.lm_studio import LMStudioClient
 class _FakeProcessManager:
     def has_headless_server(self) -> bool:
         return True
+
+
+def test_runtime_uses_session_model_thinking_and_sampling(tmp_path, monkeypatch):
+    """DSH-рантайм сохраняет per-session модель, thinking и sampling NeonRoute."""
+    client = MagicMock()
+    client.process_manager = _FakeProcessManager()
+    client._resolve_cloud_target.return_value = None
+    client._resolve_target_context.return_value = 8192
+    monkeypatch.setattr(
+        "services.session_manager.get_effective_sampling_params",
+        lambda **kwargs: {
+            "temperature": 0.44,
+            "max_tokens": 333,
+            "context_length": 8192,
+        },
+    )
+    runtime = DshAgentRuntime(
+        client,
+        workspace=tmp_path,
+        dsh_home=tmp_path / "dsh_home",
+        dsh_install_dir=tmp_path / "dsh",
+        dsh_node_executable="node",
+        session={
+            "id": "sess-1",
+            "is_custom_model": True,
+            "model_id": "session-engineer.gguf",
+            "thinking_enabled": False,
+        },
+    )
+
+    assert runtime.local_model == "session-engineer.gguf"
+    context_window, max_tokens = runtime._resolve_generation_profile()
+    assert context_window == 8192
+    assert max_tokens == 333
 
 
 def _sse_chunk(delta, finish_reason=None):
@@ -406,6 +441,131 @@ def test_dsh_approval_rejection_round_trip(tmp_path, monkeypatch):
         assert approvals, "DSH не отправил approval/request"
         assert approvals[0].get("toolName") == "pwsh"
         assert "APPROVAL_REJECTED_OK" in json.dumps(events, ensure_ascii=False)
+    finally:
+        try:
+            runtime.stop()
+        finally:
+            try:
+                client._persistent_session.close()
+            except Exception:
+                pass
+            LMStudioClient._instance = previous_instance
+            upstream.shutdown()
+            upstream.server_close()
+            upstream_thread.join(timeout=2.0)
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
+    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+)
+def test_dsh_native_tool_error_is_returned_to_model(tmp_path, monkeypatch):
+    """Ошибка штатного инструмента DSH возвращается модели как tool result."""
+    missing = tmp_path / "missing.txt"
+    upstream, upstream_thread, state = _start_single_tool_upstream(
+        "read",
+        {"file_path": str(missing)},
+        "TOOL_ERROR_OK",
+    )
+    cfg = {
+        "engineer_model_name": "fake-engineer.gguf",
+        "context_length_engineer": 4096,
+    }
+    monkeypatch.setattr("utils.config_manager.ConfigManager.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "services.session_manager.get_effective_sampling_params",
+        lambda **kwargs: {
+            "temperature": 0.2,
+            "max_tokens": 512,
+        },
+    )
+
+    previous_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient(f"http://127.0.0.1:{upstream.server_address[1]}/v1")
+    client.process_manager = _FakeProcessManager()
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    runtime = DshAgentRuntime(
+        client,
+        workspace=tmp_path,
+        dsh_home=tmp_path / "dsh_home",
+        gateway_prepare_task=lambda: None,
+        initialize_timeout=120.0,
+    )
+
+    try:
+        runtime.start()
+        events = runtime.prompt("tool-error-session", "Read missing.txt.", timeout=120.0)
+        assert "TOOL_ERROR_OK" in json.dumps(events, ensure_ascii=False)
+        assert len(state["requests"]) >= 2
+        second_request = json.dumps(state["requests"][1], ensure_ascii=False)
+        assert "missing.txt" in second_request
+        assert "error" in second_request.lower()
+    finally:
+        try:
+            runtime.stop()
+        finally:
+            try:
+                client._persistent_session.close()
+            except Exception:
+                pass
+            LMStudioClient._instance = previous_instance
+            upstream.shutdown()
+            upstream.server_close()
+            upstream_thread.join(timeout=2.0)
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
+    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+)
+def test_dsh_approval_allowed_once_executes_native_tool(tmp_path, monkeypatch):
+    """Штатное разрешение DSH 'allowed-once' действительно исполняет инструмент."""
+    upstream, upstream_thread, state = _start_single_tool_upstream(
+        "pwsh",
+        {
+            "description": "Check approval allow flow",
+            "command": "Write-Output APPROVED_OUTPUT",
+            "sandbox_permissions": "danger-full-access",
+            "justification": "Проверка разрешения DSH.",
+        },
+        "APPROVAL_ALLOWED_OK",
+    )
+    cfg = {
+        "engineer_model_name": "fake-engineer.gguf",
+        "context_length_engineer": 4096,
+    }
+    monkeypatch.setattr("utils.config_manager.ConfigManager.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "services.session_manager.get_effective_sampling_params",
+        lambda **kwargs: {
+            "temperature": 0.2,
+            "max_tokens": 512,
+        },
+    )
+
+    previous_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient(f"http://127.0.0.1:{upstream.server_address[1]}/v1")
+    client.process_manager = _FakeProcessManager()
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    approvals = []
+    runtime = DshAgentRuntime(
+        client,
+        workspace=tmp_path,
+        dsh_home=tmp_path / "dsh_home",
+        gateway_prepare_task=lambda: None,
+        approval_handler=lambda params: approvals.append(params) or "allowed-once",
+        initialize_timeout=120.0,
+    )
+
+    try:
+        runtime.start()
+        events = runtime.prompt("approval-allow-session", "Run the command.", timeout=120.0)
+        assert approvals
+        assert "APPROVAL_ALLOWED_OK" in json.dumps(events, ensure_ascii=False)
+        assert len(state["requests"]) >= 2
+        assert "APPROVED_OUTPUT" in json.dumps(state["requests"][1], ensure_ascii=False)
     finally:
         try:
             runtime.stop()

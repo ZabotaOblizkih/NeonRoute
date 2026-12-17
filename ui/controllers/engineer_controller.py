@@ -92,14 +92,18 @@ class EngineerControllerMixin:
 
             # 2. Чистая загрузка назначенной модели инженера (ensure_model_loaded проверяет под _reload_lock)
             if hasattr(self, "lm_client") and hasattr(self.lm_client, "ensure_model_loaded"):
-                from services.subagent_engineer import SubagentEngineer
                 from services.layer_budgeter import LayerBudgeter
+                from config import MODE_PROFILES
                 try:
-                    eng_ctx = LayerBudgeter.get_effective_model_context(eng_model) if eng_model else getattr(SubagentEngineer, "ENGINEER_CONTEXT_LENGTH", 28672)
+                    eng_ctx = (
+                        LayerBudgeter.get_effective_model_context(eng_model)
+                        if eng_model
+                        else int(MODE_PROFILES.get("engineer", {}).get("context_length", 28672))
+                    )
                     self.lm_client.ensure_model_loaded(
                         preferred_model=eng_model,
                         context_length=eng_ctx,
-                        gpu_ratio=getattr(SubagentEngineer, "ENGINEER_GPU_RATIO", "1.0")
+                        gpu_ratio="1.0",
                     )
                 except Exception as e:
                     logger.warning(f"Ошибка загрузки модели инженера: {e}")
@@ -236,6 +240,25 @@ class EngineerControllerMixin:
                 inspector.show_error(Path(script_path).name, line_num, msg)
 
     def _dispatch_ephemeral_doc_worker(
+        self,
+        task_prompt: str,
+        attached_files: Optional[List[Path]] = None,
+        image_path: Optional[str] = None,
+        is_analysis: Optional[bool] = None,
+        **kwargs,
+    ) -> bool:
+        """Устаревшая точка входа: активный инженерный путь теперь принадлежит DSH."""
+        logger.info("[EngineerController] Legacy engineer dispatch перенаправлен в DSH.")
+        return self._dispatch_dsh_engineer_worker(
+            task_prompt=task_prompt,
+            attached_files=attached_files,
+            image_path=image_path,
+            is_analysis=bool(is_analysis) if is_analysis is not None else bool(
+                kwargs.get("is_analysis", getattr(self, "_engineer_read_only_mode", False))
+            ),
+        )
+
+    def _dispatch_legacy_engineer_worker(
         self,
         task_prompt: str,
         attached_files: Optional[List[Path]] = None,
