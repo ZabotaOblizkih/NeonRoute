@@ -1,4 +1,4 @@
-﻿"""UI-мост между DSH SDK-событиями и существующими виджетами «Инженера»."""
+"""UI-мост между DSH SDK-событиями и существующими виджетами «Инженера»."""
 
 from __future__ import annotations
 
@@ -34,11 +34,13 @@ class DshEngineerControllerMixin:
         self._dsh_cancel_requested = False
         self._dsh_bubble = None
         self._dsh_final_text = ""
+        self._dsh_reasoning_text = ""
         self._dsh_persisted_turn = False
         self._dsh_turn_failed = False
         self._dsh_tool_steps: Dict[str, Any] = {}
         self._dsh_tool_calls: Dict[str, Dict[str, Any]] = {}
         self._dsh_recorded_steps: Dict[str, Dict[str, Any]] = {}
+        self._dsh_turn_stats: Dict[str, int] = {"reasoning_blocks": 0, "text_blocks": 0, "tool_call_blocks": 0}
         self._dsh_stream_target_text: str = ""
         self._dsh_stream_rendered_len: int = 0
         self._dsh_stream_timer: Optional[QTimer] = None
@@ -95,19 +97,7 @@ class DshEngineerControllerMixin:
             or str(current.get("model_id") or "")
         )
         self._dsh_cancel_requested = False
-        self._dsh_final_text = ""
-        self._dsh_persisted_turn = False
-        self._dsh_turn_failed = False
-        self._dsh_tool_steps = {}
-        self._dsh_tool_calls = {}
-        self._dsh_recorded_steps = {}
-        self._dsh_stream_target_text = ""
-        self._dsh_stream_rendered_len = 0
-        if getattr(self, "_dsh_stream_timer", None) is not None:
-            try:
-                self._dsh_stream_timer.stop()
-            except Exception:
-                pass
+        self._dsh_reset_turn_state()
         self._dsh_bubble = None
         self._dsh_ensure_bubble()
         self._set_dsh_busy(True)
@@ -424,26 +414,60 @@ class DshEngineerControllerMixin:
 
         try:
             if event_type == "turn/start":
-                self._dsh_final_text = ""
-                self._dsh_persisted_turn = False
-                self._dsh_turn_failed = False
+                self._dsh_reset_turn_state()
                 self._dsh_ensure_bubble()
                 return
             if event_type == "assistant/message":
                 message = data.get("message") if isinstance(data.get("message"), dict) else {}
-                _c_list = message.get("content") if isinstance(message.get("content"), list) else []
-                _b_types = [b.get("type") for b in _c_list if isinstance(b, dict)]
-                _raw_prev = str(message.get("text") or message.get("reasoning") or message.get("reasoning_content") or "")[:120]
-                logger.info(f"[DSH-Diag] assistant/message blocks={_b_types} msg_keys={list(message.keys())} stream={data.get('stream')!r} preview={_raw_prev!r}")
                 content = message.get("content") if isinstance(message.get("content"), list) else []
+                is_stream = bool(data.get("stream"))
+                b_types = [b.get("type") for b in content if isinstance(b, dict)]
+                logger.debug(
+                    f"[DSH-Diag] assistant/message blocks={b_types} msg_keys={list(message.keys())} stream={is_stream!r}"
+                )
+                saw_reasoning = False
+                saw_text = False
                 for block in content:
                     if not isinstance(block, dict):
                         continue
                     block_type = block.get("type")
-                    if block_type == "reasoning":
-                        self._dsh_append_reasoning(str(block.get("text") or ""))
+                    if block_type in ("reasoning", "thinking"):
+                        chunk = str(block.get("text") or block.get("reasoning") or "")
+                        if chunk.strip():
+                            saw_reasoning = True
+                            self._dsh_turn_stats["reasoning_blocks"] += 1
+                            self._dsh_append_reasoning(chunk)
                     elif block_type == "text":
-                        self._dsh_append_text(str(block.get("text") or ""))
+                        chunk = str(block.get("text") or "")
+                        if chunk.strip() or (is_stream and chunk):
+                            saw_text = True
+                            self._dsh_turn_stats["text_blocks"] += 1
+                            self._dsh_append_text(chunk, is_stream=is_stream)
+                    elif block_type in ("tool-call", "tool_call", "toolCall"):
+                        self._dsh_turn_stats["tool_call_blocks"] += 1
+
+                if not saw_reasoning:
+                    fb_reasoning = str(message.get("reasoning") or message.get("reasoning_content") or "")
+                    if fb_reasoning.strip():
+                        self._dsh_turn_stats["reasoning_blocks"] += 1
+                        self._dsh_append_reasoning(fb_reasoning)
+                if not saw_text:
+                    fb_text = str(message.get("text") or "")
+                    if fb_text.strip() or (is_stream and fb_text):
+                        self._dsh_turn_stats["text_blocks"] += 1
+                        self._dsh_append_text(fb_text, is_stream=is_stream)
+
+                delta = data.get("delta")
+                if isinstance(delta, dict):
+                    d_type = delta.get("type")
+                    d_reason = str(delta.get("reasoning") or delta.get("reasoning_content") or (delta.get("text") if d_type in ("reasoning", "thinking") else "") or "")
+                    if d_reason:
+                        self._dsh_append_reasoning(d_reason)
+                    d_text = str((delta.get("text") if d_type in (None, "text") else "") or delta.get("content") or "")
+                    if d_text:
+                        self._dsh_append_text(d_text, is_stream=True)
+                elif isinstance(delta, str) and delta:
+                    self._dsh_append_text(delta, is_stream=True)
                 return
 
             if event_type == "tool/call":
@@ -464,15 +488,48 @@ class DshEngineerControllerMixin:
         except Exception as exc:
             logger.error(f"[DSH-Controller] Ошибка обработки события '{event_type}': {exc}", exc_info=True)
 
+    def _dsh_reset_turn_state(self) -> None:
+        self._dsh_final_text = ""
+        self._dsh_reasoning_text = ""
+        self._dsh_persisted_turn = False
+        self._dsh_turn_failed = False
+        self._dsh_tool_steps = {}
+        self._dsh_tool_calls = {}
+        self._dsh_recorded_steps = {}
+        self._dsh_turn_stats = {"reasoning_blocks": 0, "text_blocks": 0, "tool_call_blocks": 0}
+        self._dsh_stream_target_text = ""
+        self._dsh_stream_rendered_len = 0
+        timer = getattr(self, "_dsh_stream_timer", None)
+        if timer is not None:
+            try:
+                if timer.isActive():
+                    timer.stop()
+            except Exception:
+                pass
+
     def _dsh_append_reasoning(self, text: str) -> None:
-        if not text.strip():
+        if not text or not text.strip():
+            return
+        prev = getattr(self, "_dsh_reasoning_text", "") or ""
+        chunk_to_append = text
+        if not prev:
+            self._dsh_reasoning_text = text
+        elif text.startswith(prev):
+            chunk_to_append = text[len(prev):]
+            self._dsh_reasoning_text = text
+        elif prev.endswith(text):
+            return
+        else:
+            sep = "\n" if not prev.endswith(("\n", " ")) and not text.startswith("\n") else ""
+            self._dsh_reasoning_text = f"{prev}{sep}{text}"
+        if not chunk_to_append:
             return
         bubble = self._dsh_ensure_bubble()
         if bubble is None:
             return
         try:
             bubble.get_or_create_thought_spoiler(phase="worker")
-            bubble.append_thought_chunk(text, phase="worker")
+            bubble.append_thought_chunk(chunk_to_append, phase="worker")
         except Exception as exc:
             logger.debug(f"[DSH-Controller] Не удалось добавить reasoning: {exc}")
 
@@ -524,21 +581,34 @@ class DshEngineerControllerMixin:
             if hasattr(self, "_scroll_to_bottom"):
                 self._scroll_to_bottom()
         except Exception as exc:
-            logger.debug(f"[DSH-Controller] ?????? ???? ?????????: {exc}")
+            logger.debug(f"[DSH-Controller] Ошибка шага стриминга: {exc}")
 
-    def _dsh_append_text(self, text: str) -> None:
-        if not text or not text.strip():
-            return
-        clean_block = text.strip()
-        prev = getattr(self, "_dsh_stream_target_text", "") or ""
-        if not prev:
-            merged_target = clean_block
-        elif clean_block.startswith(prev):
-            merged_target = clean_block
-        elif prev.endswith(clean_block):
-            merged_target = prev
+    def _dsh_append_text(self, text: str, is_stream: bool = False) -> None:
+        if is_stream:
+            if not text:
+                return
+            prev = getattr(self, "_dsh_stream_target_text", "") or ""
+            if not prev:
+                merged_target = text
+            elif text.startswith(prev):
+                merged_target = text
+            elif prev.endswith(text):
+                merged_target = prev
+            else:
+                merged_target = prev + text
         else:
-            merged_target = f"{prev}\n\n{clean_block}"
+            if not text or not text.strip():
+                return
+            clean_block = text.strip()
+            prev = getattr(self, "_dsh_stream_target_text", "") or ""
+            if not prev:
+                merged_target = clean_block
+            elif clean_block.startswith(prev):
+                merged_target = clean_block
+            elif prev.endswith(clean_block):
+                merged_target = prev
+            else:
+                merged_target = f"{prev}\n{clean_block}"
         self._dsh_stream_target_text = merged_target
         self._dsh_final_text = merged_target
         if self._dsh_stream_rendered_len > len(merged_target):
@@ -649,7 +719,7 @@ class DshEngineerControllerMixin:
         call_info = self._dsh_tool_calls.get(call_id) or {}
         tool_name = str(call_info.get("name") or "")
         shell_tools = ("pwsh", "powershell", "bash", "shell", "terminal")
-        if output and tool_name in shell_tools:
+        if output and (is_error or tool_name in shell_tools):
             bubble = self._dsh_ensure_bubble()
             if bubble is not None:
                 try:
@@ -671,13 +741,57 @@ class DshEngineerControllerMixin:
                 parts.append(str(block.get("text") or ""))
         return "\n".join(part for part in parts if part).strip()
 
+    def _dsh_build_fallback_summary(
+        self,
+        reason_kind: str,
+        stop_reason: str,
+        usage: Dict[str, Any],
+    ) -> str:
+        if reason_kind == "max-tokens" or stop_reason == "length":
+            out_tok = usage.get("outputTokens") or usage.get("completion_tokens") or usage.get("output_tokens")
+            tok_hint = f" ({out_tok} токенов)" if out_tok else ""
+            header = (
+                f"⚠️ Генерация прервана по лимиту выходных токенов (`max-tokens`{tok_hint}) "
+                f"до формирования итогового ответа."
+            )
+        elif self._dsh_recorded_steps or (getattr(self, "_dsh_reasoning_text", "") or "").strip():
+            header = "ℹ️ Модель завершила ход без отдельного текстового резюме."
+        else:
+            header = "ℹ️ Выполнение завершено без текстового ответа."
+
+        steps = list(self._dsh_recorded_steps.values())
+        if not steps:
+            return header
+        status_icons = {"completed": "✓", "error": "⚠️", "running": "⏳ (прерван)"}
+        lines = [header, "", "Шаги выполнения:"]
+        for st in steps:
+            st_status = str(st.get("status") or "completed")
+            icon = status_icons.get(st_status, "•")
+            act = str(st.get("action_text") or "шаг").strip()
+            lines.append(f"- {icon} {act}")
+        return "\n".join(lines)
+
     def _dsh_handle_turn_end(self, data: Dict[str, Any]) -> None:
+        timer = getattr(self, "_dsh_stream_timer", None)
+        if timer is not None:
+            try:
+                if timer.isActive():
+                    timer.stop()
+            except Exception:
+                pass
         self._dsh_finalize_thought()
         reason = data.get("reason") if isinstance(data.get("reason"), dict) else {}
-        reason_kind = str(reason.get("kind") or "completed")
+        reason_kind = str(reason.get("kind") or data.get("stopReason") or "completed")
+        stop_reason = str(data.get("stopReason") or reason.get("stopReason") or "")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        stats = dict(getattr(self, "_dsh_turn_stats", {}) or {})
         bubble = getattr(self, "_dsh_bubble", None)
         if reason_kind in ("error", "aborted"):
             self._dsh_turn_failed = True
+            logger.info(
+                f"[DSH-Controller] turn/end failed reason={reason_kind} stopReason={stop_reason or '-'} "
+                f"usage={usage} blocks={stats} steps={len(self._dsh_recorded_steps)}"
+            )
             if bubble is not None:
                 try:
                     bubble.mark_failed(f"DSH: {reason_kind}")
@@ -686,14 +800,49 @@ class DshEngineerControllerMixin:
             return
         if hasattr(self, "_dsh_flush_stream_step"):
             self._dsh_flush_stream_step(force=True)
-        if self._dsh_final_text and not self._dsh_persisted_turn:
+
+        final_text = (self._dsh_final_text or "").strip()
+        used_fallback = False
+        if not final_text:
+            used_fallback = True
+            final_text = self._dsh_build_fallback_summary(reason_kind, stop_reason, usage)
+            self._dsh_final_text = final_text
+            self._dsh_stream_target_text = final_text
+            self._dsh_stream_rendered_len = len(final_text)
+
+        if bubble is not None:
+            try:
+                bubble.raw_text = final_text
+                bubble.original_text = final_text
+                if hasattr(bubble, "set_final_summary"):
+                    bubble.set_final_summary(final_text)
+                elif hasattr(bubble, "_set_summary_text"):
+                    bubble._set_summary_text(final_text)
+                    if hasattr(bubble, "_update_bubble_geometry"):
+                        bubble._update_bubble_geometry()
+            except Exception as exc:
+                logger.debug(f"[DSH-Controller] Не удалось обновить итог карточки: {exc}")
+
+        logger.info(
+            f"[DSH-Controller] turn/end reason={reason_kind} stopReason={stop_reason or '-'} "
+            f"usage={usage} blocks={stats} steps={len(self._dsh_recorded_steps)} "
+            f"final_len={len(final_text)} fallback={used_fallback}"
+        )
+
+        reasoning_text = (getattr(self, "_dsh_reasoning_text", "") or "").strip()
+        thought_payload = (
+            {"content": reasoning_text, "duration": 0.0, "token_count": 0, "phase": "worker"}
+            if reasoning_text
+            else {}
+        )
+        if final_text and not self._dsh_persisted_turn:
             try:
                 self._sync_turn(
                     role="assistant",
-                    content=self._dsh_final_text,
+                    content=final_text,
                     replace_last=True,
                     knowledge_sources=[],
-                    thought={},
+                    thought=thought_payload,
                     mode="assistant",
                     steps=list(self._dsh_recorded_steps.values()),
                 )

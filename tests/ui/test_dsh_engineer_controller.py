@@ -413,3 +413,33 @@ def test_dsh_dispatch_creates_workspace_and_passes_session_snapshot(monkeypatch,
     assert fallback == "engineer-session.gguf"
     assert window.is_busy is True
     SandboxManager.set_active_session_id(None)
+
+
+def test_dsh_max_tokens_empty_blocks_produces_fallback_summary_and_persists_thought():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event('session-1', {'type': 'turn/start', 'data': {'turn': 1}})
+    window._on_dsh_event('session-1', {'type': 'assistant/message', 'data': {'message': {'role': 'assistant', 'content': [{'type': 'reasoning', 'text': 'writing mario_game.py'}]}}})
+    window._on_dsh_event('session-1', {'type': 'tool/call', 'data': {'callId': 'c-max', 'name': 'write', 'arguments': '{"file_path": "mario_game.py"}'}})
+    window._on_dsh_event('session-1', {'type': 'assistant/message', 'data': {'message': {'role': 'assistant', 'content': []}}})
+    window._on_dsh_event('session-1', {'type': 'turn/end', 'data': {'turn': 1, 'reason': {'kind': 'max-tokens'}, 'stopReason': 'length', 'usage': {'outputTokens': 4096}}})
+    assert bubble.completed
+    assert 'max-tokens' in bubble.summary
+    assert 'mario_game.py' in bubble.summary
+    assert 'writing mario_game.py' not in bubble.summary
+    assert window.synced
+    assert window.synced[-1]['thought']['content'] == 'writing mario_game.py'
+    assert window.synced[-1]['thought']['phase'] == 'worker'
+    assert len(window.synced[-1]['steps']) == 1
+
+
+def test_dsh_stream_delta_and_reasoning_fallback_stay_isolated():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event('session-1', {'type': 'turn/start', 'data': {'turn': 1}})
+    window._on_dsh_event('session-1', {'type': 'assistant/message', 'data': {'stream': True, 'message': {'role': 'assistant', 'reasoning_content': 'check', 'content': [{'type': 'text', 'text': 'При'}]}}})
+    window._on_dsh_event('session-1', {'type': 'assistant/message', 'data': {'stream': True, 'delta': {'type': 'text', 'text': 'вет!'}}})
+    window._on_dsh_event('session-1', {'type': 'turn/end', 'data': {'turn': 1, 'reason': {'kind': 'completed'}}})
+    assert bubble.reasoning_chunks == [('worker', 'check')]
+    assert bubble.summary == 'Привет!'
+    assert window.synced[-1]['content'] == 'Привет!'

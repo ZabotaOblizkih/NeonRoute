@@ -635,7 +635,7 @@ class EngineerTaskCardWidget(QWidget):
         self.files_layout.setSpacing(4)
 
         # Спойлер для свертывания списка шагов/команд
-        self._steps_collapsed = True
+        self._steps_collapsed = False
         stepper_header = QHBoxLayout()
         stepper_header.setContentsMargins(0, 0, 0, 0)
         stepper_header.setSpacing(6)
@@ -650,7 +650,7 @@ class EngineerTaskCardWidget(QWidget):
 
         stepper_header.addStretch()
 
-        self.steps_toggle_btn = PillPushButton("Развернуть", self.files_container)
+        self.steps_toggle_btn = PillPushButton("Свернуть", self.files_container)
         self.steps_toggle_btn.setFixedSize(76, 20)
         self.steps_toggle_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.steps_toggle_btn.setStyleSheet(
@@ -670,7 +670,7 @@ class EngineerTaskCardWidget(QWidget):
         self.steps_body_layout = QVBoxLayout(self.steps_body_widget)
         self.steps_body_layout.setContentsMargins(0, 0, 0, 0)
         self.steps_body_layout.setSpacing(4)
-        self.steps_body_widget.setVisible(False)
+        self.steps_body_widget.setVisible(True)
         self.files_layout.addWidget(self.steps_body_widget)
 
         self.card_layout.addWidget(self.files_container)
@@ -1022,6 +1022,7 @@ class EngineerTaskCardWidget(QWidget):
         )
         self._file_badges[key] = badge
         self.steps_body_layout.addWidget(badge)
+        self.steps_body_widget.setVisible(not getattr(self, "_steps_collapsed", False))
         self._refresh_steps_spoiler_meta()
         self.files_container.setVisible(True)
         self._update_bubble_geometry()
@@ -1078,7 +1079,7 @@ class EngineerTaskCardWidget(QWidget):
             return
 
     def set_final_summary(self, text: str):
-        """??????? ???????? ????? ?????? ? ???????? ???? ???????? (summary_browser)."""
+        """Обновляет итоговое резюме задачи и скрывает спойлер плана (summary_browser)."""
         if sip.isdeleted(self):
             return
         clean_t = (text or "").strip()
@@ -1087,7 +1088,7 @@ class EngineerTaskCardWidget(QWidget):
         if hasattr(self, "spoiler") and self.spoiler is not None:
             try:
                 if hasattr(self.spoiler, "is_collapsed") and not self.spoiler.is_collapsed:
-                    self.spoiler.set_collapsed(True, status="? ??????")
+                    self.spoiler.set_collapsed(True, status="✅ Готово")
             except Exception:
                 pass
         self._set_summary_text(clean_t)
@@ -1178,6 +1179,9 @@ class EngineerTaskCardWidget(QWidget):
 
     def _update_bubble_geometry(self):
         self._adjust_summary_height()
+        if hasattr(self, "card_layout") and self.card_layout is not None:
+            self.card_layout.activate()
+        self.updateGeometry()
         p = self.parentWidget()
         if p and hasattr(p, "layout") and p.layout():
             p.layout().activate()

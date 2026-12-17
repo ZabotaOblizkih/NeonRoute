@@ -226,6 +226,8 @@ class ChatBubbleBuilderMixin:
                     on_run=getattr(self, "_execute_workspace_script", None) if _fp else None,
                     step_key=_st.get("step_key"),
                 )
+            if text and hasattr(widget, "set_final_summary"):
+                widget.set_final_summary(text)
 
         if msg.get("thought") and hasattr(widget, "set_thought_data"):
             if is_rp and hasattr(widget, "apply_thought_style"):
@@ -234,13 +236,19 @@ class ChatBubbleBuilderMixin:
                 widget.apply_thought_style(resolve_thought_style(active_card))
             t = msg["thought"]
             if isinstance(t, dict):
-                widget.set_thought_data(
-                    text=t.get("content", ""),
-                    duration=float(t.get("duration", 0.0)),
-                    token_count=int(t.get("token_count", 0))
-                )
+                thought_kw = {
+                    "text": t.get("content", ""),
+                    "duration": float(t.get("duration", 0.0)),
+                    "token_count": int(t.get("token_count", 0)),
+                }
+                if widget_cls.__name__ == "EngineerTaskCardWidget":
+                    thought_kw["phase"] = str(t.get("phase") or ("worker" if msg.get("steps") else "architect"))
+                widget.set_thought_data(**thought_kw)
             elif isinstance(t, str) and t.strip():
-                widget.set_thought_data(text=t, duration=0.0, token_count=0)
+                thought_kw = {"text": t, "duration": 0.0, "token_count": 0}
+                if widget_cls.__name__ == "EngineerTaskCardWidget":
+                    thought_kw["phase"] = "worker" if msg.get("steps") else "architect"
+                widget.set_thought_data(**thought_kw)
         widget.tts_requested.connect(lambda txt, w=widget: self._enqueue_tts_task(txt, w))
         widget.translate_requested.connect(self._on_message_translate_requested)
         widget.regenerate_requested.connect(self._on_message_regenerate_requested)
