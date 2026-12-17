@@ -1,0 +1,582 @@
+"""
+Подключение штатного DSH-рантайма к локальному шлюзу модели NeonRoute.
+
+Модуль не содержит agent-loop и не регистрирует инструменты DSH. Он только:
+- создаёт изолированный DSH-профиль на официальном `dsh-base` (+ SDK surface);
+- запускает DSH 0.3.0-rc.2 с рабочей директорией сессии;
+- управляет жизненным циклом loopback-шлюза модели;
+- обменивается с DSH по официальному SDK JSON-RPC протоколу.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable, Deque, Dict, List, Optional
+
+from services.dsh_model_gateway import DshModelGateway
+from services.lm_studio import LMStudioClient
+
+
+logger = logging.getLogger("NeonRoute.DshAgentRuntime")
+
+DSH_EXPECTED_VERSION = "0.3.0-rc.2"
+DSH_DEFAULT_PROFILE = "sdk"
+DSH_PROVIDER = "neonroute"
+DSH_MODEL_ID = "neonroute-engineer"
+
+_DSH_BUNDLES = (
+    "@deepseek-ai/dsh-base",
+    "@deepseek-ai/dsh-sdk-app",
+)
+
+_version_cache: Dict[str, str] = {}
+_version_cache_lock = threading.Lock()
+
+
+class DshRuntimeError(RuntimeError):
+    pass
+
+
+class DshProtocolError(DshRuntimeError):
+    pass
+
+
+def _windows_hidden_kwargs() -> Dict[str, Any]:
+    if sys.platform != "win32":
+        return {}
+    return {
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+        "startupinfo": subprocess.STARTUPINFO(),
+    }
+
+
+def _resolve_dsh_paths(
+    dsh_install_dir: Optional[Path] = None,
+    dsh_node_executable: Optional[str] = None,
+) -> tuple[str, Path]:
+    install = Path(dsh_install_dir or os.environ.get("DSH_INSTALL_DIR") or "")
+    node = str(dsh_node_executable or os.environ.get("DSH_NODE_EXECUTABLE") or "").strip()
+    if not str(install) or not install.parts:
+        raise DshRuntimeError(
+            "Не задан DSH_INSTALL_DIR. Невозможно подключить зафиксированный DSH 0.3.0-rc.2."
+        )
+    if not node:
+        raise DshRuntimeError(
+            "Не задан DSH_NODE_EXECUTABLE. Невозможно запустить DSH-рантайм."
+        )
+    return node, install / "lib" / "bin.js"
+
+
+def _dsh_version(node_executable: str, cli_path: Path, cwd: Path) -> str:
+    cache_key = f"{node_executable}|{cli_path}"
+    with _version_cache_lock:
+        cached = _version_cache.get(cache_key)
+    if cached:
+        return cached
+
+    env = os.environ.copy()
+    env["ELECTRON_RUN_AS_NODE"] = "1"
+    try:
+        completed = subprocess.run(
+            [node_executable, str(cli_path), "--version"],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            **_windows_hidden_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DshRuntimeError(f"Не удалось проверить версию DSH: {exc}") from exc
+
+    version = (completed.stdout or "").strip().splitlines()[-1].strip() if completed.stdout else ""
+    if completed.returncode != 0 or not version:
+        detail = (completed.stderr or completed.stdout or "").strip()[:400]
+        raise DshRuntimeError(
+            f"DSH не подтвердил версию (код {completed.returncode}): {detail or 'нет вывода'}"
+        )
+    if version != DSH_EXPECTED_VERSION:
+        raise DshRuntimeError(
+            f"Требуется DSH {DSH_EXPECTED_VERSION}, обнаружен {version}."
+        )
+    with _version_cache_lock:
+        _version_cache[cache_key] = version
+    return version
+
+
+class DshAgentRuntime:
+    """
+    Один изолированный DSH-рантайм для инженерной сессии.
+
+    Ядро агента, инструменты, системный промпт, цикл и ограничения остаются
+    штатными DSH. NeonRoute управляет только моделью, рабочей директорией,
+    окружением профиля и lifecycle процесса.
+    """
+
+    def __init__(
+        self,
+        lm_client: LMStudioClient,
+        *,
+        workspace: Optional[Path] = None,
+        dsh_home: Optional[Path] = None,
+        profile_name: str = DSH_DEFAULT_PROFILE,
+        dsh_install_dir: Optional[Path] = None,
+        dsh_node_executable: Optional[str] = None,
+        mode: str = "engineer",
+        gpu_ratio: str = "1.0",
+        model_id: str = DSH_MODEL_ID,
+        provider: str = DSH_PROVIDER,
+        event_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        status_callback: Optional[Callable[[str, str], None]] = None,
+        gateway_prepare_task: Optional[Callable[[], None]] = None,
+        initialize_timeout: float = 120.0,
+    ) -> None:
+        if workspace is None:
+            from services.sandbox_manager import SandboxManager
+
+            workspace = SandboxManager.get_workspace_dir()
+        self._workspace = Path(workspace).resolve()
+        if dsh_home is None:
+            from config import BASE_DIR
+
+            dsh_home = Path(BASE_DIR) / "data" / "dsh_home"
+        self._dsh_home = Path(dsh_home).resolve()
+        self._profile_name = profile_name
+        self._mode = mode
+        self._gpu_ratio = gpu_ratio
+        self._model_id = model_id
+        self._provider = provider
+        self._event_callback = event_callback
+        self._status_callback = status_callback
+        self._initialize_timeout = initialize_timeout
+        self._lm_client = lm_client
+        self._node_executable, self._cli_path = _resolve_dsh_paths(
+            dsh_install_dir,
+            dsh_node_executable,
+        )
+
+        self._gateway = DshModelGateway(
+            lm_client,
+            mode=mode,
+            gpu_ratio=gpu_ratio,
+            prepare_task=gateway_prepare_task,
+        )
+        self._process: Optional[subprocess.Popen] = None
+        self._stdout_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending: Dict[int, Dict[str, Any]] = {}
+        self._next_request_id = 1
+        self._event_log: List[Dict[str, Any]] = []
+        self._event_log_lock = threading.Lock()
+        self._stderr_tail: Deque[str] = deque(maxlen=200)
+        self._stderr_lock = threading.Lock()
+        self._initialized = False
+
+    @property
+    def workspace(self) -> Path:
+        return self._workspace
+
+    @property
+    def dsh_home(self) -> Path:
+        return self._dsh_home
+
+    @property
+    def gateway(self) -> DshModelGateway:
+        return self._gateway
+
+    @property
+    def is_running(self) -> bool:
+        proc = self._process
+        return bool(self._initialized and proc is not None and proc.poll() is None)
+
+    def _resolve_generation_profile(self) -> tuple[int, int]:
+        from config import HARDWARE_MAX_CONTEXT_LENGTH, MASTER_MAX_RESPONSE_TOKENS, MODE_PROFILES
+        from services.session_manager import get_effective_sampling_params
+        from utils.config_manager import ConfigManager, resolve_session_model
+
+        app_cfg = ConfigManager.load_config()
+        model = resolve_session_model(None, mode=self._mode, cfg=app_cfg)
+        sampling = get_effective_sampling_params(
+            mode=self._mode,
+            model_name=model,
+            app_config=app_cfg,
+        )
+        max_tokens = min(
+            int(sampling.get("max_tokens") or MASTER_MAX_RESPONSE_TOKENS),
+            MASTER_MAX_RESPONSE_TOKENS,
+        )
+        max_tokens = max(1, max_tokens)
+
+        cloud_cfg = self._lm_client._resolve_cloud_target(model, app_cfg)
+        if cloud_cfg is not None:
+            context_window = int(cloud_cfg.get("context_length") or 65536)
+        else:
+            has_pm_headless = bool(
+                self._lm_client.process_manager
+                and hasattr(self._lm_client.process_manager, "has_headless_server")
+                and self._lm_client.process_manager.has_headless_server()
+            )
+            context_window = self._lm_client._resolve_target_context(
+                model_name=model,
+                context_length=None,
+                m_key=self._mode,
+                app_cfg=app_cfg,
+                def_ctx=MODE_PROFILES.get(self._mode, {}).get("context_length", 14336),
+                has_pm_headless=has_pm_headless,
+            )
+            context_window = min(int(context_window), HARDWARE_MAX_CONTEXT_LENGTH)
+        return max(1, context_window), max_tokens
+
+    def _write_profile(self, context_window: int, max_tokens: int) -> None:
+        profile_dir = self._dsh_home / "profiles" / self._profile_name
+        profile_dir.mkdir(parents=True, exist_ok=True)
+
+        package = {
+            "name": self._profile_name,
+            "private": True,
+            "dsh": {
+                "profile": {
+                    "bundles": list(_DSH_BUNDLES),
+                }
+            },
+        }
+        (profile_dir / "package.json").write_text(
+            json.dumps(package, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        patch = (
+            "- id: llm-pi-ai\n"
+            "  config:\n"
+            "    providers:\n"
+            f"      {self._provider}:\n"
+            "        displayName: NeonRoute\n"
+            "        api: openai-completions\n"
+            f"        baseURL: {self._gateway.base_url}\n"
+            "        apiKeyEnv: NEONROUTE_DSH_TOKEN\n"
+            f"        defaultMaxTokens: {max_tokens}\n"
+            "        models:\n"
+            f"          - id: {self._model_id}\n"
+            "            name: NeonRoute Engineer\n"
+            f"            contextWindow: {context_window}\n"
+        )
+        (profile_dir / "cordis.patch.yml").write_text(patch, encoding="utf-8")
+
+    def _process_env(self) -> Dict[str, str]:
+        env = os.environ.copy()
+        env["ELECTRON_RUN_AS_NODE"] = "1"
+        env["DSH_HOME"] = str(self._dsh_home)
+        env["DSH_PROFILE"] = self._profile_name
+        env["NEONROUTE_DSH_TOKEN"] = self._gateway.token
+        return env
+
+    def _initialize_params(self, max_tokens: int) -> Dict[str, Any]:
+        return {
+            "cwd": str(self._workspace),
+            "provider": self._provider,
+            "model": self._model_id,
+            "maxTokens": max_tokens,
+        }
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        if not self._workspace.is_dir():
+            raise DshRuntimeError(f"Рабочая директория DSH не существует: {self._workspace}")
+
+        self._check_version()
+        self._dsh_home.mkdir(parents=True, exist_ok=True)
+        self._gateway.start()
+
+        try:
+            context_window, max_tokens = self._resolve_generation_profile()
+            self._write_profile(context_window, max_tokens)
+            self._process = subprocess.Popen(
+                [
+                    self._node_executable,
+                    str(self._cli_path),
+                    "--profile",
+                    self._profile_name,
+                ],
+                cwd=str(self._workspace),
+                env=self._process_env(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                **_windows_hidden_kwargs(),
+            )
+            self._stdout_thread = threading.Thread(
+                target=self._read_stdout,
+                name="DSHJsonRpcStdout",
+                daemon=True,
+            )
+            self._stderr_thread = threading.Thread(
+                target=self._read_stderr,
+                name="DSHStderr",
+                daemon=True,
+            )
+            self._stdout_thread.start()
+            self._stderr_thread.start()
+
+            params = self._initialize_params(max_tokens)
+            result = self.request(
+                "initialize",
+                params,
+                timeout=self._initialize_timeout,
+            )
+            server_info = result.get("serverInfo") if isinstance(result, dict) else None
+            if not isinstance(server_info, dict) or server_info.get("name") != "deepseek-harness-sdk-runtime":
+                raise DshProtocolError(
+                    f"DSH SDK не подтвердил handshake: {result!r}"
+                )
+            self._initialized = True
+            logger.info(
+                f"[DSH-Runtime] Запущен DSH {DSH_EXPECTED_VERSION} | profile={self._profile_name} | "
+                f"workspace={self._workspace} | gateway={self._gateway.base_url}"
+            )
+        except Exception:
+            self.stop()
+            raise
+
+    def _check_version(self) -> None:
+        _dsh_version(self._node_executable, self._cli_path, self._workspace)
+
+    def _read_stderr(self) -> None:
+        proc = self._process
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            for line in proc.stderr:
+                text = str(line).rstrip("\r\n")
+                if not text:
+                    continue
+                with self._stderr_lock:
+                    self._stderr_tail.append(text)
+                logger.debug(f"[DSH stderr] {text}")
+        except Exception as exc:
+            logger.debug(f"[DSH-Runtime] stderr reader stopped: {exc}")
+
+    def _read_stdout(self) -> None:
+        proc = self._process
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            for raw_line in proc.stdout:
+                line = str(raw_line).strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line)
+                except Exception:
+                    logger.warning(f"[DSH-Runtime] Не-JSON строка в stdout DSH: {line[:300]}")
+                    continue
+                if isinstance(message, dict):
+                    self._handle_message(message)
+        except Exception as exc:
+            logger.debug(f"[DSH-Runtime] stdout reader stopped: {exc}")
+        finally:
+            self._fail_pending(
+                DshProtocolError(
+                    "DSH-процесс завершился до ответа на запрос. "
+                    f"stderr: {self.stderr_tail()[-1000:]}"
+                )
+            )
+
+    def _handle_message(self, message: Dict[str, Any]) -> None:
+        if "id" in message and "method" not in message:
+            self._handle_response(message)
+            return
+        if "id" in message and "method" in message:
+            self._handle_server_request(message)
+            return
+        method = message.get("method")
+        params = message.get("params")
+        if method == "session.event" and isinstance(params, dict):
+            session_id = str(params.get("sessionId") or "")
+            event = params.get("event")
+            if isinstance(event, dict):
+                record = {"sessionId": session_id, "event": event}
+                with self._event_log_lock:
+                    self._event_log.append(record)
+                if self._event_callback:
+                    try:
+                        self._event_callback(session_id, event)
+                    except Exception:
+                        logger.exception("[DSH-Runtime] event_callback failed")
+        elif method == "session.status" and isinstance(params, dict):
+            session_id = str(params.get("sessionId") or "")
+            status = str(params.get("status") or "")
+            if self._status_callback:
+                try:
+                    self._status_callback(session_id, status)
+                except Exception:
+                    logger.exception("[DSH-Runtime] status_callback failed")
+
+    def _handle_response(self, message: Dict[str, Any]) -> None:
+        request_id = message.get("id")
+        with self._pending_lock:
+            waiter = self._pending.pop(request_id, None)
+        if waiter is None:
+            return
+        if message.get("error") is not None:
+            waiter["error"] = DshProtocolError(str(message["error"]))
+        else:
+            waiter["result"] = message.get("result")
+        waiter["event"].set()
+
+    def _handle_server_request(self, message: Dict[str, Any]) -> None:
+        # В шаге 2 host-запросы (approvals/user questions) не включены.
+        # Шаг 3 добавит сюда обработчики UI; без них запрос завершается ошибкой.
+        self._send_json({
+            "jsonrpc": "2.0",
+            "id": message.get("id"),
+            "error": {
+                "code": -32601,
+                "message": f"Client handler unavailable for {message.get('method')}",
+            },
+        })
+
+    def _fail_pending(self, error: DshProtocolError) -> None:
+        with self._pending_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for waiter in pending:
+            waiter["error"] = error
+            waiter["event"].set()
+        self._initialized = False
+
+    def _send_json(self, payload: Dict[str, Any]) -> None:
+        proc = self._process
+        if proc is None or proc.stdin is None:
+            raise DshProtocolError("DSH-процесс не запущен.")
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with self._write_lock:
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                raise DshProtocolError(f"Не удалось записать JSON-RPC в DSH: {exc}") from exc
+
+    def request(self, method: str, params: Any = None, *, timeout: float = 120.0) -> Any:
+        proc = self._process
+        if proc is None or proc.poll() is not None:
+            raise DshProtocolError("DSH-процесс не запущен.")
+        with self._pending_lock:
+            request_id = self._next_request_id
+            self._next_request_id += 1
+            waiter = {"event": threading.Event()}
+            self._pending[request_id] = waiter
+        try:
+            self._send_json({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                **({"params": params} if params is not None else {}),
+            })
+        except Exception:
+            with self._pending_lock:
+                self._pending.pop(request_id, None)
+            raise
+        if not waiter["event"].wait(timeout=timeout):
+            with self._pending_lock:
+                self._pending.pop(request_id, None)
+            raise DshProtocolError(f"Таймаут ответа DSH на '{method}' ({timeout}с).")
+        if "error" in waiter:
+            raise waiter["error"]
+        return waiter.get("result")
+
+    def prompt(self, session_id: str, text: str, *, timeout: float = 300.0) -> List[Dict[str, Any]]:
+        if not self._initialized:
+            raise DshProtocolError("DSH-рантайм не инициализирован.")
+        with self._event_log_lock:
+            start_index = len(self._event_log)
+        self.request(
+            "session/prompt",
+            {
+                "sessionId": session_id,
+                "contentBlocks": [{"type": "text", "text": text}],
+            },
+            timeout=30.0,
+        )
+        self.request("session/wait", {"sessionId": session_id}, timeout=timeout)
+        with self._event_log_lock:
+            return list(self._event_log[start_index:])
+
+    def events_since(self, index: int) -> List[Dict[str, Any]]:
+        with self._event_log_lock:
+            return list(self._event_log[index:])
+
+    def stderr_tail(self) -> str:
+        with self._stderr_lock:
+            return "\n".join(self._stderr_tail)
+
+    def stop(self, timeout: float = 10.0) -> None:
+        proc = self._process
+        try:
+            if proc is not None and proc.poll() is None:
+                if self._initialized:
+                    try:
+                        self.request("shutdown", timeout=min(5.0, timeout))
+                    except Exception as exc:
+                        logger.debug(f"[DSH-Runtime] shutdown не подтверждён: {exc}")
+                else:
+                    proc.terminate()
+            if proc is not None:
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except Exception:
+                        pass
+        finally:
+            self._process = None
+            self._initialized = False
+            for thread in (self._stdout_thread, self._stderr_thread):
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(timeout=2.0)
+            self._stdout_thread = None
+            self._stderr_thread = None
+            self._fail_pending(DshProtocolError("DSH-рантайм остановлен."))
+            try:
+                self._gateway.stop()
+            except Exception:
+                logger.exception("[DSH-Runtime] Ошибка остановки loopback-шлюза")
+
+    def __enter__(self) -> "DshAgentRuntime":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
+
+
+__all__ = [
+    "DSH_EXPECTED_VERSION",
+    "DshAgentRuntime",
+    "DshProtocolError",
+    "DshRuntimeError",
+]
