@@ -185,6 +185,9 @@ class CompactWorkspaceFileBadge(QFrame):
         if status in ("completed", "done", "success"):
             self.glyph_lbl.setText("✓")
             self.glyph_lbl.setStyleSheet("color: #10B981; font-size: 12px; font-weight: bold; background: transparent;")
+        elif status in ("error", "failed", "failure"):
+            self.glyph_lbl.setText("✕")
+            self.glyph_lbl.setStyleSheet("color: #F87171; font-size: 12px; font-weight: bold; background: transparent;")
         elif status in ("running", "progress", "active"):
             self.glyph_lbl.setText("●")
             self.glyph_lbl.setStyleSheet("color: #00F0FF; font-size: 12px; font-weight: bold; background: transparent;")
@@ -963,13 +966,14 @@ class EngineerTaskCardWidget(QWidget):
         action_text: str,
         status: str = "completed",
         file_path: Optional[Path] = None,
-        on_run: Optional[Callable] = None
+        on_run: Optional[Callable] = None,
+        step_key: Optional[str] = None,
     ) -> CompactWorkspaceFileBadge:
         """Добавляет произвольный шаг выполнения в степпер (чтение, патч, запуск тестов)."""
         if sip.isdeleted(self):
             return None
 
-        key = action_text.lower()
+        key = str(step_key or action_text).lower()
         if key in self._file_badges:
             badge = self._file_badges[key]
             badge.set_status(status)

@@ -84,6 +84,7 @@ from services.roleplay_flow_controller import RoleplayFlowControllerMixin
 from ui.controllers.assistant_flow_controller import AssistantFlowControllerMixin
 from ui.controllers.hardware_engine import HardwareEngineMixin, resolve_server_state_name
 from ui.controllers.engineer_controller import EngineerControllerMixin
+from ui.controllers.dsh_engineer_controller import DshEngineerControllerMixin
 from ui.controllers.header_controller import HeaderStateController
 from ui.workers.shutdown_worker import ShutdownWorker
 from ui.workers.tool_execution_worker import ToolExecutionWorker
@@ -107,7 +108,8 @@ class MainWindow(
     RoleplayControllerMixin,
     RoleplayFlowControllerMixin,
     HardwareEngineMixin,
-    EngineerControllerMixin
+    EngineerControllerMixin,
+    DshEngineerControllerMixin
 ):
     models_refreshed = pyqtSignal()
     startup_ready = pyqtSignal()
@@ -117,6 +119,10 @@ class MainWindow(
     _sig_engineer_plan_card = pyqtSignal(str)
     _sig_engineer_thought = pyqtSignal(str, str, str)
     _sig_inspector_status = pyqtSignal(str, str, int, str)
+    _sig_dsh_event = pyqtSignal(str, object)
+    _sig_dsh_status = pyqtSignal(str, str)
+    _sig_dsh_host_request = pyqtSignal(str, object)
+    _sig_dsh_run_finished = pyqtSignal(str, object)
     _sig_sessions_loaded = pyqtSignal(int, list)
     _sig_session_switch_loaded = pyqtSignal(int, str, object)
     _sig_deps_checked = pyqtSignal(list)
@@ -275,6 +281,11 @@ class MainWindow(
         self._sig_engineer_plan_card.connect(self._on_engineer_plan_card)
         self._sig_engineer_thought.connect(self._on_engineer_thought)
         self._sig_inspector_status.connect(self._on_inspector_status)
+        self._sig_dsh_event.connect(self._on_dsh_event, Qt.ConnectionType.QueuedConnection)
+        self._sig_dsh_status.connect(self._on_dsh_status, Qt.ConnectionType.QueuedConnection)
+        self._sig_dsh_host_request.connect(self._on_dsh_host_request, Qt.ConnectionType.QueuedConnection)
+        self._sig_dsh_run_finished.connect(self._on_dsh_run_finished, Qt.ConnectionType.QueuedConnection)
+        self._init_dsh_engineer_controller()
         self._sig_sessions_loaded.connect(self._on_sessions_loaded, Qt.ConnectionType.QueuedConnection)
         self._sig_session_switch_loaded.connect(self._on_session_switch_loaded, Qt.ConnectionType.QueuedConnection)
         self._sig_deps_checked.connect(self._on_deps_checked, Qt.ConnectionType.QueuedConnection)

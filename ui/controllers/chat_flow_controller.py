@@ -218,6 +218,11 @@ class ChatFlowControllerMixin:
     def abort_generation(self) -> None:
         """Безопасно прерывает текущую генерацию нейросети и сбрасывает стриминговые буферы."""
         try:
+            if hasattr(self, "_cancel_dsh_engineer"):
+                self._cancel_dsh_engineer()
+        except Exception as e:
+            logger.debug(f"[ChatFlowController] Ошибка отмены DSH: {e}")
+        try:
             if hasattr(self, "task_queue") and self.task_queue:
                 self.task_queue.abort_current()
         except Exception as e:
@@ -1955,4 +1960,3 @@ class ChatFlowControllerMixin:
         self._scroll_to_bottom()
 
 ChatFlowController = ChatFlowControllerMixin
-

@@ -49,6 +49,11 @@ class ShutdownWorker(QThread):
             # 2. Остановка рабочих потоков с таймаутом
             try:
                 try:
+                    if hasattr(self.main_window, "_stop_dsh_engineer_runtime"):
+                        self.main_window._stop_dsh_engineer_runtime(synchronous=True)
+                except Exception as dsh_err:
+                    logger.debug(f"Error stopping DSH runtime on shutdown: {dsh_err}")
+                try:
                     from services.vram_arbiter import VRAMArbiter
                     VRAMArbiter.get_instance().cancel_idle_consolidation()
                     VRAMArbiter.get_instance().cancel_llm_reload(reason="app_shutdown")

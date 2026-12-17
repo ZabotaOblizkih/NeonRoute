@@ -88,6 +88,99 @@ def _start_tool_cycle_upstream(marker: str, victim_file: Path):
     return server, thread, state
 
 
+def _start_single_tool_upstream(tool_name: str, arguments: dict, final_text: str):
+    state = {"requests": [], "stop": threading.Event()}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            state["requests"].append(body)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            if len(state["requests"]) == 1:
+                chunks = [
+                    _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": tool_name,
+                                        "arguments": json.dumps(arguments, ensure_ascii=False),
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    _sse_chunk({}, "tool_calls"),
+                ]
+            else:
+                chunks = [
+                    _sse_chunk({"content": final_text}),
+                    _sse_chunk({}, "stop"),
+                ]
+
+            for chunk in chunks:
+                self.wfile.write(
+                    f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                )
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, state
+
+
+def _start_hanging_upstream():
+    state = {
+        "requests": [],
+        "started": threading.Event(),
+        "stop": threading.Event(),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            state["requests"].append(body)
+            state["started"].set()
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            chunk = _sse_chunk({"content": "partial"})
+            try:
+                self.wfile.write(
+                    f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                )
+                self.wfile.flush()
+                state["stop"].wait(timeout=30.0)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, state
+
+
 @pytest.mark.skipif(
     not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
     reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
@@ -181,3 +274,209 @@ def test_dsh_base_cycle_executes_read_tool_through_loopback_gateway(
             upstream_thread.join(timeout=2.0)
 
     assert not runtime.gateway.is_running
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
+    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+)
+def test_dsh_user_question_round_trip(tmp_path, monkeypatch):
+    question_options = [
+        {"label": "USER_ANSWER_MARKER", "description": "test answer"},
+        {"label": "Другой вариант"},
+    ]
+    upstream, upstream_thread, _ = _start_single_tool_upstream(
+        "ask_user_question",
+        {
+            "questions": [
+                {
+                    "id": "test_question",
+                    "header": "Test",
+                    "question": "Выберите вариант",
+                    "options": question_options,
+                }
+            ]
+        },
+        "QUESTION_OK",
+    )
+    cfg = {
+        "engineer_model_name": "fake-engineer.gguf",
+        "context_length_engineer": 4096,
+    }
+    monkeypatch.setattr("utils.config_manager.ConfigManager.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "services.session_manager.get_effective_sampling_params",
+        lambda **kwargs: {
+            "temperature": 0.2,
+            "max_tokens": 512,
+        },
+    )
+
+    previous_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient(f"http://127.0.0.1:{upstream.server_address[1]}/v1")
+    client.process_manager = _FakeProcessManager()
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    received = []
+    runtime = DshAgentRuntime(
+        client,
+        workspace=tmp_path,
+        dsh_home=tmp_path / "dsh_home",
+        gateway_prepare_task=lambda: None,
+        question_handler=lambda params: (
+            received.append(params)
+            or {
+                "answers": [
+                    {
+                        "id": "test_question",
+                        "selected": ["USER_ANSWER_MARKER"],
+                    }
+                ]
+            }
+        ),
+        initialize_timeout=120.0,
+    )
+
+    try:
+        runtime.start()
+        events = runtime.prompt("question-session", "Ask the user.", timeout=120.0)
+        assert received, "DSH не отправил user-question/ask"
+        assert "USER_ANSWER_MARKER" in json.dumps(received[0], ensure_ascii=False)
+        assert "QUESTION_OK" in json.dumps(events, ensure_ascii=False)
+    finally:
+        try:
+            runtime.stop()
+        finally:
+            try:
+                client._persistent_session.close()
+            except Exception:
+                pass
+            LMStudioClient._instance = previous_instance
+            upstream.shutdown()
+            upstream.server_close()
+            upstream_thread.join(timeout=2.0)
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
+    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+)
+def test_dsh_approval_rejection_round_trip(tmp_path, monkeypatch):
+    upstream, upstream_thread, _ = _start_single_tool_upstream(
+        "pwsh",
+        {
+            "description": "Check approval flow",
+            "command": "Write-Output approval-test",
+            "sandbox_permissions": "danger-full-access",
+            "justification": "Проверка отказа в расширении прав DSH.",
+        },
+        "APPROVAL_REJECTED_OK",
+    )
+    cfg = {
+        "engineer_model_name": "fake-engineer.gguf",
+        "context_length_engineer": 4096,
+    }
+    monkeypatch.setattr("utils.config_manager.ConfigManager.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "services.session_manager.get_effective_sampling_params",
+        lambda **kwargs: {
+            "temperature": 0.2,
+            "max_tokens": 512,
+        },
+    )
+
+    previous_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient(f"http://127.0.0.1:{upstream.server_address[1]}/v1")
+    client.process_manager = _FakeProcessManager()
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    approvals = []
+    runtime = DshAgentRuntime(
+        client,
+        workspace=tmp_path,
+        dsh_home=tmp_path / "dsh_home",
+        gateway_prepare_task=lambda: None,
+        approval_handler=lambda params: approvals.append(params) or "rejected",
+        initialize_timeout=120.0,
+    )
+
+    try:
+        runtime.start()
+        events = runtime.prompt("approval-session", "Try a wider command.", timeout=120.0)
+        assert approvals, "DSH не отправил approval/request"
+        assert approvals[0].get("toolName") == "pwsh"
+        assert "APPROVAL_REJECTED_OK" in json.dumps(events, ensure_ascii=False)
+    finally:
+        try:
+            runtime.stop()
+        finally:
+            try:
+                client._persistent_session.close()
+            except Exception:
+                pass
+            LMStudioClient._instance = previous_instance
+            upstream.shutdown()
+            upstream.server_close()
+            upstream_thread.join(timeout=2.0)
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("DSH_INSTALL_DIR") and os.environ.get("DSH_NODE_EXECUTABLE")),
+    reason="DSH runtime 0.3.0-rc.2 не установлен в окружении",
+)
+def test_dsh_runtime_cancel_closes_gateway_and_process(tmp_path, monkeypatch):
+    upstream, upstream_thread, state = _start_hanging_upstream()
+    cfg = {
+        "engineer_model_name": "fake-engineer.gguf",
+        "context_length_engineer": 4096,
+    }
+    monkeypatch.setattr("utils.config_manager.ConfigManager.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "services.session_manager.get_effective_sampling_params",
+        lambda **kwargs: {
+            "temperature": 0.2,
+            "max_tokens": 512,
+        },
+    )
+
+    previous_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient(f"http://127.0.0.1:{upstream.server_address[1]}/v1")
+    client.process_manager = _FakeProcessManager()
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    runtime = DshAgentRuntime(
+        client,
+        workspace=tmp_path,
+        dsh_home=tmp_path / "dsh_home",
+        gateway_prepare_task=lambda: None,
+        initialize_timeout=120.0,
+    )
+    def _prompt():
+        try:
+            runtime.prompt("cancel-session", "Wait forever.", timeout=30.0)
+        except Exception:
+            pass
+
+    try:
+        runtime.start()
+        prompt_thread = threading.Thread(target=_prompt, daemon=True)
+        prompt_thread.start()
+        assert state["started"].wait(timeout=10.0), "DSH не дошёл до model request"
+        runtime.cancel()
+        prompt_thread.join(timeout=15.0)
+        assert not prompt_thread.is_alive()
+        assert not runtime.is_running
+        assert not runtime.gateway.is_running
+    finally:
+        try:
+            runtime.stop()
+        finally:
+            try:
+                client._persistent_session.close()
+            except Exception:
+                pass
+            LMStudioClient._instance = previous_instance
+            state["stop"].set()
+            upstream.shutdown()
+            upstream.server_close()
+            upstream_thread.join(timeout=2.0)

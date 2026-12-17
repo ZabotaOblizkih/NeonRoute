@@ -218,6 +218,11 @@ class ModeCoordinator:
 
     def _teardown_engineer_subsystem(self):
         """Сброс временных состояний инженера."""
+        if hasattr(self.mw, "_stop_dsh_engineer_runtime"):
+            try:
+                self.mw._stop_dsh_engineer_runtime()
+            except Exception as exc:
+                logger.debug(f"[ModeCoordinator] Ошибка остановки DSH: {exc}")
         if hasattr(self.mw, "_ephemeral_doc_worker") and self.mw._ephemeral_doc_worker is not None:
             worker = self.mw._ephemeral_doc_worker
             self.mw._ephemeral_doc_worker = None

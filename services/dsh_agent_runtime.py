@@ -137,6 +137,8 @@ class DshAgentRuntime:
         provider: str = DSH_PROVIDER,
         event_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         status_callback: Optional[Callable[[str, str], None]] = None,
+        approval_handler: Optional[Callable[[Dict[str, Any]], str]] = None,
+        question_handler: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         gateway_prepare_task: Optional[Callable[[], None]] = None,
         initialize_timeout: float = 120.0,
     ) -> None:
@@ -157,6 +159,8 @@ class DshAgentRuntime:
         self._provider = provider
         self._event_callback = event_callback
         self._status_callback = status_callback
+        self._approval_handler = approval_handler
+        self._question_handler = question_handler
         self._initialize_timeout = initialize_timeout
         self._lm_client = lm_client
         self._node_executable, self._cli_path = _resolve_dsh_paths(
@@ -282,12 +286,17 @@ class DshAgentRuntime:
         return env
 
     def _initialize_params(self, max_tokens: int) -> Dict[str, Any]:
-        return {
+        params: Dict[str, Any] = {
             "cwd": str(self._workspace),
             "provider": self._provider,
             "model": self._model_id,
             "maxTokens": max_tokens,
         }
+        if self._approval_handler is not None:
+            params["approvalRequests"] = True
+        if self._question_handler is not None:
+            params["capabilities"] = {"userQuestions": True}
+        return params
 
     def start(self) -> None:
         if self.is_running:
@@ -440,16 +449,61 @@ class DshAgentRuntime:
         waiter["event"].set()
 
     def _handle_server_request(self, message: Dict[str, Any]) -> None:
-        # В шаге 2 host-запросы (approvals/user questions) не включены.
-        # Шаг 3 добавит сюда обработчики UI; без них запрос завершается ошибкой.
-        self._send_json({
-            "jsonrpc": "2.0",
-            "id": message.get("id"),
-            "error": {
-                "code": -32601,
-                "message": f"Client handler unavailable for {message.get('method')}",
-            },
-        })
+        method = str(message.get("method") or "")
+        request_id = message.get("id")
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+
+        if method == "approval/request":
+            handler = self._approval_handler
+            fallback: Any = {"outcome": "cancelled"}
+        elif method == "user-question/ask":
+            handler = self._question_handler
+            fallback = {"cancelled": True}
+        else:
+            self._send_json({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {
+                    "code": -32601,
+                    "message": f"Client handler unavailable for {method}",
+                },
+            })
+            return
+
+        if handler is None:
+            self._send_json({"jsonrpc": "2.0", "id": request_id, "result": fallback})
+            return
+
+        def _run_handler() -> None:
+            result: Any = fallback
+            try:
+                result = handler(params)
+                if method == "approval/request":
+                    outcome = str(result or "")
+                    if outcome not in ("allowed-once", "rejected", "cancelled"):
+                        result = {"outcome": "cancelled"}
+                    else:
+                        result = {"outcome": outcome}
+                else:
+                    if not isinstance(result, dict):
+                        result = {"cancelled": True}
+            except Exception as exc:
+                logger.error(f"[DSH-Runtime] Ошибка host-обработчика '{method}': {exc}")
+                result = fallback
+            try:
+                self._send_json({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": result,
+                })
+            except Exception as exc:
+                logger.debug(f"[DSH-Runtime] Не удалось ответить на host-запрос '{method}': {exc}")
+
+        threading.Thread(
+            target=_run_handler,
+            name=f"DSHHostRequest-{method}",
+            daemon=True,
+        ).start()
 
     def _fail_pending(self, error: DshProtocolError) -> None:
         with self._pending_lock:
@@ -516,6 +570,19 @@ class DshAgentRuntime:
         self.request("session/wait", {"sessionId": session_id}, timeout=timeout)
         with self._event_log_lock:
             return list(self._event_log[start_index:])
+
+    def resume_session(self, session_id: str, *, permission_mode: Optional[str] = None) -> None:
+        """Восстанавливает сохранённую DSH-сессию после перезапуска рантайма."""
+        if not self._initialized:
+            raise DshProtocolError("DSH-рантайм не инициализирован.")
+        params: Dict[str, Any] = {"sessionId": session_id}
+        if permission_mode:
+            params["permissionMode"] = permission_mode
+        self.request("session/resume", params, timeout=60.0)
+
+    def cancel(self) -> None:
+        """Штатная отмена SDK-рантайма: закрытие процесса и его loopback-шлюза."""
+        self.stop()
 
     def events_since(self, index: int) -> List[Dict[str, Any]]:
         with self._event_log_lock:

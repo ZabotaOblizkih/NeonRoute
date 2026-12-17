@@ -1,0 +1,359 @@
+import threading
+
+import pytest
+from PyQt6.QtWidgets import QDialog
+
+from services.sandbox_manager import SandboxManager
+from ui.controllers.dsh_engineer_controller import DshEngineerControllerMixin
+
+
+pytestmark = pytest.mark.usefixtures("qapp")
+
+
+class _FakeStep:
+    def __init__(self, action_text, status, file_path, step_key):
+        self.action_text = action_text
+        self.status = status
+        self.file_path = file_path
+        self.step_key = step_key
+
+    def set_status(self, status):
+        self.status = status
+
+
+class _FakeBubble:
+    def __init__(self):
+        self.reasoning_created = False
+        self.reasoning_chunks = []
+        self.thought_finalized = False
+        self.step_calls = []
+        self.steps = {}
+        self.console = []
+        self.summary = ""
+        self.completed = False
+        self.failed = None
+        self.raw_text = ""
+        self.original_text = ""
+
+    def get_or_create_thought_spoiler(self, phase="architect"):
+        self.reasoning_created = True
+        return True
+
+    def append_thought_chunk(self, chunk, phase="architect"):
+        self.reasoning_chunks.append((phase, chunk))
+
+    def finalize_thought(self, duration_sec=0.0, token_count=0, phase="architect"):
+        self.thought_finalized = True
+
+    def add_step(self, action_text, status="completed", file_path=None, on_run=None, step_key=None):
+        self.step_calls.append({
+            "action_text": action_text,
+            "status": status,
+            "file_path": file_path,
+            "step_key": step_key,
+            "on_run": on_run,
+        })
+        step = _FakeStep(action_text, status, file_path, step_key)
+        self.steps[step_key] = step
+        return step
+
+    def add_console_spoiler(self, title="", output="", is_error=False, return_code=0):
+        self.console.append({
+            "title": title,
+            "output": output,
+            "is_error": is_error,
+            "return_code": return_code,
+        })
+
+    def _set_summary_text(self, text):
+        self.summary = text
+
+    def mark_completed(self):
+        self.completed = True
+
+    def mark_failed(self, error_text=""):
+        self.failed = error_text
+
+
+class _FakeStatusBar:
+    def __init__(self):
+        self.messages = []
+
+    def showMessage(self, message, timeout=0):
+        self.messages.append((message, timeout))
+
+
+class _FakeSignal:
+    def __init__(self, callback):
+        self._callback = callback
+
+    def emit(self, *args):
+        self._callback(*args)
+
+
+class _FakeRuntime:
+    def __init__(self):
+        self.stopped = threading.Event()
+
+    def stop(self):
+        self.stopped.set()
+
+
+class _FakeWindow(DshEngineerControllerMixin):
+    def __init__(self):
+        self.current_session = {"id": "session-1"}
+        self.lm_client = object()
+        self._status_bar = _FakeStatusBar()
+        self.synced = []
+        self._init_dsh_engineer_controller()
+        self._dsh_session_id = "session-1"
+        self._dsh_bubble = _FakeBubble()
+
+    def statusBar(self):
+        return self._status_bar
+
+    def _sync_turn(self, **kwargs):
+        self.synced.append(kwargs)
+
+    def _force_reset_busy_state(self, task_id=None):
+        self.is_busy = False
+
+    def _get_current_avatar_path(self):
+        return None
+
+    def _scroll_to_bottom(self):
+        return None
+
+    def _execute_workspace_script(self, path):
+        return None
+
+    def _append_message(self, *args, **kwargs):
+        self._dsh_bubble = _FakeBubble()
+        return self._dsh_bubble
+
+
+def test_dsh_events_render_through_existing_widget_api():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "assistant/message",
+            "data": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "text": "plan"},
+                        {"type": "text", "text": "Начинаю работу."},
+                    ],
+                }
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-1",
+                "name": "read",
+                "arguments": '{"file_path": "victim.txt"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-1",
+                    "content": [{"type": "text", "text": "file body"}],
+                    "isError": False,
+                }
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "assistant/message",
+            "data": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Готово."}],
+                }
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+
+    assert bubble.reasoning_created
+    assert bubble.reasoning_chunks == [("worker", "plan")]
+    assert bubble.thought_finalized
+    assert len(bubble.step_calls) == 1
+    assert bubble.step_calls[0]["step_key"] == "call-1"
+    assert bubble.step_calls[0]["file_path"] == (
+        SandboxManager.get_workspace_dir() / "victim.txt"
+    ).resolve()
+    assert bubble.steps["call-1"].status == "completed"
+    assert bubble.step_calls[0]["action_text"].startswith("read")
+    assert bubble.completed
+    assert window.synced
+    assert window.synced[-1]["content"] == "Начинаю работу.\nГотово."
+    assert window.synced[-1]["replace_last"] is True
+    assert window.synced[-1]["mode"] == "assistant"
+    assert bubble.summary == "Начинаю работу.\nГотово."
+
+
+def test_dsh_text_tool_tags_are_not_parsed_as_tool_calls():
+    window = _FakeWindow()
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "assistant/message",
+            "data": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<<TOOL:write_file filename='x.py'>>print(1)",
+                        }
+                    ],
+                }
+            },
+        },
+    )
+    assert not window._dsh_bubble.step_calls
+    assert "write_file" in window._dsh_bubble.summary
+
+
+def test_dsh_tool_error_and_shell_result_render_console(monkeypatch):
+    window = _FakeWindow()
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-shell",
+                "name": "pwsh",
+                "arguments": '{"description": "run", "command": "Write-Output test"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-shell",
+                    "content": [{"type": "text", "text": "test"}],
+                    "isError": False,
+                }
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-err",
+                "name": "read",
+                "arguments": '{"file_path": "missing.txt"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-err",
+                    "content": [{"type": "text", "text": "cannot read"}],
+                    "isError": True,
+                }
+            },
+        },
+    )
+    assert [item["output"] for item in window._dsh_bubble.console] == ["test", "cannot read"]
+    assert window._dsh_bubble.console[0]["is_error"] is False
+    assert window._dsh_bubble.console[1]["is_error"] is True
+    assert window._dsh_bubble.steps["call-err"].status == "error"
+
+
+def test_dsh_host_request_resolves_waiter(monkeypatch):
+    window = _FakeWindow()
+    monkeypatch.setattr(
+        window,
+        "_dsh_show_question_dialog",
+        lambda params: {"answers": [{"id": "q", "selected": ["A"]}]},
+    )
+    waiter = {"event": threading.Event(), "result": None}
+    window._dsh_pending_host_requests["token"] = waiter
+    window._on_dsh_host_request("token", {"kind": "question", "params": {"questions": []}})
+    assert waiter["event"].is_set()
+    assert waiter["result"] == {"answers": [{"id": "q", "selected": ["A"]}]}
+
+
+def test_dsh_request_host_input_round_trip(monkeypatch):
+    window = _FakeWindow()
+    window._sig_dsh_host_request = _FakeSignal(window._on_dsh_host_request)
+    monkeypatch.setattr(
+        window,
+        "_dsh_show_question_dialog",
+        lambda params: {"answers": [{"id": "q", "selected": ["A"]}]},
+    )
+    result = window._dsh_request_host_input("question", {"questions": []})
+    assert result == {"answers": [{"id": "q", "selected": ["A"]}]}
+    assert not window._dsh_pending_host_requests
+
+
+def test_dsh_approval_dialog_mapping(monkeypatch):
+    calls = {}
+
+    class FakeConfirmDialog:
+        def __init__(self, title, content, parent=None, yes_text="", cancel_text=""):
+            calls.update({
+                "title": title,
+                "content": content,
+                "yes_text": yes_text,
+                "cancel_text": cancel_text,
+            })
+            self.contentLabel = type("Label", (), {"setTextFormat": lambda self, fmt: None})()
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr("ui.common.isolated_frameless_dialog.ConfirmDialog", FakeConfirmDialog)
+    window = _FakeWindow()
+    outcome = window._dsh_show_approval_dialog({
+        "toolName": "pwsh",
+        "reason": "нужен более широкий доступ",
+    })
+    assert outcome == "allowed-once"
+    assert calls["title"] == "DSH запрашивает разрешение"
+    assert "pwsh" in calls["content"]
+    assert "более широкий доступ" in calls["content"]
+
+
+def test_dsh_cancel_stops_runtime_and_pending_requests():
+    window = _FakeWindow()
+    runtime = _FakeRuntime()
+    window._dsh_runtime = runtime
+    pending = {"event": threading.Event(), "result": None}
+    window._dsh_pending_host_requests["token"] = pending
+    window._cancel_dsh_engineer()
+    assert runtime.stopped.wait(timeout=2.0)
+    assert pending["event"].is_set()
+    assert pending["result"] == "cancelled"

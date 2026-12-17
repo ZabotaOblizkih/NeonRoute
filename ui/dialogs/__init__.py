@@ -36,6 +36,7 @@ _LAZY_EXPORTS = {
     "MobileServerDialog": (".mobile_server_dialog", "MobileServerDialog"),
     "UpdatesDialog": (".updates_dialog", "UpdatesDialog"),
     "BugReportDialog": (".bug_report_dialog", "BugReportDialog"),
+    "DshUserQuestionDialog": (".dsh_user_question_dialog", "DshUserQuestionDialog"),
 }
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from .card_visual_setup_dialog import CardVisualSetupDialog
     from .campaign_info_dialog import CampaignInfoDialog
     from .settings_dialog import SettingsDialog
+    from .dsh_user_question_dialog import DshUserQuestionDialog
 
 
 def __getattr__(name: str) -> Any:

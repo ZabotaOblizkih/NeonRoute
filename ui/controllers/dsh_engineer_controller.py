@@ -1,0 +1,602 @@
+"""UI-мост между DSH SDK-событиями и существующими виджетами «Инженера»."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QDialog
+
+
+logger = logging.getLogger("NeonRoute.DshEngineerController")
+
+
+class DshEngineerControllerMixin:
+    """Принимает DSH-события и обновляет штатные виджеты без парсинга текста."""
+
+    def _init_dsh_engineer_controller(self) -> None:
+        if getattr(self, "_dsh_state_ready", False):
+            return
+        self._dsh_state_ready = True
+        self._dsh_runtime = None
+        self._dsh_runtime_lock = threading.RLock()
+        self._dsh_worker_thread: Optional[threading.Thread] = None
+        self._dsh_session_id: Optional[str] = None
+        self._dsh_busy = False
+        self._dsh_cancel_requested = False
+        self._dsh_bubble = None
+        self._dsh_final_text = ""
+        self._dsh_persisted_turn = False
+        self._dsh_turn_failed = False
+        self._dsh_tool_steps: Dict[str, Any] = {}
+        self._dsh_tool_calls: Dict[str, Dict[str, Any]] = {}
+        self._dsh_started_sessions: set[str] = set()
+        self._dsh_pending_host_requests: Dict[str, Dict[str, Any]] = {}
+        self._dsh_pending_host_lock = threading.Lock()
+
+    def _ensure_dsh_state(self) -> None:
+        if not getattr(self, "_dsh_state_ready", False):
+            self._init_dsh_engineer_controller()
+
+    # ── Dispatch / lifecycle ─────────────────────────────────────────────
+
+    def _dispatch_dsh_engineer_worker(
+        self,
+        task_prompt: str,
+        attached_files: Optional[List[Path]] = None,
+        image_path: Optional[str] = None,
+        is_analysis: bool = False,
+        **kwargs: Any,
+    ) -> bool:
+        """Запускает DSH-рантайм для текущей инженерной сессии."""
+        self._ensure_dsh_state()
+        if self._dsh_busy or (self._dsh_worker_thread and self._dsh_worker_thread.is_alive()):
+            if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+                self.statusBar().showMessage("DSH уже выполняет задачу.", 3000)
+            return False
+
+        current = getattr(self, "current_session", None)
+        if not isinstance(current, dict) or not current.get("id"):
+            return False
+        session_id = str(current.get("id"))
+
+        try:
+            from services.sandbox_manager import SandboxManager
+
+            workspace = SandboxManager.get_workspace_dir()
+        except Exception as exc:
+            logger.error(f"[DSH-Controller] Не удалось получить workspace: {exc}")
+            return False
+
+        self._dsh_session_id = session_id
+        self._dsh_cancel_requested = False
+        self._dsh_final_text = ""
+        self._dsh_persisted_turn = False
+        self._dsh_turn_failed = False
+        self._dsh_tool_steps = {}
+        self._dsh_tool_calls = {}
+        self._dsh_bubble = None
+        self._dsh_ensure_bubble()
+        self._set_dsh_busy(True)
+
+        worker = threading.Thread(
+            target=self._run_dsh_prompt,
+            args=(session_id, str(task_prompt or ""), Path(workspace)),
+            name="DSHEngineerPrompt",
+            daemon=True,
+        )
+        self._dsh_worker_thread = worker
+        worker.start()
+        return True
+
+    def _run_dsh_prompt(self, session_id: str, prompt: str, workspace: Path) -> None:
+        runtime = None
+        try:
+            from services.dsh_agent_runtime import DshAgentRuntime
+
+            with self._dsh_runtime_lock:
+                runtime = self._dsh_runtime
+            if runtime is not None and not runtime.is_running:
+                try:
+                    runtime.stop()
+                except Exception:
+                    pass
+                with self._dsh_runtime_lock:
+                    self._dsh_runtime = None
+                runtime = None
+
+            if runtime is None:
+                runtime = DshAgentRuntime(
+                    self.lm_client,
+                    workspace=workspace,
+                    event_callback=self._dsh_emit_event,
+                    status_callback=self._dsh_emit_status,
+                    approval_handler=self._dsh_approval_handler,
+                    question_handler=self._dsh_question_handler,
+                )
+                with self._dsh_runtime_lock:
+                    self._dsh_runtime = runtime
+
+            if not runtime.is_running:
+                runtime.start()
+                if session_id in self._dsh_started_sessions:
+                    runtime.resume_session(session_id)
+
+            if self._dsh_cancel_requested:
+                runtime.stop()
+                self._sig_dsh_run_finished.emit(session_id, {"cancelled": True})
+                return
+
+            runtime.prompt(session_id, prompt, timeout=3600.0)
+            self._dsh_started_sessions.add(session_id)
+            self._sig_dsh_run_finished.emit(session_id, {"error": ""})
+        except Exception as exc:
+            message = str(exc)
+            if self._dsh_cancel_requested:
+                logger.info("[DSH-Controller] Выполнение отменено пользователем.")
+            else:
+                logger.error(f"[DSH-Controller] Ошибка DSH-рантайма: {exc}", exc_info=True)
+            with self._dsh_runtime_lock:
+                if runtime is not None and not runtime.is_running:
+                    self._dsh_runtime = None
+            self._sig_dsh_run_finished.emit(
+                session_id,
+                {"cancelled": True} if self._dsh_cancel_requested else {"error": message},
+            )
+
+    def _set_dsh_busy(self, busy: bool) -> None:
+        self._dsh_busy = bool(busy)
+        self.is_busy = bool(busy)
+        try:
+            if hasattr(self, "input_panel") and self.input_panel and hasattr(self.input_panel, "set_busy"):
+                self.input_panel.set_busy(bool(busy))
+        except Exception:
+            pass
+
+    def _dsh_ensure_bubble(self):
+        bubble = getattr(self, "_dsh_bubble", None)
+        try:
+            from PyQt6 import sip
+
+            if bubble is not None and sip.isdeleted(bubble):
+                bubble = None
+                self._dsh_bubble = None
+        except Exception:
+            pass
+        if bubble is None:
+            avatar = None
+            if hasattr(self, "_get_current_avatar_path"):
+                try:
+                    avatar = self._get_current_avatar_path()
+                except Exception:
+                    avatar = None
+            bubble = self._append_message(
+                "Элария",
+                "⚡ **DSH**: выполнение задачи...",
+                is_user=False,
+                avatar_path=avatar,
+            )
+            self._dsh_bubble = bubble
+        return bubble
+
+    def _dsh_emit_event(self, session_id: str, event: Dict[str, Any]) -> None:
+        try:
+            self._sig_dsh_event.emit(session_id, event)
+        except RuntimeError:
+            pass
+
+    def _dsh_emit_status(self, session_id: str, status: str) -> None:
+        try:
+            self._sig_dsh_status.emit(session_id, status)
+        except RuntimeError:
+            pass
+
+    # ── Approval / user-question ─────────────────────────────────────────
+
+    def _dsh_approval_handler(self, params: Dict[str, Any]) -> str:
+        return str(self._dsh_request_host_input("approval", params) or "cancelled")
+
+    def _dsh_question_handler(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        result = self._dsh_request_host_input("question", params)
+        return result if isinstance(result, dict) else {"cancelled": True}
+
+    def _dsh_request_host_input(self, kind: str, params: Dict[str, Any]) -> Any:
+        self._ensure_dsh_state()
+        if getattr(self, "_dsh_cancel_requested", False):
+            return "cancelled" if kind == "approval" else {"cancelled": True}
+        token = uuid.uuid4().hex
+        fallback: Any = "cancelled" if kind == "approval" else {"cancelled": True}
+        waiter = {"event": threading.Event(), "result": fallback}
+        with self._dsh_pending_host_lock:
+            self._dsh_pending_host_requests[token] = waiter
+        try:
+            self._sig_dsh_host_request.emit(token, {"kind": kind, "params": params})
+        except Exception as exc:
+            logger.error(f"[DSH-Controller] Не удалось отправить host-запрос в UI: {exc}")
+            with self._dsh_pending_host_lock:
+                self._dsh_pending_host_requests.pop(token, None)
+            return fallback
+        if not waiter["event"].wait(timeout=1800.0):
+            logger.warning(f"[DSH-Controller] Таймаут ответа пользователя на {kind}.")
+        with self._dsh_pending_host_lock:
+            self._dsh_pending_host_requests.pop(token, None)
+        return waiter.get("result", fallback)
+
+    def _on_dsh_host_request(self, token: str, request: Any) -> None:
+        self._ensure_dsh_state()
+        with self._dsh_pending_host_lock:
+            waiter = self._dsh_pending_host_requests.get(token)
+        if waiter is None or waiter["event"].is_set():
+            return
+        kind = request.get("kind") if isinstance(request, dict) else ""
+        params = request.get("params") if isinstance(request, dict) else {}
+        params = params if isinstance(params, dict) else {}
+        try:
+            if kind == "approval":
+                result: Any = self._dsh_show_approval_dialog(params)
+            elif kind == "question":
+                result = self._dsh_show_question_dialog(params)
+            else:
+                result = "cancelled" if kind == "approval" else {"cancelled": True}
+        except Exception as exc:
+            logger.error(f"[DSH-Controller] Ошибка UI-запроса '{kind}': {exc}", exc_info=True)
+            result = "cancelled" if kind == "approval" else {"cancelled": True}
+        waiter["result"] = result
+        waiter["event"].set()
+
+    def _dsh_show_approval_dialog(self, params: Dict[str, Any]) -> str:
+        from ui.common.isolated_frameless_dialog import ConfirmDialog
+
+        tool_name = str(params.get("toolName") or "инструмент DSH")
+        reason = str(params.get("reason") or "").strip()
+        content = f"Инструмент: {tool_name}"
+        if reason:
+            content += f"\n\n{reason}"
+        dialog = ConfirmDialog(
+            "DSH запрашивает разрешение",
+            content,
+            parent=self,
+            yes_text="Разрешить один раз",
+            cancel_text="Отклонить",
+        )
+        dialog.contentLabel.setTextFormat(Qt.TextFormat.PlainText)
+        return (
+            "allowed-once"
+            if dialog.exec() == QDialog.DialogCode.Accepted
+            else "rejected"
+        )
+
+    def _dsh_show_question_dialog(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        from ui.dialogs.dsh_user_question_dialog import DshUserQuestionDialog
+
+        questions = params.get("questions") if isinstance(params.get("questions"), list) else []
+        dialog = DshUserQuestionDialog(questions, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            return dict(dialog.result_payload)
+        return {"cancelled": True}
+
+    def _dsh_cancel_pending_host_requests(self) -> None:
+        with self._dsh_pending_host_lock:
+            pending = list(self._dsh_pending_host_requests.values())
+            self._dsh_pending_host_requests.clear()
+        for waiter in pending:
+            if not waiter["event"].is_set():
+                waiter["result"] = "cancelled"
+                waiter["event"].set()
+
+    # ── DSH event rendering ─────────────────────────────────────────────
+
+    def _on_dsh_status(self, session_id: str, status: str) -> None:
+        if session_id != getattr(self, "_dsh_session_id", None):
+            return
+        try:
+            if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+                if status == "running":
+                    self.statusBar().showMessage("DSH: выполнение задачи...")
+                elif status == "idle":
+                    self.statusBar().showMessage("DSH: готово.", 3000)
+        except Exception:
+            pass
+
+    def _on_dsh_event(self, session_id: str, event: Any) -> None:
+        self._ensure_dsh_state()
+        if session_id != getattr(self, "_dsh_session_id", None) or not isinstance(event, dict):
+            return
+        event_type = str(event.get("type") or "")
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+
+        try:
+            if event_type == "turn/start":
+                self._dsh_final_text = ""
+                self._dsh_persisted_turn = False
+                self._dsh_turn_failed = False
+                self._dsh_ensure_bubble()
+                return
+
+            if event_type == "assistant/message":
+                message = data.get("message") if isinstance(data.get("message"), dict) else {}
+                content = message.get("content") if isinstance(message.get("content"), list) else []
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    block_type = block.get("type")
+                    if block_type == "reasoning":
+                        self._dsh_append_reasoning(str(block.get("text") or ""))
+                    elif block_type == "text":
+                        self._dsh_append_text(str(block.get("text") or ""))
+                return
+
+            if event_type == "tool/call":
+                self._dsh_handle_tool_call(data)
+                return
+
+            if event_type == "tool/result":
+                self._dsh_handle_tool_result(data)
+                return
+
+            if event_type == "step/end":
+                self._dsh_finalize_thought()
+                return
+
+            if event_type == "turn/end":
+                self._dsh_handle_turn_end(data)
+                return
+        except Exception as exc:
+            logger.error(f"[DSH-Controller] Ошибка обработки события '{event_type}': {exc}", exc_info=True)
+
+    def _dsh_append_reasoning(self, text: str) -> None:
+        if not text.strip():
+            return
+        bubble = self._dsh_ensure_bubble()
+        if bubble is None:
+            return
+        try:
+            bubble.get_or_create_thought_spoiler(phase="worker")
+            bubble.append_thought_chunk(text, phase="worker")
+        except Exception as exc:
+            logger.debug(f"[DSH-Controller] Не удалось добавить reasoning: {exc}")
+
+    def _dsh_append_text(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        if self._dsh_final_text and not self._dsh_final_text.endswith(("\n", " ")):
+            self._dsh_final_text += "\n"
+        self._dsh_final_text += clean
+        bubble = self._dsh_ensure_bubble()
+        if bubble is None:
+            return
+        try:
+            bubble.raw_text = self._dsh_final_text
+            bubble.original_text = self._dsh_final_text
+            if hasattr(bubble, "_set_summary_text"):
+                bubble._set_summary_text(self._dsh_final_text)
+            if hasattr(self, "_scroll_to_bottom"):
+                self._scroll_to_bottom()
+        except Exception as exc:
+            logger.debug(f"[DSH-Controller] Не удалось обновить текст: {exc}")
+
+    def _dsh_finalize_thought(self) -> None:
+        bubble = getattr(self, "_dsh_bubble", None)
+        if bubble is None:
+            return
+        try:
+            bubble.finalize_thought(0.0, 0, phase="worker")
+        except Exception:
+            pass
+
+    def _dsh_handle_tool_call(self, data: Dict[str, Any]) -> None:
+        call_id = str(data.get("callId") or "")
+        name = str(data.get("name") or "tool")
+        arguments = data.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except Exception:
+                parsed = {}
+        elif isinstance(arguments, dict):
+            parsed = arguments
+        else:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        if not call_id:
+            call_id = f"tool-{uuid.uuid4().hex}"
+        self._dsh_tool_calls[call_id] = {"name": name, "arguments": parsed}
+        action_text, file_path = self._dsh_describe_tool(name, parsed)
+        bubble = self._dsh_ensure_bubble()
+        if bubble is None:
+            return
+        try:
+            step = bubble.add_step(
+                action_text,
+                status="running",
+                file_path=file_path,
+                on_run=getattr(self, "_execute_workspace_script", None) if file_path else None,
+                step_key=call_id,
+            )
+            if step is not None:
+                self._dsh_tool_steps[call_id] = step
+        except Exception as exc:
+            logger.debug(f"[DSH-Controller] Не удалось добавить tool-step: {exc}")
+
+    @staticmethod
+    def _dsh_describe_tool(name: str, args: Dict[str, Any]) -> tuple[str, Optional[Path]]:
+        file_path: Optional[Path] = None
+        raw_path = args.get("file_path") if isinstance(args.get("file_path"), str) else ""
+        if raw_path:
+            try:
+                candidate = Path(raw_path).expanduser()
+                if not candidate.is_absolute():
+                    from services.sandbox_manager import SandboxManager
+
+                    candidate = SandboxManager.get_workspace_dir() / candidate
+                file_path = candidate.resolve()
+            except Exception:
+                file_path = None
+        if file_path is not None:
+            return f"{name} · {file_path.name}", file_path
+        command = str(args.get("command") or args.get("cmd") or "").strip()
+        if command:
+            first_line = command.splitlines()[0].strip()
+            if len(first_line) > 60:
+                first_line = first_line[:57] + "..."
+            return f"{name} · {first_line}", None
+        return name, None
+
+    def _dsh_handle_tool_result(self, data: Dict[str, Any]) -> None:
+        message = data.get("message") if isinstance(data.get("message"), dict) else {}
+        call_id = str(
+            data.get("callId")
+            or message.get("toolCallId")
+            or (message.get("source") or {}).get("callId")
+            or ""
+        )
+        is_error = bool(message.get("isError"))
+        output = self._dsh_message_text(message)
+        step = self._dsh_tool_steps.get(call_id)
+        if step is not None:
+            try:
+                step.set_status("error" if is_error else "completed")
+            except Exception:
+                pass
+        call_info = self._dsh_tool_calls.get(call_id) or {}
+        tool_name = str(call_info.get("name") or "")
+        if output and (is_error or tool_name in ("pwsh", "bash", "terminal")):
+            bubble = self._dsh_ensure_bubble()
+            if bubble is not None:
+                try:
+                    bubble.add_console_spoiler(
+                        title=("Ошибка: " if is_error else "") + (tool_name or "Инструмент"),
+                        output=output,
+                        is_error=is_error,
+                        return_code=1 if is_error else 0,
+                    )
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _dsh_message_text(message: Dict[str, Any]) -> str:
+        content = message.get("content") if isinstance(message.get("content"), list) else []
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+        return "\n".join(part for part in parts if part).strip()
+
+    def _dsh_handle_turn_end(self, data: Dict[str, Any]) -> None:
+        self._dsh_finalize_thought()
+        reason = data.get("reason") if isinstance(data.get("reason"), dict) else {}
+        reason_kind = str(reason.get("kind") or "completed")
+        bubble = getattr(self, "_dsh_bubble", None)
+        if reason_kind in ("error", "aborted"):
+            self._dsh_turn_failed = True
+            if bubble is not None:
+                try:
+                    bubble.mark_failed(f"DSH: {reason_kind}")
+                except Exception:
+                    pass
+            return
+        if self._dsh_final_text and not self._dsh_persisted_turn:
+            try:
+                self._sync_turn(
+                    role="assistant",
+                    content=self._dsh_final_text,
+                    replace_last=True,
+                    knowledge_sources=[],
+                    thought={},
+                    mode="assistant",
+                )
+                self._dsh_persisted_turn = True
+            except Exception as exc:
+                logger.error(f"[DSH-Controller] Ошибка сохранения ответа: {exc}")
+        if bubble is not None:
+            try:
+                bubble.mark_completed()
+            except Exception:
+                pass
+
+    def _on_dsh_run_finished(self, session_id: str, result: Any) -> None:
+        self._ensure_dsh_state()
+        if session_id != getattr(self, "_dsh_session_id", None):
+            return
+        result = result if isinstance(result, dict) else {}
+        cancelled = bool(result.get("cancelled")) or self._dsh_cancel_requested
+        error = str(result.get("error") or "").strip()
+        if cancelled or error:
+            bubble = self._dsh_ensure_bubble()
+            if bubble is not None:
+                try:
+                    bubble.mark_failed(
+                        "Выполнение остановлено пользователем."
+                        if cancelled
+                        else f"DSH: {error}"
+                    )
+                except Exception:
+                    pass
+        elif not self._dsh_turn_failed:
+            bubble = self._dsh_ensure_bubble()
+            if bubble is not None:
+                try:
+                    bubble.mark_completed()
+                except Exception:
+                    pass
+        self._dsh_worker_thread = None
+        self._dsh_busy = False
+        self._dsh_cancel_requested = False
+        if hasattr(self, "_force_reset_busy_state"):
+            self._force_reset_busy_state()
+        else:
+            self._set_dsh_busy(False)
+
+    # ── Cancellation / teardown ──────────────────────────────────────────
+
+    def _cancel_dsh_engineer(self) -> None:
+        self._ensure_dsh_state()
+        self._dsh_cancel_requested = True
+        self._dsh_cancel_pending_host_requests()
+        with self._dsh_runtime_lock:
+            runtime = self._dsh_runtime
+        if runtime is None:
+            return
+
+        def _stop_runtime() -> None:
+            try:
+                runtime.stop()
+            except Exception as exc:
+                logger.debug(f"[DSH-Controller] Ошибка остановки DSH: {exc}")
+
+        threading.Thread(
+            target=_stop_runtime,
+            name="DSHCancel",
+            daemon=True,
+        ).start()
+
+    def _stop_dsh_engineer_runtime(self, *, synchronous: bool = False) -> None:
+        self._ensure_dsh_state()
+        self._dsh_cancel_requested = True
+        self._dsh_cancel_pending_host_requests()
+        with self._dsh_runtime_lock:
+            runtime = self._dsh_runtime
+            self._dsh_runtime = None
+        if runtime is None:
+            return
+        if synchronous:
+            try:
+                runtime.stop()
+            except Exception as exc:
+                logger.debug(f"[DSH-Controller] Ошибка остановки DSH: {exc}")
+        else:
+            threading.Thread(
+                target=runtime.stop,
+                name="DSHTeardown",
+                daemon=True,
+            ).start()
+
+
+__all__ = ["DshEngineerControllerMixin"]
