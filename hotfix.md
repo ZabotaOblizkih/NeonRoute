@@ -1,5 +1,97 @@
 # История изменений и релизов NeonRoute
 
+1. Фаза 1: Свободный выбор инструментов, очистка парсера и смешанный цикл
+
+    services/tool_specs.py
+
+        В exposed_in_prompt_modes для read_document и summarize_folder добавлен режим "engineer".
+
+    services/engineer_prompts.py
+
+        В get_engineer_system_prompt(is_analysis=False) добавлен компактный блок ### СТРАТЕГИЯ (аудит → чтение и текстовый ответ; код → чтение и правка) с сохранением бюджета <= 3500 символов даже при максимальных worker_rules.
+
+    services/engineer_parser.py
+
+        Удалены теневые локальные списки patch_blocks и git_checkpoint_results; проверки привязаны к actions.patch_blocks (устранено дублирование patch_file).
+
+        Удалён ошибочный возврат dict на ветке git_checkpoint — parse_turn_actions всегда возвращает ParsedTurnActions.
+
+        Отключён Markdown-fallback (блоки 1.5 и 2) при is_analysis=True, plan.intent in ("review", "analysis"), а также после read-only вызовов без явных мутирующих <<TOOL:...>> тегов.
+
+    services/engineer_planner.py
+
+        В ветке if is_analysis: убран хардкод main.py / intent="new" — целевой артефакт извлекается из контекста, ставятся intent="analysis" и task_type="ANALYSIS".
+
+        Снята перезапись intent="review"|"analysis" значением raw_task_type.
+
+        Убран безусловный форсинг is_maintenance = True по context_hint.
+
+        Из plan_content убраны принудительные предписания <<TOOL:replace_symbol>>, <<TOOL:write_file>>, <<TOOL:run_script>>.
+
+        IntentOverrideGuard ограничен только intent == "maintenance".
+
+    services/engineer_review.py
+
+        Добавлен fallback-импорт GitSandboxManager as GitSandbox при ImportError (с сохранением совместимости с моками в test_core_services.py).
+
+    services/subagent_engineer.py
+
+        В is_tdd_mode добавлен жёсткий запрет на запуск CodeFirstTDDPipeline при is_analysis=True и plan.intent in ("review", "analysis") (включая enable_tdd=True).
+
+        В ReviewPipeline.run перенаправляются только явные git/commit/diff-запросы при intent == "review"; обычный аудит кода идёт в цикл воркера.
+
+        В while turn < max_turns: поддержаны: выполнение read_only_calls и в смешанных ходах, штатный текстовый финал после read-only шагов без мутаций, сохранение наблюдений чтения в messages при ретраях (_build_retry_messages), а также завершение пропатченных библиотечных модулей без __main__ без принудительного run_script.
+
+    Тесты Фазы 1: создан tests/unit/test_engineer_mixed_cycle.py (7 unit-тестов; прогон pytest -q: 1444 passed, 1 xfailed).
+
+2. Фаза 2: Зачистка EngineerController, текстовый финал в UI и per-task allowlist
+
+    ui/controllers/engineer_controller.py
+
+        Удалён мёртвый _is_ephemeral_doc_request и эвристики угадывания интента (detect_document_intent, списки ключевых слов) из _dispatch_ephemeral_doc_worker.
+
+        Контроллер сохраняет явный is_analysis, извлекает image_path и context_hint (включая относительные пути к файлам в BASE_DIR) и оставляет маркер "is_ephemeral_doc": True в metadata.
+
+        В _handle_engineer_task_finished добавлена обработка elif is_analysis or (success and not artifact_path): — текстовый отчёт/ответ выводится в чат без префикса ошибки⚠️ Не удалось выполнить задачу:.
+
+    services/sandbox_manager.py & services/tool_engine.py
+
+        Глобальный SandboxManager.get_allowed_read_roots(..., mode="analysis") сохранён строго как [workspace].
+
+        Добавлены SandboxManager.session_scope(..., extra_read_files=...), resolve_repo_target(...) (с проверкой против .. traversal, .env, .git, .ssh и системных папок) и флаг allow_extra_read: bool = False в validate_read_file_path.
+
+        allow_extra_read=True передаётся только из ToolEngine.read_file и ToolEngine.get_ast_skeleton; мутирующие инструменты (patch_file, replace_symbol) extra_read_files не видят.
+
+        Исправлен WinError 3 в validate_read_file_path при отсутствии ещё не созданной папки workspace/projects/<session_id>.
+
+    services/engineer_planner.py & services/subagent_engineer.py
+
+        При is_analysis=True сохраняется относительный путь repo-файла (services/...).
+
+        В SubagentEngineer.execute_worker при аудите целевого файла из BASE_DIR (вне ws_dir) он добавляется в extra_read_files, а его AST-скелет и число строк добавляются в стартовый контекст без копирования файла в workspace.
+
+    Тесты Фазы 2: обновлён tests/ui/test_controllers_contracts.py, создан tests/unit/test_engineer_audit_routing.py (3 unit-теста; прогон pytest -q: 1447 passed, 1 xfailed).
+
+3. Хотфикс стыка plan.intent == "review" → SubagentEngineer
+
+    services/engineer_context.py
+
+        В inspect_workspace_file добавлен параметр read_only: bool = False: при read_only=True вместо фраз модификации кода («Внимание: используй существующие сигнатуры и архитектуру классов.» / «...при модификации.») вставляется директива аудита через <<TOOL:read_file>> без генерации кода файла.
+
+    services/engineer_planner.py
+
+        Передаёт read_only=bool(is_analysis or intent_val in ("review", "analysis")) в inspect_workspace_file(...).
+
+    services/subagent_engineer.py
+
+        При plan.intent in ("review", "analysis") принудительно выставляется effective_is_analysis = True (до сборки system_prompt и до while turn < max_turns:): системный промпт не содержит мутирующих инструментов, EngineerResponseParser блокирует мутации до CodeValidator, инструменты выполняются в ro_mode="analysis", а из plan_content вычищаются legacy-директивы модификации и добавляется инструкция аудита через read_file.
+
+        В возвращаемый словарь текстового финала добавлено "is_analysis": bool(is_analysis).
+
+    Тесты хотфикса: в tests/unit/test_engineer_audit_routing.py добавлены test_inspect_workspace_file_read_only_omits_codegen_directives и test_review_plan_forces_strict_readonly_worker_and_blocks_code_validator.
+
+(Напоминание: если коммит последнего хотфикса из предыдущего шага ещё не выполнен, не забудьте выполнить git commit для engineer_context.py, engineer_planner.py, subagent_engineer.py и tests/unit/test_engineer_audit_routing.py.)
+
 ## Последние изменения (2026-12-15)
 
 > **Ключевое обновление:** унификация реестра и прав инструментов (`TOOL_SPECS`), закрытие контуров прав и изоляция сессий в `mobile_server`, полноценный автономный Read-Only аудит кода в режиме «Инженер» с постраничным чтением файлов и строгим ограничением доступа границами `workspace`, а также единое логирование и диагностика флагов запуска SD Forge (`--skip-torch-cuda-test`) с выводом в баг-репорты, прозрачный плавающий индикатор статуса в чате (`FloatingChatStatusWidget`) и приведение диалогов **«Руководство пользователя»**, **«Правила мира и лор»** и облачных страниц **«Настройки»** к единому стилю Fluent UI.
