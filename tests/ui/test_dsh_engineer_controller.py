@@ -443,3 +443,33 @@ def test_dsh_stream_delta_and_reasoning_fallback_stay_isolated():
     assert bubble.reasoning_chunks == [('worker', 'check')]
     assert bubble.summary == 'Привет!'
     assert window.synced[-1]['content'] == 'Привет!'
+
+
+def test_dsh_live_chunk_streams_final_text_without_reasoning_or_tool_args():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event('session-1', {'type': 'turn/start', 'data': {'turn': 1}})
+    window._on_dsh_event('session-1', {'type': 'assistant/live-chunk', 'data': {'step': 1, 'chunk': {'type': 'reasoning-delta', 'index': 0, 'text': 'secret plan'}}})
+    window._on_dsh_event('session-1', {'type': 'assistant/live-chunk', 'data': {'step': 1, 'chunk': {'type': 'tool-call-delta', 'index': 1, 'text': 'def draft(): pass'}}})
+    window._on_dsh_event('session-1', {'type': 'assistant/live-chunk', 'data': {'step': 2, 'chunk': {'type': 'text-delta', 'index': 0, 'text': 'Готово! '}}})
+    window._on_dsh_event('session-1', {'type': 'assistant/live-chunk', 'data': {'step': 2, 'chunk': {'type': 'text-delta', 'index': 0, 'text': 'Файл создан.'}}})
+    window._dsh_flush_stream_step(force=True)
+    assert bubble.summary == 'Готово! Файл создан.'
+    assert 'secret plan' not in bubble.summary
+    assert 'draft' not in bubble.summary
+    window._on_dsh_event('session-1', {'type': 'assistant/message', 'data': {'message': {'role': 'assistant', 'content': [{'type': 'reasoning', 'text': 'secret plan'}, {'type': 'text', 'text': 'Готово! Файл создан.'}]}}})
+    window._on_dsh_event('session-1', {'type': 'turn/end', 'data': {'turn': 1, 'reason': {'kind': 'completed'}}})
+    assert bubble.summary == 'Готово! Файл создан.'
+    assert window.synced[-1]['content'] == 'Готово! Файл создан.'
+    assert window.synced[-1]['thought']['content'] == 'secret plan'
+
+
+def test_dsh_max_tokens_preserves_already_streamed_text():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event('session-1', {'type': 'turn/start', 'data': {'turn': 1}})
+    window._on_dsh_event('session-1', {'type': 'assistant/live-chunk', 'data': {'step': 1, 'chunk': {'type': 'text-delta', 'index': 0, 'text': 'Частичный ответ'}}})
+    window._on_dsh_event('session-1', {'type': 'turn/end', 'data': {'turn': 1, 'reason': {'kind': 'max-tokens'}, 'stopReason': 'length'}})
+    assert bubble.completed
+    assert bubble.summary == 'Частичный ответ'
+    assert window.synced[-1]['content'] == 'Частичный ответ'

@@ -41,6 +41,8 @@ class DshEngineerControllerMixin:
         self._dsh_tool_calls: Dict[str, Dict[str, Any]] = {}
         self._dsh_recorded_steps: Dict[str, Dict[str, Any]] = {}
         self._dsh_turn_stats: Dict[str, int] = {"reasoning_blocks": 0, "text_blocks": 0, "tool_call_blocks": 0}
+        self._dsh_live_text_keys: set[tuple[int, int]] = set()
+        self._dsh_stream_logged_start: bool = False
         self._dsh_stream_target_text: str = ""
         self._dsh_stream_rendered_len: int = 0
         self._dsh_stream_timer: Optional[QTimer] = None
@@ -470,6 +472,10 @@ class DshEngineerControllerMixin:
                     self._dsh_append_text(delta, is_stream=True)
                 return
 
+            if event_type == "assistant/live-chunk":
+                self._dsh_handle_live_chunk(data)
+                return
+
             if event_type == "tool/call":
                 self._dsh_handle_tool_call(data)
                 return
@@ -497,6 +503,8 @@ class DshEngineerControllerMixin:
         self._dsh_tool_calls = {}
         self._dsh_recorded_steps = {}
         self._dsh_turn_stats = {"reasoning_blocks": 0, "text_blocks": 0, "tool_call_blocks": 0}
+        self._dsh_live_text_keys = set()
+        self._dsh_stream_logged_start = False
         self._dsh_stream_target_text = ""
         self._dsh_stream_rendered_len = 0
         timer = getattr(self, "_dsh_stream_timer", None)
@@ -507,21 +515,67 @@ class DshEngineerControllerMixin:
             except Exception:
                 pass
 
-    def _dsh_append_reasoning(self, text: str) -> None:
-        if not text or not text.strip():
+    def _dsh_handle_live_chunk(self, data: Dict[str, Any]) -> None:
+        chunk = data.get("chunk") if isinstance(data.get("chunk"), dict) else {}
+        if not chunk:
             return
-        prev = getattr(self, "_dsh_reasoning_text", "") or ""
-        chunk_to_append = text
-        if not prev:
-            self._dsh_reasoning_text = text
-        elif text.startswith(prev):
-            chunk_to_append = text[len(prev):]
-            self._dsh_reasoning_text = text
-        elif prev.endswith(text):
+        ctype = str(chunk.get("type") or "")
+        step_num = int(data.get("step") or 0)
+        block_idx = int(chunk.get("index") or 0)
+        block_key = (step_num, block_idx)
+
+        if ctype == "reasoning-delta":
+            delta = str(chunk.get("text") or "")
+            if delta:
+                self._dsh_append_reasoning(delta, is_delta=True)
             return
+
+        if ctype == "text-delta":
+            delta = str(chunk.get("text") or "")
+            if not delta:
+                return
+            payload = delta
+            if block_key not in self._dsh_live_text_keys:
+                self._dsh_live_text_keys.add(block_key)
+                if not getattr(self, "_dsh_stream_logged_start", False):
+                    self._dsh_stream_logged_start = True
+                    logger.info(f"[DSH-Controller] Старт потокового вывода финального ответа (step={step_num})")
+                prev = getattr(self, "_dsh_stream_target_text", "") or ""
+                if prev and not prev.endswith("\n") and not delta.startswith("\n") and delta.strip():
+                    payload = f"\n{delta}"
+            self._dsh_append_text(payload, is_stream=True)
+            return
+
+        # tool-call-delta, block-start, usage и др. никогда не попадают в текст ответа пользователя
+        return
+
+    def _dsh_append_reasoning(self, text: str, is_delta: bool = False) -> None:
+        if is_delta:
+            if not text:
+                return
+            prev = getattr(self, "_dsh_reasoning_text", "") or ""
+            self._dsh_reasoning_text = prev + text
+            chunk_to_append = text
         else:
-            sep = "\n" if not prev.endswith(("\n", " ")) and not text.startswith("\n") else ""
-            self._dsh_reasoning_text = f"{prev}{sep}{text}"
+            if not text or not text.strip():
+                return
+            prev = getattr(self, "_dsh_reasoning_text", "") or ""
+            prev_s = prev.strip()
+            text_s = text.strip()
+            chunk_to_append = text
+            if not prev:
+                self._dsh_reasoning_text = text
+            elif text_s == prev_s or prev_s.endswith(text_s):
+                return
+            elif text.startswith(prev):
+                chunk_to_append = text[len(prev):]
+                self._dsh_reasoning_text = text
+            elif text_s.startswith(prev_s):
+                chunk_to_append = text_s[len(prev_s):]
+                self._dsh_reasoning_text = text
+            else:
+                sep = "\n" if not prev.endswith(("\n", " ")) and not text.startswith("\n") else ""
+                self._dsh_reasoning_text = f"{prev}{sep}{text}"
         if not chunk_to_append:
             return
         bubble = self._dsh_ensure_bubble()
@@ -600,7 +654,7 @@ class DshEngineerControllerMixin:
             if not text or not text.strip():
                 return
             clean_block = text.strip()
-            prev = getattr(self, "_dsh_stream_target_text", "") or ""
+            prev = (getattr(self, "_dsh_stream_target_text", "") or "").strip()
             if not prev:
                 merged_target = clean_block
             elif clean_block.startswith(prev):
