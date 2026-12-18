@@ -9,6 +9,8 @@ import re
 import html
 import time
 import json
+import difflib
+import inspect
 import shutil
 import logging
 from pathlib import Path
@@ -55,6 +57,76 @@ if TYPE_CHECKING:
     from ui.main_window import MainWindow
 
 logger = logging.getLogger("NeonRoute.ChatBubbleBuilder")
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _format_restored_diffs(diffs: Any) -> str:
+    if isinstance(diffs, str):
+        return diffs
+    if not isinstance(diffs, list):
+        return ""
+    blocks: List[str] = []
+    for item in diffs:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        path_text = str(path) if isinstance(path, (str, Path)) else ""
+        old_text = item.get("oldText")
+        new_text = item.get("newText")
+        old_lines = (
+            ""
+            if old_text is None
+            else str(old_text)
+        ).splitlines()
+        new_lines = (
+            ""
+            if new_text is None
+            else str(new_text)
+        ).splitlines()
+        try:
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_lines,
+                    new_lines,
+                    fromfile=path_text or "before",
+                    tofile=path_text or "after",
+                    lineterm="",
+                    n=3,
+                )
+            )
+        except Exception:
+            continue
+        if diff_lines:
+            blocks.append("\n".join(diff_lines))
+    return "\n\n".join(blocks)
+
+
+def _accepts_kwarg(method: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 class ChatBubbleBuilderMixin:
@@ -128,22 +200,41 @@ class ChatBubbleBuilderMixin:
                 QTimer.singleShot(20, _restore_scroll)
 
     def _render_stored_message(self, msg: dict, target_index: Optional[int] = None) -> ChatMessageWidget:
+        if not isinstance(msg, dict):
+            msg = {}
         sender = msg.get("sender", "NeonRoute")
-        text = msg.get("text", "")
+        raw_text = msg.get("text", "")
+        text = raw_text if isinstance(raw_text, str) else str(raw_text or "")
         # Очистка технического тега генерации перед выводом в UI бабл (в памяти модели тег сохраняется)
         if not msg.get("is_user", False) and text:
             text = TextRegexFilter.strip_image_tags(text)
         # Если в истории остался пустой ответ ИИ, восстанавливаем видимый текст
         if not text and not msg.get("is_user") and not msg.get("image_path"):
-            text = msg.get("translated_text") or "..." 
+            raw_translated = msg.get("translated_text")
+            text = raw_translated if isinstance(raw_translated, str) and raw_translated else "..."
         is_user = msg.get("is_user", False)
-        is_error = msg.get("is_error", False)
-        img_p = Path(msg["image_path"]) if msg.get("image_path") else None
+        is_error = bool(msg.get("is_error", False))
+        img_p = None
+        if msg.get("image_path"):
+            try:
+                img_p = Path(str(msg["image_path"]))
+            except (TypeError, ValueError, OSError):
+                img_p = None
         if img_p and not img_p.exists():
             img_p = None
-        audio_p = Path(msg["audio_path"]) if msg.get("audio_path") else None
-        
-        avatar_p = Path(msg["avatar_path"]) if msg.get("avatar_path") else None
+        audio_p = None
+        if msg.get("audio_path"):
+            try:
+                audio_p = Path(str(msg["audio_path"]))
+            except (TypeError, ValueError, OSError):
+                audio_p = None
+
+        avatar_p = None
+        if msg.get("avatar_path"):
+            try:
+                avatar_p = Path(str(msg["avatar_path"]))
+            except (TypeError, ValueError, OSError):
+                avatar_p = None
         if not avatar_p or not avatar_p.exists():
             avatar_p = self._get_user_avatar_path() if is_user else self._get_current_avatar_path()
 
@@ -152,13 +243,16 @@ class ChatBubbleBuilderMixin:
         timestamp = msg.get("timestamp")
 
         file_ps = []
-        for p in msg.get("file_paths", []):
+        raw_file_paths = msg.get("file_paths", [])
+        if not isinstance(raw_file_paths, list):
+            raw_file_paths = []
+        for p in raw_file_paths:
             try:
                 pth = Path(p)
                 if pth.exists():
                     file_ps.append(pth)
-            except Exception:
-                pass
+            except (TypeError, ValueError, OSError):
+                continue
 
         eff_mode = getattr(self, "active_mode", getattr(self, "current_mode", "assistant"))
         is_eng = (eff_mode in ("engineer", "engineering")) or (hasattr(self, "is_engineer_mode_active") and self.is_engineer_mode_active()) or (self.current_session.get("type") == "engineering" if getattr(self, "current_session", None) and isinstance(self.current_session, dict) else False)
@@ -210,22 +304,74 @@ class ChatBubbleBuilderMixin:
                 widget.set_scene_art_state(is_ready=True, cue_text=cue_t)
         if msg.get("knowledge_sources") and hasattr(widget, "set_knowledge_sources"):
             widget.set_knowledge_sources(msg.get("knowledge_sources"))
-        if msg.get("steps") and hasattr(widget, "add_step"):
-            for _st in msg.get("steps") or []:
+        raw_schema_version = msg.get("schema_version")
+        if isinstance(raw_schema_version, int) and not isinstance(raw_schema_version, bool):
+            try:
+                widget.schema_version = raw_schema_version
+            except Exception:
+                pass
+        steps_payload = msg.get("steps")
+        if not isinstance(steps_payload, list):
+            steps_payload = []
+        if steps_payload and hasattr(widget, "add_step"):
+            for _st in steps_payload:
                 if not isinstance(_st, dict):
                     continue
-                _act = str(_st.get("action_text") or "").strip()
+                _act_raw = _st.get("action_text")
+                if _act_raw is None:
+                    _act_raw = _st.get("display_label")
+                if _act_raw is None:
+                    _act_raw = _st.get("text")
+                _act = str(_act_raw or "").strip()
                 if not _act:
                     continue
                 _fp_raw = _st.get("file_path")
-                _fp = Path(_fp_raw) if _fp_raw else None
+                _fp = None
+                if _fp_raw:
+                    try:
+                        _fp = Path(str(_fp_raw))
+                    except (TypeError, ValueError, OSError):
+                        _fp = None
+                _status_raw = _st.get("status")
+                _status = (
+                    _status_raw.strip()
+                    if isinstance(_status_raw, str) and _status_raw.strip()
+                    else "completed"
+                )
+                _step_key_raw = _st.get("step_key")
+                if _step_key_raw is None or not str(_step_key_raw).strip():
+                    _step_key_raw = _st.get("call_id")
+                if _step_key_raw is None or not str(_step_key_raw).strip():
+                    _step_key_raw = _act
+                _step_key = str(_step_key_raw)
+                _add_kwargs: Dict[str, Any] = {}
+                _step_method = widget.add_step
+                if _accepts_kwarg(_step_method, "tool_name") and isinstance(_st.get("tool_name"), str):
+                    _add_kwargs["tool_name"] = _st.get("tool_name")
+                _affected_raw = _st.get("affected_paths")
+                if _accepts_kwarg(_step_method, "affected_paths") and isinstance(_affected_raw, list):
+                    _affected_paths: List[Path] = []
+                    for _path in _affected_raw:
+                        if not isinstance(_path, (str, Path)):
+                            continue
+                        try:
+                            _affected_paths.append(Path(_path))
+                        except (TypeError, ValueError, OSError):
+                            continue
+                    _add_kwargs["affected_paths"] = _affected_paths
+                if _accepts_kwarg(_step_method, "line_number"):
+                    _line_number = _safe_int(_st.get("line_number"), 0)
+                    if _line_number > 0:
+                        _add_kwargs["line_number"] = _line_number
                 widget.add_step(
                     _act,
-                    status=str(_st.get("status") or "completed"),
+                    status=_status,
                     file_path=_fp,
                     on_run=getattr(self, "_execute_workspace_script", None) if _fp else None,
-                    step_key=_st.get("step_key"),
+                    step_key=_step_key,
+                    **_add_kwargs,
                 )
+                self._restore_step_output_blocks(widget, _st, _step_key)
             if text and hasattr(widget, "set_final_summary"):
                 widget.set_final_summary(text)
 
@@ -236,19 +382,24 @@ class ChatBubbleBuilderMixin:
                 widget.apply_thought_style(resolve_thought_style(active_card))
             t = msg["thought"]
             if isinstance(t, dict):
+                t_content = t.get("content", "")
+                if not isinstance(t_content, str):
+                    t_content = str(t_content or "")
                 thought_kw = {
-                    "text": t.get("content", ""),
-                    "duration": float(t.get("duration", 0.0)),
-                    "token_count": int(t.get("token_count", 0)),
+                    "text": t_content,
+                    "duration": _safe_float(t.get("duration", 0.0), 0.0),
+                    "token_count": max(0, _safe_int(t.get("token_count", 0), 0)),
                 }
                 if widget_cls.__name__ == "EngineerTaskCardWidget":
-                    thought_kw["phase"] = str(t.get("phase") or ("worker" if msg.get("steps") else "architect"))
+                    thought_kw["phase"] = str(t.get("phase") or ("worker" if steps_payload else "architect"))
                 widget.set_thought_data(**thought_kw)
             elif isinstance(t, str) and t.strip():
                 thought_kw = {"text": t, "duration": 0.0, "token_count": 0}
                 if widget_cls.__name__ == "EngineerTaskCardWidget":
-                    thought_kw["phase"] = "worker" if msg.get("steps") else "architect"
+                    thought_kw["phase"] = "worker" if steps_payload else "architect"
                 widget.set_thought_data(**thought_kw)
+        if is_error and hasattr(widget, "mark_failed"):
+            widget.mark_failed("")
         widget.tts_requested.connect(lambda txt, w=widget: self._enqueue_tts_task(txt, w))
         widget.translate_requested.connect(self._on_message_translate_requested)
         widget.regenerate_requested.connect(self._on_message_regenerate_requested)
@@ -265,6 +416,133 @@ class ChatBubbleBuilderMixin:
         else:
             self.chat_layout.insertWidget(self.chat_layout.count() - 1, widget, alignment=align)
         return widget
+
+    def _restore_step_output_blocks(self, widget: Any, step: Dict[str, Any], step_key: str) -> None:
+        """Восстанавливает консольный/diff-блоки шага с валидацией старых данных."""
+        if not isinstance(step, dict):
+            return
+        add_console = getattr(widget, "add_console_spoiler", None)
+        if not callable(add_console):
+            return
+
+        diff_output = step.get("diff_output")
+        if not isinstance(diff_output, str) or not diff_output.strip():
+            diff_output = ""
+            diffs_value = step.get("diffs")
+            if isinstance(diffs_value, list):
+                diff_output = _format_restored_diffs(diffs_value)
+            elif isinstance(diffs_value, str):
+                diff_output = diffs_value
+        diff_note = step.get("diffs_note")
+        if (
+            diff_output
+            and isinstance(diff_note, str)
+            and diff_note.strip()
+            and diff_note not in diff_output
+            and "усеч" not in diff_output.lower()
+        ):
+            diff_output = f"{diff_output}\n\n{diff_note}"
+        if diff_output:
+            diff_title = step.get("diff_title")
+            if not isinstance(diff_title, str) or not diff_title.strip():
+                diff_title = self._restored_diff_title(step)
+            diff_is_error = step.get("diff_is_error")
+            if not isinstance(diff_is_error, bool):
+                diff_is_error = bool(step.get("stopped"))
+            self._add_restored_console_block(
+                widget,
+                add_console,
+                title=diff_title,
+                output=diff_output,
+                is_error=diff_is_error,
+                return_code=1 if diff_is_error else 0,
+                step_key=step_key,
+            )
+
+        console_output = step.get("console_output")
+        if isinstance(console_output, str) and console_output.strip():
+            console_is_error = step.get("console_is_error")
+            if not isinstance(console_is_error, bool):
+                console_is_error = bool(step.get("is_error"))
+            console_title = step.get("console_title")
+            if not isinstance(console_title, str) or not console_title.strip():
+                tool_name = step.get("tool_name")
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    tool_name = "Инструмент"
+                console_title = (
+                    ("Ошибка: " if console_is_error else "")
+                    + tool_name
+                )
+            return_code = _safe_int(step.get("console_return_code"), -1)
+            if return_code < 0:
+                exit_code = step.get("exit_code")
+                if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+                    return_code = exit_code
+                else:
+                    return_code = 1 if console_is_error else 0
+            self._add_restored_console_block(
+                widget,
+                add_console,
+                title=console_title,
+                output=console_output,
+                is_error=console_is_error,
+                return_code=return_code,
+                step_key=step_key,
+            )
+
+    @staticmethod
+    def _restored_diff_title(step: Dict[str, Any]) -> str:
+        names: List[str] = []
+        raw_paths = step.get("affected_paths")
+        if isinstance(raw_paths, list):
+            for path in raw_paths:
+                if isinstance(path, (str, Path)) and str(path).strip():
+                    names.append(Path(str(path)).name)
+        if not names:
+            diffs = step.get("diffs")
+            if isinstance(diffs, list):
+                for item in diffs:
+                    if not isinstance(item, dict):
+                        continue
+                    path = item.get("path")
+                    if isinstance(path, (str, Path)) and str(path).strip():
+                        names.append(Path(str(path)).name)
+        summary = ", ".join(names[:3]) + ("…" if len(names) > 3 else "") if names else ""
+        if step.get("stopped"):
+            return "Diff (частично)" + (f": {summary}" if summary else "")
+        if len(names) == 1 and summary:
+            return f"Diff: {summary}"
+        if names:
+            return f"Diff: {len(names)} файлов"
+        return "Diff"
+
+    def _add_restored_console_block(
+        self,
+        widget: Any,
+        add_console: Callable,
+        *,
+        title: str,
+        output: str,
+        is_error: bool,
+        return_code: int,
+        step_key: str,
+    ) -> None:
+        kwargs: Dict[str, Any] = {
+            "title": str(title or "Консоль вывода"),
+            "output": str(output or ""),
+            "is_error": bool(is_error),
+            "return_code": _safe_int(return_code, 0),
+        }
+        if step_key and _accepts_kwarg(add_console, "step_key"):
+            kwargs["step_key"] = step_key
+        try:
+            add_console(**kwargs)
+        except Exception as exc:
+            logger.warning(
+                "[ChatBubbleBuilder] Не удалось восстановить блок вывода шага %r: %s",
+                step_key,
+                exc,
+            )
 
     def _clear_chat_widgets(self):
         """

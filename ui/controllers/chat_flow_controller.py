@@ -272,7 +272,10 @@ class ChatFlowControllerMixin:
         knowledge_sources: Optional[List[Dict[str, Any]]] = None,
         thought: Optional[Dict[str, Any]] = None,
         mode: Optional[str] = None,
-        steps: Optional[List[Dict[str, Any]]] = None
+        steps: Optional[List[Dict[str, Any]]] = None,
+        is_error: Optional[bool] = None,
+        error: Optional[str] = None,
+        schema_version: Optional[int] = None,
     ) -> None:
         """
         Единый адаптер синхронизации состояния диалога (Single Source of Truth).
@@ -286,6 +289,16 @@ class ChatFlowControllerMixin:
         str_files = [str(p) for p in file_paths] if file_paths else []
         sources = knowledge_sources if knowledge_sources is not None else getattr(self, "_pending_knowledge_sources", None)
         t_data = thought if thought is not None else getattr(self, "_pending_thought_data", None)
+        error_text = str(error).strip() if error is not None else ""
+        steps_payload: Optional[List[Dict[str, Any]]] = None
+        if steps is not None:
+            if isinstance(steps, list):
+                steps_payload = [dict(s) for s in steps if isinstance(s, dict)]
+            else:
+                logger.warning(
+                    "[Session] Игнорирую steps: ожидался list, получен %s",
+                    type(steps).__name__,
+                )
 
         if mode:
             effective_mode = mode.strip().lower()
@@ -331,8 +344,17 @@ class ChatFlowControllerMixin:
                                 m["knowledge_sources"] = list(sources)
                             if t_data:
                                 m["thought"] = dict(t_data)
-                            if steps is not None:
-                                m["steps"] = [dict(s) for s in steps if isinstance(s, dict)]
+                            if steps_payload is not None:
+                                m["steps"] = list(steps_payload)
+                        if is_error is not None:
+                            m["is_error"] = bool(is_error)
+                        if error is not None:
+                            if error_text:
+                                m["error"] = error_text
+                            else:
+                                m.pop("error", None)
+                        if schema_version is not None:
+                            m["schema_version"] = schema_version
                         updated = True
                         break
 
@@ -358,8 +380,14 @@ class ChatFlowControllerMixin:
                         msg_entry["knowledge_sources"] = list(sources)
                     if t_data:
                         msg_entry["thought"] = dict(t_data)
-                    if steps is not None:
-                        msg_entry["steps"] = [dict(s) for s in steps if isinstance(s, dict)]
+                    if steps_payload is not None:
+                        msg_entry["steps"] = list(steps_payload)
+                if is_error:
+                    msg_entry["is_error"] = True
+                if error_text:
+                    msg_entry["error"] = error_text
+                if schema_version is not None:
+                    msg_entry["schema_version"] = schema_version
                 messages.append(msg_entry)
 
             # Гарантируем персистентность структуры OpenAI-истории для LLM

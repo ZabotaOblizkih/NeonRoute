@@ -870,3 +870,307 @@ def test_dsh_format_diffs_truncates_large_patch_with_note():
     assert "Diff усечён" in huge_output
     assert "added 0" in huge_output
     assert "added 1999" not in huge_output
+
+
+def test_dsh_failed_turn_persists_step_metadata_and_compact_console_output():
+    window = _FakeWindow()
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-big",
+                "name": "pwsh",
+                "arguments": '{"description": "Run tests", "command": "pytest -q"}',
+            },
+        },
+    )
+    big_output = "\n".join(f"line {i}" for i in range(3000))
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-big",
+                    "isError": False,
+                    "content": [{"type": "text", "text": f"{big_output}\n[exit code: 2]"}],
+                }
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-patch",
+                "name": "apply_patch",
+                "arguments": '{"input": "*** Begin Patch\\n*** Update File: src/a.py\\n@@\\n-old\\n+new\\n*** End Patch"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-patch",
+                    "isError": True,
+                    "content": [{"type": "text", "text": "Error: Invalid patch at line 4"}],
+                },
+                "error": {"name": "PatchToolError", "code": "PATCH_SYNTAX"},
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "turn/end",
+            "data": {
+                "turn": 1,
+                "reason": {"kind": "error", "error": {"message": "loop failed"}},
+            },
+        },
+    )
+
+    assert len(window.synced) == 1
+    sync = window.synced[-1]
+    assert sync["is_error"] is True
+    assert sync["error"] == "loop failed"
+    assert sync["schema_version"] == 1
+    assert "loop failed" in sync["content"]
+    steps = {step["call_id"]: step for step in sync["steps"]}
+    big_step = steps["call-big"]
+    assert big_step["status"] == "error"
+    assert big_step["is_error"] is True
+    assert big_step["exit_code"] == 2
+    assert big_step["console_output"].startswith("line 0")
+    assert "усечён" in big_step["console_output"]
+    assert "line 2999" not in big_step["console_output"]
+    assert len(big_step["console_output"]) < len(big_output)
+
+    patch_step = steps["call-patch"]
+    assert patch_step["status"] == "error"
+    assert patch_step["is_error"] is True
+    assert patch_step["error_code"] == "PATCH_SYNTAX"
+    assert "Invalid patch" in patch_step["console_output"]
+
+    window._on_dsh_run_finished("session-1", {"error": "loop failed"})
+    assert len(window.synced) == 1
+
+
+def test_dsh_success_turn_persists_completed_step_status():
+    window = _FakeWindow()
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-ok-save",
+                "name": "read",
+                "arguments": '{"file_path": "a.py"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-ok-save",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "ok"}],
+                }
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "assistant/message",
+            "data": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Готово."}],
+                }
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert window.synced
+    sync = window.synced[-1]
+    assert sync["is_error"] is False
+    assert sync["steps"][0]["status"] == "completed"
+
+
+def test_dsh_aborted_turn_end_persists_cancelled_step():
+    window = _FakeWindow()
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-aborted",
+                "name": "read",
+                "arguments": '{"file_path": "a.py"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "aborted"}}},
+    )
+    assert len(window.synced) == 1
+    sync = window.synced[-1]
+    assert sync["is_error"] is True
+    assert sync["error"] == "aborted"
+    assert "остановлено" in sync["content"]
+    assert sync["steps"][0]["status"] == "cancelled"
+
+
+def test_dsh_cancel_finish_persists_failed_turn():
+    window = _FakeWindow()
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-cancel-save",
+                "name": "read",
+                "arguments": '{"file_path": "a.py"}',
+            },
+        },
+    )
+    window._cancel_dsh_engineer()
+    window._dsh_active_session_id = "session-1"
+    window._dsh_busy = True
+    window._on_dsh_run_finished(
+        "session-1",
+        {"cancelled": True, "dsh_session_id": "session-1", "turn": 1},
+    )
+    assert window._dsh_busy is False
+    assert len(window.synced) == 1
+    sync = window.synced[-1]
+    assert sync["is_error"] is True
+    assert "остановлено" in sync["content"]
+    assert sync["steps"][0]["status"] == "cancelled"
+
+
+def test_dsh_cancel_while_busy_persists_failed_turn_immediately():
+    window = _FakeWindow()
+    window._dsh_busy = True
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-cancel-now",
+                "name": "read",
+                "arguments": '{"file_path": "a.py"}',
+            },
+        },
+    )
+    assert window.synced == []
+    window._cancel_dsh_engineer()
+    assert len(window.synced) == 1
+    sync = window.synced[-1]
+    assert sync["is_error"] is True
+    assert "остановлено" in sync["content"]
+    assert sync["steps"][0]["status"] == "cancelled"
+
+
+def test_dsh_stale_events_and_finish_are_rejected_by_run_identity():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._dsh_active_session_id = "dsh-current"
+    window._dsh_active_turn = 2
+    window._dsh_busy = True
+
+    window._on_dsh_event(
+        "dsh-old",
+        {
+            "type": "tool/call",
+            "data": {
+                "turn": 2,
+                "callId": "old-dsh",
+                "name": "read",
+                "arguments": '{"file_path": "old.py"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "dsh-current",
+        {
+            "type": "tool/call",
+            "data": {
+                "turn": 1,
+                "callId": "old-turn",
+                "name": "read",
+                "arguments": '{"file_path": "turn.py"}',
+            },
+        },
+    )
+    assert bubble.step_calls == []
+
+    window._on_dsh_event(
+        "dsh-current",
+        {
+            "type": "tool/call",
+            "data": {
+                "turn": 2,
+                "callId": "current",
+                "name": "read",
+                "arguments": '{"file_path": "current.py"}',
+            },
+        },
+    )
+    assert len(bubble.step_calls) == 1
+
+    window._on_dsh_run_finished(
+        "session-1",
+        {"error": "old", "dsh_session_id": "dsh-old", "turn": 2},
+    )
+    window._on_dsh_run_finished(
+        "session-1",
+        {"error": "old", "dsh_session_id": "dsh-current", "turn": 1},
+    )
+    assert window._dsh_busy is True
+    assert window.synced == []
+    assert bubble.failed is None
+
+    window._on_dsh_run_finished(
+        "session-1",
+        {"error": "", "dsh_session_id": "dsh-current", "turn": 2},
+    )
+    assert window._dsh_busy is False
+
+
+def test_dsh_stream_flush_does_not_scroll_when_user_is_scrolled_up():
+    window = _FakeWindow()
+    scroll_calls = []
+    window._scroll_to_bottom = lambda: scroll_calls.append(True)
+    window._is_at_bottom = False
+    window._dsh_stream_target_text = "a" * 200
+    window._dsh_stream_rendered_len = 0
+
+    window._dsh_flush_stream_step()
+    assert scroll_calls == []
+    assert window._dsh_stream_rendered_len > 0
+
+    window._is_at_bottom = True
+    window._dsh_flush_stream_step()
+    assert scroll_calls == [True]
