@@ -76,6 +76,47 @@ class _FakeBubble:
         self.failed = error_text
 
 
+class _DeliverableFakeBubble(_FakeBubble):
+    def __init__(self):
+        super().__init__()
+        self.step_contexts = []
+        self.deliverable_blocks = []
+
+    def set_step_context(
+        self,
+        step_key,
+        *,
+        tool_name=None,
+        file_path=None,
+        affected_paths=None,
+        line_number=None,
+    ):
+        self.step_contexts.append({
+            "step_key": step_key,
+            "tool_name": tool_name,
+            "file_path": file_path,
+            "affected_paths": list(affected_paths or []),
+            "line_number": line_number,
+        })
+
+    def add_deliverable_block(
+        self,
+        paths,
+        *,
+        step_key=None,
+        title="",
+        label=None,
+        descriptions=None,
+    ):
+        self.deliverable_blocks.append({
+            "step_key": step_key,
+            "paths": list(paths or []),
+            "title": title,
+            "label": label,
+            "descriptions": list(descriptions or []),
+        })
+
+
 class _FakeStatusBar:
     def __init__(self):
         self.messages = []
@@ -1174,3 +1215,123 @@ def test_dsh_stream_flush_does_not_scroll_when_user_is_scrolled_up():
     window._is_at_bottom = True
     window._dsh_flush_stream_step()
     assert scroll_calls == [True]
+
+
+def test_dsh_deliverables_presented_enriches_existing_present_step(tmp_path):
+    window = _FakeWindow()
+    bubble = _DeliverableFakeBubble()
+    window._dsh_bubble = bubble
+    game_path = tmp_path / "game.py"
+    expected_path = str(game_path.resolve())
+
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "present-1",
+                "name": "present",
+                "arguments": '{"files": []}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "deliverables/presented",
+            "data": {
+                "turn": 1,
+                "callId": "present-1",
+                "files": [
+                    {
+                        "path": str(game_path),
+                        "description": "Готовый файл",
+                    }
+                ],
+            },
+        },
+    )
+
+    recorded = window._dsh_recorded_steps["present-1"]
+    assert recorded["file_path"] == expected_path
+    assert recorded["affected_paths"] == [expected_path]
+    assert recorded["deliverable_paths"] == [expected_path]
+    assert recorded["deliverable_label"] == "game.py"
+    assert bubble.step_calls[-1]["step_key"] == "present-1"
+
+    context = bubble.step_contexts[-1]
+    assert context["step_key"] == "present-1"
+    assert context["file_path"] == game_path.resolve()
+    assert context["affected_paths"] == [game_path.resolve()]
+
+    block = bubble.deliverable_blocks[-1]
+    assert block["step_key"] == "present-1"
+    assert block["title"] == "Файлы результата"
+    assert block["label"] == "game.py"
+    assert block["paths"] == [game_path.resolve()]
+    assert block["descriptions"] == ["Готовый файл"]
+
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "present-1",
+                    "isError": False,
+                    "content": [{"type": "text", "text": f"Presented {expected_path}"}],
+                }
+            },
+        },
+    )
+    recorded = window._dsh_recorded_steps["present-1"]
+    assert recorded["affected_paths"] == [expected_path]
+    assert recorded["deliverable_paths"] == [expected_path]
+    assert bubble.step_contexts[-1]["affected_paths"] == [game_path.resolve()]
+
+
+def test_dsh_deliverables_presented_without_step_uses_fallback_and_persists(tmp_path):
+    window = _FakeWindow()
+    bubble = _DeliverableFakeBubble()
+    window._dsh_bubble = bubble
+    file_paths = [tmp_path / f"file{index}.txt" for index in range(10)]
+
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "deliverables/presented",
+            "data": {
+                "turn": 1,
+                "call_id": "present-without-step",
+                "files": [
+                    {"path": str(path), "description": f"desc {index}"}
+                    for index, path in enumerate(file_paths)
+                ],
+            },
+        },
+    )
+
+    expected_paths = [str(path.resolve()) for path in file_paths[:8]]
+    assert window._dsh_result_files == expected_paths
+    assert window._dsh_result_files_label == "file0.txt, file1.txt, file2.txt +5"
+    assert len(window._dsh_result_files_label) <= 120
+    assert bubble.step_calls == []
+    assert bubble.step_contexts == []
+    assert len(bubble.deliverable_blocks) == 1
+    block = bubble.deliverable_blocks[-1]
+    assert block["step_key"] is None
+    assert [str(path) for path in block["paths"]] == expected_paths
+    assert block["descriptions"] == [f"desc {index}" for index in range(8)]
+
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert window.synced
+    sync = window.synced[-1]
+    assert sync["steps"] == []
+    assert sync["deliverable_paths"] == expected_paths
+    assert sync["deliverable_label"] == "file0.txt, file1.txt, file2.txt +5"

@@ -372,6 +372,12 @@ class ChatBubbleBuilderMixin:
                     **_add_kwargs,
                 )
                 self._restore_step_output_blocks(widget, _st, _step_key)
+                self._restore_deliverable_block(
+                    widget,
+                    _st.get("deliverable_paths"),
+                    step_key=_step_key,
+                    label=_st.get("deliverable_label"),
+                )
             if text and hasattr(widget, "set_final_summary"):
                 widget.set_final_summary(text)
 
@@ -398,6 +404,12 @@ class ChatBubbleBuilderMixin:
                 if widget_cls.__name__ == "EngineerTaskCardWidget":
                     thought_kw["phase"] = "worker" if steps_payload else "architect"
                 widget.set_thought_data(**thought_kw)
+        self._restore_deliverable_block(
+            widget,
+            msg.get("deliverable_paths"),
+            step_key=None,
+            label=msg.get("deliverable_label"),
+        )
         if is_error and hasattr(widget, "mark_failed"):
             widget.mark_failed("")
         widget.tts_requested.connect(lambda txt, w=widget: self._enqueue_tts_task(txt, w))
@@ -416,6 +428,52 @@ class ChatBubbleBuilderMixin:
         else:
             self.chat_layout.insertWidget(self.chat_layout.count() - 1, widget, alignment=align)
         return widget
+
+    def _restore_deliverable_block(
+        self,
+        widget: Any,
+        raw_paths: Any,
+        *,
+        step_key: Optional[str],
+        label: Any = None,
+    ) -> None:
+        """Восстанавливает компактный блок файлов результата из сохранённых путей."""
+        add_block = getattr(widget, "add_deliverable_block", None)
+        if not callable(add_block) or not isinstance(raw_paths, list):
+            return
+        paths: List[Path] = []
+        seen = set()
+        for raw_path in raw_paths:
+            if not isinstance(raw_path, (str, Path)):
+                continue
+            try:
+                path = Path(raw_path)
+            except (TypeError, ValueError, OSError):
+                continue
+            key = str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append(path)
+            if len(paths) >= 8:
+                break
+        if not paths:
+            return
+        label_text = str(label or "").strip()[:120] if isinstance(label, str) else ""
+        try:
+            add_block(
+                paths,
+                step_key=step_key,
+                title="Файлы результата",
+                label=label_text,
+                descriptions=None,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[ChatBubbleBuilder] Не удалось восстановить файлы результата шага %r: %s",
+                step_key,
+                exc,
+            )
 
     def _restore_step_output_blocks(self, widget: Any, step: Dict[str, Any], step_key: str) -> None:
         """Восстанавливает консольный/diff-блоки шага с валидацией старых данных."""

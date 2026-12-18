@@ -32,6 +32,8 @@ DSH_PERSIST_MAX_CONSOLE_CHARS = 16_000
 DSH_PERSIST_MAX_DIFF_FILES = 10
 DSH_PERSIST_MAX_DIFF_ENTRY_LINES = 120
 DSH_PERSIST_MAX_DIFF_ENTRY_CHARS = 4_000
+DSH_DELIVERABLE_MAX_FILES = 8
+DSH_DELIVERABLE_LABEL_MAX_CHARS = 120
 
 
 class DshEngineerControllerMixin:
@@ -58,6 +60,8 @@ class DshEngineerControllerMixin:
         self._dsh_tool_steps: Dict[str, Any] = {}
         self._dsh_recorded_steps: Dict[str, Dict[str, Any]] = {}
         self._dsh_normalized_steps: Dict[str, NormalizedToolEvent] = {}
+        self._dsh_result_files: List[str] = []
+        self._dsh_result_files_label: str = ""
         self._dsh_tool_event_normalizer = DshToolEventNormalizer()
         self._dsh_active_turn: Optional[int] = None
         self._dsh_closed_turn: Optional[int] = None
@@ -651,6 +655,10 @@ class DshEngineerControllerMixin:
                 self._dsh_handle_live_chunk(data)
                 return
 
+            if event_type == "deliverables/presented":
+                self._dsh_handle_deliverables_presented(event, session_id=session_id)
+                return
+
             if event_type == "tool/call":
                 self._dsh_handle_tool_call(event, session_id=session_id)
                 return
@@ -688,6 +696,8 @@ class DshEngineerControllerMixin:
         self._dsh_tool_steps = {}
         self._dsh_recorded_steps = {}
         self._dsh_normalized_steps = {}
+        self._dsh_result_files = []
+        self._dsh_result_files_label = ""
         normalizer = getattr(self, "_dsh_tool_event_normalizer", None)
         if normalizer is not None:
             normalizer.reset()
@@ -1031,18 +1041,45 @@ class DshEngineerControllerMixin:
         return resolved
 
     def _dsh_configure_step_context(self, bubble: Any, normalized: NormalizedToolEvent) -> None:
+        file_path = Path(normalized.file_path) if normalized.file_path else None
+        raw_affected = list(normalized.affected_paths or [])
+        if not raw_affected:
+            recorded = self._dsh_recorded_steps.get(normalized.call_id) or {}
+            recorded_paths = recorded.get("deliverable_paths") or recorded.get("affected_paths")
+            if isinstance(recorded_paths, list):
+                raw_affected = list(recorded_paths)
+        affected_paths = self._dsh_resolve_step_paths(raw_affected)
+        if file_path is None and len(affected_paths) == 1:
+            file_path = affected_paths[0]
+        self._dsh_bind_step_context(
+            bubble,
+            normalized.call_id,
+            tool_name=normalized.tool_name,
+            file_path=file_path,
+            affected_paths=affected_paths,
+            line_number=normalized.line_number,
+        )
+
+    def _dsh_bind_step_context(
+        self,
+        bubble: Any,
+        step_key: str,
+        *,
+        tool_name: str,
+        file_path: Optional[Path],
+        affected_paths: List[Path],
+        line_number: Optional[int],
+    ) -> None:
         configure = getattr(bubble, "set_step_context", None)
         if not callable(configure):
             return
-        file_path = Path(normalized.file_path) if normalized.file_path else None
-        affected_paths = self._dsh_resolve_step_paths(normalized.affected_paths)
         try:
             configure(
-                normalized.call_id,
-                tool_name=normalized.tool_name,
+                step_key,
+                tool_name=tool_name,
                 file_path=file_path,
                 affected_paths=affected_paths,
-                line_number=normalized.line_number,
+                line_number=line_number,
             )
         except Exception as exc:
             logger.debug(f"[DSH-Controller] Не удалось обновить контекст шага: {exc}")
@@ -1327,7 +1364,15 @@ class DshEngineerControllerMixin:
         if recorded is None:
             return
         recorded["status"] = normalized.status
-        recorded.update(self._dsh_step_storage_fields(normalized))
+        storage_fields = self._dsh_step_storage_fields(normalized)
+        if not storage_fields.get("affected_paths"):
+            deliverable_paths = recorded.get("deliverable_paths")
+            existing_paths = recorded.get("affected_paths")
+            if isinstance(deliverable_paths, list) and deliverable_paths:
+                storage_fields["affected_paths"] = list(deliverable_paths)
+            elif isinstance(existing_paths, list) and existing_paths:
+                storage_fields["affected_paths"] = list(existing_paths)
+        recorded.update(storage_fields)
         for key in (
             "console_title",
             "console_output",
@@ -1360,6 +1405,202 @@ class DshEngineerControllerMixin:
                 "console_is_error": bool(console_spec["is_error"]),
                 "console_return_code": int(console_spec["return_code"]),
             })
+
+    @staticmethod
+    def _dsh_extract_deliverable_files(data: Dict[str, Any]) -> List[Dict[str, str]]:
+        raw_files = data.get("files") if isinstance(data, dict) else None
+        if not isinstance(raw_files, list):
+            return []
+        files: List[Dict[str, str]] = []
+        seen = set()
+        for item in raw_files:
+            if len(files) >= DSH_DELIVERABLE_MAX_FILES:
+                break
+            if isinstance(item, dict):
+                raw_path = item.get("path") or item.get("file_path")
+                raw_description = item.get("description") or ""
+            elif isinstance(item, (str, Path)):
+                raw_path = item
+                raw_description = ""
+            else:
+                continue
+            if not isinstance(raw_path, (str, Path)):
+                continue
+            path_text = str(raw_path).strip()
+            if not path_text or path_text in seen:
+                continue
+            seen.add(path_text)
+            files.append({
+                "path": path_text,
+                "description": (
+                    str(raw_description).strip()
+                    if isinstance(raw_description, str)
+                    else ""
+                ),
+            })
+        return files
+
+    @staticmethod
+    def _dsh_compact_deliverable_label(paths: List[Any]) -> str:
+        names: List[str] = []
+        for raw_path in paths or []:
+            name = Path(str(raw_path)).name.strip()
+            if not name:
+                name = str(raw_path).strip()
+            if name and name not in names:
+                names.append(name)
+        if not names:
+            return ""
+        label = ", ".join(names[:3])
+        if len(names) > 3:
+            label += f" +{len(names) - 3}"
+        if len(label) > DSH_DELIVERABLE_LABEL_MAX_CHARS:
+            label = label[: DSH_DELIVERABLE_LABEL_MAX_CHARS - 1].rstrip() + "…"
+        return label
+
+    def _dsh_add_deliverable_block(
+        self,
+        bubble: Any,
+        paths: List[Path],
+        *,
+        step_key: Optional[str],
+        label: str,
+        descriptions: List[str],
+    ) -> Any:
+        add_block = getattr(bubble, "add_deliverable_block", None)
+        if callable(add_block):
+            try:
+                return add_block(
+                    [Path(path) for path in paths],
+                    step_key=step_key,
+                    title="Файлы результата",
+                    label=label,
+                    descriptions=descriptions,
+                )
+            except Exception:
+                logger.exception(
+                    "[DSH-Controller] Не удалось добавить блок файлов результата "
+                    "(step_key=%r)",
+                    step_key,
+                )
+                return None
+
+        fallback_output = "\n".join(str(path) for path in paths)
+        try:
+            return self._dsh_add_console_spoiler(
+                bubble,
+                title="Файлы результата",
+                output=fallback_output,
+                is_error=False,
+                return_code=0,
+                step_key=step_key,
+            )
+        except Exception:
+            logger.exception(
+                "[DSH-Controller] Не удалось добавить fallback-блок файлов результата "
+                "(step_key=%r)",
+                step_key,
+            )
+            return None
+
+    def _dsh_handle_deliverables_presented(
+        self,
+        event: Dict[str, Any],
+        session_id: Optional[str] = None,
+    ) -> None:
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        raw_call_id = data.get("callId")
+        if raw_call_id is None:
+            raw_call_id = data.get("call_id")
+        call_id = str(raw_call_id).strip() if raw_call_id is not None else ""
+
+        extracted = self._dsh_extract_deliverable_files(data)
+        if not extracted:
+            return
+        resolved_files: List[Dict[str, Any]] = []
+        for item in extracted:
+            resolved = self._dsh_resolve_step_paths([item["path"]])
+            if not resolved:
+                continue
+            resolved_files.append({
+                "path": resolved[0],
+                "description": item.get("description", ""),
+            })
+        if not resolved_files:
+            return
+
+        paths = [item["path"] for item in resolved_files]
+        descriptions = [item["description"] for item in resolved_files]
+        path_strings = [str(path) for path in paths]
+        label = self._dsh_compact_deliverable_label(path_strings)
+        recorded = self._dsh_recorded_steps.get(call_id) if call_id else None
+
+        if recorded is not None:
+            recorded["file_path"] = (
+                path_strings[0]
+                if len(path_strings) == 1
+                else recorded.get("file_path")
+            )
+            existing_affected = recorded.get("affected_paths")
+            if not isinstance(existing_affected, list):
+                existing_affected = []
+            merged_affected = list(dict.fromkeys([
+                *path_strings,
+                *[str(path) for path in existing_affected if isinstance(path, (str, Path))],
+            ]))
+            recorded["affected_paths"] = merged_affected
+            recorded["deliverable_paths"] = list(path_strings)
+            recorded["deliverable_label"] = label
+            if not recorded.get("tool_name"):
+                recorded["tool_name"] = "present"
+        else:
+            existing_result_files = list(getattr(self, "_dsh_result_files", []) or [])
+            merged_result_files = list(dict.fromkeys([
+                *existing_result_files,
+                *path_strings,
+            ]))[:DSH_DELIVERABLE_MAX_FILES]
+            self._dsh_result_files = merged_result_files
+            self._dsh_result_files_label = (
+                self._dsh_compact_deliverable_label(merged_result_files) or label
+            )
+
+        bubble = self._dsh_ensure_bubble()
+        if bubble is None:
+            return
+        if recorded is not None:
+            recorded_file_path = recorded.get("file_path")
+            file_path = Path(recorded_file_path) if recorded_file_path else None
+            affected_paths = self._dsh_resolve_step_paths(
+                recorded.get("affected_paths") or path_strings
+            )
+            line_number = recorded.get("line_number")
+            self._dsh_bind_step_context(
+                bubble,
+                call_id,
+                tool_name=str(recorded.get("tool_name") or "present"),
+                file_path=file_path,
+                affected_paths=affected_paths,
+                line_number=(
+                    line_number
+                    if isinstance(line_number, int) and not isinstance(line_number, bool)
+                    else None
+                ),
+            )
+            self._dsh_add_deliverable_block(
+                bubble,
+                paths,
+                step_key=call_id,
+                label=label,
+                descriptions=descriptions,
+            )
+        else:
+            self._dsh_add_deliverable_block(
+                bubble,
+                paths,
+                step_key=None,
+                label=self._dsh_result_files_label or label,
+                descriptions=descriptions,
+            )
 
     def _dsh_handle_tool_call(self, event: Dict[str, Any], session_id: Optional[str] = None) -> None:
         self._dsh_promote_pending_text_to_thought()
@@ -1553,10 +1794,21 @@ class DshEngineerControllerMixin:
                     if isinstance(step, dict)
                 ],
             }
+            result_file_paths = list(getattr(self, "_dsh_result_files", []) or [])[
+                :DSH_DELIVERABLE_MAX_FILES
+            ]
+            result_files_label = (
+                str(getattr(self, "_dsh_result_files_label", "") or "")[
+                    :DSH_DELIVERABLE_LABEL_MAX_CHARS
+                ]
+                or self._dsh_compact_deliverable_label(result_file_paths)
+            )
             for key, value in (
                 ("is_error", bool(is_error)),
                 ("error", str(error or "")),
                 ("schema_version", DSH_MESSAGE_SCHEMA_VERSION),
+                ("deliverable_paths", result_file_paths),
+                ("deliverable_label", result_files_label),
             ):
                 if self._dsh_callable_accepts_keyword(self._sync_turn, key):
                     sync_kwargs[key] = value

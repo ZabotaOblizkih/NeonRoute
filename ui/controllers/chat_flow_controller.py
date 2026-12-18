@@ -34,6 +34,9 @@ from utils.config_manager import ConfigManager
 
 logger = logging.getLogger("NeonRoute.ChatFlowController")
 
+_SYNC_MAX_DELIVERABLE_PATHS = 8
+_SYNC_MAX_DELIVERABLE_LABEL = 120
+
 try:
     from services.document_parser import DocumentParser
 except ImportError:
@@ -276,6 +279,8 @@ class ChatFlowControllerMixin:
         is_error: Optional[bool] = None,
         error: Optional[str] = None,
         schema_version: Optional[int] = None,
+        deliverable_paths: Optional[List[Union[str, Path]]] = None,
+        deliverable_label: Optional[str] = None,
     ) -> None:
         """
         Единый адаптер синхронизации состояния диалога (Single Source of Truth).
@@ -299,6 +304,32 @@ class ChatFlowControllerMixin:
                     "[Session] Игнорирую steps: ожидался list, получен %s",
                     type(steps).__name__,
                 )
+        deliverable_payload: Optional[List[str]] = None
+        if deliverable_paths is not None:
+            if isinstance(deliverable_paths, list):
+                deliverable_payload = []
+                seen_paths = set()
+                for raw_path in deliverable_paths:
+                    if not isinstance(raw_path, (str, Path)):
+                        continue
+                    path_text = str(raw_path).strip()
+                    if not path_text or path_text in seen_paths:
+                        continue
+                    seen_paths.add(path_text)
+                    deliverable_payload.append(path_text)
+                    if len(deliverable_payload) >= _SYNC_MAX_DELIVERABLE_PATHS:
+                        break
+            else:
+                logger.warning(
+                    "[Session] Игнорирую deliverable_paths: ожидался list, получен %s",
+                    type(deliverable_paths).__name__,
+                )
+                deliverable_payload = []
+        deliverable_label_payload: Optional[str] = None
+        if deliverable_label is not None:
+            deliverable_label_payload = str(deliverable_label or "").strip()[
+                :_SYNC_MAX_DELIVERABLE_LABEL
+            ]
 
         if mode:
             effective_mode = mode.strip().lower()
@@ -355,6 +386,16 @@ class ChatFlowControllerMixin:
                                 m.pop("error", None)
                         if schema_version is not None:
                             m["schema_version"] = schema_version
+                        if deliverable_payload is not None:
+                            if deliverable_payload:
+                                m["deliverable_paths"] = list(deliverable_payload)
+                            else:
+                                m.pop("deliverable_paths", None)
+                        if deliverable_label_payload is not None:
+                            if deliverable_label_payload:
+                                m["deliverable_label"] = deliverable_label_payload
+                            else:
+                                m.pop("deliverable_label", None)
                         updated = True
                         break
 
@@ -388,6 +429,10 @@ class ChatFlowControllerMixin:
                     msg_entry["error"] = error_text
                 if schema_version is not None:
                     msg_entry["schema_version"] = schema_version
+                if deliverable_payload:
+                    msg_entry["deliverable_paths"] = list(deliverable_payload)
+                if deliverable_label_payload:
+                    msg_entry["deliverable_label"] = deliverable_label_payload
                 messages.append(msg_entry)
 
             # Гарантируем персистентность структуры OpenAI-истории для LLM

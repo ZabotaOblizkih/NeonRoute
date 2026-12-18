@@ -107,6 +107,11 @@ def test_sync_turn_roundtrip_preserves_failed_step_fields(tmp_path, monkeypatch)
         is_error=True,
         error="boom",
         schema_version=1,
+        deliverable_paths=[
+            str(tmp_path / "game.py"),
+            str(tmp_path / "README.md"),
+        ],
+        deliverable_label="game.py, README.md",
     )
 
     loaded = SessionManager.load_session("sess-sync")
@@ -115,6 +120,11 @@ def test_sync_turn_roundtrip_preserves_failed_step_fields(tmp_path, monkeypatch)
     assert message["is_error"] is True
     assert message["error"] == "boom"
     assert message["schema_version"] == 1
+    assert message["deliverable_paths"] == [
+        str(tmp_path / "game.py"),
+        str(tmp_path / "README.md"),
+    ]
+    assert message["deliverable_label"] == "game.py, README.md"
     step = message["steps"][0]
     assert step["call_id"] == "call-1"
     assert step["exit_code"] == 2
@@ -222,6 +232,51 @@ def test_render_stored_message_tolerates_legacy_thought_and_malformed_steps(qapp
     assert widget2 is not None
 
 
+def test_render_stored_message_restores_presented_deliverables(qapp, tmp_path):
+    host = _BuilderHost()
+    step_file = tmp_path / "game.py"
+    fallback_file = tmp_path / "README.md"
+    message = {
+        "role": "assistant",
+        "sender": "Elaria",
+        "text": "done",
+        "is_user": False,
+        "deliverable_paths": [str(fallback_file)],
+        "deliverable_label": "README.md",
+        "steps": [
+            {
+                "action_text": "present",
+                "status": "completed",
+                "step_key": "present-step",
+                "call_id": "present-step",
+                "tool_name": "present",
+                "deliverable_paths": [str(step_file)],
+                "deliverable_label": "game.py",
+            }
+        ],
+    }
+    widget = host._render_stored_message(message)
+    assert widget is not None
+    step_outputs = widget._step_output_widgets.get("present-step", [])
+    assert step_outputs
+    artifact = step_outputs[0]
+    assert [path.name for path in artifact.paths] == ["game.py"]
+    assert artifact.title_lbl.text() == "Файлы результата"
+    assert artifact.file_buttons
+    assert not artifact.file_buttons[0].icon().isNull()
+    assert widget.steps_body_layout.indexOf(artifact) > widget.steps_body_layout.indexOf(
+        widget._file_badges["present-step"]
+    )
+
+    assert not widget.result_files_container.isHidden()
+    assert widget.result_files_layout.count() == 1
+    fallback = widget.result_files_layout.itemAt(0).widget()
+    assert [path.name for path in fallback.paths] == ["README.md"]
+    assert widget.card_layout.indexOf(widget.result_files_container) < widget.card_layout.indexOf(
+        widget.summary_browser
+    )
+
+
 def test_mobile_normalize_messages_ignores_optional_dsh_step_fields():
     from mobile_server.routes.sessions import _normalize_messages
 
@@ -242,4 +297,3 @@ def test_mobile_normalize_messages_ignores_optional_dsh_step_fields():
     ])
     assert normalized
     assert normalized[0]["content"] == "Готово"
-

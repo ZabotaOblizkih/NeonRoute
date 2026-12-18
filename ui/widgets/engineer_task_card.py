@@ -44,6 +44,7 @@ from qfluentwidgets import (
     StrongBodyLabel,
     TransparentToolButton,
     PillPushButton,
+    IconWidget,
     FluentIcon as FIF,
     ToolTipFilter,
     ToolTipPosition
@@ -288,6 +289,133 @@ class CompactWorkspaceFileBadge(QFrame):
             inspector.refresh_files()
 
 
+
+
+class DeliverableFilesWidget(QFrame):
+    """Компактная строка файлов результата с Fluent-иконками и переходом в инспектор."""
+
+    MAX_VISIBLE_BUTTONS = 4
+
+    def __init__(
+        self,
+        paths: Optional[List[Path | str]] = None,
+        *,
+        title: str = "Файлы результата",
+        label: Optional[str] = None,
+        descriptions: Optional[List[str]] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.paths: List[Path] = []
+        seen = set()
+        for raw_path in paths or []:
+            if raw_path is None:
+                continue
+            try:
+                path = Path(raw_path)
+            except (TypeError, ValueError, OSError):
+                continue
+            key = str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            self.paths.append(path)
+        self.label = str(label or "")
+        self.descriptions = [
+            str(item) if isinstance(item, str) else ""
+            for item in (descriptions or [])
+        ]
+        self.title = str(title or "Файлы результата")
+        self.file_buttons: List[PillPushButton] = []
+        self.setObjectName("DeliverableFilesWidget")
+        self._init_ui()
+
+    def _init_ui(self):
+        self.setStyleSheet("""
+            QFrame#DeliverableFilesWidget {
+                background-color: rgba(30, 41, 59, 0.32);
+                border: 1px solid rgba(148, 163, 184, 0.16);
+                border-radius: 6px;
+            }
+        """)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(6)
+
+        self.icon_widget = IconWidget(FIF.FOLDER, self)
+        self.icon_widget.setFixedSize(QSize(16, 16))
+        layout.addWidget(self.icon_widget)
+
+        self.title_lbl = CaptionLabel(self.title, self)
+        self.title_lbl.setStyleSheet(
+            "color: #94A3B8; font-size: 11px; font-weight: 600; "
+            "background: transparent; border: none;"
+        )
+        if self.label:
+            self.title_lbl.setToolTip(self.label)
+        layout.addWidget(self.title_lbl)
+
+        button_style = """
+            QPushButton {
+                background-color: transparent;
+                color: #CBD5E1;
+                border: 1px solid rgba(148, 163, 184, 0.18);
+                border-radius: 6px;
+                padding: 2px 8px;
+                font-size: 11px;
+            }
+            QPushButton:hover {
+                background-color: rgba(148, 163, 184, 0.12);
+                color: #E2E8F0;
+                border-color: rgba(148, 163, 184, 0.30);
+            }
+        """
+        for index, path in enumerate(self.paths[: self.MAX_VISIBLE_BUTTONS]):
+            button = PillPushButton(self)
+            button.setText(path.name or str(path))
+            button.setIcon(FIF.DOCUMENT)
+            button.setIconSize(QSize(14, 14))
+            button.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            button.setStyleSheet(button_style)
+            description = (
+                self.descriptions[index]
+                if index < len(self.descriptions)
+                else ""
+            )
+            tooltip = str(path)
+            if description:
+                tooltip += f"\n{description[:200]}"
+            button.setToolTip(tooltip)
+            button.clicked.connect(
+                lambda _checked=False, target_path=path: self._open_path(target_path)
+            )
+            layout.addWidget(button)
+            self.file_buttons.append(button)
+
+        hidden_count = len(self.paths) - len(self.file_buttons)
+        if hidden_count > 0:
+            more_lbl = CaptionLabel(f"+{hidden_count}", self)
+            more_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;")
+            more_lbl.setToolTip(
+                "\n".join(str(path) for path in self.paths[self.MAX_VISIBLE_BUTTONS :])
+            )
+            layout.addWidget(more_lbl)
+
+        layout.addStretch(1)
+
+    def _open_path(self, path: Path) -> None:
+        try:
+            win = self.window()
+            inspector = getattr(win, "workspace_inspector", None)
+            if not inspector:
+                return
+            inspector.setVisible(True)
+            if hasattr(inspector, "open_file"):
+                inspector.open_file(Path(path))
+            elif hasattr(inspector, "refresh_files"):
+                inspector.refresh_files()
+        except Exception:
+            pass
 
 
 class EngineerSpoilerWidget(QFrame):
@@ -765,6 +893,16 @@ class EngineerTaskCardWidget(QWidget):
         self.card_layout.addWidget(self.files_container)
         self.files_container.setVisible(False)
 
+        # Файлы результата без привязки к шагу: отдельная компактная строка над summary.
+        self.result_files_container = QFrame(self.card)
+        self.result_files_container.setObjectName("EngineerResultFilesContainer")
+        self.result_files_container.setStyleSheet("background: transparent; border: none;")
+        self.result_files_layout = QVBoxLayout(self.result_files_container)
+        self.result_files_layout.setContentsMargins(0, 0, 0, 0)
+        self.result_files_layout.setSpacing(4)
+        self.result_files_container.setVisible(False)
+        self.card_layout.addWidget(self.result_files_container)
+
         # ---------------------------------------------------------------------
         # 4. Финальное резюме (Summary Box)
         # ---------------------------------------------------------------------
@@ -1196,6 +1334,55 @@ class EngineerTaskCardWidget(QWidget):
             line_number=line_number,
         )
         return badge
+
+    def add_deliverable_block(
+        self,
+        paths: List[Path | str],
+        *,
+        step_key: Optional[str] = None,
+        title: str = "Файлы результата",
+        label: Optional[str] = None,
+        descriptions: Optional[List[str]] = None,
+    ) -> Optional[DeliverableFilesWidget]:
+        """Добавляет компактный блок файлов результата под шагом или над summary."""
+        if sip.isdeleted(self):
+            return None
+
+        clean_paths: List[Path] = []
+        seen = set()
+        for raw_path in paths or []:
+            if raw_path is None:
+                continue
+            try:
+                path = Path(raw_path)
+            except (TypeError, ValueError, OSError):
+                continue
+            key = str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            clean_paths.append(path)
+        if not clean_paths:
+            return None
+
+        key = str(step_key).lower() if step_key else ""
+        badge = self._file_badges.get(key) if key else None
+        parent = self.steps_body_widget if badge is not None else self.result_files_container
+        widget = DeliverableFilesWidget(
+            clean_paths,
+            title=title,
+            label=label,
+            descriptions=descriptions,
+            parent=parent,
+        )
+        if badge is not None:
+            self._attach_step_block(widget, key)
+            self.files_container.setVisible(True)
+        else:
+            self.result_files_layout.addWidget(widget)
+            self.result_files_container.setVisible(True)
+        self._update_bubble_geometry()
+        return widget
 
     def _attach_step_block(self, widget: QWidget, step_key: Optional[str]) -> None:
         if sip.isdeleted(self):
