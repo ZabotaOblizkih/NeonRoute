@@ -86,6 +86,37 @@ def test_bottom_bar_fits_logical_widths(status_window, width):
         assert widget.geometry().right() <= bar.width() + 1
 
 
+def test_left_group_is_flat_without_borders_and_keeps_geometry(status_window):
+    _win, bar = status_window(width=1280)
+    chip_style = bar.hardware_chip.styleSheet()
+    assert bar.objectName() == "BottomStatusBar"
+    assert bar.hardware_chip.objectName() == "HardwareChip"
+    assert "background-color: transparent" in chip_style
+    assert "border: none" in chip_style
+    assert "border-radius: 0px" in chip_style
+    assert "1px solid" not in chip_style
+    assert bar.hardware_chip.height() == 26
+
+    for button in (bar.session_btn, bar.tokens_btn, bar.context_btn):
+        style = button.styleSheet()
+        assert button.isCheckable() is True
+        assert button.height() == 26
+        assert "PillPushButton {" in style
+        assert "background-color: transparent" in style
+        assert "border: none" in style
+        assert "PillPushButton:hover" in style
+        assert "PillPushButton:checked" in style
+        assert "PillPushButton:checked:hover" in style
+        assert "PillPushButton:pressed" in style
+        assert "rgba(0, 240, 255" in style
+
+    # The right-side service cluster keeps its existing framed hover controls.
+    assert "border: 1px solid" in bar.pill_lm.styleSheet()
+    assert "border-color: rgba(0, 240, 255, 0.35)" in bar.pill_lm.styleSheet()
+    assert "border: 1px solid" in bar.btn_lms_toggle.styleSheet()
+    assert "border: 1px solid" in bar.btn_forge_toggle.styleSheet()
+
+
 def test_popovers_are_lazy_single_instance_and_cleanup(status_window):
     win, bar = status_window(width=1280)
     app = QApplication.instance()

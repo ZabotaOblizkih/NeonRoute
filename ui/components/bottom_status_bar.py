@@ -60,6 +60,39 @@ _COLOR_BAD = "#EF4444"
 _COLOR_RAM = "#38BDF8"
 _TOGGLE_REOPEN_GUARD_SECONDS = 0.25
 
+_METRIC_PILL_QSS = """
+PillPushButton {
+    background-color: transparent;
+    border: none;
+    border-radius: 12px;
+    padding: 3px 9px;
+    color: #CBD5E1;
+    font-size: 11px;
+    font-weight: 600;
+}
+PillPushButton:hover {
+    background-color: rgba(56, 189, 248, 0.14);
+    border: none;
+    color: #E2E8F0;
+}
+PillPushButton:checked {
+    background-color: rgba(0, 240, 255, 0.18);
+    border: none;
+    color: #F8FAFC;
+}
+PillPushButton:checked:hover {
+    background-color: rgba(0, 240, 255, 0.24);
+    border: none;
+}
+PillPushButton:pressed {
+    background-color: rgba(14, 116, 144, 0.30);
+    border: none;
+    color: #E2E8F0;
+    padding-top: 4px;
+    padding-bottom: 2px;
+}
+"""
+
 
 def _fmt_duration(ms: Optional[float]) -> str:
     if ms is None:
@@ -143,8 +176,8 @@ class HardwareChip(QFrame):
         self.setFixedHeight(26)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setStyleSheet(
-            "QFrame#HardwareChip { background-color: rgba(17,24,39,0.78);"
-            " border: 1px solid rgba(148,163,184,0.20); border-radius: 12px; }"
+            "QFrame#HardwareChip { background-color: transparent;"
+            " border: none; border-radius: 0px; }"
         )
         layout = QHBoxLayout(self)
         layout.setContentsMargins(9, 2, 9, 2)
@@ -931,6 +964,7 @@ class BottomStatusBar(QWidget):
         for key, btn in self._metric_buttons.items():
             btn.setCheckable(True)
             btn.setFixedHeight(26)
+            btn.setStyleSheet(_METRIC_PILL_QSS)
             btn.setToolTip("Нажмите, чтобы открыть подробности")
             btn.clicked.connect(lambda checked, k=key: self._on_metric_clicked(k))
             layout.addWidget(btn)
