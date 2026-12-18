@@ -91,3 +91,5 @@ mobile_app/**/*.iml
 _audit_tmp/
 
 bin/
+
+knowledge_base/registry.json
