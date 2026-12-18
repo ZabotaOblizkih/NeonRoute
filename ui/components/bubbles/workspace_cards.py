@@ -24,6 +24,9 @@ def _get_selectable_text_browser():
 
 logger = logging.getLogger("NeonRoute.WorkspaceCards")
 
+CONSOLE_DISPLAY_MAX_LINES = 200
+CONSOLE_DISPLAY_MAX_CHARS = 20_000
+
 
 class WorkspaceFileCardWidget(QFrame):
     run_script_requested = pyqtSignal(str)
@@ -174,9 +177,13 @@ class ConsoleOutputSpoilerWidget(QFrame):
         super().__init__(parent)
         self.title = title
         self.output = output.strip() if output else "(нет вывода)"
+        self.full_output = self.output
         self.is_error = is_error or (return_code != 0)
         self.return_code = return_code
         self.is_expanded = True
+        self._showing_full = False
+        self.preview_output, self.is_truncated = self._build_display_text(self.output)
+        self._displayed_text = self.preview_output
         self._init_ui()
 
     def _init_ui(self):
@@ -201,11 +208,41 @@ class ConsoleOutputSpoilerWidget(QFrame):
         self.toggle_btn.clicked.connect(self._toggle_collapse)
         layout.addWidget(self.toggle_btn)
 
+        self.controls_widget = QWidget(self)
+        controls_layout = QHBoxLayout(self.controls_widget)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(6)
+        self.full_output_btn = QPushButton("Показать полностью", self.controls_widget)
+        self.copy_full_btn = QPushButton("Копировать полный вывод", self.controls_widget)
+        for button in (self.full_output_btn, self.copy_full_btn):
+            button.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            button.setStyleSheet("""
+                QPushButton {
+                    background-color: rgba(18, 24, 38, 0.72);
+                    color: #CBD5E1;
+                    border: 1px solid rgba(255, 255, 255, 0.08);
+                    border-radius: 8px;
+                    padding: 3px 8px;
+                    font-size: 10px;
+                }
+                QPushButton:hover {
+                    color: #00F0FF;
+                    border-color: rgba(0, 240, 255, 0.35);
+                }
+            """)
+        self.full_output_btn.clicked.connect(self._toggle_full_output)
+        self.copy_full_btn.clicked.connect(self._copy_full_output)
+        controls_layout.addWidget(self.full_output_btn)
+        controls_layout.addWidget(self.copy_full_btn)
+        controls_layout.addStretch(1)
+        self.controls_widget.setVisible(self.is_truncated and self.is_expanded)
+        layout.addWidget(self.controls_widget)
+
         browser_cls = _get_selectable_text_browser()
         self.console_browser = browser_cls(self)
         self.console_browser.setReadOnly(True)
         self.console_browser.setOpenExternalLinks(False)
-        self.console_browser.setPlainText(self.output)
+        self.console_browser.setPlainText(self._displayed_text)
         self.console_browser.setStyleSheet("""
             QTextBrowser {
                 background-color: #07090E;
@@ -230,7 +267,7 @@ class ConsoleOutputSpoilerWidget(QFrame):
             }
         """)
 
-        line_count = max(len(self.output.splitlines()), 1)
+        line_count = max(len(self._displayed_text.splitlines()), 1)
         target_height = min(max(line_count * 18 + 16, 40), 220)
         self.console_browser.setFixedHeight(target_height)
 
@@ -260,6 +297,90 @@ class ConsoleOutputSpoilerWidget(QFrame):
     def _toggle_collapse(self):
         self.is_expanded = not self.is_expanded
         self.console_browser.setVisible(self.is_expanded)
+        self.controls_widget.setVisible(self.is_truncated and self.is_expanded)
+        self._update_header_text()
+
+    @staticmethod
+    def _build_display_text(text: str):
+        if (
+            len(text) <= CONSOLE_DISPLAY_MAX_CHARS
+            and len(text.splitlines()) <= CONSOLE_DISPLAY_MAX_LINES
+        ):
+            return text, False
+
+        lines = text.splitlines()
+        preview_lines = []
+        used_chars = 0
+        for line in lines[:CONSOLE_DISPLAY_MAX_LINES]:
+            addition = len(line) + (1 if preview_lines else 0)
+            if used_chars + addition > CONSOLE_DISPLAY_MAX_CHARS:
+                remaining = CONSOLE_DISPLAY_MAX_CHARS - used_chars
+                if remaining > 1:
+                    preview_lines.append(line[: max(0, remaining - 1)] + "…")
+                break
+            preview_lines.append(line)
+            used_chars += addition
+
+        preview = "\n".join(preview_lines)
+        note = (
+            f"\n\n… Вывод усечён: показано {len(preview_lines)} из {len(lines)} строк, "
+            f"{len(preview)} из {len(text)} символов. Полный текст сохранён — "
+            "используйте «Показать полностью» или «Копировать полный вывод»."
+        )
+        return preview + note, True
+
+    def _apply_displayed_text(self):
+        if not hasattr(self, "console_browser"):
+            return
+        self._displayed_text = self.output if self._showing_full else self.preview_output
+        self.console_browser.setPlainText(self._displayed_text)
+        line_count = max(len(self._displayed_text.splitlines()), 1)
+        target_height = min(max(line_count * 18 + 16, 40), 220)
+        self.console_browser.setFixedHeight(target_height)
+
+    def _toggle_full_output(self):
+        self._showing_full = not self._showing_full
+        if hasattr(self, "full_output_btn"):
+            self.full_output_btn.setText(
+                "Свернуть до предпросмотра"
+                if self._showing_full
+                else "Показать полностью"
+            )
+        self._apply_displayed_text()
+
+    def _copy_full_output(self):
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self.output)
+        if hasattr(self, "copy_full_btn"):
+            self.copy_full_btn.setText("Скопировано")
+
+    def set_output(
+        self,
+        output: str,
+        *,
+        title: Optional[str] = None,
+        is_error: Optional[bool] = None,
+        return_code: Optional[int] = None,
+    ) -> None:
+        if title is not None:
+            self.title = title
+        if return_code is not None:
+            self.return_code = int(return_code)
+        if is_error is not None or return_code is not None:
+            self.is_error = bool(is_error) or self.return_code != 0
+        self.output = output.strip() if output else "(нет вывода)"
+        self.full_output = self.output
+        self.preview_output, self.is_truncated = self._build_display_text(self.output)
+        self._showing_full = False
+        if hasattr(self, "full_output_btn"):
+            self.full_output_btn.setText("Показать полностью")
+        if hasattr(self, "copy_full_btn"):
+            self.copy_full_btn.setText("Копировать полный вывод")
+        if hasattr(self, "controls_widget"):
+            self.controls_widget.setVisible(self.is_truncated and self.is_expanded)
+        if hasattr(self, "console_browser"):
+            self._apply_displayed_text()
         self._update_header_text()
 
 

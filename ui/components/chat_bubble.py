@@ -1444,12 +1444,19 @@ class ChatMessageWidget(QWidget):
     ) -> ConsoleOutputSpoilerWidget:
         for child in self.findChildren(ConsoleOutputSpoilerWidget):
             if getattr(child, "title", None) == title:
-                child.output = output.strip() if output else "(нет вывода)"
-                child.is_error = is_error or (return_code != 0)
-                child.return_code = return_code
-                if hasattr(child, "console_browser"):
-                    child.console_browser.setPlainText(child.output)
-                child._update_header_text()
+                if hasattr(child, "set_output"):
+                    child.set_output(
+                        output,
+                        is_error=is_error,
+                        return_code=return_code,
+                    )
+                else:
+                    child.output = output.strip() if output else "(нет вывода)"
+                    child.is_error = is_error or (return_code != 0)
+                    child.return_code = return_code
+                    if hasattr(child, "console_browser"):
+                        child.console_browser.setPlainText(child.output)
+                    child._update_header_text()
                 return child
 
         spoiler = ConsoleOutputSpoilerWidget(

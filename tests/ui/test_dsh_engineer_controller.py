@@ -1,3 +1,4 @@
+import logging
 import threading
 
 import pytest
@@ -481,3 +482,391 @@ def test_dsh_max_tokens_preserves_already_streamed_text():
     assert bubble.completed
     assert bubble.summary == 'Частичный ответ'
     assert window.synced[-1]['content'] == 'Частичный ответ'
+
+
+def test_dsh_pytest_exit_code_marks_step_error_and_test_run():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-tests",
+                "name": "pwsh",
+                "arguments": '{"description": "Run tests", "command": "pytest -q"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-tests",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "1 failed\n[exit code: 1]"}],
+                }
+            },
+        },
+    )
+    assert bubble.steps["call-tests"].status == "error"
+    assert bubble.console[-1]["is_error"] is True
+    assert bubble.console[-1]["output"] == "1 failed"
+    assert bubble.console[-1]["return_code"] == 1
+    normalized = window._dsh_normalized_steps["call-tests"]
+    assert normalized.is_error is True
+    assert normalized.exit_code == 1
+    assert normalized.is_test_run is True
+
+
+def test_dsh_events_ignore_foreign_session_and_stale_turns():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+
+    window._on_dsh_event(
+        "other-session",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "foreign",
+                "name": "read",
+                "arguments": '{"file_path": "foreign.txt"}',
+            },
+        },
+    )
+    assert bubble.step_calls == []
+
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "live",
+                "name": "read",
+                "arguments": '{"file_path": "live.txt"}',
+            },
+        },
+    )
+    assert len(bubble.step_calls) == 1
+
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "turn": 1,
+                "callId": "stale-turn",
+                "name": "read",
+                "arguments": '{"file_path": "stale.txt"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "stale-after-end",
+                "name": "read",
+                "arguments": '{"file_path": "stale2.txt"}',
+            },
+        },
+    )
+    assert len(bubble.step_calls) == 1
+
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 2}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "next",
+                "name": "read",
+                "arguments": '{"file_path": "next.txt"}',
+            },
+        },
+    )
+    assert len(bubble.step_calls) == 2
+
+
+def test_dsh_cancel_drops_late_tool_events():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._cancel_dsh_engineer()
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "late",
+                "name": "read",
+                "arguments": '{"file_path": "late.txt"}',
+            },
+        },
+    )
+    assert bubble.step_calls == []
+
+
+def test_dsh_diff_and_console_blocks_bind_step_key_and_partial_is_error():
+    class StepAwareBubble(_FakeBubble):
+        def add_console_spoiler(self, title="", output="", is_error=False, return_code=0, step_key=None):
+            self.console.append({
+                "title": title,
+                "output": output,
+                "is_error": is_error,
+                "return_code": return_code,
+                "step_key": step_key,
+            })
+
+    window = _FakeWindow()
+    bubble = StepAwareBubble()
+    window._dsh_bubble = bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "patch-ok",
+                "name": "apply_patch",
+                "arguments": '{"input": "*** Begin Patch\\n*** Update File: a.py\\n@@\\n-old\\n+new\\n*** End Patch"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "patch-ok",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "Success. Updated the following files:\\nM a.py"}],
+                },
+                "meta": {
+                    "diffs": [{"path": "a.py", "oldText": "old", "newText": "new"}],
+                    "stopped": False,
+                },
+            },
+        },
+    )
+    assert bubble.steps["patch-ok"].status == "completed"
+    assert bubble.console[-1]["step_key"] == "patch-ok"
+    assert bubble.console[-1]["title"].startswith("Diff")
+    assert "--- a.py" in bubble.console[-1]["output"]
+    assert bubble.console[-1]["is_error"] is False
+
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "patch-partial",
+                "name": "apply_patch",
+                "arguments": '{"input": "*** Begin Patch\\n*** Update File: a.py\\n@@\\n-old\\n+new\\n*** Update File: b.py\\n@@\\n-old\\n+new\\n*** End Patch"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/result",
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "patch-partial",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "Patch stopped after 1 of 2 operations."}],
+                },
+                "meta": {
+                    "diffs": [{"path": "a.py", "oldText": "old", "newText": "new"}],
+                    "stopped": True,
+                },
+            },
+        },
+    )
+    assert bubble.steps["patch-partial"].status == "error"
+    assert bubble.console[-1]["step_key"] == "patch-partial"
+    assert "частично" in bubble.console[-1]["title"].lower()
+    assert bubble.console[-1]["is_error"] is True
+    assert "a.py" in bubble.console[-1]["title"]
+
+
+def test_dsh_cancel_and_error_finalize_running_steps():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-cancel",
+                "name": "read",
+                "arguments": '{"file_path": "cancel.txt"}',
+            },
+        },
+    )
+    window._cancel_dsh_engineer()
+    assert bubble.steps["call-cancel"].status == "cancelled"
+    assert window._dsh_recorded_steps["call-cancel"]["status"] == "cancelled"
+    assert window._dsh_normalized_steps["call-cancel"].status == "cancelled"
+
+    window2 = _FakeWindow()
+    bubble2 = window2._dsh_bubble
+    window2._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window2._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-error",
+                "name": "read",
+                "arguments": '{"file_path": "error.txt"}',
+            },
+        },
+    )
+    window2._on_dsh_run_finished("session-1", {"error": "runtime failed"})
+    assert bubble2.steps["call-error"].status == "error"
+    assert window2._dsh_recorded_steps["call-error"]["status"] == "error"
+    assert window2._dsh_normalized_steps["call-error"].status == "error"
+
+
+def test_dsh_turn_end_error_finalizes_running_steps():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "tool/call",
+            "data": {
+                "callId": "call-turn-error",
+                "name": "pwsh",
+                "arguments": '{"description": "Run tests", "command": "pytest"}',
+            },
+        },
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "turn/end",
+            "data": {"turn": 1, "reason": {"kind": "error"}},
+        },
+    )
+    assert bubble.steps["call-turn-error"].status == "error"
+    assert window._dsh_recorded_steps["call-turn-error"]["status"] == "error"
+    assert window._dsh_normalized_steps["call-turn-error"].status == "error"
+
+
+def test_dsh_console_widget_errors_are_logged_with_step_context(caplog):
+    class RaisingBubble(_FakeBubble):
+        def add_console_spoiler(self, *args, **kwargs):
+            raise TypeError("broken console widget")
+
+    window = _FakeWindow()
+    window._dsh_bubble = RaisingBubble()
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+
+    with caplog.at_level(logging.ERROR, logger="NeonRoute.DshEngineerController"):
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "tool/call",
+                "data": {
+                    "callId": "patch-boom",
+                    "name": "apply_patch",
+                    "arguments": '{"input": "*** Begin Patch\\n*** Update File: a.py\\n@@\\n-old\\n+new\\n*** End Patch"}',
+                },
+            },
+        )
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "tool/result",
+                "data": {
+                    "message": {
+                        "role": "tool",
+                        "toolCallId": "patch-boom",
+                        "isError": False,
+                        "content": [{"type": "text", "text": "done"}],
+                    },
+                    "meta": {
+                        "diffs": [{"path": "a.py", "oldText": "old", "newText": "new"}],
+                        "stopped": False,
+                    },
+                },
+            },
+        )
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "tool/call",
+                "data": {
+                    "callId": "pwsh-boom",
+                    "name": "pwsh",
+                    "arguments": '{"description": "Run tests", "command": "pytest"}',
+                },
+            },
+        )
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "tool/result",
+                "data": {
+                    "message": {
+                        "role": "tool",
+                        "toolCallId": "pwsh-boom",
+                        "isError": False,
+                        "content": [{"type": "text", "text": "boom output"}],
+                    },
+                    "meta": {"exitCode": 0},
+                },
+            },
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("diff-блок" in message and "patch-boom" in message for message in messages)
+    assert any("консольный блок" in message and "pwsh-boom" in message for message in messages)
+    assert any(
+        "broken console widget" in str(record.exc_info[1])
+        for record in caplog.records
+        if record.exc_info
+    )
+
+
+def test_dsh_format_diffs_truncates_large_patch_with_note():
+    window = _FakeWindow()
+    diffs = [
+        {"path": f"file{i}.py", "oldText": "old", "newText": "new"}
+        for i in range(25)
+    ]
+    output = window._dsh_format_diffs(diffs)
+    assert "Diff усечён" in output
+    assert "показано 20 из 25 файлов" in output
+    assert "file0.py" in output
+    assert "file24.py" not in output
+
+    huge = [
+        {
+            "path": "huge.py",
+            "oldText": "",
+            "newText": "\n".join(f"added {i}" for i in range(2000)),
+        }
+    ]
+    huge_output = window._dsh_format_diffs(huge)
+    assert "Diff усечён" in huge_output
+    assert "added 0" in huge_output
+    assert "added 1999" not in huge_output

@@ -116,6 +116,9 @@ class CompactWorkspaceFileBadge(QFrame):
         self.on_run = on_run
         self.action_text = action_text
         self.status = status
+        self.tool_name: str = ""
+        self.line_number: Optional[int] = None
+        self.affected_paths: List[Path] = []
         self.setObjectName("CompactWorkspaceFileBadge")
         self._init_ui()
 
@@ -179,6 +182,7 @@ class CompactWorkspaceFileBadge(QFrame):
         """)
         self.btn_inspect.clicked.connect(self._on_inspect_clicked)
         layout.addWidget(self.btn_inspect)
+        self._refresh_inspect_button()
 
     def set_status(self, status: str):
         self.status = status
@@ -191,23 +195,97 @@ class CompactWorkspaceFileBadge(QFrame):
         elif status in ("running", "progress", "active"):
             self.glyph_lbl.setText("●")
             self.glyph_lbl.setStyleSheet("color: #00F0FF; font-size: 12px; font-weight: bold; background: transparent;")
+        elif status in ("cancelled", "canceled", "aborted"):
+            self.glyph_lbl.setText("⏹")
+            self.glyph_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; font-weight: bold; background: transparent;")
         else:
             self.glyph_lbl.setText("⟳")
             self.glyph_lbl.setStyleSheet("color: #F59E0B; font-size: 12px; font-weight: bold; background: transparent;")
+
+    def configure_inspector(
+        self,
+        *,
+        tool_name: Optional[str] = None,
+        file_path: Optional[Path | str] = None,
+        affected_paths: Optional[List[Path | str]] = None,
+        line_number: Optional[int] = None,
+    ) -> None:
+        """Обновить цель кнопки «В инспектор» по данным шага."""
+        if tool_name is not None:
+            self.tool_name = str(tool_name or "")
+        if file_path is not None:
+            self.file_path = Path(file_path) if file_path else None
+        if affected_paths is not None:
+            paths: List[Path] = []
+            for item in affected_paths:
+                if item is None:
+                    continue
+                try:
+                    paths.append(Path(item))
+                except Exception:
+                    continue
+            self.affected_paths = paths
+        if line_number is not None:
+            try:
+                self.line_number = int(line_number) if int(line_number) > 0 else None
+            except (TypeError, ValueError):
+                self.line_number = None
+        self._refresh_inspect_button()
+
+    def _resolve_inspect_target(self) -> Optional[Path]:
+        if self.tool_name.strip().lower() in ("glob", "pwsh", "powershell", "bash", "shell", "terminal"):
+            return None
+        candidates: List[Path] = list(self.affected_paths)
+        if self.file_path is not None:
+            candidates.append(self.file_path)
+        for candidate in candidates:
+            try:
+                path = Path(candidate)
+                if path.exists() and path.is_dir():
+                    continue
+            except Exception:
+                continue
+            return path
+        return None
+
+    def _refresh_inspect_button(self) -> None:
+        target = self._resolve_inspect_target()
+        available = target is not None
+        self.btn_inspect.setEnabled(available)
+        self.btn_inspect.setVisible(available)
+        if available:
+            tooltip = str(target)
+            if self.line_number:
+                tooltip += f" · строка {self.line_number}"
+            self.btn_inspect.setToolTip(tooltip)
+        else:
+            self.btn_inspect.setToolTip("Нет файла для инспектора")
 
     def _on_inspect_clicked(self):
         if sip.isdeleted(self):
             return
 
-        if self.file_path:
-            win = self.window()
-            inspector = getattr(win, "workspace_inspector", None)
-            if inspector:
-                inspector.setVisible(True)
-                if hasattr(inspector, "open_file"):
-                    inspector.open_file(self.file_path)
-                elif hasattr(inspector, "refresh_files"):
-                    inspector.refresh_files()
+        target = self._resolve_inspect_target()
+        if target is None:
+            return
+        win = self.window()
+        inspector = getattr(win, "workspace_inspector", None)
+        if not inspector:
+            return
+        inspector.setVisible(True)
+        if hasattr(inspector, "open_file"):
+            try:
+                if self.line_number and self.line_number > 0:
+                    try:
+                        inspector.open_file(target, line=self.line_number)
+                    except TypeError:
+                        inspector.open_file(target)
+                else:
+                    inspector.open_file(target)
+            except Exception:
+                pass
+        elif hasattr(inspector, "refresh_files"):
+            inspector.refresh_files()
 
 
 
@@ -501,6 +579,7 @@ class EngineerTaskCardWidget(QWidget):
         raw_files = kwargs.get("file_paths") or []
         self.file_paths: List[Path] = [Path(p) for p in raw_files]
         self._file_badges: Dict[str, CompactWorkspaceFileBadge] = {}
+        self._step_output_widgets: Dict[str, List[QWidget]] = {}
 
         self._has_detected_tools: bool = False
         self._captured_plan: str = ""
@@ -633,6 +712,16 @@ class EngineerTaskCardWidget(QWidget):
         self.files_layout = QVBoxLayout(self.files_container)
         self.files_layout.setContentsMargins(0, 0, 0, 0)
         self.files_layout.setSpacing(4)
+
+        # Независимый контейнер мыслей: сворачивание шагов его не скрывает.
+        self.thoughts_container = QFrame(self.files_container)
+        self.thoughts_container.setObjectName("EngineerThoughtsContainer")
+        self.thoughts_container.setStyleSheet("background: transparent; border: none;")
+        self.thoughts_layout = QVBoxLayout(self.thoughts_container)
+        self.thoughts_layout.setContentsMargins(0, 0, 0, 0)
+        self.thoughts_layout.setSpacing(4)
+        self.thoughts_container.setVisible(False)
+        self.files_layout.addWidget(self.thoughts_container)
 
         # Спойлер для свертывания списка шагов/команд
         self._steps_collapsed = False
@@ -905,16 +994,31 @@ class EngineerTaskCardWidget(QWidget):
         phase_key = str(phase or "architect").lower().strip()
         if not hasattr(self, "_thought_spoilers"):
             self._thought_spoilers = {}
+        thoughts_container = getattr(self, "thoughts_container", None)
+        thoughts_layout = getattr(self, "thoughts_layout", None)
 
         if phase_key not in self._thought_spoilers:
-            parent_box = getattr(self, "steps_body_widget", None) or self.card
+            if thoughts_layout is not None and thoughts_container is not None:
+                parent_box = thoughts_container
+            else:
+                parent_box = getattr(self, "steps_body_widget", None) or self.card
             spoiler = ThoughtSpoilerWidget(parent_box)
             if phase_key == "architect":
                 spoiler.title_lbl.setText("Ход мыслей · Архитектор")
             else:
                 spoiler.title_lbl.setText("Ход мыслей · Инженер")
 
-            if hasattr(self, "steps_body_layout") and self.steps_body_layout is not None:
+            if thoughts_layout is not None:
+                if phase_key == "architect":
+                    insert_idx = 0
+                else:
+                    insert_idx = thoughts_layout.count()
+                    if "architect" in self._thought_spoilers:
+                        arch_idx = thoughts_layout.indexOf(self._thought_spoilers["architect"])
+                        if arch_idx >= 0:
+                            insert_idx = arch_idx + 1
+                thoughts_layout.insertWidget(insert_idx, spoiler)
+            elif hasattr(self, "steps_body_layout") and self.steps_body_layout is not None:
                 insert_idx = 0
                 if phase_key == "worker" and "architect" in self._thought_spoilers:
                     arch_idx = self.steps_body_layout.indexOf(self._thought_spoilers["architect"])
@@ -937,6 +1041,8 @@ class EngineerTaskCardWidget(QWidget):
             if spoiler.is_collapsed:
                 spoiler.set_collapsed(False)
 
+        if thoughts_container is not None:
+            thoughts_container.setVisible(True)
         spoiler.setVisible(True)
         if hasattr(self, "steps_body_widget") and self.steps_body_widget is not None:
             self.steps_body_widget.setVisible(not getattr(self, "_steps_collapsed", False))
@@ -1025,6 +1131,10 @@ class EngineerTaskCardWidget(QWidget):
         file_path: Optional[Path] = None,
         on_run: Optional[Callable] = None,
         step_key: Optional[str] = None,
+        *,
+        tool_name: Optional[str] = None,
+        affected_paths: Optional[List[Path | str]] = None,
+        line_number: Optional[int] = None,
     ) -> CompactWorkspaceFileBadge:
         """Добавляет произвольный шаг выполнения в степпер (чтение, патч, запуск тестов)."""
         if sip.isdeleted(self):
@@ -1034,6 +1144,12 @@ class EngineerTaskCardWidget(QWidget):
         if key in self._file_badges:
             badge = self._file_badges[key]
             badge.set_status(status)
+            if tool_name is not None or affected_paths is not None or line_number is not None:
+                badge.configure_inspector(
+                    tool_name=tool_name,
+                    affected_paths=affected_paths,
+                    line_number=line_number,
+                )
             return badge
 
         badge = CompactWorkspaceFileBadge(
@@ -1043,6 +1159,12 @@ class EngineerTaskCardWidget(QWidget):
             status=status,
             parent=self.steps_body_widget
         )
+        if tool_name is not None or affected_paths is not None or line_number is not None:
+            badge.configure_inspector(
+                tool_name=tool_name,
+                affected_paths=affected_paths,
+                line_number=line_number,
+            )
         self._file_badges[key] = badge
         self.steps_body_layout.addWidget(badge)
         self.steps_body_widget.setVisible(not getattr(self, "_steps_collapsed", False))
@@ -1050,6 +1172,53 @@ class EngineerTaskCardWidget(QWidget):
         self.files_container.setVisible(True)
         self._update_bubble_geometry()
         return badge
+
+    def set_step_context(
+        self,
+        step_key: str,
+        *,
+        tool_name: Optional[str] = None,
+        file_path: Optional[Path | str] = None,
+        affected_paths: Optional[List[Path | str]] = None,
+        line_number: Optional[int] = None,
+    ) -> Optional[CompactWorkspaceFileBadge]:
+        """Обновляет контекст «В инспектор» у уже созданной строки шага."""
+        if sip.isdeleted(self):
+            return None
+        key = str(step_key).lower()
+        badge = self._file_badges.get(key)
+        if badge is None:
+            return None
+        badge.configure_inspector(
+            tool_name=tool_name,
+            file_path=file_path,
+            affected_paths=affected_paths,
+            line_number=line_number,
+        )
+        return badge
+
+    def _attach_step_block(self, widget: QWidget, step_key: Optional[str]) -> None:
+        if sip.isdeleted(self):
+            return
+        key = str(step_key).lower() if step_key else ""
+        badge = self._file_badges.get(key) if key else None
+        if badge is None:
+            self.steps_body_layout.addWidget(widget)
+        else:
+            attached = self._step_output_widgets.setdefault(key, [])
+            anchor = (
+                attached[-1]
+                if attached and self.steps_body_layout.indexOf(attached[-1]) >= 0
+                else badge
+            )
+            anchor_index = self.steps_body_layout.indexOf(anchor)
+            if anchor_index >= 0:
+                self.steps_body_layout.insertWidget(anchor_index + 1, widget)
+            else:
+                self.steps_body_layout.addWidget(widget)
+            attached.append(widget)
+        if hasattr(self, "steps_body_widget") and self.steps_body_widget is not None:
+            self.steps_body_widget.setVisible(not getattr(self, "_steps_collapsed", False))
 
     def _refresh_steps_spoiler_meta(self):
         if sip.isdeleted(self):
@@ -1079,7 +1248,8 @@ class EngineerTaskCardWidget(QWidget):
         title: str = "Консольный вывод",
         output: str = "",
         is_error: bool = False,
-        return_code: int = 0
+        return_code: int = 0,
+        step_key: Optional[str] = None,
     ) -> ConsoleOutputSpoilerWidget:
         """Добавляет сворачиваемый спойлер вывода консоли скрипта."""
         if sip.isdeleted(self):
@@ -1090,9 +1260,10 @@ class EngineerTaskCardWidget(QWidget):
             output=output,
             is_error=is_error,
             return_code=return_code,
-            parent=self.card
+            parent=self.steps_body_widget or self.card
         )
-        self.card_layout.addWidget(spoiler)
+        self._attach_step_block(spoiler, step_key)
+        self.files_container.setVisible(True)
         self._update_bubble_geometry()
         return spoiler
 

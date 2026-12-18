@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-import json
+import difflib
+import inspect
 import logging
 import re
 import threading
 import uuid
 
+from services.dsh_tool_event_normalizer import (
+    DshToolEventNormalizer,
+    NormalizedToolEvent,
+)
 from services.thought_stream_parser import ThoughtStreamParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -17,6 +22,10 @@ from PyQt6.QtWidgets import QDialog
 
 
 logger = logging.getLogger("NeonRoute.DshEngineerController")
+
+DSH_DIFF_MAX_FILES = 20
+DSH_DIFF_MAX_LINES = 800
+DSH_DIFF_MAX_CHARS = 48_000
 
 
 class DshEngineerControllerMixin:
@@ -41,8 +50,13 @@ class DshEngineerControllerMixin:
         self._dsh_persisted_turn = False
         self._dsh_turn_failed = False
         self._dsh_tool_steps: Dict[str, Any] = {}
-        self._dsh_tool_calls: Dict[str, Dict[str, Any]] = {}
         self._dsh_recorded_steps: Dict[str, Dict[str, Any]] = {}
+        self._dsh_normalized_steps: Dict[str, NormalizedToolEvent] = {}
+        self._dsh_tool_event_normalizer = DshToolEventNormalizer()
+        self._dsh_active_turn: Optional[int] = None
+        self._dsh_closed_turn: Optional[int] = None
+        self._dsh_workspace_dir: Optional[Path] = None
+        self._dsh_ignore_events: bool = False
         self._dsh_turn_stats: Dict[str, int] = {"reasoning_blocks": 0, "text_blocks": 0, "tool_call_blocks": 0}
         self._dsh_live_text_keys: set[tuple[int, int]] = set()
         self._dsh_stream_logged_start: bool = False
@@ -86,6 +100,7 @@ class DshEngineerControllerMixin:
 
             SandboxManager.set_active_session_id(session_id)
             workspace = SandboxManager.get_workspace_dir(create=True)
+            workspace_path = Path(workspace)
             try:
                 from services.git_sandbox import GitSandboxManager
                 GitSandboxManager.init_repo(workspace)
@@ -98,11 +113,18 @@ class DshEngineerControllerMixin:
 
         self._dsh_session_id = session_id
         self._dsh_session_snapshot = dict(current)
+        self._dsh_workspace_dir = workspace_path
+        # До старта нового worker-потока активный DSH-ID сбрасывается:
+        # запоздавшие события прошлой DSH-сессии не должны попасть в новый UI-ход.
+        self._dsh_active_session_id = None
         fallback_model = (
             getattr(self, "active_lms_model", "")
             or str(current.get("model_id") or "")
         )
         self._dsh_cancel_requested = False
+        self._dsh_ignore_events = False
+        self._dsh_active_turn = None
+        self._dsh_closed_turn = None
         self._dsh_reset_turn_state()
         self._dsh_bubble = None
         self._dsh_ensure_bubble()
@@ -410,6 +432,56 @@ class DshEngineerControllerMixin:
         except Exception:
             pass
 
+    @staticmethod
+    def _dsh_event_turn(data: Dict[str, Any]) -> Optional[int]:
+        value = data.get("turn") if isinstance(data, dict) else None
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
+    def _dsh_event_is_stale(self, event_type: str, data: Dict[str, Any]) -> bool:
+        """Отсечь события чужой сессии/завершённого или устаревшего хода."""
+        active_turn = getattr(self, "_dsh_active_turn", None)
+        closed_turn = getattr(self, "_dsh_closed_turn", None)
+        turn = self._dsh_event_turn(data)
+
+        if event_type == "turn/start":
+            if turn is None:
+                return False
+            if active_turn is not None and turn <= active_turn:
+                return True
+            if closed_turn is not None and turn <= closed_turn:
+                return True
+            return False
+
+        if event_type == "turn/end":
+            if turn is None:
+                return False
+            if active_turn is not None and turn != active_turn:
+                return True
+            if active_turn is None and closed_turn is not None and turn <= closed_turn:
+                return True
+            return False
+
+        if turn is not None:
+            if active_turn is not None and turn != active_turn:
+                return True
+            if active_turn is None and closed_turn is not None and turn <= closed_turn:
+                return True
+            return False
+
+        return active_turn is None and closed_turn is not None
+
+    def _dsh_close_active_turn(self) -> None:
+        active_turn = getattr(self, "_dsh_active_turn", None)
+        if active_turn is None:
+            return
+        self._dsh_active_turn = None
+        closed_turn = getattr(self, "_dsh_closed_turn", None)
+        self._dsh_closed_turn = (
+            active_turn if closed_turn is None else max(active_turn, closed_turn)
+        )
+
     def _on_dsh_event(self, session_id: str, event: Any) -> None:
         self._ensure_dsh_state()
         expected_sid = getattr(self, "_dsh_active_session_id", None) or getattr(self, "_dsh_session_id", None)
@@ -418,8 +490,22 @@ class DshEngineerControllerMixin:
         event_type = str(event.get("type") or "")
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
 
+        if getattr(self, "_dsh_ignore_events", False):
+            return
+
+        if self._dsh_event_is_stale(event_type, data):
+            logger.debug(
+                f"[DSH-Controller] Игнорирую устаревшее событие '{event_type}' "
+                f"(turn={self._dsh_event_turn(data)}, "
+                f"active={getattr(self, '_dsh_active_turn', None)}, "
+                f"closed={getattr(self, '_dsh_closed_turn', None)})"
+            )
+            return
+
         try:
             if event_type == "turn/start":
+                self._dsh_active_turn = self._dsh_event_turn(data)
+                self._dsh_closed_turn = None
                 self._dsh_reset_turn_state()
                 self._dsh_ensure_bubble()
                 return
@@ -488,11 +574,11 @@ class DshEngineerControllerMixin:
                 return
 
             if event_type == "tool/call":
-                self._dsh_handle_tool_call(data)
+                self._dsh_handle_tool_call(event, session_id=session_id)
                 return
 
             if event_type == "tool/result":
-                self._dsh_handle_tool_result(data)
+                self._dsh_handle_tool_result(event, session_id=session_id)
                 return
 
             if event_type == "step/end":
@@ -500,6 +586,17 @@ class DshEngineerControllerMixin:
                 return
 
             if event_type == "turn/end":
+                closing_turn = self._dsh_event_turn(data)
+                if closing_turn is None:
+                    closing_turn = getattr(self, "_dsh_active_turn", None)
+                self._dsh_active_turn = None
+                if closing_turn is not None:
+                    closed_turn = getattr(self, "_dsh_closed_turn", None)
+                    self._dsh_closed_turn = (
+                        closing_turn
+                        if closed_turn is None
+                        else max(closing_turn, closed_turn)
+                    )
                 self._dsh_handle_turn_end(data)
                 return
         except Exception as exc:
@@ -511,8 +608,11 @@ class DshEngineerControllerMixin:
         self._dsh_persisted_turn = False
         self._dsh_turn_failed = False
         self._dsh_tool_steps = {}
-        self._dsh_tool_calls = {}
         self._dsh_recorded_steps = {}
+        self._dsh_normalized_steps = {}
+        normalizer = getattr(self, "_dsh_tool_event_normalizer", None)
+        if normalizer is not None:
+            normalizer.reset()
         self._dsh_turn_stats = {"reasoning_blocks": 0, "text_blocks": 0, "tool_call_blocks": 0}
         self._dsh_live_text_keys = set()
         self._dsh_stream_logged_start = False
@@ -802,120 +902,324 @@ class DshEngineerControllerMixin:
         except Exception:
             pass
 
-    def _dsh_handle_tool_call(self, data: Dict[str, Any]) -> None:
-        self._dsh_promote_pending_text_to_thought()
-        call_id = str(data.get("callId") or "")
-        name = str(data.get("name") or "tool")
-        arguments = data.get("arguments")
-        if isinstance(arguments, str):
+    def _dsh_tool_workspace_dir(self) -> Optional[Path]:
+        workspace = getattr(self, "_dsh_workspace_dir", None)
+        if workspace:
             try:
-                parsed = json.loads(arguments)
+                return Path(workspace)
             except Exception:
-                parsed = {}
-        elif isinstance(arguments, dict):
-            parsed = arguments
-        else:
-            parsed = {}
-        if not isinstance(parsed, dict):
-            parsed = {}
-        if not call_id:
-            call_id = f"tool-{uuid.uuid4().hex}"
-        self._dsh_tool_calls[call_id] = {"name": name, "arguments": parsed}
-        action_text, file_path = self._dsh_describe_tool(name, parsed)
+                return None
+        try:
+            from services.sandbox_manager import SandboxManager
+
+            return Path(SandboxManager.get_workspace_dir())
+        except Exception:
+            return None
+
+    def _dsh_finalize_pending_steps(self, final_status: str) -> None:
+        """Перевести незавершённые шаги в финальный статус, не теряя их данные."""
+        status = "cancelled" if final_status == "cancelled" else "error"
+        for recorded in self._dsh_recorded_steps.values():
+            current = str(recorded.get("status") or "").strip().lower()
+            if current in ("", "running", "progress", "active"):
+                recorded["status"] = status
+        for event in self._dsh_normalized_steps.values():
+            if event.status == "running":
+                event.status = status
+                if status == "error":
+                    event.is_error = True
+        for step in self._dsh_tool_steps.values():
+            current = str(getattr(step, "status", "running")).strip().lower()
+            if current in ("", "running", "progress", "active"):
+                try:
+                    step.set_status(status)
+                except Exception:
+                    pass
+
+    def _dsh_resolve_step_paths(self, raw_paths: List[str]) -> List[Path]:
+        workspace = self._dsh_tool_workspace_dir()
+        resolved: List[Path] = []
+        for raw in raw_paths or []:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            candidate = Path(raw).expanduser()
+            if not candidate.is_absolute() and workspace is not None:
+                candidate = workspace / candidate
+            try:
+                candidate = candidate.resolve()
+            except Exception:
+                pass
+            resolved.append(candidate)
+        return resolved
+
+    def _dsh_configure_step_context(self, bubble: Any, normalized: NormalizedToolEvent) -> None:
+        configure = getattr(bubble, "set_step_context", None)
+        if not callable(configure):
+            return
+        file_path = Path(normalized.file_path) if normalized.file_path else None
+        affected_paths = self._dsh_resolve_step_paths(normalized.affected_paths)
+        try:
+            configure(
+                normalized.call_id,
+                tool_name=normalized.tool_name,
+                file_path=file_path,
+                affected_paths=affected_paths,
+                line_number=normalized.line_number,
+            )
+        except Exception as exc:
+            logger.debug(f"[DSH-Controller] Не удалось обновить контекст шага: {exc}")
+
+    @staticmethod
+    def _dsh_callable_accepts_keyword(func: Any, name: str) -> bool:
+        try:
+            parameters = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
+    def _dsh_add_console_spoiler(
+        self,
+        bubble: Any,
+        *,
+        title: str,
+        output: str,
+        is_error: bool,
+        return_code: int,
+        step_key: Optional[str] = None,
+    ) -> Any:
+        add_console = getattr(bubble, "add_console_spoiler", None)
+        if not callable(add_console):
+            return None
+        kwargs = {
+            "title": title,
+            "output": output,
+            "is_error": is_error,
+            "return_code": return_code,
+        }
+        if step_key and self._dsh_callable_accepts_keyword(add_console, "step_key"):
+            kwargs["step_key"] = step_key
+        return add_console(**kwargs)
+
+    @staticmethod
+    def _dsh_format_diffs(
+        diffs: List[Dict[str, Any]],
+        *,
+        max_files: Optional[int] = DSH_DIFF_MAX_FILES,
+        max_lines: Optional[int] = DSH_DIFF_MAX_LINES,
+        max_chars: Optional[int] = DSH_DIFF_MAX_CHARS,
+    ) -> str:
+        valid_items = [item for item in (diffs or []) if isinstance(item, dict)]
+        total_files = len(valid_items)
+        blocks: List[str] = []
+        shown_files = 0
+        shown_lines = 0
+        shown_chars = 0
+        truncated = False
+
+        for item in valid_items:
+            if max_files is not None and shown_files >= max_files:
+                truncated = True
+                break
+            path = str(item.get("path") or "").strip()
+            old_text = item.get("oldText")
+            new_text = item.get("newText")
+            old_lines = ("" if old_text is None else str(old_text)).splitlines()
+            new_lines = ("" if new_text is None else str(new_text)).splitlines()
+            diff_lines = difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=path or "before",
+                tofile=path or "after",
+                lineterm="",
+                n=3,
+            )
+            file_lines: List[str] = []
+            had_diff_line = False
+            for line in diff_lines:
+                had_diff_line = True
+                if max_lines is not None and shown_lines >= max_lines:
+                    truncated = True
+                    break
+                addition = len(line) + (1 if file_lines else 0)
+                if max_chars is not None and shown_chars + addition > max_chars:
+                    remaining = max_chars - shown_chars
+                    if remaining > 1:
+                        file_lines.append(line[: max(0, remaining - 1)] + "…")
+                    truncated = True
+                    break
+                file_lines.append(line)
+                shown_lines += 1
+                shown_chars += addition
+            if not had_diff_line:
+                file_lines = [f"--- {path or 'before'}", "Изменения отсутствуют"]
+                shown_lines += len(file_lines)
+                shown_chars += sum(len(line) + 1 for line in file_lines)
+            if file_lines:
+                blocks.append("\n".join(file_lines))
+                shown_files += 1
+            if truncated:
+                break
+
+        result = "\n\n".join(blocks)
+        if truncated:
+            note = (
+                f"… Diff усечён: показано {shown_files} из {total_files} файлов, "
+                f"лимит {max_lines} строк / {max_chars} символов; "
+                "полный diff сохранён в данных шага."
+            )
+            result = f"{result}\n\n{note}" if result else note
+        return result
+
+    @staticmethod
+    def _dsh_short_path_names(paths: List[str], limit: int = 3) -> str:
+        names = [Path(str(path)).name for path in paths if str(path).strip()]
+        if len(names) > limit:
+            return ", ".join(names[:limit]) + "…"
+        return ", ".join(names)
+
+    def _dsh_diff_title(self, normalized: NormalizedToolEvent) -> str:
+        paths = normalized.affected_paths or [
+            item.get("path", "")
+            for item in normalized.diffs
+            if isinstance(item, dict)
+        ]
+        summary = self._dsh_short_path_names(paths)
+        if normalized.stopped:
+            return "Diff (частично)" + (f": {summary}" if summary else "")
+        if len(paths) == 1 and summary:
+            return f"Diff: {summary}"
+        if paths:
+            return f"Diff: {len(paths)} файлов"
+        return "Diff"
+
+    def _dsh_handle_tool_call(self, event: Dict[str, Any], session_id: Optional[str] = None) -> None:
+        self._dsh_promote_pending_text_to_thought()
+        normalizer = getattr(self, "_dsh_tool_event_normalizer", None)
+        if normalizer is None:
+            return
+        normalized = normalizer.normalize_tool_call(
+            event,
+            session_id=session_id,
+            workspace_dir=self._dsh_tool_workspace_dir(),
+        )
+        self._dsh_normalized_steps[normalized.call_id] = normalized
+        file_path = Path(normalized.file_path) if normalized.file_path else None
         bubble = self._dsh_ensure_bubble()
         if bubble is None:
             return
         try:
-            self._dsh_recorded_steps[call_id] = {
-                "action_text": action_text,
-                "status": "running",
-                "file_path": str(file_path) if file_path else None,
-                "step_key": call_id,
+            self._dsh_recorded_steps[normalized.call_id] = {
+                "action_text": normalized.display_label,
+                "status": normalized.status,
+                "file_path": normalized.file_path,
+                "step_key": normalized.call_id,
             }
             step = bubble.add_step(
-                action_text,
-                status="running",
+                normalized.display_label,
+                status=normalized.status,
                 file_path=file_path,
                 on_run=getattr(self, "_execute_workspace_script", None) if file_path else None,
-                step_key=call_id,
+                step_key=normalized.call_id,
             )
             if step is not None:
-                self._dsh_tool_steps[call_id] = step
+                self._dsh_tool_steps[normalized.call_id] = step
+            self._dsh_configure_step_context(bubble, normalized)
         except Exception as exc:
             logger.debug(f"[DSH-Controller] Не удалось добавить tool-step: {exc}")
 
-    @staticmethod
-    def _dsh_describe_tool(name: str, args: Dict[str, Any]) -> tuple[str, Optional[Path]]:
-        file_path: Optional[Path] = None
-        raw_path = ""
-        for key in ("file_path", "path", "filename", "file"):
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                raw_path = value.strip()
-                break
-        if raw_path:
-            try:
-                candidate = Path(raw_path).expanduser()
-                if not candidate.is_absolute():
-                    from services.sandbox_manager import SandboxManager
-
-                    candidate = SandboxManager.get_workspace_dir() / candidate
-                file_path = candidate.resolve()
-            except Exception:
-                file_path = None
-        if file_path is not None:
-            return f"{name} · {file_path.name}", file_path
-        command = str(args.get("command") or args.get("cmd") or "").strip()
-        if command:
-            first_line = command.splitlines()[0].strip()
-            if len(first_line) > 60:
-                first_line = first_line[:57] + "..."
-            return f"{name} · {first_line}", None
-        return name, None
-
-    def _dsh_handle_tool_result(self, data: Dict[str, Any]) -> None:
-        message = data.get("message") if isinstance(data.get("message"), dict) else {}
-        call_id = str(
-            data.get("callId")
-            or message.get("toolCallId")
-            or (message.get("source") or {}).get("callId")
-            or ""
+    def _dsh_handle_tool_result(self, event: Dict[str, Any], session_id: Optional[str] = None) -> None:
+        normalizer = getattr(self, "_dsh_tool_event_normalizer", None)
+        if normalizer is None:
+            return
+        normalized = normalizer.normalize_tool_result(
+            event,
+            session_id=session_id,
+            workspace_dir=self._dsh_tool_workspace_dir(),
         )
-        is_error = bool(message.get("isError"))
-        output = self._dsh_message_text(message)
-        final_step_status = "error" if is_error else "completed"
-        if call_id in self._dsh_recorded_steps:
-            self._dsh_recorded_steps[call_id]["status"] = final_step_status
-        step = self._dsh_tool_steps.get(call_id)
+        self._dsh_normalized_steps[normalized.call_id] = normalized
+        if normalized.call_id in self._dsh_recorded_steps:
+            self._dsh_recorded_steps[normalized.call_id]["status"] = normalized.status
+        step = self._dsh_tool_steps.get(normalized.call_id)
         if step is not None:
             try:
-                step.set_status(final_step_status)
+                step.set_status(normalized.status)
             except Exception:
                 pass
-        call_info = self._dsh_tool_calls.get(call_id) or {}
-        tool_name = str(call_info.get("name") or "")
         shell_tools = ("pwsh", "powershell", "bash", "shell", "terminal")
-        if output and (is_error or tool_name in shell_tools):
-            bubble = self._dsh_ensure_bubble()
-            if bubble is not None:
-                try:
-                    bubble.add_console_spoiler(
-                        title=("Ошибка: " if is_error else "") + (tool_name or "Инструмент"),
-                        output=output,
-                        is_error=is_error,
-                        return_code=1 if is_error else 0,
-                    )
-                except Exception:
-                    pass
+        tool_name_lower = normalized.tool_name.strip().lower()
+        bubble = getattr(self, "_dsh_bubble", None)
+        if bubble is not None:
+            self._dsh_configure_step_context(bubble, normalized)
 
-    @staticmethod
-    def _dsh_message_text(message: Dict[str, Any]) -> str:
-        content = message.get("content") if isinstance(message.get("content"), list) else []
-        parts = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(str(block.get("text") or ""))
-        return "\n".join(part for part in parts if part).strip()
+        has_diffs = bool(normalized.diffs)
+        needs_block = has_diffs or (
+            bool(normalized.output_text)
+            and (normalized.is_error or tool_name_lower in shell_tools)
+        )
+        if not needs_block:
+            return
+        bubble = self._dsh_ensure_bubble()
+        if bubble is None:
+            return
+
+        if has_diffs:
+            try:
+                self._dsh_add_console_spoiler(
+                    bubble,
+                    title=self._dsh_diff_title(normalized),
+                    output=self._dsh_format_diffs(normalized.diffs),
+                    is_error=normalized.stopped,
+                    return_code=1 if normalized.stopped else 0,
+                    step_key=normalized.call_id,
+                )
+            except Exception:
+                logger.exception(
+                    "[DSH-Controller] Не удалось добавить diff-блок для call_id=%r (step_key=%r)",
+                    normalized.call_id,
+                    normalized.call_id,
+                )
+
+        partial_diff_suppressed = (
+            normalized.stopped
+            and has_diffs
+            and tool_name_lower == "apply_patch"
+        )
+        if (
+            normalized.output_text
+            and (normalized.is_error or tool_name_lower in shell_tools)
+            and not partial_diff_suppressed
+        ):
+            try:
+                return_code = (
+                    normalized.exit_code
+                    if normalized.exit_code is not None
+                    else (1 if normalized.is_error else 0)
+                )
+                title = (
+                    ("Ошибка: " if normalized.is_error else "")
+                    + (normalized.tool_name or "Инструмент")
+                )
+                if normalized.stopped and tool_name_lower == "apply_patch":
+                    names = self._dsh_short_path_names(normalized.affected_paths)
+                    if names:
+                        title += f" ({names})"
+                self._dsh_add_console_spoiler(
+                    bubble,
+                    title=title,
+                    output=normalized.output_text,
+                    is_error=normalized.is_error,
+                    return_code=return_code,
+                    step_key=normalized.call_id,
+                )
+            except Exception:
+                logger.exception(
+                    "[DSH-Controller] Не удалось добавить консольный блок для call_id=%r (step_key=%r)",
+                    normalized.call_id,
+                    normalized.call_id,
+                )
 
     def _dsh_build_fallback_summary(
         self,
@@ -938,7 +1242,12 @@ class DshEngineerControllerMixin:
         steps = list(self._dsh_recorded_steps.values())
         if not steps:
             return header
-        status_icons = {"completed": "✓", "error": "⚠️", "running": "⏳ (прерван)"}
+        status_icons = {
+            "completed": "✓",
+            "error": "⚠️",
+            "cancelled": "⏹",
+            "running": "⏳ (прерван)",
+        }
         lines = [header, "", "Шаги выполнения:"]
         for st in steps:
             st_status = str(st.get("status") or "completed")
@@ -964,6 +1273,11 @@ class DshEngineerControllerMixin:
         bubble = getattr(self, "_dsh_bubble", None)
         if reason_kind in ("error", "aborted"):
             self._dsh_turn_failed = True
+            self._dsh_finalize_pending_steps(
+                "cancelled"
+                if reason_kind == "aborted" or getattr(self, "_dsh_cancel_requested", False)
+                else "error"
+            )
             logger.info(
                 f"[DSH-Controller] turn/end failed reason={reason_kind} stopReason={stop_reason or '-'} "
                 f"usage={usage} blocks={stats} steps={len(self._dsh_recorded_steps)}"
@@ -1048,6 +1362,12 @@ class DshEngineerControllerMixin:
         cancelled = bool(result.get("cancelled")) or self._dsh_cancel_requested
         error = str(result.get("error") or "").strip()
         if cancelled or error:
+            self._dsh_ignore_events = True
+        if cancelled:
+            self._dsh_finalize_pending_steps("cancelled")
+        elif error:
+            self._dsh_finalize_pending_steps("error")
+        if cancelled or error:
             bubble = self._dsh_ensure_bubble()
             if bubble is not None:
                 try:
@@ -1078,6 +1398,9 @@ class DshEngineerControllerMixin:
     def _cancel_dsh_engineer(self) -> None:
         self._ensure_dsh_state()
         self._dsh_cancel_requested = True
+        self._dsh_ignore_events = True
+        self._dsh_close_active_turn()
+        self._dsh_finalize_pending_steps("cancelled")
         self._dsh_cancel_pending_host_requests()
         with self._dsh_runtime_lock:
             runtime = self._dsh_runtime
@@ -1099,6 +1422,9 @@ class DshEngineerControllerMixin:
     def _stop_dsh_engineer_runtime(self, *, synchronous: bool = False) -> None:
         self._ensure_dsh_state()
         self._dsh_cancel_requested = True
+        self._dsh_ignore_events = True
+        self._dsh_close_active_turn()
+        self._dsh_finalize_pending_steps("cancelled")
         self._dsh_cancel_pending_host_requests()
         with self._dsh_runtime_lock:
             runtime = self._dsh_runtime

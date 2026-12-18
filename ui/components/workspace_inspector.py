@@ -636,12 +636,22 @@ class WorkspaceInspectorWidget(CardWidget):
 
         menu.exec(self.file_name_lbl.mapToGlobal(pos))
 
-    def open_file(self, file_path: Path):
+    def open_file(self, file_path: Path, line: Optional[int] = None):
         self.active_file_path = file_path
         self.file_name_lbl.setText(f"📄 {file_path.name}")
         self.file_name_lbl.setStyleSheet("color: #94A3B8; font-weight: bold;")
         self.is_dirty = False
         self._reload_active_file()
+        if line is not None:
+            try:
+                block = self.editor.document().findBlockByNumber(max(0, int(line) - 1))
+                if block.isValid():
+                    cursor = self.editor.textCursor()
+                    cursor.setPosition(block.position())
+                    self.editor.setTextCursor(cursor)
+                    self.editor.ensureCursorVisible()
+            except Exception:
+                pass
 
     def _reload_active_file(self):
         if not self.active_file_path or not self.active_file_path.is_file():

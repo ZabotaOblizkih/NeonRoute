@@ -1,4 +1,4 @@
-﻿import os
+import os
 import sys
 from pathlib import Path
 
@@ -70,10 +70,15 @@ def run_check():
     thought_saved = (win.synced[-1].get("thought") or {}).get("content", "")
     worker_spoiler = b._thought_spoilers.get("worker")
     in_steps_body = (worker_spoiler is not None) and (b.steps_body_layout.indexOf(worker_spoiler) >= 0)
+    in_thoughts_layout = (
+        worker_spoiler is not None
+        and b.thoughts_layout.indexOf(worker_spoiler) >= 0
+    )
 
     print("summary =", repr(summary))
     print("thought_saved =", repr(thought_saved))
     print("worker_spoiler_in_steps_body =", in_steps_body)
+    print("worker_spoiler_in_thoughts_layout =", in_thoughts_layout)
 
     # Проверяем сворачивание вместе с шагами:
     b.toggle_steps_spoiler()  # -> _steps_collapsed = True
@@ -88,10 +93,14 @@ def run_check():
         errors.append("FAIL: финальный ответ отсутствует в summary")
     if "Давайте посмотрим" not in thought_saved or "Ах! Вы видите" not in thought_saved:
         errors.append("FAIL: промежуточный ход модели не попал в thought")
-    if not in_steps_body:
-        errors.append("FAIL: ThoughtSpoilerWidget находится вне steps_body_layout (не сворачивается с шагами)")
-    if worker_spoiler is not None and worker_spoiler.isVisibleTo(b):
-        errors.append("FAIL: ThoughtSpoilerWidget остался видимым после сворачивания шагов")
+    if in_steps_body:
+        errors.append("FAIL: ThoughtSpoilerWidget всё ещё внутри steps_body_layout")
+    if not in_thoughts_layout:
+        errors.append("FAIL: ThoughtSpoilerWidget не находится в независимом thoughts_layout")
+    if worker_spoiler is not None and not worker_spoiler.isVisibleTo(b):
+        errors.append("FAIL: ThoughtSpoilerWidget скрылся вместе со сворачиванием шагов")
+    if b.thoughts_container.isHidden():
+        errors.append("FAIL: Контейнер мыслей скрыт после сворачивания шагов")
 
     if errors:
         print("\n".join(errors))
