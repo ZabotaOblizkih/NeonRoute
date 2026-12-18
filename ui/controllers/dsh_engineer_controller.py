@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import uuid
+
+from services.thought_stream_parser import ThoughtStreamParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -46,6 +49,7 @@ class DshEngineerControllerMixin:
         self._dsh_stream_target_text: str = ""
         self._dsh_stream_rendered_len: int = 0
         self._dsh_stream_timer: Optional[QTimer] = None
+        self._dsh_thought_parser = ThoughtStreamParser()
         self._dsh_started_sessions: set[str] = set()
         self._dsh_pending_host_requests: Dict[str, Dict[str, Any]] = {}
         self._dsh_pending_host_lock = threading.Lock()
@@ -427,6 +431,13 @@ class DshEngineerControllerMixin:
                 logger.debug(
                     f"[DSH-Diag] assistant/message blocks={b_types} msg_keys={list(message.keys())} stream={is_stream!r}"
                 )
+                has_tool_call = any(
+                    isinstance(b, dict) and b.get("type") in ("tool-call", "tool_call", "toolCall")
+                    for b in content
+                ) or bool(message.get("tool_calls"))
+                if has_tool_call:
+                    self._dsh_promote_pending_text_to_thought()
+
                 saw_reasoning = False
                 saw_text = False
                 for block in content:
@@ -444,7 +455,7 @@ class DshEngineerControllerMixin:
                         if chunk.strip() or (is_stream and chunk):
                             saw_text = True
                             self._dsh_turn_stats["text_blocks"] += 1
-                            self._dsh_append_text(chunk, is_stream=is_stream)
+                            self._dsh_route_message_text(chunk, is_stream=is_stream, is_tool_step=has_tool_call)
                     elif block_type in ("tool-call", "tool_call", "toolCall"):
                         self._dsh_turn_stats["tool_call_blocks"] += 1
 
@@ -457,7 +468,7 @@ class DshEngineerControllerMixin:
                     fb_text = str(message.get("text") or "")
                     if fb_text.strip() or (is_stream and fb_text):
                         self._dsh_turn_stats["text_blocks"] += 1
-                        self._dsh_append_text(fb_text, is_stream=is_stream)
+                        self._dsh_route_message_text(fb_text, is_stream=is_stream, is_tool_step=has_tool_call)
 
                 delta = data.get("delta")
                 if isinstance(delta, dict):
@@ -467,9 +478,9 @@ class DshEngineerControllerMixin:
                         self._dsh_append_reasoning(d_reason)
                     d_text = str((delta.get("text") if d_type in (None, "text") else "") or delta.get("content") or "")
                     if d_text:
-                        self._dsh_append_text(d_text, is_stream=True)
+                        self._dsh_route_message_text(d_text, is_stream=True, is_tool_step=has_tool_call)
                 elif isinstance(delta, str) and delta:
-                    self._dsh_append_text(delta, is_stream=True)
+                    self._dsh_route_message_text(delta, is_stream=True, is_tool_step=has_tool_call)
                 return
 
             if event_type == "assistant/live-chunk":
@@ -507,6 +518,7 @@ class DshEngineerControllerMixin:
         self._dsh_stream_logged_start = False
         self._dsh_stream_target_text = ""
         self._dsh_stream_rendered_len = 0
+        self._dsh_thought_parser = ThoughtStreamParser()
         timer = getattr(self, "_dsh_stream_timer", None)
         if timer is not None:
             try:
@@ -574,8 +586,14 @@ class DshEngineerControllerMixin:
                 chunk_to_append = text_s[len(prev_s):]
                 self._dsh_reasoning_text = text
             else:
-                sep = "\n" if not prev.endswith(("\n", " ")) and not text.startswith("\n") else ""
-                self._dsh_reasoning_text = f"{prev}{sep}{text}"
+                if not prev.endswith("\n") and not text.startswith("\n"):
+                    sep = "\n\n"
+                elif prev.endswith("\n") and not prev.endswith("\n\n") and not text.startswith("\n"):
+                    sep = "\n"
+                else:
+                    sep = ""
+                chunk_to_append = f"{sep}{text}"
+                self._dsh_reasoning_text = f"{prev}{chunk_to_append}"
         if not chunk_to_append:
             return
         bubble = self._dsh_ensure_bubble()
@@ -637,11 +655,113 @@ class DshEngineerControllerMixin:
         except Exception as exc:
             logger.debug(f"[DSH-Controller] Ошибка шага стриминга: {exc}")
 
+    @staticmethod
+    def _dsh_extract_think_tags(text: str) -> tuple[str, str]:
+        if not text:
+            return "", ""
+        if not re.search(r"<(?:/?(?:think|thought|reasoning|analyze)|\|channel>)|<channel\|>", text, re.IGNORECASE):
+            return "", text
+        thoughts: List[str] = []
+
+        def _collect(m):
+            inner = (m.group(2) or "").strip()
+            if inner:
+                thoughts.append(inner)
+            return ""
+
+        clean = re.sub(r"<(think|thought|reasoning|analyze)>([\s\S]*?)(?:</\1>|$)", _collect, text, flags=re.IGNORECASE)
+        clean = re.sub(r"^([\s\S]*?)</(?:think|thought|reasoning|analyze)>", lambda m: (thoughts.append(m.group(1).strip()) or "") if (m.group(1) or "").strip() else "", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"<\|channel>(?:thought|analysis)([\s\S]*?)(?:<channel\|>|<\|channel>(?:response|final)|$)", lambda m: (thoughts.append(m.group(1).strip()) or "") if (m.group(1) or "").strip() else "", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"</?(?:think|thought|reasoning|analyze)>|<\|channel>(?:thought|analysis|response|final)|<channel\|>", "", clean, flags=re.IGNORECASE)
+        return "\n\n".join(t for t in thoughts if t), clean
+
+    def _dsh_route_message_text(self, text: str, is_stream: bool = False, is_tool_step: bool = False) -> None:
+        if not text:
+            return
+        if is_tool_step:
+            thought_part, clean_part = self._dsh_extract_think_tags(text)
+            if thought_part.strip():
+                self._dsh_append_reasoning(thought_part)
+            if clean_part.strip():
+                self._dsh_append_reasoning(clean_part)
+            return
+        if not is_stream:
+            thought_part, clean_part = self._dsh_extract_think_tags(text)
+            if thought_part.strip():
+                self._dsh_append_reasoning(thought_part)
+            if clean_part.strip():
+                self._dsh_append_text(clean_part, is_stream=False)
+            return
+        self._dsh_append_text(text, is_stream=True)
+
+    def _dsh_promote_pending_text_to_thought(self) -> None:
+        timer = getattr(self, "_dsh_stream_timer", None)
+        if timer is not None:
+            try:
+                if timer.isActive():
+                    timer.stop()
+            except Exception:
+                pass
+        parser = getattr(self, "_dsh_thought_parser", None)
+        leftover_thought = ""
+        leftover_normal = ""
+        if parser is not None and getattr(parser, "buffer", ""):
+            if parser.state.name == "IN_THINK":
+                leftover_thought = parser.buffer
+            else:
+                leftover_normal = parser.buffer
+            parser.buffer = ""
+        pending = (getattr(self, "_dsh_stream_target_text", "") or getattr(self, "_dsh_final_text", "") or "") + leftover_normal
+        pending_clean = pending.strip()
+        self._dsh_stream_target_text = ""
+        self._dsh_final_text = ""
+        self._dsh_stream_rendered_len = 0
+        self._dsh_thought_parser = ThoughtStreamParser()
+
+        bubble = getattr(self, "_dsh_bubble", None)
+        if bubble is not None and (pending_clean or getattr(bubble, "raw_text", "")):
+            try:
+                bubble.raw_text = ""
+                bubble.original_text = ""
+                if hasattr(bubble, "_set_summary_text"):
+                    bubble._set_summary_text("")
+                if hasattr(bubble, "_update_bubble_geometry"):
+                    bubble._update_bubble_geometry()
+            except Exception:
+                pass
+
+        if leftover_thought.strip():
+            self._dsh_append_reasoning(leftover_thought.strip())
+        if pending_clean:
+            self._dsh_append_reasoning(pending_clean)
+
     def _dsh_append_text(self, text: str, is_stream: bool = False) -> None:
         if is_stream:
             if not text:
                 return
             prev = getattr(self, "_dsh_stream_target_text", "") or ""
+            parser = getattr(self, "_dsh_thought_parser", None)
+            if parser is not None and (
+                getattr(parser, "buffer", "")
+                or getattr(parser.state, "name", "") == "IN_THINK"
+                or "<" in text
+            ):
+                feed_input = text[len(prev):] if (prev and text.startswith(prev)) else text
+                if prev and text == prev:
+                    return
+                events = parser.feed(feed_input)
+                normal_parts: List[str] = []
+                for ev_type, ev_val in events:
+                    if ev_type == "thought_chunk" and ev_val:
+                        self._dsh_append_reasoning(ev_val, is_delta=True)
+                    elif ev_type == "end_think":
+                        self._dsh_finalize_thought()
+                    elif ev_type == "normal_chunk" and ev_val:
+                        normal_parts.append(ev_val)
+                if not normal_parts:
+                    return
+                text = "".join(normal_parts)
+
             if not prev:
                 merged_target = text
             elif text.startswith(prev):
@@ -672,6 +792,7 @@ class DshEngineerControllerMixin:
         if not timer.isActive():
             timer.start()
         self._dsh_flush_stream_step(force=False)
+
     def _dsh_finalize_thought(self) -> None:
         bubble = getattr(self, "_dsh_bubble", None)
         if bubble is None:
@@ -682,6 +803,7 @@ class DshEngineerControllerMixin:
             pass
 
     def _dsh_handle_tool_call(self, data: Dict[str, Any]) -> None:
+        self._dsh_promote_pending_text_to_thought()
         call_id = str(data.get("callId") or "")
         name = str(data.get("name") or "tool")
         arguments = data.get("arguments")
@@ -852,6 +974,15 @@ class DshEngineerControllerMixin:
                 except Exception:
                     pass
             return
+        parser = getattr(self, "_dsh_thought_parser", None)
+        if parser is not None and getattr(parser, "buffer", ""):
+            leftover = parser.buffer
+            parser.buffer = ""
+            if getattr(parser.state, "name", "") == "IN_THINK":
+                self._dsh_append_reasoning(leftover, is_delta=True)
+            else:
+                self._dsh_stream_target_text = (getattr(self, "_dsh_stream_target_text", "") or "") + leftover
+                self._dsh_final_text = self._dsh_stream_target_text
         if hasattr(self, "_dsh_flush_stream_step"):
             self._dsh_flush_stream_step(force=True)
 

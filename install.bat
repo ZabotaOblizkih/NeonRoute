@@ -165,7 +165,7 @@ if defined SKIP_VOICE (
 
 :: 8b. Check and install DeepSeek Harness CLI (@deepseek-ai/dsh)
 echo.
-echo [7/7] Checking DeepSeek Harness CLI (@deepseek-ai/dsh)...
+echo [7/7] Checking DeepSeek Harness CLI @deepseek-ai/dsh...
 set "SKIP_DSH="
 if "%1"=="--skip-dsh" set "SKIP_DSH=1"
 if "%2"=="--skip-dsh" set "SKIP_DSH=1"

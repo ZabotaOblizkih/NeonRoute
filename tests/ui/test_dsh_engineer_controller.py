@@ -194,7 +194,12 @@ def test_dsh_events_render_through_existing_widget_api():
     )
 
     assert bubble.reasoning_created
-    assert bubble.reasoning_chunks == [("worker", "plan")]
+    # Промежуточная реплика модели перед tool/call уходит в thought-спойлер,
+    # а не в итоговый ответ (см. scripts/test_dsh_steps_thoughts_stand.py).
+    assert bubble.reasoning_chunks == [
+        ("worker", "plan"),
+        ("worker", "\n\nНачинаю работу."),
+    ]
     assert bubble.thought_finalized
     assert len(bubble.step_calls) == 1
     assert bubble.step_calls[0]["step_key"] == "call-1"
@@ -205,10 +210,13 @@ def test_dsh_events_render_through_existing_widget_api():
     assert bubble.step_calls[0]["action_text"].startswith("read")
     assert bubble.completed
     assert window.synced
-    assert window.synced[-1]["content"] == "Начинаю работу.\nГотово."
+    # В итоговый ответ попадает только финальный текст после инструментов.
+    assert window.synced[-1]["content"] == "Готово."
     assert window.synced[-1]["replace_last"] is True
     assert window.synced[-1]["mode"] == "assistant"
-    assert bubble.summary == "Начинаю работу.\nГотово."
+    assert window.synced[-1]["thought"]["content"] == "plan\n\nНачинаю работу."
+    assert window.synced[-1]["thought"]["phase"] == "worker"
+    assert bubble.summary == "Готово."
 
 
 def test_dsh_text_tool_tags_are_not_parsed_as_tool_calls():

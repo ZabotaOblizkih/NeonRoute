@@ -56,12 +56,16 @@ russian.TaskDownloadLlama=Скачать движок llama-server.exe (для �
 english.TaskDownloadLlama=Download llama-server.exe engine (for local LLMs)
 russian.TaskDownloadVoice=Установить голосовой контур (CPU PyTorch, Silero TTS v5, Whisper, FFmpeg)
 english.TaskDownloadVoice=Install voice stack (CPU PyTorch, Silero TTS v5, Whisper, FFmpeg)
-russian.StatusInstallDeps=Этап 1/3: Установка зависимостей Python (requirements.txt)...
-english.StatusInstallDeps=Step 1/3: Installing Python dependencies (requirements.txt)...
-russian.StatusDownloadLlama=Этап 2/3: Загрузка движка llama-server.exe...
-english.StatusDownloadLlama=Step 2/3: Downloading llama-server.exe engine...
-russian.StatusDownloadVoice=Этап 3/3: Загрузка голосового стека и моделей (Silero TTS v5 / Whisper / FFmpeg)...
-english.StatusDownloadVoice=Step 3/3: Downloading voice stack & models (Silero TTS v5 / Whisper / FFmpeg)...
+russian.TaskDownloadDsh=Установить CLI @deepseek-ai/dsh (режим «Инженер»)
+english.TaskDownloadDsh=Install @deepseek-ai/dsh CLI (Engineer mode)
+russian.StatusInstallDeps=Этап 1/4: Установка зависимостей Python (requirements.txt)...
+english.StatusInstallDeps=Step 1/4: Installing Python dependencies (requirements.txt)...
+russian.StatusDownloadLlama=Этап 2/4: Загрузка движка llama-server.exe...
+english.StatusDownloadLlama=Step 2/4: Downloading llama-server.exe engine...
+russian.StatusDownloadVoice=Этап 3/4: Загрузка голосового стека и моделей (Silero TTS v5 / Whisper / FFmpeg)...
+english.StatusDownloadVoice=Step 3/4: Downloading voice stack & models (Silero TTS v5 / Whisper / FFmpeg)...
+russian.StatusDownloadDsh=Этап 4/4: Установка CLI @deepseek-ai/dsh...
+english.StatusDownloadDsh=Step 4/4: Installing @deepseek-ai/dsh CLI...
 russian.StatusCanceling=Отмена установки и остановка процессов...
 english.StatusCanceling=Canceling installation and stopping background processes...
 russian.StepErrBody=Не удалось выполнить шаг:%n%1%n%nКод возврата: %2%nЛог установки: %3%n%nПоследние строки лога:%n%4%n%nНажмите «Повтор», чтобы повторить шаг, «Пропустить», чтобы продолжить без этого компонента, или «Прервать» для отмены.
@@ -78,6 +82,8 @@ russian.SummaryLlamaLabel=Движок LLM (llama-server.exe)
 english.SummaryLlamaLabel=LLM Engine (llama-server.exe)
 russian.SummaryVoiceLabel=Голосовой контур (Silero / Whisper / FFmpeg)
 english.SummaryVoiceLabel=Voice stack (Silero / Whisper / FFmpeg)
+russian.SummaryDshLabel=CLI @deepseek-ai/dsh (режим «Инженер»)
+english.SummaryDshLabel=@deepseek-ai/dsh CLI (Engineer mode)
 russian.StateOk=Установлено / Загружено
 english.StateOk=Installed / Downloaded
 russian.StateNotSelected=Не выбрано
@@ -93,6 +99,7 @@ english.SummaryHintLog=Full install log: %1
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "download_llama"; Description: "{cm:TaskDownloadLlama}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "download_voice"; Description: "{cm:TaskDownloadVoice}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "download_dsh"; Description: "{cm:TaskDownloadDsh}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [InstallDelete]
 ; Clean code and embedded runtime before upgrading over an existing installation.
@@ -165,13 +172,16 @@ var
   DepsStatus: Integer;
   LlamaStatus: Integer;
   VoiceStatus: Integer;
+  DshStatus: Integer;
   DepsNote: string;
   LlamaNote: string;
   VoiceNote: string;
+  DshNote: string;
   IsFreshInstall: Boolean;
   HadTargetDir: Boolean;
   IsRunningPostStep: Boolean;
   CancelRequested: Boolean;
+  StepAbortedByUser: Boolean;
   OrigCancelOnClick: TNotifyEvent;
 
 procedure CustomCancelButtonClick(Sender: TObject);
@@ -200,13 +210,16 @@ begin
   DepsStatus := 0;
   LlamaStatus := 0;
   VoiceStatus := 0;
+  DshStatus := 0;
   DepsNote := '';
   LlamaNote := '';
   VoiceNote := '';
+  DshNote := '';
   IsFreshInstall := False;
   HadTargetDir := False;
   IsRunningPostStep := False;
   CancelRequested := False;
+  StepAbortedByUser := False;
   OrigCancelOnClick := WizardForm.CancelButton.OnClick;
   WizardForm.CancelButton.OnClick := @CustomCancelButtonClick;
 end;
@@ -389,6 +402,7 @@ begin
   Result := True;
   StepStatus := 0;
   StepNote := '';
+  StepAbortedByUser := False;
   ProgressFile := AppDir + '\logs\install_progress.txt';
   DoneFile := AppDir + '\logs\install_done.txt';
   PidFile := AppDir + '\logs\install_pid.txt';
@@ -512,6 +526,7 @@ begin
     begin
       StepStatus := 2;
       StepNote := LastLine;
+      StepAbortedByUser := True;
       Result := False;
       Exit;
     end;
@@ -581,6 +596,28 @@ begin
     VoiceStatus := 0;
   end;
 
+  // Step 4: Optional DeepSeek Harness CLI (@deepseek-ai/dsh) for Engineer mode.
+  // Unlike llama/voice, a failure here is non-fatal (parity with install.bat):
+  // the installation continues and the summary reports the component as skipped.
+  if WizardIsTaskSelected('download_dsh') then
+  begin
+    if not RunSetupStep('dsh', CustomMessage('StatusDownloadDsh'), 100, PythonExe, SetupScript, AppDir, LogFile, DshStatus, DshNote) then
+    begin
+      if CancelRequested then
+      begin
+        RollbackAfterCancel(AppDir);
+        Abort;
+      end;
+      if StepAbortedByUser then
+        Abort;
+      DshStatus := 2;
+    end;
+  end
+  else
+  begin
+    DshStatus := 0;
+  end;
+
   WizardForm.ProgressGauge.Position := 100;
   WizardForm.Repaint;
 end;
@@ -612,13 +649,14 @@ begin
   begin
     AppDir := ExpandConstant('{app}');
     LogFile := AppDir + '\logs\install.log';
-    HasMissingOrSkipped := (DepsStatus = 2) or (LlamaStatus <> 1) or (VoiceStatus <> 1);
+    HasMissingOrSkipped := (DepsStatus = 2) or (LlamaStatus <> 1) or (VoiceStatus <> 1) or (DshStatus <> 1);
 
     SummaryText :=
       CustomMessage('SummaryHeader') + #13#10 + #13#10 +
       FormatComponentLine(CustomMessage('SummaryDepsLabel'), DepsStatus, DepsNote) + #13#10 +
       FormatComponentLine(CustomMessage('SummaryLlamaLabel'), LlamaStatus, LlamaNote) + #13#10 +
-      FormatComponentLine(CustomMessage('SummaryVoiceLabel'), VoiceStatus, VoiceNote);
+      FormatComponentLine(CustomMessage('SummaryVoiceLabel'), VoiceStatus, VoiceNote) + #13#10 +
+      FormatComponentLine(CustomMessage('SummaryDshLabel'), DshStatus, DshNote);
 
     if HasMissingOrSkipped then
       SummaryText := SummaryText + #13#10 + #13#10 + FmtMessage(CustomMessage('SummaryHintSkipped'), [LogFile])

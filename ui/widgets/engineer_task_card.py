@@ -907,17 +907,26 @@ class EngineerTaskCardWidget(QWidget):
             self._thought_spoilers = {}
 
         if phase_key not in self._thought_spoilers:
-            spoiler = ThoughtSpoilerWidget(self.card)
+            parent_box = getattr(self, "steps_body_widget", None) or self.card
+            spoiler = ThoughtSpoilerWidget(parent_box)
             if phase_key == "architect":
                 spoiler.title_lbl.setText("Ход мыслей · Архитектор")
             else:
                 spoiler.title_lbl.setText("Ход мыслей · Инженер")
 
-            idx = self.card_layout.indexOf(self.files_container)
-            if idx >= 0:
-                self.card_layout.insertWidget(idx, spoiler)
+            if hasattr(self, "steps_body_layout") and self.steps_body_layout is not None:
+                insert_idx = 0
+                if phase_key == "worker" and "architect" in self._thought_spoilers:
+                    arch_idx = self.steps_body_layout.indexOf(self._thought_spoilers["architect"])
+                    if arch_idx >= 0:
+                        insert_idx = arch_idx + 1
+                self.steps_body_layout.insertWidget(insert_idx, spoiler)
             else:
-                self.card_layout.addWidget(spoiler)
+                idx = self.card_layout.indexOf(self.files_container)
+                if idx >= 0:
+                    self.card_layout.insertWidget(idx, spoiler)
+                else:
+                    self.card_layout.addWidget(spoiler)
             self._thought_spoilers[phase_key] = spoiler
         else:
             spoiler = self._thought_spoilers[phase_key]
@@ -929,6 +938,12 @@ class EngineerTaskCardWidget(QWidget):
                 spoiler.set_collapsed(False)
 
         spoiler.setVisible(True)
+        if hasattr(self, "steps_body_widget") and self.steps_body_widget is not None:
+            self.steps_body_widget.setVisible(not getattr(self, "_steps_collapsed", False))
+        if hasattr(self, "_refresh_steps_spoiler_meta"):
+            self._refresh_steps_spoiler_meta()
+        if hasattr(self, "files_container") and self.files_container is not None:
+            self.files_container.setVisible(True)
         return spoiler
 
     def append_thought_chunk(self, chunk: str, phase: str = "architect"):

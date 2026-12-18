@@ -1,5 +1,19 @@
 # История изменений и релизов NeonRoute
 
+Установщик
+install.bat — L168
+
+Из некавыченного echo убраны круглые скобки: echo [7/7] Checking DeepSeek Harness CLI @deepseek-ai/dsh... → test_batch_files_hygiene зелёный, вывод в cmd не изменился.
+installer/NeonRoute.iss — полная интеграция шага DSH в Setup.exe:
+
+[CustomMessages]: TaskDownloadDsh, StatusDownloadDsh, SummaryDshLabel для ru/en; нумерация этапов 1/4 … 4/4 (L59-L72).
+[Tasks]: download_dsh включён по умолчанию (флаг unchecked снят), пользователь может снять галочку (L102).
+[Code]: переменные DshStatus/DshNote, флаг StepAbortedByUser (L175-L184, L222).
+RunSetupStep: сброс флага при старте и установка при явном выборе «Прервать» (L405, L529).
+CurStepChanged: шаг 4 RunSetupStep('dsh', ...) — нефатальный (паритет с install.bat): отмена → rollback + abort; явное «Прервать» → abort; любой другой сбой → DshStatus = 2, установка продолжается (L598-L618).
+wpFinished: строка DSH в сводке и учёт в HasMissingOrSkipped (L655-L662).
+
+
 Патчлог: переход NeonRoute на автономный @deepseek-ai/dsh (0.3.0-rc.3)
 1. Рантайм DSH (services/dsh_agent_runtime.py)
 
