@@ -280,12 +280,24 @@ class ContextSnapshot:
     other_tokens: Optional[int] = None
     breakdown_source: str = "estimate"
     captured_at: float = field(default_factory=time.time)
+    # The configured limit and the context actually used by the loaded model can
+    # differ (llama-server runs at max(target_ctx, loaded_ctx)).  Keep both so the
+    # card can show the mismatch instead of silently presenting a stale target.
+    limit_source: str = "unknown"
+    runtime_limit_tokens: Optional[int] = None
 
     @property
     def percent_used(self) -> Optional[float]:
         if self.limit_tokens <= 0:
             return None
         return (self.used_tokens / float(self.limit_tokens)) * 100.0
+
+    @property
+    def has_limit_mismatch(self) -> bool:
+        runtime = self.runtime_limit_tokens
+        if runtime is None or runtime <= 0:
+            return False
+        return self.limit_tokens > 0 and int(runtime) != int(self.limit_tokens)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -308,6 +320,8 @@ class ContextSnapshot:
                 other_tokens=_safe_int(raw.get("other_tokens")),
                 breakdown_source=str(raw.get("breakdown_source") or "estimate"),
                 captured_at=_safe_float(raw.get("captured_at"), time.time()) or time.time(),
+                limit_source=str(raw.get("limit_source") or "unknown"),
+                runtime_limit_tokens=_safe_int(raw.get("runtime_limit_tokens")),
             )
         except Exception:
             return None
@@ -434,6 +448,7 @@ class SessionMetrics:
 
     @property
     def cache_hit_rate(self) -> Optional[float]:
+        """Mirror of the live cache state; cache is runtime-only and cleared on load."""
         cache = self.last_turn.cache if self.last_turn is not None else None
         if cache is not None and cache.source == "server_usage":
             return cache.hit_rate
@@ -487,6 +502,12 @@ class SessionMetrics:
                     raw.get("schema_version"),
                 )
                 return cls(session_id=sid)
+            last_turn = TurnMetrics.from_dict(raw.get("last_turn"))
+            # KV/prefix-cache state belongs to the live server process and must
+            # not survive a restart/session reload.  The aggregate token counters
+            # remain persisted, but the last-turn cache rate is invalidated.
+            if last_turn is not None and last_turn.cache is not None:
+                last_turn = replace(last_turn, cache=None)
             return cls(
                 schema_version=SESSION_METRICS_SCHEMA_VERSION,
                 session_id=str(raw.get("session_id") or sid),
@@ -501,7 +522,7 @@ class SessionMetrics:
                 total_completion_tokens=max(0, _safe_int(raw.get("total_completion_tokens"), 0) or 0),
                 total_cached_tokens=max(0, _safe_int(raw.get("total_cached_tokens"), 0) or 0),
                 last_updated_at=_safe_float(raw.get("last_updated_at")),
-                last_turn=TurnMetrics.from_dict(raw.get("last_turn")),
+                last_turn=last_turn,
                 last_context=ContextSnapshot.from_dict(raw.get("last_context")),
             )
         except Exception as exc:
@@ -519,6 +540,7 @@ class TelemetryContext:
     purpose: str = "dialog"
     is_service: bool = False
     enqueued_at_mono: Optional[float] = None
+    context_limit_source: str = "unknown"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

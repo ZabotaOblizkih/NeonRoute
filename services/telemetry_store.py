@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -153,6 +154,13 @@ class TelemetryStore(QObject):
     ) -> None:
         """Explicitly drops cache metrics; UI displays an em dash, never 0%."""
         with self._lock:
+            def matches(cache: CacheState) -> bool:
+                return (
+                    (session_id is None or cache.session_id == session_id)
+                    and (model_id is None or cache.model_id == model_id)
+                    and (backend_kind is None or cache.backend_kind == backend_kind)
+                )
+
             keys = list(self._cache_by_key.keys())
             for key in keys:
                 ks, km, kb = key
@@ -163,12 +171,19 @@ class TelemetryStore(QObject):
                 ):
                     self._cache_by_key.pop(key, None)
             active = self._cache
-            if active is not None and (
-                (session_id is None or active.session_id == session_id)
-                and (model_id is None or active.model_id == model_id)
-                and (backend_kind is None or active.backend_kind == backend_kind)
-            ):
+            if active is not None and matches(active):
                 self._cache = None
+            # Keep the SessionMetrics mirror in sync with the live cache state:
+            # after invalidation both must report "unknown" instead of a stale
+            # hit rate.
+            last_turn = self._session_metrics.last_turn
+            if last_turn is not None and last_turn.cache is not None and matches(last_turn.cache):
+                self._session_metrics = replace(
+                    self._session_metrics,
+                    last_turn=replace(last_turn, cache=None),
+                )
+            if self._last_turn is not None and self._last_turn.cache is not None and matches(self._last_turn.cache):
+                self._last_turn = replace(self._last_turn, cache=None)
         logger.debug(
             "[TelemetryStore] Cache invalidated (session=%s, model=%s, backend=%s, reason=%s)",
             session_id,

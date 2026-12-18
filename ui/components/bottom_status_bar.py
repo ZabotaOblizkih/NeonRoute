@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -106,6 +107,26 @@ def _fmt_cache_source(source: str) -> str:
         "estimate": "оценка",
         "none": "нет данных",
     }.get(str(source or "none"), str(source or "—"))
+
+
+def _fmt_context_source(source: str) -> str:
+    raw = str(source or "none")
+    label = {
+        "server_usage": "данные сервера",
+        "estimate": "оценка",
+        "none": "нет данных",
+    }.get(raw)
+    return f"{label} ({raw})" if label else raw
+
+
+def _fmt_limit_source(source: str) -> str:
+    raw = str(source or "unknown")
+    label = {
+        "chat_override": "переопределение чата",
+        "mode_config": "конфиг режима",
+        "model_default": "значение модели",
+    }.get(raw)
+    return f"{label} ({raw})" if label else raw
 
 
 class HardwareChip(QFrame):
@@ -311,6 +332,114 @@ class ServiceStatusBadge(QWidget):
         return self.label.text()
 
 
+_METRIC_FLYOUT_QSS = """
+#MetricFlyoutView,
+#MetricFlyoutView QLabel,
+#MetricFlyoutScroll,
+#MetricFlyoutScroll QWidget,
+#MetricFlyoutViewport,
+#MetricFlyoutContent {
+    background-color: transparent;
+    background: transparent;
+}
+"""
+
+
+class ElidedCaptionLabel(CaptionLabel):
+    """CaptionLabel with width-aware elide and the full value in its tooltip."""
+
+    def __init__(self, text: str = "", parent=None):
+        # FluentLabelBase.__init__ is a singledispatchmethod: passing a str
+        # would call ``self.__init__(parent)`` and recurse into this override.
+        self._full_text = ""
+        self._elide_mode = Qt.TextElideMode.ElideRight
+        self._elide_ready = False
+        super().__init__(parent)
+        self.setObjectName("MetricSubtitleLabel")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        self._elide_ready = True
+        self.setFullText(text)
+
+    @property
+    def full_text(self) -> str:
+        return self._full_text
+
+    def setFullText(self, text: str) -> None:  # noqa: N802 (Qt API)
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        if not getattr(self, "_elide_ready", False):
+            return
+        if not self._full_text:
+            super().setText("")
+            return
+        width = max(0, self.contentsRect().width() - 2)
+        if width <= 0:
+            super().setText(self._full_text)
+            return
+        super().setText(
+            self.fontMetrics().elidedText(self._full_text, self._elide_mode, width)
+        )
+
+    def resizeEvent(self, event):  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def changeEvent(self, event):  # noqa: N802 (Qt API)
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self._apply_elide()
+
+
+class MetricScrollArea(QScrollArea):
+    """Scrollable metric body whose height is capped by the anchor screen."""
+
+    _QWIDGETSIZE_MAX = 16777215
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._height_cap: Optional[int] = None
+        self.setObjectName("MetricFlyoutScroll")
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setMinimumHeight(0)
+        viewport = self.viewport()
+        if viewport is not None:
+            viewport.setObjectName("MetricFlyoutViewport")
+
+    def set_height_cap(self, height: Optional[int]) -> None:
+        self._height_cap = None if height is None else max(0, int(height))
+        self.setMaximumHeight(
+            self._QWIDGETSIZE_MAX if self._height_cap is None else self._height_cap
+        )
+        self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        content = self.widget()
+        if content is None:
+            return super().sizeHint()
+        hint = content.sizeHint()
+        viewport_width = self.viewport().width()
+        if viewport_width > 0 and content.layout() is not None:
+            if content.layout().hasHeightForWidth():
+                wrapped = content.layout().heightForWidth(viewport_width)
+                if wrapped and wrapped > 0:
+                    hint.setHeight(wrapped)
+        width = hint.width() + 2 * self.frameWidth()
+        height = hint.height() + 2 * self.frameWidth()
+        if self._height_cap is not None and height > self._height_cap:
+            width += self.verticalScrollBar().sizeHint().width()
+            height = self._height_cap
+        return QSize(width, height)
+
+
 class MetricFlyoutView(FlyoutViewBase):
     """Fluent-карточка с заголовком, строками метрик и footer."""
 
@@ -319,46 +448,83 @@ class MetricFlyoutView(FlyoutViewBase):
     def __init__(self, key: str, payload: Dict[str, Any], parent=None):
         super().__init__(parent)
         self.key = key
-        self.setMinimumWidth(300)
-        self.setMaximumWidth(420)
         self._payload: Dict[str, Any] = {}
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(6)
+        self.setObjectName("MetricFlyoutView")
+        self.setMinimumWidth(300)
+        # No fixed 420 px cap: StatusFlyout applies a cap derived from the
+        # anchor screen before showing, while wordWrap/elide keep content sane.
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setContentsMargins(16, 12, 16, 12)
+        self._root_layout.setSpacing(6)
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
         self.title_label = StrongBodyLabel("", self)
-        self.title_label.setStyleSheet("font-size: 14px;")
+        self.title_label.setObjectName("MetricTitleLabel")
+        self.title_label.setWordWrap(True)
+        self.title_label.setStyleSheet(self._label_style("#E2E8F0", weight=600, size=14))
         header.addWidget(self.title_label, 1)
         self.close_btn = TransparentToolButton(FIF.CLOSE, self)
         self.close_btn.setFixedSize(26, 26)
         self.close_btn.setToolTip("Закрыть (Esc)")
         self.close_btn.clicked.connect(self.close_requested.emit)
         header.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
-        root.addLayout(header)
+        self._root_layout.addLayout(header)
 
-        self.subtitle_label = CaptionLabel("", self)
-        self.subtitle_label.setStyleSheet("color: #94A3B8;")
-        root.addWidget(self.subtitle_label)
+        self.scroll_area = MetricScrollArea(self)
+        self.body = QWidget(self.scroll_area)
+        self.body.setObjectName("MetricFlyoutContent")
+        self.body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        body_layout = QVBoxLayout(self.body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(6)
+        self._body_layout = body_layout
+
+        self.subtitle_label = ElidedCaptionLabel("", self.body)
+        self.subtitle_label.setStyleSheet(self._label_style("#94A3B8"))
+        body_layout.addWidget(self.subtitle_label)
 
         self._grid = QGridLayout()
         self._grid.setContentsMargins(0, 4, 0, 4)
         self._grid.setHorizontalSpacing(18)
         self._grid.setVerticalSpacing(5)
         self._grid.setColumnStretch(1, 1)
-        root.addLayout(self._grid)
+        body_layout.addLayout(self._grid)
 
-        self.footer_label = CaptionLabel("", self)
-        self.footer_label.setStyleSheet("color: #64748B;")
-        root.addWidget(self.footer_label)
+        self.footer_label = CaptionLabel("", self.body)
+        self.footer_label.setObjectName("MetricFooterLabel")
+        self.footer_label.setWordWrap(True)
+        self.footer_label.setStyleSheet(self._label_style("#64748B"))
+        body_layout.addWidget(self.footer_label)
+
+        self.scroll_area.setWidget(self.body)
+        self._root_layout.addWidget(self.scroll_area, 1)
+        self.setStyleSheet(_METRIC_FLYOUT_QSS)
         self.set_payload(payload)
+
+    @staticmethod
+    def _label_style(
+        color: str,
+        *,
+        weight: Optional[int] = None,
+        size: Optional[int] = None,
+    ) -> str:
+        parts = [
+            "background-color: transparent;",
+            "background: transparent;",
+            f"color: {color};",
+        ]
+        if weight is not None:
+            parts.append(f"font-weight: {int(weight)};")
+        if size is not None:
+            parts.append(f"font-size: {int(size)}px;")
+        return " ".join(parts)
 
     def set_payload(self, payload: Dict[str, Any]) -> None:
         self._payload = payload if isinstance(payload, dict) else {}
         self.title_label.setText(str(self._payload.get("title") or self.key))
-        self.subtitle_label.setText(str(self._payload.get("subtitle") or ""))
+        self.subtitle_label.setFullText(str(self._payload.get("subtitle") or ""))
         footer = str(self._payload.get("footer") or "")
         self.footer_label.setText(footer)
         self.footer_label.setVisible(bool(footer))
@@ -374,13 +540,44 @@ class MetricFlyoutView(FlyoutViewBase):
                 name, value = row[0], row[1]
             else:
                 name, value = str(row), ""
-            name_label = CaptionLabel(str(name), self)
-            name_label.setStyleSheet("color: #94A3B8;")
-            value_label = BodyLabel(str(value), self)
-            value_label.setStyleSheet("color: #E2E8F0; font-weight: 600;")
+            name_label = CaptionLabel(str(name), self.body)
+            name_label.setObjectName("MetricRowKeyLabel")
+            name_label.setWordWrap(True)
+            name_label.setStyleSheet(self._label_style("#94A3B8"))
+            value_label = BodyLabel(str(value), self.body)
+            value_label.setObjectName("MetricRowValueLabel")
+            value_label.setStyleSheet(self._label_style("#E2E8F0", weight=600))
             value_label.setWordWrap(True)
             self._grid.addWidget(name_label, row_idx, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
             self._grid.addWidget(value_label, row_idx, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        self.body.adjustSize()
+        self.scroll_area.updateGeometry()
+        self.updateGeometry()
+        self.adjustSize()
+
+    def apply_available_size(
+        self,
+        max_width: Optional[int],
+        max_height: Optional[int],
+    ) -> None:
+        """Caps width/height using the anchor screen's availableGeometry()."""
+        if max_width is not None and max_width > 0:
+            self.setMaximumWidth(int(max_width))
+        if max_height is not None:
+            total = max(0, int(max_height))
+            margins = self._root_layout.contentsMargins()
+            spacing = self._root_layout.spacing()
+            header_height = max(self.title_label.sizeHint().height(), self.close_btn.height())
+            body_cap = max(
+                0,
+                total - margins.top() - margins.bottom() - header_height - spacing,
+            )
+            self.scroll_area.set_height_cap(body_cap)
+            self.setMaximumHeight(total)
+        else:
+            self.scroll_area.set_height_cap(None)
+            self.setMaximumHeight(16777215)
+        self.updateGeometry()
         self.adjustSize()
 
 
@@ -420,7 +617,38 @@ class AnchorPullUpFlyoutAnimationManager(PullUpFlyoutAnimationManager):
 class StatusFlyout(Flyout):
     """Flyout с явным закрытием по Esc и размещением над якорем."""
 
+    def _anchor_screen_rect(self, anchor: QWidget):
+        screen = None
+        try:
+            screen = anchor.screen()
+        except Exception:
+            screen = None
+        if screen is None:
+            try:
+                screen = QApplication.screenAt(anchor.mapToGlobal(QPoint(0, 0)))
+            except Exception:
+                screen = None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def _fit_view_to_anchor_screen(self, anchor: QWidget) -> None:
+        rect = self._anchor_screen_rect(anchor)
+        view = self.view
+        if rect is None or not hasattr(view, "apply_available_size"):
+            return
+        margins = self.hBoxLayout.contentsMargins()
+        anchor_top = anchor.mapToGlobal(QPoint(0, 0)).y()
+        max_width = max(0, rect.width() - margins.left() - margins.right())
+        max_height = max(
+            0,
+            anchor_top - rect.top() - margins.top() - margins.bottom() - 4,
+        )
+        view.apply_available_size(max_width, max_height)
+
     def open_above(self, anchor: QWidget) -> None:
+        self._fit_view_to_anchor_screen(anchor)
+        self.adjustSize()
         self.show()
         manager = AnchorPullUpFlyoutAnimationManager(self, anchor)
         self.aniManager = manager
@@ -771,16 +999,22 @@ class BottomStatusBar(QWidget):
             ("Скорость", _fmt_tps(tps)),
             ("Последний ход", _fmt_duration(snapshot.last_turn.total_ms if snapshot.last_turn else None)),
             ("Ожидание очереди", _fmt_duration(metrics.total_queue_wait_ms if metrics.total_queue_wait_ms else None)),
-            ("Шагов модели", _fmt_int(metrics.total_steps)),
-            ("Инструменты", _fmt_duration(metrics.total_tool_ms if metrics.total_tool_ms else None)),
+            ("Шагов модели", _fmt_int(metrics.total_steps if metrics.total_steps else None)),
+            ("Инструменты, время", _fmt_duration(metrics.total_tool_ms if metrics.total_tool_ms else None)),
         ]
         session_payload = {
             "badge": session_badge,
             "title": "Сеанс и скорость",
             "subtitle": f"Сессия {str(snapshot.session_id or '—')[:8]} · revision {revision}",
             "rows": session_rows,
-            "footer": "TTFT и скорость — по завершённым запросам сессии.",
-            "tooltip": "Сеанс: TTFT, скорость, длительность, очередь и шаги",
+            "footer": (
+                "TTFT и скорость — по завершённым запросам. Шаги модели и время "
+                "инструментов показываются только при наличии продюсера; без него «—»."
+            ),
+            "tooltip": (
+                "Сеанс: TTFT, скорость, длительность, очередь, шаги модели "
+                "и время инструментов (только при наличии данных)"
+            ),
         }
 
         # Tokens and KV cache.
@@ -820,38 +1054,88 @@ class BottomStatusBar(QWidget):
             context_badge = "Контекст · —"
             context_rows = [
                 ("Лимит", "—"),
+                ("Загружено у модели", "—"),
                 ("Использовано", "—"),
                 ("Резерв ответа", "—"),
                 ("Свободно", "—"),
                 ("System", "—"),
                 ("История / ход", "—"),
-                ("Источник", "—"),
+                ("Источник лимита", "—"),
+                ("Источник total", "—"),
+                ("Источник слоёв", "—"),
             ]
-            context_source = "—"
+            context_subtitle = f"Total: — · слои: — · revision {revision}"
+            context_footer = "Нет снимка контекста. Свободно = лимит − использовано − резерв."
+            context_tooltip = "Текущий контекст: нет данных"
         else:
             pct = context.percent_used
             pct_text = f"{pct:.0f}%" if pct is not None else "—"
             context_badge = (
                 f"Контекст · {pct_text} · {_fmt_k(context.used_tokens)}/{_fmt_k(context.limit_tokens)}"
             )
-            free_tokens = max(0, context.limit_tokens - context.used_tokens)
+            runtime = context.runtime_limit_tokens
+            has_runtime = runtime is not None and runtime > 0
+            mismatch = context.has_limit_mismatch
+            runtime_text = (
+                f"{_fmt_int(runtime)} ток. ({_fmt_k(runtime)})" if has_runtime else "—"
+            )
+            if has_runtime:
+                if mismatch:
+                    runtime_text += " ≠ лимит настройки"
+                else:
+                    runtime_text += " (= лимит настройки)"
+            free_tokens = max(
+                0,
+                context.limit_tokens - context.used_tokens - context.reserved_output_tokens,
+            )
             context_rows = [
                 ("Лимит", f"{_fmt_int(context.limit_tokens)} ток. ({_fmt_k(context.limit_tokens)})"),
+                ("Загружено у модели", runtime_text),
                 ("Использовано", f"{_fmt_int(context.used_tokens)} ток. ({pct_text})"),
                 ("Резерв ответа", f"{_fmt_int(context.reserved_output_tokens)} ток."),
                 ("Свободно", f"{_fmt_int(free_tokens)} ток."),
                 ("System", _fmt_int(context.system_tokens)),
                 ("История / ход", _fmt_int(context.history_tokens)),
-                ("Источник", "данные сервера" if context.source == "server_usage" else "оценка"),
+                ("Источник лимита", _fmt_limit_source(context.limit_source)),
+                ("Источник total", _fmt_context_source(context.source)),
+                ("Источник слоёв", _fmt_context_source(context.breakdown_source)),
             ]
-            context_source = context.source
+            context_subtitle = (
+                f"Total: {context.source} · слои: {context.breakdown_source} "
+                f"· revision {revision}"
+            )
+            footer_parts = [
+                "Свободно = лимит − использовано − резерв.",
+                "System/History — оценка (estimate); tools/RAG отдельно бэкендом не отдаются.",
+            ]
+            if mismatch:
+                footer_parts.append(
+                    f"Лимит настройки ({_fmt_int(context.limit_tokens)}) ≠ "
+                    f"загруженному контексту ({_fmt_int(runtime)})."
+                )
+            context_footer = " ".join(footer_parts)
+            tooltip_parts = [
+                "Текущий контекст",
+                f"лимит {_fmt_int(context.limit_tokens)} ток. ({_fmt_limit_source(context.limit_source)})",
+                f"использовано {_fmt_int(context.used_tokens)} ток.",
+                f"резерв ответа {_fmt_int(context.reserved_output_tokens)} ток.",
+                f"свободно с учётом резерва {_fmt_int(free_tokens)} ток.",
+                f"total: {_fmt_context_source(context.source)}",
+                f"слои: {_fmt_context_source(context.breakdown_source)}",
+            ]
+            if has_runtime:
+                runtime_tip = f"загружено у модели: {_fmt_int(runtime)} ток."
+                if mismatch:
+                    runtime_tip += " (отличается от лимита настройки)"
+                tooltip_parts.append(runtime_tip)
+            context_tooltip = "; ".join(tooltip_parts)
         context_payload = {
             "badge": context_badge,
             "title": "Контекст",
-            "subtitle": f"Источник total: {context_source} · revision {revision}",
+            "subtitle": context_subtitle,
             "rows": context_rows,
-            "footer": "System/History — локальная оценка; tools/RAG отдельно бэкендом не отдаются.",
-            "tooltip": "Текущий контекст: лимит, занято, резерв и разбивка",
+            "footer": context_footer,
+            "tooltip": context_tooltip,
         }
 
         return {

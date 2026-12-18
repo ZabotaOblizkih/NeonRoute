@@ -1030,12 +1030,14 @@ class ChatFlowControllerMixin:
         stop_tokens = None if is_roleplay else ["\n\nПользователь:", "\n\nUser:"]
 
         from services.telemetry import resolve_context_limit
-        target_ctx_len = resolve_context_limit(
+        context_limit = resolve_context_limit(
             mode=mode_str,
             model_name=model_name,
             session=current_session,
             app_config=_app_cfg,
-        ).limit_tokens
+        )
+        target_ctx_len = context_limit.limit_tokens
+        target_ctx_source = context_limit.source
 
         from services.assistant_flow import resolve_effective_thinking
         mode_str = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
@@ -1092,11 +1094,20 @@ class ChatFlowControllerMixin:
             }
         )
 
-        self._attach_telemetry_context(task, curr_sess_id)
+        self._attach_telemetry_context(
+            task,
+            curr_sess_id,
+            context_limit_source=target_ctx_source,
+        )
         self._active_tasks[task.id] = task
         self.task_queue.enqueue(task)
 
-    def _attach_telemetry_context(self, task: Any, session_id: Optional[str]) -> None:
+    def _attach_telemetry_context(
+        self,
+        task: Any,
+        session_id: Optional[str],
+        context_limit_source: str = "unknown",
+    ) -> None:
         """Привязывает LLM-задачу к сервисной телеметрии без разбора ответа в UI."""
         try:
             from services.telemetry import TelemetryContext
@@ -1109,6 +1120,7 @@ class ChatFlowControllerMixin:
                 enqueued_at_mono=float(
                     getattr(task, "created_at", time.perf_counter())
                 ),
+                context_limit_source=str(context_limit_source or "unknown"),
             )
         except Exception as exc:
             logger.debug("[ChatFlow] Не удалось привязать telemetry context: %s", exc)

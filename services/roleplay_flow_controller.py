@@ -926,6 +926,13 @@ class RoleplayFlowControllerMixin:
             session=self.current_session,
             app_config=_app_cfg,
         )
+        from services.telemetry import resolve_context_limit
+        _context_limit = resolve_context_limit(
+            mode="roleplay",
+            model_name=model_name,
+            session=self.current_session,
+            app_config=_app_cfg,
+        )
 
         llm_kwargs = {
             "user_prompt": _req,
@@ -961,7 +968,11 @@ class RoleplayFlowControllerMixin:
 
         logger.info(f"[RoleplayFlow] Задача инференса поставлена в очередь (Deferred RAG) [ID: {task.id}]")
         if hasattr(self, "_attach_telemetry_context"):
-            self._attach_telemetry_context(task, curr_sess_id)
+            self._attach_telemetry_context(
+                task,
+                curr_sess_id,
+                context_limit_source=_context_limit.source,
+            )
         self._active_tasks[task.id] = task
         # Инициализация потокового парсера мыслей <think>...</think>
         self._thought_stream_parser = ThoughtStreamParser()

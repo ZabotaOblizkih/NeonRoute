@@ -62,9 +62,12 @@ def _turn(session_id: str = "sess-1", *, service: bool = False) -> TurnMetrics:
             session_id=session_id,
             turn_id="turn-1",
             limit_tokens=28000,
+            limit_source="mode_config",
             used_tokens=1000,
             reserved_output_tokens=4000,
             source="server_usage",
+            runtime_limit_tokens=28672,
+            breakdown_source="estimate",
         ),
         steps=1,
     )
@@ -139,12 +142,90 @@ def test_session_metrics_roundtrip_and_corruption_fallback():
     assert loaded.turns == 1
     assert loaded.last_context is not None
     assert loaded.last_context.limit_tokens == 28000
+    assert loaded.last_context.limit_source == "mode_config"
+    assert loaded.last_context.runtime_limit_tokens == 28672
+    assert loaded.last_context.has_limit_mismatch is True
     assert loaded.last_turn is not None
-    assert loaded.last_turn.cache.source == "server_usage"
+    # KV-cache is live-only: the persisted aggregate survives, but the cache
+    # state is invalidated on reload so UI and SessionMetrics both show "—".
+    assert loaded.last_turn.cache is None
+    assert loaded.cache_hit_rate is None
+    assert loaded.total_cached_tokens == 80
 
     assert SessionMetrics.from_dict("broken", session_id="s1").turns == 0
     assert SessionMetrics.from_dict({"schema_version": 999, "turns": 4}, session_id="s1").turns == 0
     assert loaded.to_dict()["schema_version"] == SESSION_METRICS_SCHEMA_VERSION
+
+
+def test_context_snapshot_limit_source_and_free_space_with_reserve():
+    context = ContextSnapshot(
+        session_id="s1",
+        turn_id="t1",
+        limit_tokens=14336,
+        limit_source="mode_config",
+        runtime_limit_tokens=28672,
+        used_tokens=2032,
+        reserved_output_tokens=4096,
+        source="server_usage",
+        breakdown_source="estimate",
+        system_tokens=1049,
+        history_tokens=1955,
+    )
+    assert context.has_limit_mismatch is True
+    assert max(0, context.limit_tokens - context.used_tokens - context.reserved_output_tokens) == 8208
+
+    loaded = ContextSnapshot.from_dict(context.to_dict())
+    assert loaded is not None
+    assert loaded.limit_source == "mode_config"
+    assert loaded.runtime_limit_tokens == 28672
+    assert loaded.source == "server_usage"
+    assert loaded.breakdown_source == "estimate"
+
+    legacy = ContextSnapshot.from_dict({"limit_tokens": 8192, "used_tokens": 100})
+    assert legacy is not None
+    assert legacy.limit_source == "unknown"
+    assert legacy.runtime_limit_tokens is None
+    assert legacy.has_limit_mismatch is False
+
+    # Explicit server-reported zero stays a valid measurement, not an unknown.
+    zero = build_cache_state(
+        session_id="s1",
+        model_id="m1",
+        backend_kind="llama_server",
+        is_cloud=False,
+        cache_n=0,
+        prompt_n=100,
+        cache_n_known=True,
+        prompt_n_known=True,
+        prompt_tokens=100,
+    )
+    assert zero.source == "server_usage"
+    assert zero.hit_rate == 0.0
+
+    zero_cloud = build_cache_state(
+        session_id="s1",
+        model_id="cloud/m",
+        backend_kind="cloud",
+        is_cloud=True,
+        prompt_tokens=100,
+        cached_tokens=0,
+    )
+    assert zero_cloud.source == "server_usage"
+    assert zero_cloud.hit_rate == 0.0
+
+
+def test_cache_hit_rate_matches_active_snapshot_after_reload():
+    metrics = SessionMetrics(session_id="sess-1").add_turn(_turn("sess-1"))
+    assert metrics.cache_hit_rate == pytest.approx(0.8)
+
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session({"id": "sess-1", "metrics": metrics.to_dict()})
+    snap = store.snapshot()
+    assert snap.cache is None
+    assert snap.session.cache_hit_rate is None
+    assert snap.session.last_turn is not None
+    assert snap.session.last_turn.cache is None
+    assert snap.session.total_cached_tokens == 80
 
 
 def test_telemetry_store_excludes_service_turns(monkeypatch):
@@ -188,11 +269,15 @@ def test_telemetry_store_cache_invalidation(monkeypatch):
     snap = store.snapshot()
     assert snap.cache is not None
     assert snap.cache.source == "server_usage"
+    assert snap.session.cache_hit_rate == pytest.approx(0.8)
     assert snap.session.turns == 1
 
     store.invalidate_cache(session_id="sess-1", reason="model_changed")
     snap = store.snapshot()
     assert snap.cache is None
+    assert snap.session.cache_hit_rate is None
+    assert snap.session.last_turn is not None
+    assert snap.session.last_turn.cache is None
     assert store.snapshot().revision > 0
 
 
@@ -340,7 +425,7 @@ def test_lm_client_emits_telemetry_only_for_correlated_user_turns(monkeypatch):
         client.process_manager.has_headless_server.return_value = True
         client._last_loaded_model_id = "test-model"
         client._is_model_unloaded = False
-        client._current_loaded_ctx = 8192
+        client._current_loaded_ctx = 16384
         client._current_ctx = 8192
         client.is_model_loaded = MagicMock(return_value=True)
 
@@ -391,6 +476,7 @@ def test_lm_client_emits_telemetry_only_for_correlated_user_turns(monkeypatch):
             purpose="dialog",
             is_service=False,
             enqueued_at_mono=time.perf_counter(),
+            context_limit_source="mode_config",
         )
         client.chat_completion(
             messages=[{"role": "user", "content": "hello"}],
@@ -412,6 +498,13 @@ def test_lm_client_emits_telemetry_only_for_correlated_user_turns(monkeypatch):
         assert turn.cache.hit_rate == pytest.approx(1420 / 1500.0)
         assert turn.context is not None
         assert turn.context.limit_tokens == 8192
+        assert turn.context.limit_source == "mode_config"
+        assert turn.context.runtime_limit_tokens == 16384
+        assert turn.context.has_limit_mismatch is True
+        # The client must not invent step/tool counts without a real producer.
+        assert turn.steps is None
+        assert turn.tool_duration_ms is None
+        assert turn.tool_calls is None
         assert turn.ttft_ms is not None
         assert turn.total_ms is not None
     finally:

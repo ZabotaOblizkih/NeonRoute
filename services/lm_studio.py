@@ -1511,6 +1511,12 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     # Configured target wins for the UI; the runtime may serve
                     # additional headroom from an already-loaded larger context.
                     limit_tokens=int(target_ctx or 0),
+                    limit_source=str(
+                        getattr(telemetry_context, "context_limit_source", "unknown") or "unknown"
+                    ),
+                    runtime_limit_tokens=(
+                        int(context_limit) if context_limit and context_limit > 0 else None
+                    ),
                     used_tokens=int(prompt_tokens if prompt_tokens > 0 else est_total),
                     reserved_output_tokens=int(safe_max_tokens or 0),
                     source="server_usage" if prompt_tokens > 0 else "estimate",
@@ -1547,7 +1553,9 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     context=context_snapshot,
                     tool_calls=None,
                     tool_duration_ms=None,
-                    steps=1,
+                    # The LM client does not know tool/model step counts; those
+                    # must come from an explicit producer.  Never fabricate "1".
+                    steps=None,
                 )
                 self.generation_telemetry.emit(turn_metrics)
 

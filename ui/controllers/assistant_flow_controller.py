@@ -402,12 +402,14 @@ class AssistantFlowControllerMixin:
         else:
             target_max_tokens = effective_max_tokens
         from services.telemetry import resolve_context_limit
-        target_ctx_len = resolve_context_limit(
+        target_ctx = resolve_context_limit(
             mode="assistant",
             model_name=model_name,
             session=self.current_session,
             app_config=_app_cfg,
-        ).limit_tokens
+        )
+        target_ctx_len = target_ctx.limit_tokens
+        target_ctx_source = target_ctx.source
 
         logger.info(
             f"[SamplingResolve] Режим 'assistant' | Сессия: {curr_sess_id} | "
@@ -475,7 +477,11 @@ class AssistantFlowControllerMixin:
 
         logger.info(f"[AssistantFlow] Задача инференса поставлена в очередь (Deferred RAG) [ID: {task.id}]")
         if hasattr(self, "_attach_telemetry_context"):
-            self._attach_telemetry_context(task, curr_sess_id)
+            self._attach_telemetry_context(
+                task,
+                curr_sess_id,
+                context_limit_source=target_ctx_source,
+            )
         self._active_tasks[task.id] = task
         # Инициализация потокового парсера мыслей <think>...</think>
         self._thought_stream_parser = ThoughtStreamParser()

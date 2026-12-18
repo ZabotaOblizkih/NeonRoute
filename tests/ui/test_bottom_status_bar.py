@@ -12,8 +12,13 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget
 
-from services.telemetry import ContextSnapshot
-from ui.components.bottom_status_bar import BottomStatusBar
+from services.telemetry import (
+    ContextSnapshot,
+    SessionMetrics,
+    TurnMetrics,
+    build_cache_state,
+)
+from ui.components.bottom_status_bar import BottomStatusBar, MetricFlyoutView
 from ui.controllers.window_state_controller import WindowStateMixin
 
 
@@ -91,6 +96,12 @@ def test_popovers_are_lazy_single_instance_and_cleanup(status_window):
         popup = bar._popovers._popup
         assert popup is not None and popup.isVisible()
         assert bar._popovers._active_key == "session"
+        view = bar._popovers._view
+        available = win.screen().availableGeometry()
+        assert view is not None
+        assert view.maximumWidth() <= available.width()
+        assert view.maximumHeight() <= available.height()
+        assert view.scroll_area.maximumHeight() <= view.maximumHeight()
 
         # Opening another metric replaces the first one (only one active popover).
         bar.tokens_btn.click()
@@ -135,6 +146,166 @@ def test_cache_none_is_em_dash_not_zero_percent(status_window):
     rows = dict(payload["rows"])
     assert rows["Кэш последнего хода"] == "—"
     assert rows["Источник кэша"] == "нет данных"
+
+
+def test_metric_flyout_uses_scoped_transparent_qss(qapp):
+    view = MetricFlyoutView(
+        "tokens",
+        {
+            "title": "Токены и KV-кэш",
+            "subtitle": "model-a · llama_server",
+            "footer": "Пояснение",
+            "rows": [("Prompt", "100"), ("Completion", "50")],
+        },
+    )
+    try:
+        assert view.objectName() == "MetricFlyoutView"
+        assert "#MetricFlyoutView QLabel" in view.styleSheet()
+        assert "background-color: transparent" in view.styleSheet()
+        assert view.scroll_area.objectName() == "MetricFlyoutScroll"
+        assert view.scroll_area.viewport().objectName() == "MetricFlyoutViewport"
+        assert view.body.objectName() == "MetricFlyoutContent"
+
+        labels = [view.title_label, view.subtitle_label, view.footer_label]
+        for index in range(view._grid.count()):
+            widget = view._grid.itemAt(index).widget()
+            if widget is not None:
+                labels.append(widget)
+        assert len(labels) >= 6
+        for label in labels:
+            assert label.objectName()
+            assert "background-color: transparent" in label.styleSheet()
+            assert "background: transparent" in label.styleSheet()
+    finally:
+        view.deleteLater()
+
+
+def test_metric_flyout_elides_subtitle_and_wraps_footer(qapp):
+    long_model = "gemma-4-12b-it-qat-q4_0-gguf-" + "-".join(["verylongsegment"] * 12)
+    subtitle = f"{long_model} · llama_server"
+    footer = "Длинное пояснение карточки. " * 12
+    view = MetricFlyoutView(
+        "tokens",
+        {
+            "title": "Токены и KV-кэш",
+            "subtitle": subtitle,
+            "footer": footer,
+            "rows": [("Prompt", "100")],
+        },
+    )
+    try:
+        view.resize(320, 240)
+        view.show()
+        qapp.processEvents()
+        label = view.subtitle_label
+        assert label.full_text == subtitle
+        assert label.toolTip() == subtitle
+        assert label.text() != subtitle
+        assert "…" in label.text()
+        assert view.footer_label.wordWrap() is True
+        assert view.title_label.wordWrap() is True
+        assert view.maximumWidth() > 420
+    finally:
+        view.close()
+        view.deleteLater()
+
+
+def test_metric_flyout_scroll_area_caps_height(qapp):
+    rows = [(f"Строка {index}", f"Значение {index}") for index in range(50)]
+    view = MetricFlyoutView(
+        "context",
+        {
+            "title": "Контекст",
+            "subtitle": "long context",
+            "footer": "Длинный подвал.",
+            "rows": rows,
+        },
+    )
+    try:
+        view.show()
+        view.resize(360, 140)
+        qapp.processEvents()
+        view.apply_available_size(500, 140)
+        view.resize(360, 140)
+        qapp.processEvents()
+        assert view.maximumWidth() == 500
+        assert view.maximumHeight() == 140
+        assert view.scroll_area.maximumHeight() <= 140
+        assert view.scroll_area.widget() is view.body
+        assert view.scroll_area.verticalScrollBar().maximum() > 0
+    finally:
+        view.close()
+        view.deleteLater()
+
+
+def test_context_payload_uses_reserve_sources_and_runtime_mismatch(status_window):
+    _win, bar = status_window(width=1280)
+    bar.telemetry_store.set_context(
+        ContextSnapshot(
+            session_id="sess-1",
+            turn_id="turn-1",
+            limit_tokens=14336,
+            limit_source="mode_config",
+            runtime_limit_tokens=28672,
+            used_tokens=2032,
+            reserved_output_tokens=4096,
+            source="server_usage",
+            breakdown_source="estimate",
+            system_tokens=1049,
+            history_tokens=1955,
+        )
+    )
+    payload = bar.metric_payload("context")
+    rows = dict(payload["rows"])
+    assert rows["Свободно"] == "8 208 ток."
+    assert rows["Загружено у модели"] == "28 672 ток. (28.7K) ≠ лимит настройки"
+    assert "mode_config" in rows["Источник лимита"]
+    assert "server_usage" in rows["Источник total"]
+    assert "estimate" in rows["Источник слоёв"]
+    assert "Лимит настройки (14 336) ≠ загруженному контексту (28 672)." in payload["footer"]
+    assert "отличается от лимита настройки" in payload["tooltip"]
+
+
+def test_session_payload_has_no_fabricated_steps_or_tool_time(status_window):
+    _win, bar = status_window(width=1280)
+    payload = bar.metric_payload("session")
+    rows = dict(payload["rows"])
+    assert rows["Шагов модели"] == "—"
+    assert rows["Инструменты, время"] == "—"
+    assert "продюсер" in payload["footer"]
+
+
+def test_tokens_payload_cache_is_consistent_after_session_reload(status_window):
+    _win, bar = status_window(width=1280)
+    cache = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+        cache_n=80,
+        prompt_n=20,
+        cache_n_known=True,
+        prompt_n_known=True,
+        prompt_tokens=100,
+    )
+    metrics = SessionMetrics(session_id="sess-1").add_turn(
+        TurnMetrics(
+            session_id="sess-1",
+            turn_id="turn-1",
+            request_id="req-1",
+            cache=cache,
+        )
+    )
+    assert metrics.cache_hit_rate == pytest.approx(0.8)
+    bar.telemetry_store.bind_session({"id": "sess-1", "metrics": metrics.to_dict()})
+
+    snap = bar.telemetry_store.snapshot()
+    assert snap.cache is None
+    assert snap.session.cache_hit_rate is None
+    rows = dict(bar.metric_payload("tokens")["rows"])
+    assert rows["Кэш последнего хода"] == "—"
+    assert rows["Источник кэша"] == "нет данных"
+    assert rows["Cached (сессия)"] == "80"
 
 
 def test_open_popover_updates_from_revision_snapshot(status_window):
