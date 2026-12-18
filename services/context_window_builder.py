@@ -638,6 +638,7 @@ class ContextWindowBuilder:
         max_context_tokens: Optional[int] = None,
         enable_reasoning: bool = False,
         mode: Optional[str] = None,
+        response_reserve_tokens: Optional[int] = None,
         **kwargs
     ) -> List[Dict[str, Any]]:
         effective_mode = (mode or "").strip().lower() or ("engineer" if is_engineer else ("roleplay" if is_roleplay else "assistant"))
@@ -660,6 +661,16 @@ class ContextWindowBuilder:
             is_engineer=is_engineer,
             is_roleplay=is_roleplay,
         )
+
+        reserve_raw = response_reserve_tokens
+        if reserve_raw is None:
+            reserve_raw = kwargs.get("response_reserve_tokens") or kwargs.get("max_tokens")
+        try:
+            effective_response_reserve = (
+                max(1, int(reserve_raw)) if reserve_raw is not None else None
+            )
+        except (TypeError, ValueError):
+            effective_response_reserve = None
 
         relevant_facts = kwargs.get("relevant_facts")
         last_query = ""
@@ -852,7 +863,13 @@ class ContextWindowBuilder:
                 )
             # Резерв на генерацию ответа модели (обычно 1024–2048 токенов, до 4096)
             configured_max_resp = int(rp_profile.get("sampling", {}).get("max_tokens", 4096))
-            generation_reserve = max(1024, min(configured_max_resp, MASTER_MAX_RESPONSE_TOKENS))
+            if effective_response_reserve is not None:
+                generation_reserve = max(
+                    128,
+                    min(int(effective_response_reserve), MASTER_MAX_RESPONSE_TOKENS),
+                )
+            else:
+                generation_reserve = max(1024, min(configured_max_resp, MASTER_MAX_RESPONSE_TOKENS))
             SCENE_INJECTION_RESERVE = 1200
             SAFETY_MARGIN = 128
 
@@ -967,7 +984,11 @@ class ContextWindowBuilder:
                     f"{mode_tgt} -> {active_ctx_val}, history_tokens: {base_h} -> {target_history_tokens}"
                 )
             if max_context_tokens is not None and int(max_context_tokens) > 0:
-                target_history_tokens = min(target_history_tokens, max(2048, int(max_context_tokens) - 2560))
+                reserve_delta = int(effective_response_reserve or 0)
+                target_history_tokens = min(
+                    target_history_tokens,
+                    max(2048, int(max_context_tokens) - reserve_delta - 2560),
+                )
             if len(history) <= 4:
                 recent_history = [dict(m) for m in history]
             elif is_engineer:

@@ -28,6 +28,7 @@ from services.telemetry import (
     build_cache_state,
     extract_cached_tokens,
 )
+from services.context_resolver import CONTEXT_SAFETY_TOKENS, MIN_RESPONSE_RESERVE_TOKENS
 
 logger = logging.getLogger("NeonRoute.LMStudio")
 
@@ -59,6 +60,18 @@ class CloudAPIError(RuntimeError):
     """Выбрасывается при ошибке конфигурации, авторизации или ответа облачного OpenAI-compatible API."""
     pass
 
+
+class PromptBudgetExceededError(RuntimeError):
+    """Промпт не помещается в доступное контекстное окно вместе с минимальным ответом."""
+
+    def __init__(self, prompt_tokens: int, context_limit: int, reserve_tokens: int):
+        self.prompt_tokens = int(prompt_tokens)
+        self.context_limit = int(context_limit)
+        self.reserve_tokens = int(reserve_tokens)
+        super().__init__(
+            f"Промпт не помещается в контекст: prompt={self.prompt_tokens} ток., "
+            f"context_limit={self.context_limit}, минимальный резерв ответа={self.reserve_tokens}."
+        )
 
 
 def _get_vram_telemetry_str() -> str:
@@ -130,6 +143,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         self._is_model_unloaded = False
         self._current_ctx: int = 0
         self._current_loaded_ctx: int = 8192
+        self._current_loaded_ctx_confirmed: bool = False
         self._current_loaded_gpu: str = "1.0"
         self._last_loaded_model_id: Optional[str] = None
         self.process_manager: Optional[Any] = None
@@ -139,6 +153,16 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
     def set_process_manager(self, pm: Any) -> None:
         """Injects ProcessManager dependency for headless server coordination."""
         self.process_manager = pm
+
+    def confirmed_loaded_context(self) -> Optional[int]:
+        """Return the loaded context only when it was confirmed by a real load/process start."""
+        if not bool(getattr(self, "_current_loaded_ctx_confirmed", False)):
+            return None
+        try:
+            ctx = int(getattr(self, "_current_loaded_ctx", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        return ctx if ctx > 0 else None
 
     def _telemetry_vram_str(self) -> str:
         """Форматирует VRAM из последнего snapshot SystemMonitor, не вызывая NVML."""
@@ -279,6 +303,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     self._last_loaded_model_id = last_id
                     if not getattr(self, "_current_loaded_ctx", 0):
                         self._current_loaded_ctx = 14336
+                        self._current_loaded_ctx_confirmed = False
             except Exception:
                 pass
 
@@ -491,6 +516,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         self._is_model_unloaded = True
         self._current_ctx = 0
         self._current_loaded_ctx = 0
+        self._current_loaded_ctx_confirmed = False
         self._current_loaded_gpu = ""
         # СТРОГО СОХРАНЯЕМ self._last_loaded_model_id для автоматического возврата LLM после генерации в Forge
         return True
@@ -717,6 +743,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 self._is_model_unloaded = False
                 self._last_loaded_model_id = model_name
                 self._current_loaded_ctx = target_ctx
+                self._current_loaded_ctx_confirmed = True
                 self._current_loaded_gpu = target_gpu
 
                 actual_ngl = getattr(self, "_current_running_ngl", None)
@@ -823,6 +850,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     self._is_model_unloaded = False
                     self._last_loaded_model_id = model_name
                     self._current_loaded_ctx = target_ctx
+                    self._current_loaded_ctx_confirmed = True
                     self._current_loaded_gpu = target_gpu
                     logger.info(f"[LMStudio] Модель '{model_name}' готова к работе ({target_ctx // 1024}K, GPU: {target_gpu}).")
                     return True
@@ -950,11 +978,36 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
         est_tokens = sum(SessionManager._estimate_message_tokens(m) for m in req_messages if isinstance(m, dict))
 
-        context_limit = target_ctx if is_cloud else max(target_ctx, getattr(self, "_current_loaded_ctx", target_ctx))
+        if is_cloud:
+            context_limit = int(target_ctx or 0)
+            confirmed_runtime_ctx = None
+        else:
+            confirmed_runtime_ctx = self.confirmed_loaded_context()
+            context_limit = max(
+                int(target_ctx or 0),
+                int(confirmed_runtime_ctx or 0),
+            )
         raw_req = int(max_tokens or 1536)
         requested = min(raw_req, MASTER_MAX_RESPONSE_TOKENS) if respect_master_cap else raw_req
-        available_tokens = context_limit - est_tokens - 64
-        safe_max_tokens = max(128, min(requested, max(128, available_tokens)))
+        available_tokens = context_limit - est_tokens - CONTEXT_SAFETY_TOKENS
+        if context_limit <= 0 or available_tokens < MIN_RESPONSE_RESERVE_TOKENS:
+            logger.error(
+                "[LMS-BUDGET] Prompt overflow: prompt=%s, context_limit=%s, "
+                "available=%s, min_reserve=%s",
+                est_tokens,
+                context_limit,
+                available_tokens,
+                MIN_RESPONSE_RESERVE_TOKENS,
+            )
+            raise PromptBudgetExceededError(
+                est_tokens,
+                context_limit,
+                MIN_RESPONSE_RESERVE_TOKENS,
+            )
+        safe_max_tokens = max(
+            MIN_RESPONSE_RESERVE_TOKENS,
+            min(requested, available_tokens),
+        )
 
         payload: Dict[str, Any] = {
             "model": active_model_id,
@@ -1514,9 +1567,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     limit_source=str(
                         getattr(telemetry_context, "context_limit_source", "unknown") or "unknown"
                     ),
-                    runtime_limit_tokens=(
-                        int(context_limit) if context_limit and context_limit > 0 else None
-                    ),
+                    runtime_limit_tokens=confirmed_runtime_ctx,
                     used_tokens=int(prompt_tokens if prompt_tokens > 0 else est_total),
                     reserved_output_tokens=int(safe_max_tokens or 0),
                     source="server_usage" if prompt_tokens > 0 else "estimate",

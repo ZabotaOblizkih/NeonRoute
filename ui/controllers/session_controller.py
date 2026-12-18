@@ -758,6 +758,9 @@ class SessionControllerMixin:
             self.mode_coordinator.transition_to(target_app_mode, session_data=session_data)
 
             self.current_session = session_data
+            store = getattr(self, "telemetry_store", None)
+            if store is not None and hasattr(store, "invalidate_context"):
+                store.invalidate_context("session_changed")
             session_history = session_data.get("chat_history", [])
             if not session_history and session_data.get("messages"):
                 session_history = SessionManager.reconstruct_chat_history_from_messages(
@@ -1146,6 +1149,9 @@ class SessionControllerMixin:
             cfg=live_cfg,
             fallback_model=getattr(self, "active_lms_model", "") or "",
         )
+        store = getattr(self, "telemetry_store", None)
+        if store is not None and hasattr(store, "invalidate_context"):
+            store.invalidate_context("model_changed")
 
         # Смена на не-думающую модель сбрасывает ручной override рассуждений
         if not is_chat_model_thinking_capable(effective_model):
@@ -1450,5 +1456,3 @@ class SessionControllerMixin:
         from services.mode_coordinator import AppMode
         target = AppMode.ROLEPLAY if mode == "roleplay" else AppMode.ASSISTANT
         self.mode_coordinator.transition_to(target)
-
-

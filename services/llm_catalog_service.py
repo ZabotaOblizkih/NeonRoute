@@ -183,9 +183,12 @@ def _sanitize_sampling_params(
             if num > max_v:
                 invalid_fields.append(key)
                 num = float(max_v)
-            aligned = int(round(num / 512.0) * 512)
-            aligned = max(int(min_v), min(int(max_v), aligned))
-            sanitized["context_length"] = aligned
+            from services.context_resolver import normalize_context_length
+            sanitized["context_length"] = normalize_context_length(
+                num,
+                maximum=int(max_v),
+                fallback=int(min_v),
+            )
             continue
 
         if num < min_v or num > max_v:

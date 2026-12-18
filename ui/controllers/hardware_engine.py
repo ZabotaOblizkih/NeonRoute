@@ -545,6 +545,7 @@ class HardwareEngineMixin:
                     m_key = "engineer" if is_eng else ("roleplay" if is_rp else "assistant")
                     def_ctx = 28672 if is_eng else (24576 if is_rp else 14336)
                     self.lm_client._current_loaded_ctx = self.app_config.get(f"context_length_{m_key}", def_ctx)
+                    self.lm_client._current_loaded_ctx_confirmed = False
                 self.statusBar().showMessage(f"✅ Модель '{self.active_lms_model}' готова к работе.", 5000)
             else:
                 self.statusBar().showMessage(f"⚠️ {message}", 6000)
@@ -716,6 +717,9 @@ class HardwareEngineMixin:
         )
         if not model_name or model_name.startswith("default"):
             return
+        store = getattr(self, "telemetry_store", None)
+        if store is not None and hasattr(store, "invalidate_context"):
+            store.invalidate_context("model_changed")
 
         from utils.config_manager import (
             is_cloud_api_enabled,

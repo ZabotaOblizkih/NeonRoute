@@ -118,6 +118,10 @@ class ModeCoordinator:
             if coordinator_selected_session and session_data is not None:
                 self._mount_session(target_mode, session_data, is_new=is_new)
 
+            store = getattr(self.mw, "telemetry_store", None)
+            if store is not None and hasattr(store, "invalidate_context"):
+                store.invalidate_context("mode_changed")
+
             logger.info(f"[ModeCoordinator] Переход в режим '{target_mode.value}' успешно завершен.")
             return True
         finally:

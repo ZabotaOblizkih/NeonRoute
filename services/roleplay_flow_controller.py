@@ -37,6 +37,9 @@ def assemble_roleplay_messages(
     vision_content: Optional[List[Dict[str, Any]]] = None,
     art_guidance: Optional[str] = None,
     controller: Optional[Any] = None,
+    model_name: Optional[str] = None,
+    max_context_tokens: Optional[int] = None,
+    response_reserve_tokens: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Единый SSOT-сборщик контекста для Ролевого режима (RP):
@@ -98,6 +101,9 @@ def assemble_roleplay_messages(
         is_word=False,
         vision_content=vision_content,
         history_limit=history_limit,
+        model=model_name,
+        max_context_tokens=max_context_tokens,
+        response_reserve_tokens=response_reserve_tokens,
         user_name=effective_user_name,
         session_id=curr_sess_id,
         session_persona_id=sess_persona_id,
@@ -140,6 +146,7 @@ def build_roleplay_sampling_params(
     session: Optional[Dict[str, Any]] = None,
     request_overrides: Optional[Dict[str, Any]] = None,
     app_config: Optional[Dict[str, Any]] = None,
+    context_limit: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Единый SSOT-резолвер параметров сэмплинга и контекста для Ролевого режима (RP).
@@ -154,12 +161,17 @@ def build_roleplay_sampling_params(
     is_custom = bool(session.get("is_custom_sampling", False)) if isinstance(session, dict) else False
 
     from services.telemetry import resolve_context_limit
-    target_ctx_len = resolve_context_limit(
-        mode="roleplay",
-        model_name=model_name,
-        session=session,
-        app_config=app_config,
-    ).limit_tokens
+    if context_limit is not None:
+        target_ctx_len = int(getattr(context_limit, "limit_tokens", context_limit) or 0)
+    else:
+        target_ctx_len = 0
+    if target_ctx_len <= 0:
+        target_ctx_len = resolve_context_limit(
+            mode="roleplay",
+            model_name=model_name,
+            session=session,
+            app_config=app_config,
+        ).limit_tokens
 
     eff_sampling = get_effective_sampling_params(
         mode="roleplay",
@@ -338,6 +350,9 @@ def run_roleplay_inference_deferred(
         vision_content=kwargs.get("vision_content"),
         art_guidance=kwargs.get("art_guidance"),
         controller=controller,
+        model_name=kwargs.get("model") or kwargs.get("model_name"),
+        max_context_tokens=kwargs.get("max_context_tokens") or kwargs.get("context_length"),
+        response_reserve_tokens=kwargs.get("response_reserve_tokens") or kwargs.get("max_tokens"),
     )
 
     call_kwargs = dict(kwargs)
@@ -921,17 +936,18 @@ class RoleplayFlowControllerMixin:
 
         # Параметры сэмплинга ролевого режима (единый SSOT)
         _app_cfg = getattr(self, "app_config", None) if isinstance(getattr(self, "app_config", None), dict) else None
-        rp_params = build_roleplay_sampling_params(
-            model_name=model_name,
-            session=self.current_session,
-            app_config=_app_cfg,
-        )
         from services.telemetry import resolve_context_limit
         _context_limit = resolve_context_limit(
             mode="roleplay",
             model_name=model_name,
             session=self.current_session,
             app_config=_app_cfg,
+        )
+        rp_params = build_roleplay_sampling_params(
+            model_name=model_name,
+            session=self.current_session,
+            app_config=_app_cfg,
+            context_limit=_context_limit,
         )
 
         llm_kwargs = {

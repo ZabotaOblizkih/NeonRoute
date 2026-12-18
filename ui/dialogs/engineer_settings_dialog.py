@@ -809,6 +809,9 @@ class EngineerSettingsDialog(IsolatedFramelessDialog):
             current_loaded = getattr(getattr(parent_win, "lm_client", None), "_last_loaded_model_id", None) or getattr(parent_win, "active_lms_model", "")
             if target_model:
                 parent_win.active_lms_model = target_model
+                store = getattr(parent_win, "telemetry_store", None)
+                if store is not None and hasattr(store, "invalidate_context"):
+                    store.invalidate_context("model_changed")
                 if current_sess and isinstance(current_sess, dict):
                     current_sess["model_id"] = target_model
                     if hasattr(parent_win, "_save_current_session"):

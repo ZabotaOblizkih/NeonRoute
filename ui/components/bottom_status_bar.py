@@ -14,6 +14,7 @@ QVariant polling in widgets.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, pyqtSignal
@@ -57,6 +58,7 @@ _COLOR_OK = "#10B981"
 _COLOR_WARN = "#F59E0B"
 _COLOR_BAD = "#EF4444"
 _COLOR_RAM = "#38BDF8"
+_TOGGLE_REOPEN_GUARD_SECONDS = 0.25
 
 
 def _fmt_duration(ms: Optional[float]) -> str:
@@ -121,12 +123,15 @@ def _fmt_context_source(source: str) -> str:
 
 def _fmt_limit_source(source: str) -> str:
     raw = str(source or "unknown")
+    if raw == "unknown":
+        return "неизвестно"
     label = {
         "chat_override": "переопределение чата",
+        "cloud_api": "облачный API",
         "mode_config": "конфиг режима",
         "model_default": "значение модели",
     }.get(raw)
-    return f"{label} ({raw})" if label else raw
+    return f"{label} ({raw})" if label else "неизвестно"
 
 
 class HardwareChip(QFrame):
@@ -403,22 +408,63 @@ class MetricScrollArea(QScrollArea):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._height_cap: Optional[int] = None
+        self._emergency_scroll = False
         self.setObjectName("MetricFlyoutScroll")
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setMinimumHeight(0)
         viewport = self.viewport()
         if viewport is not None:
             viewport.setObjectName("MetricFlyoutViewport")
 
+    def _content_width(self) -> int:
+        width = self.viewport().width()
+        if width > 0:
+            return width
+        return max(0, self.width() - 2 * self.frameWidth())
+
+    def _content_height(self, viewport_width: int) -> int:
+        content = self.widget()
+        if content is None:
+            return 0
+        layout = content.layout()
+        if viewport_width > 0 and layout is not None and layout.hasHeightForWidth():
+            wrapped = layout.heightForWidth(viewport_width)
+            if wrapped and wrapped > 0:
+                return int(wrapped)
+        return int(content.sizeHint().height())
+
+    def _refresh_scroll_mode(self) -> None:
+        """Show the scrollbar only when content exceeds the screen height cap."""
+        content = self.widget()
+        cap = self._height_cap
+        emergency = False
+        if content is not None and cap is not None:
+            emergency = self._content_height(self._content_width()) > cap
+        changed = emergency != self._emergency_scroll
+        self._emergency_scroll = emergency
+        desired = (
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            if emergency
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        if self.verticalScrollBarPolicy() != desired:
+            self.setVerticalScrollBarPolicy(desired)
+        if changed:
+            self.updateGeometry()
+
+    def refresh_scroll_mode(self) -> None:
+        self._refresh_scroll_mode()
+
     def set_height_cap(self, height: Optional[int]) -> None:
         self._height_cap = None if height is None else max(0, int(height))
         self.setMaximumHeight(
             self._QWIDGETSIZE_MAX if self._height_cap is None else self._height_cap
         )
+        self._refresh_scroll_mode()
         self.updateGeometry()
 
     def sizeHint(self) -> QSize:
@@ -434,10 +480,15 @@ class MetricScrollArea(QScrollArea):
                     hint.setHeight(wrapped)
         width = hint.width() + 2 * self.frameWidth()
         height = hint.height() + 2 * self.frameWidth()
-        if self._height_cap is not None and height > self._height_cap:
-            width += self.verticalScrollBar().sizeHint().width()
-            height = self._height_cap
+        if self._height_cap is not None:
+            height = min(height, self._height_cap)
+            if self._emergency_scroll:
+                width += self.verticalScrollBar().sizeHint().width()
         return QSize(width, height)
+
+    def resizeEvent(self, event):  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        self._refresh_scroll_mode()
 
 
 class MetricFlyoutView(FlyoutViewBase):
@@ -459,17 +510,19 @@ class MetricFlyoutView(FlyoutViewBase):
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(8)
+        header.setSpacing(0)
         self.title_label = StrongBodyLabel("", self)
         self.title_label.setObjectName("MetricTitleLabel")
         self.title_label.setWordWrap(True)
         self.title_label.setStyleSheet(self._label_style("#E2E8F0", weight=600, size=14))
         header.addWidget(self.title_label, 1)
+        # Keep the widget for compatibility, but do not add it to the layout:
+        # the card is closed by Esc/outside click and must not reserve a slot.
         self.close_btn = TransparentToolButton(FIF.CLOSE, self)
         self.close_btn.setFixedSize(26, 26)
         self.close_btn.setToolTip("Закрыть (Esc)")
         self.close_btn.clicked.connect(self.close_requested.emit)
-        header.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
+        self.close_btn.setVisible(False)
         self._root_layout.addLayout(header)
 
         self.scroll_area = MetricScrollArea(self)
@@ -524,7 +577,9 @@ class MetricFlyoutView(FlyoutViewBase):
     def set_payload(self, payload: Dict[str, Any]) -> None:
         self._payload = payload if isinstance(payload, dict) else {}
         self.title_label.setText(str(self._payload.get("title") or self.key))
-        self.subtitle_label.setFullText(str(self._payload.get("subtitle") or ""))
+        subtitle = str(self._payload.get("subtitle") or "")
+        self.subtitle_label.setFullText(subtitle)
+        self.subtitle_label.setVisible(bool(subtitle))
         footer = str(self._payload.get("footer") or "")
         self.footer_label.setText(footer)
         self.footer_label.setVisible(bool(footer))
@@ -552,6 +607,7 @@ class MetricFlyoutView(FlyoutViewBase):
             self._grid.addWidget(value_label, row_idx, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         self.body.adjustSize()
         self.scroll_area.updateGeometry()
+        self.scroll_area.refresh_scroll_mode()
         self.updateGeometry()
         self.adjustSize()
 
@@ -567,7 +623,7 @@ class MetricFlyoutView(FlyoutViewBase):
             total = max(0, int(max_height))
             margins = self._root_layout.contentsMargins()
             spacing = self._root_layout.spacing()
-            header_height = max(self.title_label.sizeHint().height(), self.close_btn.height())
+            header_height = self.title_label.sizeHint().height()
             body_cap = max(
                 0,
                 total - margins.top() - margins.bottom() - header_height - spacing,
@@ -647,6 +703,7 @@ class StatusFlyout(Flyout):
         view.apply_available_size(max_width, max_height)
 
     def open_above(self, anchor: QWidget) -> None:
+        self._closed_by_escape = False
         self._fit_view_to_anchor_screen(anchor)
         self.adjustSize()
         self.show()
@@ -656,6 +713,7 @@ class StatusFlyout(Flyout):
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt API)
         if event.key() == Qt.Key.Key_Escape:
+            self._closed_by_escape = True
             self.close()
             event.accept()
             return
@@ -677,6 +735,9 @@ class StatusPopoverManager(QWidget):
         self._view: Optional[MetricFlyoutView] = None
         self._target: Optional[QWidget] = None
         self._window_filter_installed = False
+        self._last_closed_key: Optional[str] = None
+        self._last_closed_anchor: Optional[QWidget] = None
+        self._last_closed_at: float = 0.0
 
     def is_open(self, key: Optional[str] = None) -> bool:
         if self._popup is None:
@@ -688,10 +749,29 @@ class StatusPopoverManager(QWidget):
         except RuntimeError:
             return False
 
+    def _clear_toggle_guard(self) -> None:
+        self._last_closed_key = None
+        self._last_closed_anchor = None
+        self._last_closed_at = 0.0
+
+    def clear_toggle_guard(self) -> None:
+        self._clear_toggle_guard()
+
+    def _consume_toggle_close_guard(self, key: str, target: QWidget) -> bool:
+        """Swallow the click that was already consumed closing a Qt.Popup."""
+        if key != self._last_closed_key or target is not self._last_closed_anchor:
+            return False
+        closed_at = self._last_closed_at
+        self._clear_toggle_guard()
+        return (time.monotonic() - closed_at) <= _TOGGLE_REOPEN_GUARD_SECONDS
+
     def toggle(self, key: str, target: QWidget) -> None:
         if self.is_open(key):
             self.close()
             return
+        if self._consume_toggle_close_guard(key, target):
+            return
+        self._clear_toggle_guard()
         self.close()
         payload = self._bar.metric_payload(key)
         view = MetricFlyoutView(key, payload, parent=None)
@@ -707,6 +787,7 @@ class StatusPopoverManager(QWidget):
             window.installEventFilter(self)
             self._window_filter_installed = True
         popup.open_above(target)
+        self._clear_toggle_guard()
 
     def update_from_snapshot(self, snapshot: TelemetrySnapshot) -> None:
         if not self._active_key or self._view is None:
@@ -722,6 +803,7 @@ class StatusPopoverManager(QWidget):
         popup = self._popup
         if popup is None:
             self._reset()
+            self._clear_toggle_guard()
             return
         try:
             if popup.isVisible():
@@ -729,8 +811,18 @@ class StatusPopoverManager(QWidget):
         except RuntimeError:
             pass
         self._reset()
+        self._clear_toggle_guard()
 
     def _on_popup_closed(self) -> None:
+        escaped = bool(
+            getattr(self._popup, "_closed_by_escape", False)
+            if self._popup is not None
+            else False
+        )
+        if not escaped and self._active_key is not None and self._target is not None:
+            self._last_closed_key = self._active_key
+            self._last_closed_anchor = self._target
+            self._last_closed_at = time.monotonic()
         self._reset()
         self.closed.emit()
 
@@ -757,6 +849,7 @@ class StatusPopoverManager(QWidget):
                 QEvent.Type.Close,
             ):
                 self.close()
+                self._clear_toggle_guard()
         return False
 
 
@@ -768,6 +861,7 @@ class BottomStatusBar(QWidget):
         self.window = window
         self._responsive_busy = False
         self._compact = False
+        self._metric_detail_log_revisions: Dict[str, int] = {}
 
         self.service_state_store = getattr(window, "service_state_store", None)
         telemetry_store = getattr(window, "telemetry_store", None)
@@ -903,6 +997,7 @@ class BottomStatusBar(QWidget):
 
     def hideEvent(self, event):  # noqa: N802
         self._popovers.close()
+        self._popovers.clear_toggle_guard()
         super().hideEvent(event)
 
     # ------------------------------------------------------------------
@@ -1007,15 +1102,16 @@ class BottomStatusBar(QWidget):
             "title": "Сеанс и скорость",
             "subtitle": f"Сессия {str(snapshot.session_id or '—')[:8]} · revision {revision}",
             "rows": session_rows,
-            "footer": (
-                "TTFT и скорость — по завершённым запросам. Шаги модели и время "
-                "инструментов показываются только при наличии продюсера; без него «—»."
-            ),
+            "footer": "",
             "tooltip": (
                 "Сеанс: TTFT, скорость, длительность, очередь, шаги модели "
                 "и время инструментов (только при наличии данных)"
             ),
         }
+        session_detail = (
+            "TTFT и скорость — по завершённым запросам. Шаги модели и время "
+            "инструментов показываются только при наличии продюсера; без него «—»."
+        )
 
         # Tokens and KV cache.
         cache_hit = (
@@ -1034,9 +1130,13 @@ class BottomStatusBar(QWidget):
             ("Completion (сессия)", _fmt_int(metrics.total_completion_tokens)),
             ("Cached (сессия)", _fmt_int(metrics.total_cached_tokens)),
             ("Кэш последнего хода", cache_hit),
-            ("Источник кэша", _fmt_cache_source(cache.source if cache is not None else "none")),
             ("Токенов всего", _fmt_int(metrics.total_tokens)),
         ]
+        cache_source_text = _fmt_cache_source(cache.source if cache is not None else "none")
+        tokens_detail = (
+            f"Источник кэша: {cache_source_text}; "
+            "Отсутствие cache usage у бэкенда показывается как «—», а не 0%."
+        )
         tokens_payload = {
             "badge": tokens_badge,
             "title": "Токены и KV-кэш",
@@ -1045,7 +1145,7 @@ class BottomStatusBar(QWidget):
                 f"{cache.backend_kind if cache is not None else '—'}"
             ),
             "rows": token_rows,
-            "footer": "Отсутствие cache usage у бэкенда показывается как «—», а не 0%.",
+            "footer": "",
             "tooltip": "Токены prompt/completion и попадание в KV-кэш",
         }
 
@@ -1060,12 +1160,13 @@ class BottomStatusBar(QWidget):
                 ("Свободно", "—"),
                 ("System", "—"),
                 ("История / ход", "—"),
-                ("Источник лимита", "—"),
-                ("Источник total", "—"),
-                ("Источник слоёв", "—"),
             ]
-            context_subtitle = f"Total: — · слои: — · revision {revision}"
-            context_footer = "Нет снимка контекста. Свободно = лимит − использовано − резерв."
+            context_subtitle = ""
+            context_detail = (
+                "Источник лимита: —; Источник total: —; Источник слоёв: —; "
+                f"Total: — · слои: — · revision {revision}; "
+                "Нет снимка контекста. Свободно = лимит − использовано − резерв."
+            )
             context_tooltip = "Текущий контекст: нет данных"
         else:
             pct = context.percent_used
@@ -1096,14 +1197,8 @@ class BottomStatusBar(QWidget):
                 ("Свободно", f"{_fmt_int(free_tokens)} ток."),
                 ("System", _fmt_int(context.system_tokens)),
                 ("История / ход", _fmt_int(context.history_tokens)),
-                ("Источник лимита", _fmt_limit_source(context.limit_source)),
-                ("Источник total", _fmt_context_source(context.source)),
-                ("Источник слоёв", _fmt_context_source(context.breakdown_source)),
             ]
-            context_subtitle = (
-                f"Total: {context.source} · слои: {context.breakdown_source} "
-                f"· revision {revision}"
-            )
+            context_subtitle = ""
             footer_parts = [
                 "Свободно = лимит − использовано − резерв.",
                 "System/History — оценка (estimate); tools/RAG отдельно бэкендом не отдаются.",
@@ -1113,15 +1208,20 @@ class BottomStatusBar(QWidget):
                     f"Лимит настройки ({_fmt_int(context.limit_tokens)}) ≠ "
                     f"загруженному контексту ({_fmt_int(runtime)})."
                 )
-            context_footer = " ".join(footer_parts)
+            context_detail = (
+                f"Источник лимита: {_fmt_limit_source(context.limit_source)}; "
+                f"Источник total: {_fmt_context_source(context.source)}; "
+                f"Источник слоёв: {_fmt_context_source(context.breakdown_source)}; "
+                f"Total: {context.source} · слои: {context.breakdown_source} "
+                f"· revision {revision}; "
+                + " ".join(footer_parts)
+            )
             tooltip_parts = [
                 "Текущий контекст",
-                f"лимит {_fmt_int(context.limit_tokens)} ток. ({_fmt_limit_source(context.limit_source)})",
+                f"лимит {_fmt_int(context.limit_tokens)} ток.",
                 f"использовано {_fmt_int(context.used_tokens)} ток.",
                 f"резерв ответа {_fmt_int(context.reserved_output_tokens)} ток.",
                 f"свободно с учётом резерва {_fmt_int(free_tokens)} ток.",
-                f"total: {_fmt_context_source(context.source)}",
-                f"слои: {_fmt_context_source(context.breakdown_source)}",
             ]
             if has_runtime:
                 runtime_tip = f"загружено у модели: {_fmt_int(runtime)} ток."
@@ -1134,15 +1234,40 @@ class BottomStatusBar(QWidget):
             "title": "Контекст",
             "subtitle": context_subtitle,
             "rows": context_rows,
-            "footer": context_footer,
+            "footer": "",
             "tooltip": context_tooltip,
         }
 
+        self._log_metric_details(
+            snapshot,
+            {
+                "session": session_detail,
+                "tokens": tokens_detail,
+                "context": context_detail,
+            },
+        )
         return {
             "session": session_payload,
             "tokens": tokens_payload,
             "context": context_payload,
         }
+
+    def _log_metric_details(self, snapshot: TelemetrySnapshot, details: Dict[str, str]) -> None:
+        """Log card service details once per snapshot revision and metric key."""
+        try:
+            revision = int(snapshot.revision)
+        except (TypeError, ValueError):
+            revision = 0
+        for key, detail in details.items():
+            if self._metric_detail_log_revisions.get(key) == revision:
+                continue
+            self._metric_detail_log_revisions[key] = revision
+            logger.info(
+                "[StatusMetricDetail] key=%s revision=%s %s",
+                key,
+                revision,
+                detail,
+            )
 
     def metric_payload(self, key: str, snapshot: Optional[TelemetrySnapshot] = None) -> Dict[str, Any]:
         snap = snapshot if isinstance(snapshot, TelemetrySnapshot) else self.telemetry_store.snapshot()
@@ -1157,8 +1282,11 @@ class BottomStatusBar(QWidget):
             return
         if self._popovers.is_open(key):
             self._popovers.close()
+            self._popovers.clear_toggle_guard()
             return
         self._popovers.toggle(key, btn)
+        if not self._popovers.is_open(key):
+            btn.setChecked(False)
 
     def _on_popover_closed(self) -> None:
         for btn in self._metric_buttons.values():
@@ -1166,6 +1294,7 @@ class BottomStatusBar(QWidget):
 
     def close_popovers(self) -> None:
         self._popovers.close()
+        self._popovers.clear_toggle_guard()
 
     # ------------------------------------------------------------------
     # Compatibility API for existing cloud/service code

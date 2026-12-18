@@ -697,6 +697,9 @@ class MainWindow(
                 session_id=str(sid) if sid else None,
                 reason=str(reason or "slot_cache_cleared"),
             )
+            self.telemetry_store.invalidate_context(
+                reason=str(reason or "slot_cache_cleared"),
+            )
         except Exception as exc:
             logger.debug("[Telemetry] cache invalidation failed: %s", exc)
 

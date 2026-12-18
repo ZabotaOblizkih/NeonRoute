@@ -1238,6 +1238,7 @@ class ProcessManager(QObject):
                 self.lm_client._is_model_unloaded = False
                 self.lm_client._last_loaded_model_id = Path(model_path).stem
                 self.lm_client._current_loaded_ctx = running_ctx
+                self.lm_client._current_loaded_ctx_confirmed = True
             logger.info(
                 f"[ProcessManager] Идемпотентный пропуск перезапуска: llama-server уже активен с "
                 f"'{Path(model_path).stem}' (CTX={running_ctx}, KV={ctk}/{ctv}, FA={fa_str})."
@@ -1933,6 +1934,7 @@ class ProcessManager(QObject):
                         self.lm_client._is_model_unloaded = False
                         self.lm_client._last_loaded_model_id = model_path.stem
                         self.lm_client._current_loaded_ctx = effective_ctx
+                        self.lm_client._current_loaded_ctx_confirmed = True
                         self.lm_client._current_running_ngl = effective_ngl
                         self.lm_client._current_total_layers = total_model_layers
                     return True

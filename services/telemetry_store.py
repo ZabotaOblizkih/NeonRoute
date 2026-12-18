@@ -145,6 +145,23 @@ class TelemetryStore(QObject):
             self._context = context
         self._publish()
 
+    def invalidate_context(self, reason: str = "context_invalidated") -> None:
+        """Drop the current context snapshot and its persisted session mirror."""
+        with self._lock:
+            self._context = None
+            last_turn = self._session_metrics.last_turn
+            if last_turn is not None and last_turn.context is not None:
+                self._session_metrics = replace(
+                    self._session_metrics,
+                    last_turn=replace(last_turn, context=None),
+                )
+            if self._session_metrics.last_context is not None:
+                self._session_metrics = replace(self._session_metrics, last_context=None)
+            if self._last_turn is not None and self._last_turn.context is not None:
+                self._last_turn = replace(self._last_turn, context=None)
+        logger.debug("[TelemetryStore] Context invalidated (reason=%s)", reason)
+        self._publish()
+
     def invalidate_cache(
         self,
         session_id: Optional[str] = None,

@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("NeonRoute.Telemetry")
 
-SESSION_METRICS_SCHEMA_VERSION = 1
+SESSION_METRICS_SCHEMA_VERSION = 2
 TELEMETRY_SCHEMA_VERSION = 1
 
 
@@ -306,6 +306,13 @@ class ContextSnapshot:
     def from_dict(cls, raw: Any) -> Optional["ContextSnapshot"]:
         if not isinstance(raw, dict):
             return None
+        # Context provenance was introduced together with runtime separation.
+        # Snapshots written before that point are stale and cannot prove which
+        # limit/source they belong to; reset them explicitly instead of showing
+        # raw "unknown"/"—" forever.
+        if "limit_source" not in raw or "runtime_limit_tokens" not in raw:
+            logger.debug("[Telemetry] Legacy ContextSnapshot without provenance reset")
+            return None
         try:
             return cls(
                 session_id=str(raw["session_id"]) if raw.get("session_id") else None,
@@ -496,7 +503,7 @@ class SessionMetrics:
             return cls(session_id=sid)
         try:
             version = _safe_int(raw.get("schema_version"), 0)
-            if version != SESSION_METRICS_SCHEMA_VERSION:
+            if version not in (1, SESSION_METRICS_SCHEMA_VERSION):
                 logger.warning(
                     "[Telemetry] SessionMetrics: неподдерживаемая версия схемы %r — fallback empty",
                     raw.get("schema_version"),
@@ -549,7 +556,10 @@ class TelemetryContext:
 @dataclass(frozen=True)
 class ContextLimit:
     limit_tokens: int
-    source: str  # chat_override | mode_config | model_default
+    source: str  # chat_override | cloud_api | mode_config | model_default
+    mode_target_tokens: int = 0
+    model_effective_tokens: Optional[int] = None
+    cloud_active: bool = False
 
 
 def resolve_context_limit(
@@ -559,64 +569,28 @@ def resolve_context_limit(
     app_config: Optional[Dict[str, Any]] = None,
 ) -> ContextLimit:
     """
-    Единый резолвер лимита контекста.
+    Public telemetry wrapper around the single context resolver.
 
-    Приоритет источников: chat_override -> mode_config -> model_default.
-    Любое значение ограничивается аппаратным потолком из config.
+    The actual policy lives in services.context_resolver and is also used by
+    get_mode_profile(), TokenBudgetManager, ContextWindowBuilder and the LM
+    client.  Local values are capped by HARDWARE_MAX_CONTEXT_LENGTH; cloud
+    values keep the provider context and are reported with source="cloud_api".
     """
-    from config import HARDWARE_MAX_CONTEXT_LENGTH
+    from services.context_resolver import resolve_context_window
 
-    norm = (mode or "assistant").lower().strip()
-    key = "engineer" if norm.startswith("eng") else ("roleplay" if norm == "roleplay" else "assistant")
-    hardware_max = max(1, int(HARDWARE_MAX_CONTEXT_LENGTH))
-
-    def _clamp(value: int, source: str) -> ContextLimit:
-        return ContextLimit(limit_tokens=max(4096, min(int(value), hardware_max)), source=source)
-
-    # 1. Явный override активного чата (из custom-sampling или поля сессии).
-    if isinstance(session, dict):
-        sampling = session.get("sampling_params") if isinstance(session.get("sampling_params"), dict) else {}
-        if bool(session.get("is_custom_sampling", False)) and sampling.get("context_length"):
-            value = _safe_int(sampling.get("context_length"))
-            if value and value > 0:
-                return _clamp(value, "chat_override")
-        session_override = _safe_int(session.get("context_length"))
-        if session_override and session_override > 0:
-            return _clamp(session_override, "chat_override")
-
-    # 2. Конфиг активного режима.
-    try:
-        from utils.config_manager import ConfigManager
-        cfg = app_config if isinstance(app_config, dict) else ConfigManager.load_config()
-    except Exception:
-        cfg = app_config if isinstance(app_config, dict) else {}
-    explicit_mode_ctx = None
-    if isinstance(cfg, dict):
-        explicit_mode_ctx = _safe_int(cfg.get(f"context_length_{key}"))
-        if not explicit_mode_ctx and key == "roleplay":
-            explicit_mode_ctx = _safe_int(cfg.get("context_length"))
-    if explicit_mode_ctx and explicit_mode_ctx > 0:
-        return _clamp(explicit_mode_ctx, "mode_config")
-
-    # 3. Дефолт модели (для локальной — LayerBudgeter, для облачной — cloud config).
-    if model_name:
-        value = 0
-        try:
-            from services.layer_budgeter import LayerBudgeter
-            value = int(LayerBudgeter.get_effective_model_context(model_name) or 0)
-        except Exception:
-            value = 0
-        if value > 0:
-            return _clamp(value, "model_default")
-
-    # Fallback: профиль режима из конфига/встроенных профилей.
-    try:
-        from services.session_manager import get_mode_profile
-        profile = get_mode_profile(key, model_name=model_name) or {}
-        value = _safe_int(profile.get("context_length"), hardware_max) or hardware_max
-    except Exception:
-        value = hardware_max
-    return _clamp(value, "mode_config")
+    resolved = resolve_context_window(
+        mode=mode,
+        model_name=model_name,
+        session=session,
+        app_config=app_config,
+    )
+    return ContextLimit(
+        limit_tokens=resolved.limit_tokens,
+        source=resolved.source,
+        mode_target_tokens=resolved.mode_target_tokens,
+        model_effective_tokens=resolved.model_effective_tokens,
+        cloud_active=resolved.cloud_active,
+    )
 
 
 @dataclass(frozen=True)

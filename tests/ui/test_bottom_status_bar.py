@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -102,6 +104,9 @@ def test_popovers_are_lazy_single_instance_and_cleanup(status_window):
         assert view.maximumWidth() <= available.width()
         assert view.maximumHeight() <= available.height()
         assert view.scroll_area.maximumHeight() <= view.maximumHeight()
+        assert view.scroll_area.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert view.scroll_area.verticalScrollBar().isVisible() is False
+        assert view.scroll_area.viewport().width() == view.scroll_area.width()
 
         # Opening another metric replaces the first one (only one active popover).
         bar.tokens_btn.click()
@@ -139,13 +144,86 @@ def test_popovers_are_lazy_single_instance_and_cleanup(status_window):
         bar.show()
 
 
+def test_repeated_click_on_same_pill_toggles_popover(status_window):
+    _win, bar = status_window(width=1280)
+    app = QApplication.instance()
+    try:
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers.is_open("session")
+
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers._popup is None
+        assert not bar.session_btn.isChecked()
+
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers.is_open("session")
+    finally:
+        bar.close_popovers()
+
+
+def test_qt_popup_close_does_not_reopen_the_same_pill(status_window):
+    _win, bar = status_window(width=1280)
+    app = QApplication.instance()
+    try:
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers.is_open("session")
+
+        # On some platforms Qt.Popup closes before the anchor's clicked signal
+        # arrives.  The click was already consumed by closing the popup and must
+        # not immediately reopen it.
+        popup = bar._popovers._popup
+        popup.close()
+        app.processEvents()
+        assert bar._popovers._popup is None
+        assert not bar.session_btn.isChecked()
+
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers._popup is None
+        assert not bar.session_btn.isChecked()
+
+        # The guard is single-shot: the next intentional click opens normally.
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers.is_open("session")
+    finally:
+        bar.close_popovers()
+
+
+def test_metric_flyout_has_no_visible_close_button(qapp):
+    view = MetricFlyoutView(
+        "session",
+        {
+            "title": "Сеанс и скорость",
+            "subtitle": "session · revision 1",
+            "rows": [("Запросов", "1")],
+        },
+    )
+    try:
+        view.resize(360, 200)
+        view.show()
+        qapp.processEvents()
+        assert view.close_btn.isHidden() is True
+        assert view.close_btn.isVisible() is False
+        # No 26 px button + 8 px spacing slot remains; the title spans the header.
+        assert view.title_label.width() >= view.width() - 40
+    finally:
+        view.close()
+        view.deleteLater()
+
+
 def test_cache_none_is_em_dash_not_zero_percent(status_window):
     _win, bar = status_window(width=1280)
     payload = bar.metric_payload("tokens")
     assert "0%" not in payload["badge"]
     rows = dict(payload["rows"])
     assert rows["Кэш последнего хода"] == "—"
-    assert rows["Источник кэша"] == "нет данных"
+    assert "Источник кэша" not in rows
+    assert payload["footer"] == ""
 
 
 def test_metric_flyout_uses_scoped_transparent_qss(qapp):
@@ -232,6 +310,7 @@ def test_metric_flyout_scroll_area_caps_height(qapp):
         assert view.maximumHeight() == 140
         assert view.scroll_area.maximumHeight() <= 140
         assert view.scroll_area.widget() is view.body
+        assert view.scroll_area.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
         assert view.scroll_area.verticalScrollBar().maximum() > 0
     finally:
         view.close()
@@ -259,11 +338,99 @@ def test_context_payload_uses_reserve_sources_and_runtime_mismatch(status_window
     rows = dict(payload["rows"])
     assert rows["Свободно"] == "8 208 ток."
     assert rows["Загружено у модели"] == "28 672 ток. (28.7K) ≠ лимит настройки"
-    assert "mode_config" in rows["Источник лимита"]
-    assert "server_usage" in rows["Источник total"]
-    assert "estimate" in rows["Источник слоёв"]
-    assert "Лимит настройки (14 336) ≠ загруженному контексту (28 672)." in payload["footer"]
+    assert "mode_config" not in str(rows)
+    assert "server_usage" not in str(rows)
+    assert "estimate" not in str(rows)
+    assert payload["subtitle"] == ""
+    assert payload["footer"] == ""
     assert "отличается от лимита настройки" in payload["tooltip"]
+
+
+def test_context_payload_cloud_runtime_and_unknown_label(status_window):
+    _win, bar = status_window(width=1280)
+    bar.telemetry_store.set_context(
+        ContextSnapshot(
+            session_id="sess-1",
+            turn_id="turn-1",
+            limit_tokens=131072,
+            limit_source="cloud_api",
+            runtime_limit_tokens=None,
+            used_tokens=1000,
+            reserved_output_tokens=4096,
+            source="server_usage",
+        )
+    )
+    rows = dict(bar.metric_payload("context")["rows"])
+    assert rows["Загружено у модели"] == "—"
+    assert "Источник лимита" not in rows
+    payload = bar.metric_payload("context")
+    assert "cloud_api" not in str(payload)
+    assert "облачный API" not in str(payload)
+
+    bar.telemetry_store.set_context(
+        ContextSnapshot(
+            session_id="sess-1",
+            turn_id="turn-2",
+            limit_tokens=8192,
+            limit_source="unknown",
+            runtime_limit_tokens=None,
+            used_tokens=100,
+            source="estimate",
+        )
+    )
+    rows = dict(bar.metric_payload("context")["rows"])
+    assert "Источник лимита" not in rows
+    assert "unknown" not in str(bar.metric_payload("context"))
+
+
+def test_legacy_context_snapshot_is_reset_to_no_data(status_window):
+    _win, bar = status_window(width=1280)
+    bar.telemetry_store.bind_session(
+        {
+            "id": "legacy-session",
+            "metrics": {
+                "schema_version": 2,
+                "last_context": {
+                    "session_id": "legacy-session",
+                    "limit_tokens": 8192,
+                    "used_tokens": 100,
+                },
+            },
+        }
+    )
+    payload = bar.metric_payload("context")
+    rows = dict(payload["rows"])
+    assert rows["Лимит"] == "—"
+    assert "Источник лимита" not in rows
+    assert "Источник total" not in rows
+    assert "Источник слоёв" not in rows
+    assert "unknown" not in str(payload)
+
+
+def test_context_invalidation_updates_card(status_window):
+    _win, bar = status_window(width=1280)
+    bar.telemetry_store.set_context(
+        ContextSnapshot(
+            session_id="sess-1",
+            turn_id="turn-1",
+            limit_tokens=14336,
+            limit_source="mode_config",
+            runtime_limit_tokens=14336,
+            used_tokens=1000,
+            reserved_output_tokens=4096,
+            source="server_usage",
+        )
+    )
+    rows = dict(bar.metric_payload("context")["rows"])
+    assert rows["Лимит"] != "—"
+
+    bar.telemetry_store.invalidate_context("model_changed")
+    rows = dict(bar.metric_payload("context")["rows"])
+    assert rows["Лимит"] == "—"
+    assert "Источник лимита" not in rows
+    snap = bar.telemetry_store.snapshot()
+    assert snap.context is None
+    assert snap.session.last_context is None
 
 
 def test_session_payload_has_no_fabricated_steps_or_tool_time(status_window):
@@ -272,7 +439,8 @@ def test_session_payload_has_no_fabricated_steps_or_tool_time(status_window):
     rows = dict(payload["rows"])
     assert rows["Шагов модели"] == "—"
     assert rows["Инструменты, время"] == "—"
-    assert "продюсер" in payload["footer"]
+    assert payload["footer"] == ""
+    assert "продюсер" not in payload["footer"]
 
 
 def test_tokens_payload_cache_is_consistent_after_session_reload(status_window):
@@ -304,8 +472,60 @@ def test_tokens_payload_cache_is_consistent_after_session_reload(status_window):
     assert snap.session.cache_hit_rate is None
     rows = dict(bar.metric_payload("tokens")["rows"])
     assert rows["Кэш последнего хода"] == "—"
-    assert rows["Источник кэша"] == "нет данных"
+    assert "Источник кэша" not in rows
     assert rows["Cached (сессия)"] == "80"
+
+
+def test_metric_service_details_are_logged_once_per_revision(status_window, caplog):
+    _win, bar = status_window(width=1280)
+    with caplog.at_level(logging.INFO, logger="NeonRoute.BottomStatusBar"):
+        bar.telemetry_store.set_context(
+            ContextSnapshot(
+                session_id="sess-1",
+                turn_id="turn-1",
+                limit_tokens=14336,
+                limit_source="mode_config",
+                runtime_limit_tokens=28672,
+                used_tokens=2032,
+                reserved_output_tokens=4096,
+                source="server_usage",
+                breakdown_source="estimate",
+                system_tokens=1049,
+                history_tokens=1955,
+            )
+        )
+        base = bar.telemetry_store.snapshot()
+        caplog.clear()
+
+        first = replace(base, revision=base.revision + 100)
+        bar._metric_payloads(first)
+        bar._metric_payloads(first)
+        second = replace(first, revision=first.revision + 1)
+        bar._metric_payloads(second)
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "NeonRoute.BottomStatusBar"
+        and "[StatusMetricDetail]" in record.getMessage()
+    ]
+    context_records = [record for record in records if "key=context" in record.getMessage()]
+    session_records = [record for record in records if "key=session" in record.getMessage()]
+    token_records = [record for record in records if "key=tokens" in record.getMessage()]
+    assert len(context_records) == 2
+    assert len(session_records) == 2
+    assert len(token_records) == 2
+
+    first_context = context_records[0].getMessage()
+    assert "Источник лимита" in first_context
+    assert "mode_config" in first_context
+    assert "server_usage" in first_context
+    assert "estimate" in first_context
+    assert "Лимит настройки (14 336) ≠ загруженному контексту (28 672)." in first_context
+    assert "TTFT" in session_records[0].getMessage()
+    assert "продюсера" in session_records[0].getMessage()
+    assert "Источник кэша" in token_records[0].getMessage()
+    assert "cache usage" in token_records[0].getMessage()
 
 
 def test_open_popover_updates_from_revision_snapshot(status_window):

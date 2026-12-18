@@ -182,10 +182,7 @@ def test_context_snapshot_limit_source_and_free_space_with_reserve():
     assert loaded.breakdown_source == "estimate"
 
     legacy = ContextSnapshot.from_dict({"limit_tokens": 8192, "used_tokens": 100})
-    assert legacy is not None
-    assert legacy.limit_source == "unknown"
-    assert legacy.runtime_limit_tokens is None
-    assert legacy.has_limit_mismatch is False
+    assert legacy is None
 
     # Explicit server-reported zero stays a valid measurement, not an unknown.
     zero = build_cache_state(
@@ -327,6 +324,190 @@ def test_resolve_context_limit_priority_and_28000():
     assert limit.limit_tokens == 28672  # hardware ceiling, never above 28K config
 
 
+def test_resolve_context_limit_applies_model_overrides_and_cloud(monkeypatch, tmp_path):
+    import services.layer_budgeter as lb
+
+    model_file = tmp_path / "model.gguf"
+    model_file.write_bytes(b"")
+
+    class _FakeBudgeter:
+        effective_ctx = 7680
+
+        @staticmethod
+        def _resolve_model_path_safe(_model):
+            return model_file
+
+        @classmethod
+        def _get_manual_context_override(cls, _model, resolved_path=None):
+            return cls.effective_ctx
+
+        @classmethod
+        def get_effective_model_context(cls, _model):
+            return cls.effective_ctx
+
+    monkeypatch.setattr(lb, "LayerBudgeter", _FakeBudgeter)
+    cfg = {"context_length_assistant": 14336}
+    smaller = resolve_context_limit(
+        mode="assistant",
+        model_name="model.gguf",
+        session={"id": "s1", "is_custom_sampling": False, "sampling_params": {}},
+        app_config=cfg,
+    )
+    assert smaller.limit_tokens == 7680
+    assert smaller.source == "model_default"
+
+    _FakeBudgeter.effective_ctx = 28672
+    larger = resolve_context_limit(
+        mode="assistant",
+        model_name="model.gguf",
+        session={"id": "s1", "is_custom_sampling": False, "sampling_params": {}},
+        app_config=cfg,
+    )
+    assert larger.limit_tokens == 14336
+    assert larger.source == "mode_config"
+
+    cfg_override = {
+        "context_length_assistant": 14336,
+        "model_context_overrides": {"model.gguf": 7680},
+    }
+    explicit_override = resolve_context_limit(
+        mode="assistant",
+        model_name="model.gguf",
+        session={"id": "s1", "is_custom_sampling": False, "sampling_params": {}},
+        app_config=cfg_override,
+    )
+    assert explicit_override.limit_tokens == 7680
+    assert explicit_override.source == "model_default"
+
+    cloud_cfg = {
+        "context_length_assistant": 14336,
+        "cloud_api": {
+            "enabled": True,
+            "model_id": "provider/model",
+            "context_length": 131072,
+        },
+    }
+    cloud = resolve_context_limit(
+        mode="assistant",
+        model_name="cloud::openrouter::provider/model",
+        session={"id": "s2", "is_custom_sampling": False, "sampling_params": {}},
+        app_config=cloud_cfg,
+    )
+    assert cloud.cloud_active is True
+    assert cloud.limit_tokens == 131072
+    assert cloud.source == "cloud_api"
+
+
+def test_legacy_v1_session_metrics_drop_stale_context():
+    metrics = _session_metrics("s1").add_turn(_turn("s1"))
+    raw = metrics.to_dict()
+    raw["schema_version"] = 1
+    raw["last_context"] = {
+        "session_id": "s1",
+        "turn_id": "turn-1",
+        "limit_tokens": 8192,
+        "used_tokens": 100,
+    }
+    loaded = SessionMetrics.from_dict(raw, session_id="s1")
+    assert loaded.turns == 1
+    assert loaded.last_context is None
+
+
+def test_store_invalidate_context_clears_snapshot_and_session_mirror():
+    metrics = _session_metrics("s1").add_turn(_turn("s1"))
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session({"id": "s1", "metrics": metrics.to_dict()})
+    before = store.snapshot()
+    assert before.context is not None
+
+    store.invalidate_context("model_changed")
+    snap = store.snapshot()
+    assert snap.context is None
+    assert snap.session.last_context is None
+    assert snap.session.last_turn is not None
+    assert snap.session.last_turn.context is None
+    assert snap.last_turn is not None
+    assert snap.last_turn.context is None
+    assert snap.revision > before.revision
+
+
+def test_mode_transition_invalidates_context(monkeypatch):
+    from types import SimpleNamespace
+
+    from services.mode_coordinator import AppMode, ModeCoordinator
+
+    store = TelemetryStore(ServiceStateStore())
+    store.set_context(
+        ContextSnapshot(
+            session_id="s1",
+            turn_id="turn-1",
+            limit_tokens=14336,
+            limit_source="mode_config",
+            used_tokens=100,
+            source="estimate",
+        )
+    )
+    mw = SimpleNamespace(
+        current_mode="assistant",
+        _is_switching_session=False,
+        chat_history=[],
+        current_session=None,
+        telemetry_store=store,
+    )
+    coordinator = ModeCoordinator(mw)
+    monkeypatch.setattr(coordinator, "_teardown_current_mode", lambda: None)
+    monkeypatch.setattr(coordinator, "_boot_target_mode", lambda mode, session_data=None: None)
+    monkeypatch.setattr(
+        coordinator,
+        "_find_latest_session_for_mode",
+        lambda mode: {"id": "sess-roleplay", "mode": "roleplay", "chat_history": []},
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "_mount_session",
+        lambda target_mode, session_data, is_new=False: None,
+    )
+    assert coordinator.transition_to(AppMode.ROLEPLAY) is True
+    assert store.snapshot().context is None
+    assert store.snapshot().session.last_context is None
+
+
+def test_model_switch_invalidates_context():
+    from types import SimpleNamespace
+
+    from ui.controllers.session_controller import SessionControllerMixin
+
+    store = TelemetryStore(ServiceStateStore())
+    store.set_context(
+        ContextSnapshot(
+            session_id="s1",
+            turn_id="turn-1",
+            limit_tokens=14336,
+            limit_source="mode_config",
+            used_tokens=100,
+            source="estimate",
+        )
+    )
+    fake = SimpleNamespace(
+        _is_generation_busy=lambda: False,
+        current_session={
+            "id": "s1",
+            "mode": "assistant",
+            "is_custom_model": False,
+            "model_id": "",
+        },
+        _resolve_session_mode_str=lambda _sess: "assistant",
+        _save_current_session=lambda: None,
+        _sync_chat_model_selector_ui=lambda: None,
+        active_lms_model="",
+        lm_client=SimpleNamespace(_last_loaded_model_id=None),
+        telemetry_store=store,
+    )
+    SessionControllerMixin._on_chat_model_override_selected(fake, "new-model.gguf")
+    assert store.snapshot().context is None
+    assert store.snapshot().session.last_context is None
+
+
 def test_notification_presenter_routes_to_channels():
     toasts = []
     dispatched = []
@@ -426,6 +607,7 @@ def test_lm_client_emits_telemetry_only_for_correlated_user_turns(monkeypatch):
         client._last_loaded_model_id = "test-model"
         client._is_model_unloaded = False
         client._current_loaded_ctx = 16384
+        client._current_loaded_ctx_confirmed = True
         client._current_ctx = 8192
         client.is_model_loaded = MagicMock(return_value=True)
 
@@ -507,5 +689,106 @@ def test_lm_client_emits_telemetry_only_for_correlated_user_turns(monkeypatch):
         assert turn.tool_calls is None
         assert turn.ttft_ms is not None
         assert turn.total_ms is not None
+    finally:
+        LMStudioClient._instance = old_instance
+
+
+def test_lm_client_cloud_snapshot_does_not_report_target_as_loaded(monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+
+    from services.lm_studio import LMStudioClient
+
+    old_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient()
+    try:
+        cloud_cfg = {
+            "enabled": True,
+            "base_url": "https://example.test/v1",
+            "api_key": "test-key",
+            "model_id": "provider/model",
+            "context_length": 131072,
+        }
+        monkeypatch.setattr(client, "_resolve_cloud_target", lambda _model, _cfg: dict(cloud_cfg))
+        final_chunk = json.dumps(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+            }
+        )
+        sse_lines = [
+            b'data: {"choices": [{"delta": {"content": "Hi"}}]}',
+            f"data: {final_chunk}".encode("utf-8"),
+            b"data: [DONE]",
+        ]
+
+        def _response():
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.iter_lines.return_value = iter(sse_lines)
+            resp.content = b"{}"
+            resp.text = "{}"
+            resp.encoding = "utf-8"
+            return resp
+
+        monkeypatch.setattr(client._persistent_session, "post", lambda *a, **kw: _response())
+        emitted = []
+        client.generation_telemetry.connect(lambda metrics: emitted.append(metrics))
+        ctx = TelemetryContext(
+            session_id="sess-cloud",
+            turn_id="turn-cloud",
+            request_id="req-cloud",
+            context_limit_source="cloud_api",
+        )
+        client.chat_completion(
+            messages=[{"role": "user", "content": "hello cloud"}],
+            model="cloud::openrouter::provider/model",
+            context_length=131072,
+            stream=True,
+            emit_signal=False,
+            telemetry_context=ctx,
+        )
+        assert len(emitted) == 1
+        context = emitted[0].context
+        assert context is not None
+        assert context.limit_tokens == 131072
+        assert context.limit_source == "cloud_api"
+        assert context.runtime_limit_tokens is None
+        assert context.has_limit_mismatch is False
+    finally:
+        LMStudioClient._instance = old_instance
+
+
+def test_lm_client_rejects_prompt_overflow_before_request(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from services.lm_studio import LMStudioClient, PromptBudgetExceededError
+
+    old_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient()
+    try:
+        client.process_manager = MagicMock()
+        client.process_manager.has_headless_server.return_value = True
+        client._last_loaded_model_id = "test-model"
+        client._is_model_unloaded = False
+        client._current_loaded_ctx = 4096
+        client._current_loaded_ctx_confirmed = True
+        client._current_ctx = 4096
+        client.is_model_loaded = MagicMock(return_value=True)
+        client.ensure_model_loaded = MagicMock(return_value=True)
+        post = MagicMock(side_effect=AssertionError("request must not be sent on prompt overflow"))
+        monkeypatch.setattr(client._persistent_session, "post", post)
+
+        with pytest.raises(PromptBudgetExceededError):
+            client.chat_completion(
+                messages=[{"role": "user", "content": "x " * 15000}],
+                model="test-model",
+                context_length=4096,
+                stream=True,
+                emit_signal=False,
+            )
+        post.assert_not_called()
     finally:
         LMStudioClient._instance = old_instance

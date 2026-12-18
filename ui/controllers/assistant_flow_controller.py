@@ -297,7 +297,17 @@ class AssistantFlowControllerMixin:
 
         _should_art = False
 
-        mode_profile = get_mode_profile("assistant")
+        _app_cfg = getattr(self, "app_config", {}) if isinstance(getattr(self, "app_config", None), dict) else {}
+        from services.telemetry import resolve_context_limit
+        context_limit = resolve_context_limit(
+            mode="assistant",
+            model_name=model_name,
+            session=self.current_session,
+            app_config=_app_cfg,
+        )
+        target_ctx_len = context_limit.limit_tokens
+        target_ctx_source = context_limit.source
+        mode_profile = get_mode_profile("assistant", model_name=model_name, app_config=_app_cfg)
         base_history_limit = mode_profile.get("history_limit", 60)
 
         # ── ДИНАМИЧЕСКИЙ РАСЧЕТ БЮДЖЕТА ПАМЯТИ И ТОКЕНОВ (ДВУХКОНТУРНАЯ МОДЕЛЬ) ──
@@ -319,7 +329,9 @@ class AssistantFlowControllerMixin:
             decision = TokenBudgetManager.calculate_context_budget(
                 current_prompt_tokens=prompt_tokens,
                 mode="assistant",
-                free_vram_mb=free_vram
+                free_vram_mb=free_vram,
+                target_context_window=target_ctx_len,
+                model_name=model_name,
             )
             effective_history_limit = decision.history_limit
             effective_max_tokens = decision.max_tokens
@@ -334,8 +346,6 @@ class AssistantFlowControllerMixin:
         from services.session_manager import get_effective_sampling_params
         sampling = (self.current_session.get("sampling_params") or {}) if self.current_session else {}
         is_custom = bool(self.current_session.get("is_custom_sampling", False)) if self.current_session else False
-        _app_cfg = getattr(self, "app_config", {}) if isinstance(getattr(self, "app_config", None), dict) else {}
-
         eff_sampling = get_effective_sampling_params(
             mode="assistant",
             model_name=model_name or "",
@@ -401,16 +411,6 @@ class AssistantFlowControllerMixin:
             target_max_tokens = max(256, min(int(user_max_tokens), MASTER_MAX_RESPONSE_TOKENS))
         else:
             target_max_tokens = effective_max_tokens
-        from services.telemetry import resolve_context_limit
-        target_ctx = resolve_context_limit(
-            mode="assistant",
-            model_name=model_name,
-            session=self.current_session,
-            app_config=_app_cfg,
-        )
-        target_ctx_len = target_ctx.limit_tokens
-        target_ctx_source = target_ctx.source
-
         logger.info(
             f"[SamplingResolve] Режим 'assistant' | Сессия: {curr_sess_id} | "
             f"Источник: {source_tag} -> temp={temp}, min_p={min_p}, top_p={top_p}, dry_multiplier={dry_mult}, xtc_prob={xtc_prob}, xtc_thresh={xtc_thresh}, ctx={target_ctx_len}, max_tokens={target_max_tokens}"

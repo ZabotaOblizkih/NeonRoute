@@ -263,9 +263,10 @@ def test_logical_context_scaling_and_no_server_restart(tmp_path, monkeypatch, is
     assert eng_profile["history_tokens"] < 22000
     assert eng_profile["history_tokens"] <= 20480 - 2560
 
-    # В режиме Assistant (mode_target=14336, model_effective=20480) -> active_ctx=14336 (не урезается)
+    # Без явного context_length_assistant действует model_default (20480),
+    # а не встроенный fallback 14336.
     asst_profile = get_mode_profile("assistant", model_name=str(m))
-    assert asst_profile["context_length"] == 14336
+    assert asst_profile["context_length"] == 20480
     assert asst_profile["history_tokens"] == 11000
 
     # TokenBudgetManager учитывает сжатый active_ctx

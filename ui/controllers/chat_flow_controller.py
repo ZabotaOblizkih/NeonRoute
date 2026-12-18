@@ -905,7 +905,21 @@ class ChatFlowControllerMixin:
         from services.token_budget_manager import TokenBudgetManager
         from services.assistant_prompt_builder import AssistantPromptBuilder
         from services.roleplay_prompt_builder import RoleplayPromptBuilder
-        mode_profile = get_mode_profile(active_mode)
+        _app_cfg = (
+            getattr(self, "app_config", None)
+            if isinstance(getattr(self, "app_config", None), dict)
+            else None
+        )
+        from services.telemetry import resolve_context_limit
+        context_limit = resolve_context_limit(
+            mode=active_mode,
+            model_name=model_name,
+            session=getattr(self, "current_session", None),
+            app_config=_app_cfg,
+        )
+        target_ctx_len = context_limit.limit_tokens
+        target_ctx_source = context_limit.source
+        mode_profile = get_mode_profile(active_mode, model_name=model_name, app_config=_app_cfg)
         base_history_limit = mode_profile.get("history_limit", 35)
 
         # ── ДИНАМИЧЕСКИЙ РАСЧЕТ БЮДЖЕТА ПАМЯТИ И ТОКЕНОВ (ДВУХКОНТУРНАЯ МОДЕЛЬ) ──
@@ -936,7 +950,9 @@ class ChatFlowControllerMixin:
             decision = TokenBudgetManager.calculate_context_budget(
                 current_prompt_tokens=prompt_tokens,
                 mode=active_mode,
-                free_vram_mb=free_vram
+                free_vram_mb=free_vram,
+                target_context_window=target_ctx_len,
+                model_name=model_name,
             )
             effective_history_limit = decision.history_limit
             effective_max_tokens = decision.max_tokens
@@ -958,34 +974,9 @@ class ChatFlowControllerMixin:
         effective_user_name = active_p.get("name") or "Пользователь"
         is_dm = bool(self.current_session.get("is_dm_mode", False)) if self.current_session else False
 
-        messages = SessionManager.get_lm_studio_messages(
-            history=history_slice,
-            mode="engineer" if is_eng else "assistant",
-            is_roleplay=False,
-            character_card=None,
-            is_excel=is_excel,
-            is_word=is_word,
-            vision_content=vision_content,
-            history_limit=effective_history_limit,
-            user_name=effective_user_name,
-            session_id=curr_sess_id,
-            session_persona_id=sess_persona_id,
-            is_engineer=is_eng,
-            world_facts=None,
-            art_guidance=art_guidance,
-            active_cast_block="",
-            recalled_lore_block="",
-            meta_context_block="",
-            is_dm_mode=is_dm,
-            user_query=_req,
-            task_text=_req
-        )
-
         current_session = self.current_session if getattr(self, "current_session", None) else {}
-
         from services.session_manager import get_effective_sampling_params
         mode_str = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
-        _app_cfg = getattr(self, "app_config", None) if isinstance(getattr(self, "app_config", None), dict) else None
 
         extra_req_overrides: Dict[str, Any] = {}
         if isinstance(current_session.get("sampling_overrides"), dict):
@@ -1029,15 +1020,31 @@ class ChatFlowControllerMixin:
         effective_temp = 0.15 if is_eng else temp
         stop_tokens = None if is_roleplay else ["\n\nПользователь:", "\n\nUser:"]
 
-        from services.telemetry import resolve_context_limit
-        context_limit = resolve_context_limit(
-            mode=mode_str,
-            model_name=model_name,
-            session=current_session,
-            app_config=_app_cfg,
+        messages = SessionManager.get_lm_studio_messages(
+            history=history_slice,
+            mode="engineer" if is_eng else "assistant",
+            is_roleplay=False,
+            character_card=None,
+            is_excel=is_excel,
+            is_word=is_word,
+            vision_content=vision_content,
+            history_limit=effective_history_limit,
+            model=model_name,
+            max_context_tokens=target_ctx_len,
+            response_reserve_tokens=target_max_tokens,
+            user_name=effective_user_name,
+            session_id=curr_sess_id,
+            session_persona_id=sess_persona_id,
+            is_engineer=is_eng,
+            world_facts=None,
+            art_guidance=art_guidance,
+            active_cast_block="",
+            recalled_lore_block="",
+            meta_context_block="",
+            is_dm_mode=is_dm,
+            user_query=_req,
+            task_text=_req
         )
-        target_ctx_len = context_limit.limit_tokens
-        target_ctx_source = context_limit.source
 
         from services.assistant_flow import resolve_effective_thinking
         mode_str = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
