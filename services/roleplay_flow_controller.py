@@ -153,18 +153,13 @@ def build_roleplay_sampling_params(
     sampling = (session.get("sampling_params") or {}) if isinstance(session, dict) else {}
     is_custom = bool(session.get("is_custom_sampling", False)) if isinstance(session, dict) else False
 
-    target_ctx_len = int(mode_profile.get("context_length", 24576))
-    if is_custom and sampling.get("context_length"):
-        try:
-            target_ctx_len = int(sampling["context_length"])
-        except (ValueError, TypeError):
-            pass
-    elif model_name:
-        try:
-            from services.layer_budgeter import LayerBudgeter
-            target_ctx_len = int(LayerBudgeter.get_effective_model_context(model_name))
-        except Exception:
-            pass
+    from services.telemetry import resolve_context_limit
+    target_ctx_len = resolve_context_limit(
+        mode="roleplay",
+        model_name=model_name,
+        session=session,
+        app_config=app_config,
+    ).limit_tokens
 
     eff_sampling = get_effective_sampling_params(
         mode="roleplay",
@@ -307,6 +302,7 @@ def run_roleplay_inference_deferred(
     lm_client: Optional[Any] = None,
     controller: Optional[Any] = None,
     character_card: Optional[Any] = None,
+    telemetry_context: Optional[Any] = None,
     **kwargs
 ) -> Any:
     """
@@ -321,6 +317,8 @@ def run_roleplay_inference_deferred(
     if messages is not None:
         call_kwargs = dict(kwargs)
         call_kwargs["messages"] = messages
+        if telemetry_context is not None:
+            call_kwargs["telemetry_context"] = telemetry_context
         for k in [
             "controller", "user_prompt", "prompt", "session_id", "history_limit",
             "effective_user_name", "include_memory", "vision_content", "art_guidance",
@@ -346,6 +344,8 @@ def run_roleplay_inference_deferred(
     call_kwargs["messages"] = assembled_messages
     call_kwargs["is_roleplay"] = True
     call_kwargs["is_engineer"] = False
+    if telemetry_context is not None:
+        call_kwargs["telemetry_context"] = telemetry_context
     for k in [
         "controller", "user_prompt", "prompt", "session_id", "history_limit",
         "effective_user_name", "include_memory", "vision_content", "art_guidance",
@@ -960,6 +960,8 @@ class RoleplayFlowControllerMixin:
         )
 
         logger.info(f"[RoleplayFlow] Задача инференса поставлена в очередь (Deferred RAG) [ID: {task.id}]")
+        if hasattr(self, "_attach_telemetry_context"):
+            self._attach_telemetry_context(task, curr_sess_id)
         self._active_tasks[task.id] = task
         # Инициализация потокового парсера мыслей <think>...</think>
         self._thought_stream_parser = ThoughtStreamParser()
@@ -1086,7 +1088,8 @@ class RoleplayFlowControllerMixin:
                     msg_widget.set_scene_art_state(is_ready=True, cue_text=raw_prompt)
                 auto_art = getattr(self, "app_config", {}).get("auto_generate_art", False)
 
-                if auto_art and hasattr(self, "pill_forge") and self.pill_forge.is_online:
+                from services.service_state import service_is_online
+                if auto_art and service_is_online(self, "forge", "pill_forge"):
                     self._on_scene_art_requested(
                         visual_intent=v_intent,
                         widget=msg_widget,
@@ -1207,7 +1210,8 @@ class RoleplayFlowControllerMixin:
             return
 
         auto_art = getattr(self, "app_config", {}).get("auto_generate_art", False)
-        if auto_art and hasattr(self, "pill_forge") and self.pill_forge.is_online:
+        from services.service_state import service_is_online
+        if auto_art and service_is_online(self, "forge", "pill_forge"):
             self._on_scene_art_requested(visual_intent=v_intent, widget=target_widget)
         else:
             if hasattr(target_widget, "add_art_proposal_chip"):
@@ -1241,4 +1245,3 @@ class RoleplayFlowControllerMixin:
             target_model_id=target_model_id,
             active_model=getattr(self, "active_lms_model", None),
         )
-

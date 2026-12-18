@@ -93,7 +93,8 @@ class RoleplayControllerMixin:
     def _on_generate_background_clicked(self):
         """Generates scene environment background without people using SSOT run_scene_background_pipeline."""
         sender_name = self.active_character.name if (hasattr(self, "active_character") and self.active_character) else "Элария"
-        if not self.pill_forge.is_online:
+        from services.service_state import service_is_online
+        if not service_is_online(self, "forge", "pill_forge"):
             logger.warning("[SD Forge] Отклонен запрос генерации фона сцены: сервер Forge офлайн.")
             user_msg = (
                 "⚠️ **SD WebUI Forge не запущен или еще загружается.**\n\n"

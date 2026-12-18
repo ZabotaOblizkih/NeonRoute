@@ -1,0 +1,912 @@
+"""
+NeonRoute BottomStatusBar (QWidget).
+
+Replaces the native QStatusBar permanent/message layout with an explicit,
+responsive row:
+
+    [compact RAM/VRAM chip] [Session] [Tokens/Cache] [Context] [stretch] [services]
+
+The three metric pills are clickable and lazily create Fluent Flyout popovers.
+Hardware and service data come from service-layer stores, never from NVML or
+QVariant polling in widgets.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    DotInfoBadge,
+    FluentIcon as FIF,
+    Flyout,
+    FlyoutAnimationType,
+    FlyoutViewBase,
+    InfoLevel,
+    PillPushButton,
+    ProgressBar,
+    StrongBodyLabel,
+    ToolTipFilter,
+    ToolTipPosition,
+    TransparentToolButton,
+)
+from qfluentwidgets.components.widgets.flyout import PullUpFlyoutAnimationManager
+
+from services.service_state import ServiceStateStore
+from services.telemetry import HardwareSnapshot, ServiceStateSnapshot, TelemetrySnapshot
+from services.telemetry_store import TelemetryStore
+
+logger = logging.getLogger("NeonRoute.BottomStatusBar")
+
+
+_COLOR_OK = "#10B981"
+_COLOR_WARN = "#F59E0B"
+_COLOR_BAD = "#EF4444"
+_COLOR_RAM = "#38BDF8"
+
+
+def _fmt_duration(ms: Optional[float]) -> str:
+    if ms is None:
+        return "—"
+    try:
+        value = max(0.0, float(ms))
+    except (TypeError, ValueError):
+        return "—"
+    if value < 1000:
+        return f"{value:.0f} мс"
+    return f"{value / 1000.0:.2f} с"
+
+
+def _fmt_tps(value: Optional[float]) -> str:
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value):.1f} tok/s"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_int(value: Optional[int]) -> str:
+    if value is None:
+        return "—"
+    try:
+        return f"{int(value):,}".replace(",", " ")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_k(value: Optional[int]) -> str:
+    if value is None:
+        return "—"
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return "—"
+    if abs(n) >= 1000:
+        return f"{n / 1000.0:.1f}K"
+    return str(n)
+
+
+def _fmt_cache_source(source: str) -> str:
+    return {
+        "server_usage": "данные сервера",
+        "estimate": "оценка",
+        "none": "нет данных",
+    }.get(str(source or "none"), str(source or "—"))
+
+
+class HardwareChip(QFrame):
+    """Компактный чип RAM/VRAM; обновляется только из HardwareSnapshot."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("HardwareChip")
+        self.setFixedHeight(26)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setStyleSheet(
+            "QFrame#HardwareChip { background-color: rgba(17,24,39,0.78);"
+            " border: 1px solid rgba(148,163,184,0.20); border-radius: 12px; }"
+        )
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(9, 2, 9, 2)
+        layout.setSpacing(8)
+        layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        self.lbl_vram = QLabel("VRAM —", self)
+        self.bar_vram = ProgressBar(self)
+        self.bar_vram.setFixedSize(38, 4)
+        self.bar_vram.setRange(0, 100)
+        self.bar_vram.setValue(0)
+
+        self.lbl_ram = QLabel("RAM —", self)
+        self.bar_ram = ProgressBar(self)
+        self.bar_ram.setFixedSize(32, 4)
+        self.bar_ram.setRange(0, 100)
+        self.bar_ram.setValue(0)
+
+        for label in (self.lbl_vram, self.lbl_ram):
+            label.setStyleSheet("font-size: 10px; font-weight: 600; color: #CBD5E1;")
+        layout.addWidget(self.lbl_vram)
+        layout.addWidget(self.bar_vram)
+        layout.addWidget(self.lbl_ram)
+        layout.addWidget(self.bar_ram)
+        self.setToolTip("Ресурсы: ожидание телеметрии SystemMonitor")
+
+    def apply_snapshot(self, hw: HardwareSnapshot) -> None:
+        if hw.vram_total_mb <= 0:
+            self.lbl_vram.setText("VRAM —")
+            self.bar_vram.setValue(0)
+            self.bar_vram.setCustomBarColor("#64748B", "#64748B")
+        else:
+            self.lbl_vram.setText(f"VRAM {hw.vram_percent:.0f}%")
+            self.bar_vram.setValue(max(0, min(100, int(round(hw.vram_percent)))))
+            color = {"warning": _COLOR_WARN, "critical": _COLOR_BAD}.get(hw.severity, _COLOR_OK)
+            self.bar_vram.setCustomBarColor(color, color)
+            self.lbl_vram.setStyleSheet(
+                f"font-size: 10px; font-weight: 600; color: {color};"
+            )
+
+        if hw.ram_total_gb <= 0:
+            self.lbl_ram.setText("RAM —")
+            self.bar_ram.setValue(0)
+        else:
+            self.lbl_ram.setText(f"RAM {hw.ram_percent:.0f}%")
+            self.bar_ram.setValue(max(0, min(100, int(round(hw.ram_percent)))))
+            self.bar_ram.setCustomBarColor(_COLOR_RAM, _COLOR_RAM)
+
+        temp = f" • {hw.gpu_temp_c}°C" if hw.gpu_temp_c is not None else ""
+        vram_tip = (
+            f"VRAM: {hw.vram_used_mb} / {hw.vram_total_mb} MB ({hw.vram_percent:.1f}%)"
+            f"{temp} | Свободно: {hw.free_vram_mb} MB"
+            if hw.vram_total_mb > 0
+            else "VRAM: данные ещё не получены"
+        )
+        ram_tip = (
+            f"RAM: {hw.ram_used_gb:.1f} / {hw.ram_total_gb:.1f} GB ({hw.ram_percent:.1f}%)"
+            if hw.ram_total_gb > 0
+            else "RAM: данные ещё не получены"
+        )
+        self.setToolTip(f"{vram_tip}\n{ram_tip}")
+
+
+class AdaptiveActionButton(PillPushButton):
+    """Кнопка запуска/остановки сервиса с адаптивным icon-only представлением."""
+
+    full_text_changed = pyqtSignal(str)
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(parent=parent)
+        self._full_text = ""
+        self._compact = False
+        self.setCheckable(False)
+        self.setFixedHeight(24)
+        self.setText(text)
+
+    def setText(self, text: str):  # noqa: N802 (Qt API)
+        full = str(text or "")
+        self._full_text = full
+        super().setText(self._compact_display(full) if self._compact else full)
+        self.full_text_changed.emit(full)
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def set_compact(self, compact: bool) -> None:
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        super().setText(self._compact_display(self._full_text) if compact else self._full_text)
+
+    def _compact_display(self, text: str) -> str:
+        if "Cloud Art" in text:
+            return "☁"
+        if "Останов" in text:
+            return "⏹"
+        if "Запуск" in text:
+            return "⏳"
+        if "Старт" in text:
+            return "⚡"
+        if "Стоп" in text:
+            return "⏹"
+        if "Запустить" in text:
+            return "▶"
+        return (text or "")[:1]
+
+
+class ServiceStatusBadge(QWidget):
+    """LED-капсула сервиса. Источник состояния — ServiceStateStore/BottomStatusBar."""
+
+    label_changed = pyqtSignal()
+
+    def __init__(self, name: str, port: int, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.name = name
+        self.port = port
+        self.is_online = False
+        self._compact = False
+        self._message = ""
+        self.setFixedHeight(24)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 2, 10, 2)
+        layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self._layout = layout
+
+        self.dot = DotInfoBadge(self)
+        self.dot.setFixedSize(6, 6)
+        self.dot.setLevel(InfoLevel.ERROR)
+        self.dot.setCustomBackgroundColor(_COLOR_BAD, _COLOR_BAD)
+        self.dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.dot)
+
+        self.label = QLabel(f"{self.name} ({self.port})", self)
+        self.label.setStyleSheet("color: #64748B; font-size: 11px; font-weight: 500;")
+        self.label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.label)
+
+        self.setStyleSheet("""
+            ServiceStatusBadge {
+                background-color: rgba(17, 24, 39, 0.70);
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 12px;
+            }
+            ServiceStatusBadge:hover {
+                border-color: rgba(0, 240, 255, 0.35);
+                background-color: rgba(17, 24, 39, 0.90);
+            }
+        """)
+        self.setToolTip(f"{self.name} ({self.port}) — Офлайн: Сервис недоступен")
+        self.installEventFilter(ToolTipFilter(self, showDelay=250, position=ToolTipPosition.TOP))
+
+    def set_status(self, online: bool, message: str = ""):
+        self.is_online = bool(online)
+        self._message = str(message or "")
+        if online:
+            self.dot.setLevel(InfoLevel.SUCCESS)
+            self.dot.setCustomBackgroundColor(_COLOR_OK, _COLOR_OK)
+            self.label.setStyleSheet("color: #E2E8F0; font-size: 11px; font-weight: 500;")
+            self.setToolTip(f"{self.name} — Онлайн ({message or 'Готов к работе'})")
+        else:
+            self.dot.setLevel(InfoLevel.ERROR)
+            self.dot.setCustomBackgroundColor(_COLOR_BAD, _COLOR_BAD)
+            self.label.setStyleSheet("color: #64748B; font-size: 11px; font-weight: 500;")
+            self.setToolTip(f"{self.name} — Офлайн ({message or 'Сервис недоступен'})")
+
+    def apply_state(self, state: ServiceStateSnapshot) -> None:
+        self.is_online = bool(state.online)
+        self._message = state.message
+        text = state.label_text
+        if self.label.text() != text:
+            self.label.setText(text)
+            self.label_changed.emit()
+        self.set_status(state.online, state.message)
+
+    def set_compact(self, compact: bool) -> None:
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        self.label.setVisible(not compact)
+        self._layout.setContentsMargins(8, 2, 10 if not compact else 8, 2)
+
+    def label_text(self) -> str:
+        return self.label.text()
+
+
+class MetricFlyoutView(FlyoutViewBase):
+    """Fluent-карточка с заголовком, строками метрик и footer."""
+
+    close_requested = pyqtSignal()
+
+    def __init__(self, key: str, payload: Dict[str, Any], parent=None):
+        super().__init__(parent)
+        self.key = key
+        self.setMinimumWidth(300)
+        self.setMaximumWidth(420)
+        self._payload: Dict[str, Any] = {}
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        self.title_label = StrongBodyLabel("", self)
+        self.title_label.setStyleSheet("font-size: 14px;")
+        header.addWidget(self.title_label, 1)
+        self.close_btn = TransparentToolButton(FIF.CLOSE, self)
+        self.close_btn.setFixedSize(26, 26)
+        self.close_btn.setToolTip("Закрыть (Esc)")
+        self.close_btn.clicked.connect(self.close_requested.emit)
+        header.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(header)
+
+        self.subtitle_label = CaptionLabel("", self)
+        self.subtitle_label.setStyleSheet("color: #94A3B8;")
+        root.addWidget(self.subtitle_label)
+
+        self._grid = QGridLayout()
+        self._grid.setContentsMargins(0, 4, 0, 4)
+        self._grid.setHorizontalSpacing(18)
+        self._grid.setVerticalSpacing(5)
+        self._grid.setColumnStretch(1, 1)
+        root.addLayout(self._grid)
+
+        self.footer_label = CaptionLabel("", self)
+        self.footer_label.setStyleSheet("color: #64748B;")
+        root.addWidget(self.footer_label)
+        self.set_payload(payload)
+
+    def set_payload(self, payload: Dict[str, Any]) -> None:
+        self._payload = payload if isinstance(payload, dict) else {}
+        self.title_label.setText(str(self._payload.get("title") or self.key))
+        self.subtitle_label.setText(str(self._payload.get("subtitle") or ""))
+        footer = str(self._payload.get("footer") or "")
+        self.footer_label.setText(footer)
+        self.footer_label.setVisible(bool(footer))
+
+        while self._grid.count():
+            item = self._grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        rows = self._payload.get("rows") or []
+        for row_idx, row in enumerate(rows):
+            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                name, value = row[0], row[1]
+            else:
+                name, value = str(row), ""
+            name_label = CaptionLabel(str(name), self)
+            name_label.setStyleSheet("color: #94A3B8;")
+            value_label = BodyLabel(str(value), self)
+            value_label.setStyleSheet("color: #E2E8F0; font-weight: 600;")
+            value_label.setWordWrap(True)
+            self._grid.addWidget(name_label, row_idx, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            self._grid.addWidget(value_label, row_idx, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        self.adjustSize()
+
+
+class AnchorPullUpFlyoutAnimationManager(PullUpFlyoutAnimationManager):
+    """PULL_UP с clamp по availableGeometry экрана якоря (а не экрана курсора)."""
+
+    def __init__(self, flyout: Flyout, anchor: QWidget):
+        super().__init__(flyout)
+        self._anchor = anchor
+
+    def _screen_rect(self):
+        screen = None
+        try:
+            screen = self._anchor.screen()
+        except Exception:
+            screen = None
+        if screen is None:
+            try:
+                screen = QApplication.screenAt(self._anchor.mapToGlobal(QPoint(0, 0)))
+            except Exception:
+                screen = None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def _adjustPosition(self, pos: QPoint) -> QPoint:
+        rect = self._screen_rect()
+        if rect is None:
+            return pos
+        w = self.flyout.sizeHint().width() + 5
+        h = self.flyout.sizeHint().height()
+        x = max(rect.left(), min(pos.x(), rect.right() - w + 1))
+        y = max(rect.top(), min(pos.y() - 4, rect.bottom() - h + 1))
+        return QPoint(x, y)
+
+
+class StatusFlyout(Flyout):
+    """Flyout с явным закрытием по Esc и размещением над якорем."""
+
+    def open_above(self, anchor: QWidget) -> None:
+        self.show()
+        manager = AnchorPullUpFlyoutAnimationManager(self, anchor)
+        self.aniManager = manager
+        manager.exec(manager.position(anchor))
+
+    def keyPressEvent(self, event):  # noqa: N802 (Qt API)
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class StatusPopoverManager(QWidget):
+    """Один активный ленивый поповер; закрывается по Esc/клику вне/геометрии окна."""
+
+    closed = pyqtSignal()
+
+    def __init__(self, bar: "BottomStatusBar"):
+        # QWidget parent = bar's window is set lazily in open(); QObject is enough
+        # for event filtering, but QWidget(QWidget) requires a valid parent.
+        super().__init__(bar)
+        self._bar = bar
+        self._active_key: Optional[str] = None
+        self._popup: Optional[StatusFlyout] = None
+        self._view: Optional[MetricFlyoutView] = None
+        self._target: Optional[QWidget] = None
+        self._window_filter_installed = False
+
+    def is_open(self, key: Optional[str] = None) -> bool:
+        if self._popup is None:
+            return False
+        if key is not None and self._active_key != key:
+            return False
+        try:
+            return bool(self._popup.isVisible())
+        except RuntimeError:
+            return False
+
+    def toggle(self, key: str, target: QWidget) -> None:
+        if self.is_open(key):
+            self.close()
+            return
+        self.close()
+        payload = self._bar.metric_payload(key)
+        view = MetricFlyoutView(key, payload, parent=None)
+        window = getattr(self._bar, "window", None)
+        popup = StatusFlyout(view, parent=window, isDeleteOnClose=True)
+        view.close_requested.connect(popup.close)
+        popup.closed.connect(self._on_popup_closed)
+        self._active_key = key
+        self._popup = popup
+        self._view = view
+        self._target = target
+        if window is not None and not self._window_filter_installed:
+            window.installEventFilter(self)
+            self._window_filter_installed = True
+        popup.open_above(target)
+
+    def update_from_snapshot(self, snapshot: TelemetrySnapshot) -> None:
+        if not self._active_key or self._view is None:
+            return
+        try:
+            if self._popup is None or not self._popup.isVisible():
+                return
+            self._view.set_payload(self._bar.metric_payload(self._active_key, snapshot))
+        except RuntimeError:
+            self._reset()
+
+    def close(self) -> None:
+        popup = self._popup
+        if popup is None:
+            self._reset()
+            return
+        try:
+            if popup.isVisible():
+                popup.close()
+        except RuntimeError:
+            pass
+        self._reset()
+
+    def _on_popup_closed(self) -> None:
+        self._reset()
+        self.closed.emit()
+
+    def _reset(self) -> None:
+        window = getattr(self._bar, "window", None) if self._bar is not None else None
+        if window is not None and self._window_filter_installed:
+            try:
+                window.removeEventFilter(self)
+            except Exception:
+                pass
+        self._window_filter_installed = False
+        self._popup = None
+        self._view = None
+        self._active_key = None
+        self._target = None
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        if self._popup is not None:
+            if event.type() in (
+                QEvent.Type.Move,
+                QEvent.Type.Resize,
+                QEvent.Type.WindowStateChange,
+                QEvent.Type.Hide,
+                QEvent.Type.Close,
+            ):
+                self.close()
+        return False
+
+
+class BottomStatusBar(QWidget):
+    """Нижняя панель состояния NeonRoute."""
+
+    def __init__(self, window: Any):
+        super().__init__(window)
+        self.window = window
+        self._responsive_busy = False
+        self._compact = False
+
+        self.service_state_store = getattr(window, "service_state_store", None)
+        telemetry_store = getattr(window, "telemetry_store", None)
+        if telemetry_store is not None and getattr(telemetry_store, "service_state_store", None) is not None:
+            self.service_state_store = telemetry_store.service_state_store
+        if self.service_state_store is None:
+            self.service_state_store = ServiceStateStore(parent=window)
+        if telemetry_store is None:
+            telemetry_store = TelemetryStore(self.service_state_store, parent=window)
+        if getattr(window, "service_state_store", None) is None:
+            window.service_state_store = self.service_state_store
+        if getattr(window, "telemetry_store", None) is None:
+            window.telemetry_store = telemetry_store
+        self.telemetry_store = telemetry_store
+
+        self.setObjectName("BottomStatusBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(34)
+        self.setStyleSheet(
+            "BottomStatusBar#BottomStatusBar {"
+            " background-color: rgba(10, 13, 20, 0.86);"
+            " border-top: 1px solid rgba(0, 240, 255, 0.18);"
+            "}"
+        )
+
+        self._build_ui()
+        self._popovers = StatusPopoverManager(self)
+        self._popovers.closed.connect(self._on_popover_closed)
+        self.telemetry_store.snapshot_changed.connect(self._on_snapshot)
+        self._on_snapshot(self.telemetry_store.snapshot())
+        # Keep initial cloud display consistent with the previous status bar.
+        self.refresh_llm_cloud_status()
+        self.refresh_forge_cloud_status()
+
+    # ------------------------------------------------------------------
+    # UI
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 2, 8, 2)
+        layout.setSpacing(6)
+        self._root_layout = layout
+
+        self.hardware_chip = HardwareChip(self)
+        layout.addWidget(self.hardware_chip)
+        self.lbl_vram = self.hardware_chip.lbl_vram
+        self.lbl_ram = self.hardware_chip.lbl_ram
+        self.bar_vram = self.hardware_chip.bar_vram
+        self.bar_ram = self.hardware_chip.bar_ram
+
+        self.session_btn = PillPushButton("Сеанс · —", self)
+        self.tokens_btn = PillPushButton("Токены · —", self)
+        self.context_btn = PillPushButton("Контекст · —", self)
+        self._metric_buttons: Dict[str, PillPushButton] = {
+            "session": self.session_btn,
+            "tokens": self.tokens_btn,
+            "context": self.context_btn,
+        }
+        self._metric_short_names = {
+            "session": "Сеанс",
+            "tokens": "Токены",
+            "context": "Контекст",
+        }
+        self._metric_badge_texts: Dict[str, str] = {}
+        self._metric_texts_compact = False
+        for key, btn in self._metric_buttons.items():
+            btn.setCheckable(True)
+            btn.setFixedHeight(26)
+            btn.setToolTip("Нажмите, чтобы открыть подробности")
+            btn.clicked.connect(lambda checked, k=key: self._on_metric_clicked(k))
+            layout.addWidget(btn)
+
+        layout.addStretch(1)
+
+        self.service_cluster = QWidget(self)
+        svc_layout = QHBoxLayout(self.service_cluster)
+        svc_layout.setContentsMargins(0, 0, 0, 0)
+        svc_layout.setSpacing(4)
+        self._service_layout = svc_layout
+
+        self.btn_lms_toggle = AdaptiveActionButton("⚡ Старт LLM", self.service_cluster)
+        self.btn_forge_toggle = AdaptiveActionButton("▶ Запустить Forge", self.service_cluster)
+        self.btn_lms_toggle.setToolTip("Запустить / остановить локальный сервер llama-server.exe (порт 1234)")
+        self.btn_forge_toggle.installEventFilter(ToolTipFilter(self.btn_forge_toggle, showDelay=250, position=ToolTipPosition.TOP))
+        self.btn_lms_toggle.setStyleSheet(self._action_button_style("#38BDF8", "rgba(56,189,248,0.40)"))
+        self.btn_forge_toggle.setStyleSheet(self._action_button_style("#00F0FF", "rgba(0,240,255,0.45)"))
+        if hasattr(self.window, "_toggle_lms_server"):
+            self.btn_lms_toggle.clicked.connect(self.window._toggle_lms_server)
+        if hasattr(self.window, "_toggle_forge_server"):
+            self.btn_forge_toggle.clicked.connect(self.window._toggle_forge_server)
+        self.btn_lms_toggle.full_text_changed.connect(self._on_action_text_changed)
+        self.btn_forge_toggle.full_text_changed.connect(self._on_action_text_changed)
+        svc_layout.addWidget(self.btn_lms_toggle)
+
+        self.pill_lm = ServiceStatusBadge("LLM Server", 1234, self.service_cluster)
+        self.pill_forge = ServiceStatusBadge("Forge", 7860, self.service_cluster)
+        self.pill_tts = ServiceStatusBadge("F5-TTS", 5010, self.service_cluster)
+        for pill in (self.pill_lm, self.pill_forge, self.pill_tts):
+            pill.label_changed.connect(self._on_service_label_changed)
+        svc_layout.addWidget(self.pill_lm)
+        svc_layout.addWidget(self.btn_forge_toggle)
+        svc_layout.addWidget(self.pill_forge)
+        svc_layout.addWidget(self.pill_tts)
+        layout.addWidget(self.service_cluster)
+
+    @staticmethod
+    def _action_button_style(color: str, border: str) -> str:
+        return f"""
+            QPushButton, PillPushButton {{
+                background-color: rgba(17, 26, 40, 0.85);
+                color: {color};
+                border: 1px solid {border};
+                border-radius: 12px;
+                padding: 2px 9px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: rgba(56, 189, 248, 0.18); }}
+        """
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        # The bar must never force MainWindow wider than its 960 logical px minimum.
+        return QSize(0, 34)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._apply_responsive_mode()
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._apply_responsive_mode()
+
+    def hideEvent(self, event):  # noqa: N802
+        self._popovers.close()
+        super().hideEvent(event)
+
+    # ------------------------------------------------------------------
+    # Responsive layout
+    # ------------------------------------------------------------------
+    def _apply_responsive_mode(self) -> None:
+        if self._responsive_busy or self.width() <= 0:
+            return
+        self._responsive_busy = True
+        try:
+            self._set_compact(False)
+            self._set_metric_texts_compact(False)
+            self._root_layout.activate()
+            if self._root_layout.sizeHint().width() > self.width():
+                self._set_compact(True)
+                self._root_layout.activate()
+                if self._root_layout.sizeHint().width() > self.width():
+                    self._set_metric_texts_compact(True)
+                    self._root_layout.activate()
+        finally:
+            self._responsive_busy = False
+
+    def _set_compact(self, compact: bool) -> None:
+        compact = bool(compact)
+        self._compact = compact
+        self.btn_lms_toggle.set_compact(compact)
+        self.btn_forge_toggle.set_compact(compact)
+        for pill in (self.pill_lm, self.pill_forge, self.pill_tts):
+            pill.set_compact(compact)
+
+    def _on_action_text_changed(self, _text: str) -> None:
+        self._apply_responsive_mode()
+
+    def _on_service_label_changed(self) -> None:
+        self._apply_responsive_mode()
+
+    def _set_metric_texts_compact(self, compact: bool) -> None:
+        compact = bool(compact)
+        self._metric_texts_compact = compact
+        for key, btn in self._metric_buttons.items():
+            text = (
+                self._metric_short_names[key]
+                if compact
+                else self._metric_badge_texts.get(key, self._metric_short_names[key])
+            )
+            if btn.text() != text:
+                btn.setText(text)
+
+    # ------------------------------------------------------------------
+    # State rendering
+    # ------------------------------------------------------------------
+    def _on_snapshot(self, snapshot: TelemetrySnapshot) -> None:
+        if not isinstance(snapshot, TelemetrySnapshot):
+            return
+        self._apply_snapshot(snapshot)
+        self._popovers.update_from_snapshot(snapshot)
+
+    def _apply_snapshot(self, snapshot: TelemetrySnapshot) -> None:
+        self.hardware_chip.apply_snapshot(snapshot.hardware)
+        for service_id, pill in (
+            ("llm_server", self.pill_lm),
+            ("forge", self.pill_forge),
+            ("tts", self.pill_tts),
+        ):
+            state = snapshot.services.get(service_id)
+            if isinstance(state, ServiceStateSnapshot):
+                pill.apply_state(state)
+
+        payload = self._metric_payloads(snapshot)
+        self._metric_badge_texts = {key: payload[key]["badge"] for key in self._metric_buttons}
+        for key, btn in self._metric_buttons.items():
+            btn.setText(
+                self._metric_short_names[key]
+                if self._metric_texts_compact
+                else self._metric_badge_texts[key]
+            )
+            btn.setToolTip(str(payload[key].get("tooltip") or btn.toolTip()))
+        self._apply_responsive_mode()
+
+    def _metric_payloads(self, snapshot: TelemetrySnapshot) -> Dict[str, Dict[str, Any]]:
+        metrics = snapshot.session
+        cache = snapshot.cache
+        context = snapshot.context
+        revision = snapshot.revision
+
+        # Session / speed.
+        tps = metrics.average_tokens_per_second
+        session_badge = f"Сеанс · {tps:.1f} tok/s" if tps is not None else (
+            f"Сеанс · {metrics.turns}" if metrics.turns else "Сеанс · —"
+        )
+        session_rows = [
+            ("Запросов", _fmt_int(metrics.turns)),
+            ("Средний TTFT", _fmt_duration(metrics.average_ttft_ms)),
+            ("Скорость", _fmt_tps(tps)),
+            ("Последний ход", _fmt_duration(snapshot.last_turn.total_ms if snapshot.last_turn else None)),
+            ("Ожидание очереди", _fmt_duration(metrics.total_queue_wait_ms if metrics.total_queue_wait_ms else None)),
+            ("Шагов модели", _fmt_int(metrics.total_steps)),
+            ("Инструменты", _fmt_duration(metrics.total_tool_ms if metrics.total_tool_ms else None)),
+        ]
+        session_payload = {
+            "badge": session_badge,
+            "title": "Сеанс и скорость",
+            "subtitle": f"Сессия {str(snapshot.session_id or '—')[:8]} · revision {revision}",
+            "rows": session_rows,
+            "footer": "TTFT и скорость — по завершённым запросам сессии.",
+            "tooltip": "Сеанс: TTFT, скорость, длительность, очередь и шаги",
+        }
+
+        # Tokens and KV cache.
+        cache_hit = (
+            f"{cache.hit_rate * 100.0:.0f}%"
+            if cache is not None and cache.source == "server_usage" and cache.hit_rate is not None
+            else "—"
+        )
+        if cache is not None and cache.source == "server_usage" and cache.hit_rate is not None:
+            tokens_badge = f"Токены · кэш {cache_hit}"
+        elif metrics.total_tokens:
+            tokens_badge = f"Токены · {_fmt_k(metrics.total_tokens)}"
+        else:
+            tokens_badge = "Токены · —"
+        token_rows = [
+            ("Prompt (сессия)", _fmt_int(metrics.total_prompt_tokens)),
+            ("Completion (сессия)", _fmt_int(metrics.total_completion_tokens)),
+            ("Cached (сессия)", _fmt_int(metrics.total_cached_tokens)),
+            ("Кэш последнего хода", cache_hit),
+            ("Источник кэша", _fmt_cache_source(cache.source if cache is not None else "none")),
+            ("Токенов всего", _fmt_int(metrics.total_tokens)),
+        ]
+        tokens_payload = {
+            "badge": tokens_badge,
+            "title": "Токены и KV-кэш",
+            "subtitle": (
+                f"{cache.model_id if cache is not None else '—'} · "
+                f"{cache.backend_kind if cache is not None else '—'}"
+            ),
+            "rows": token_rows,
+            "footer": "Отсутствие cache usage у бэкенда показывается как «—», а не 0%.",
+            "tooltip": "Токены prompt/completion и попадание в KV-кэш",
+        }
+
+        # Context.
+        if context is None or context.limit_tokens <= 0:
+            context_badge = "Контекст · —"
+            context_rows = [
+                ("Лимит", "—"),
+                ("Использовано", "—"),
+                ("Резерв ответа", "—"),
+                ("Свободно", "—"),
+                ("System", "—"),
+                ("История / ход", "—"),
+                ("Источник", "—"),
+            ]
+            context_source = "—"
+        else:
+            pct = context.percent_used
+            pct_text = f"{pct:.0f}%" if pct is not None else "—"
+            context_badge = (
+                f"Контекст · {pct_text} · {_fmt_k(context.used_tokens)}/{_fmt_k(context.limit_tokens)}"
+            )
+            free_tokens = max(0, context.limit_tokens - context.used_tokens)
+            context_rows = [
+                ("Лимит", f"{_fmt_int(context.limit_tokens)} ток. ({_fmt_k(context.limit_tokens)})"),
+                ("Использовано", f"{_fmt_int(context.used_tokens)} ток. ({pct_text})"),
+                ("Резерв ответа", f"{_fmt_int(context.reserved_output_tokens)} ток."),
+                ("Свободно", f"{_fmt_int(free_tokens)} ток."),
+                ("System", _fmt_int(context.system_tokens)),
+                ("История / ход", _fmt_int(context.history_tokens)),
+                ("Источник", "данные сервера" if context.source == "server_usage" else "оценка"),
+            ]
+            context_source = context.source
+        context_payload = {
+            "badge": context_badge,
+            "title": "Контекст",
+            "subtitle": f"Источник total: {context_source} · revision {revision}",
+            "rows": context_rows,
+            "footer": "System/History — локальная оценка; tools/RAG отдельно бэкендом не отдаются.",
+            "tooltip": "Текущий контекст: лимит, занято, резерв и разбивка",
+        }
+
+        return {
+            "session": session_payload,
+            "tokens": tokens_payload,
+            "context": context_payload,
+        }
+
+    def metric_payload(self, key: str, snapshot: Optional[TelemetrySnapshot] = None) -> Dict[str, Any]:
+        snap = snapshot if isinstance(snapshot, TelemetrySnapshot) else self.telemetry_store.snapshot()
+        return self._metric_payloads(snap).get(key, {"badge": key, "title": key, "rows": []})
+
+    # ------------------------------------------------------------------
+    # Popover interaction
+    # ------------------------------------------------------------------
+    def _on_metric_clicked(self, key: str) -> None:
+        btn = self._metric_buttons.get(key)
+        if btn is None:
+            return
+        if self._popovers.is_open(key):
+            self._popovers.close()
+            return
+        self._popovers.toggle(key, btn)
+
+    def _on_popover_closed(self) -> None:
+        for btn in self._metric_buttons.values():
+            btn.setChecked(False)
+
+    def close_popovers(self) -> None:
+        self._popovers.close()
+
+    # ------------------------------------------------------------------
+    # Compatibility API for existing cloud/service code
+    # ------------------------------------------------------------------
+    def refresh_llm_cloud_status(self, cfg: Optional[dict] = None) -> bool:
+        return self.service_state_store.refresh_llm_cloud_status(cfg)
+
+    def refresh_forge_cloud_status(self, cfg: Optional[dict] = None) -> bool:
+        return self.service_state_store.refresh_forge_cloud_status(cfg)
+
+    def showMessage(self, message: str, timeout: int = 0):  # noqa: N802
+        presenter = getattr(self.window, "notification_presenter", None)
+        if presenter is not None:
+            presenter.notify(message, timeout, legacy=True)
+
+    def set_visible(self, visible: bool) -> None:
+        self.setVisible(bool(visible))
+
+    # ------------------------------------------------------------------
+    # Service aliases for legacy hardware mixin
+    # ------------------------------------------------------------------
+    @property
+    def is_service_cluster_visible(self) -> bool:
+        return self.service_cluster.isVisible()
+
+
+# Compatibility name used by existing imports/tests.
+MainStatusBar = BottomStatusBar

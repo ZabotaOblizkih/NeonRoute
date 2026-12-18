@@ -12,6 +12,7 @@ import time
 import uuid
 import sqlite3
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Union
@@ -29,6 +30,7 @@ from services.tavern_parser import CharacterCard, TavernParser
 from services.memory_db import memory_db
 from services.rp_cast_manager import RPCastManager
 from services.token_budget_manager import TokenBudgetManager
+from services.telemetry import SessionMetrics, TurnMetrics
 
 logger = logging.getLogger("NeonRoute.SessionManager")
 
@@ -230,6 +232,7 @@ class SessionManager:
     _instance: Optional['SessionManager'] = None
     _current_session: Optional[Dict[str, Any]] = None
     _sessions_cache: Dict[str, Dict[str, Any]] = {}
+    _metrics_lock = threading.RLock()
     _greetings_cache: Dict[str, str] = UserProfileManager._greetings_cache
     lm_client: Optional[Any] = None
     cast_manager: Any = RPCastManager
@@ -400,7 +403,8 @@ class SessionManager:
             "sampling_params": sampling,
             "is_custom_sampling": False,
             "is_dm_mode": is_card_dm,
-            "custom_system_prompt": custom_system_prompt or ""
+            "custom_system_prompt": custom_system_prompt or "",
+            "metrics": SessionMetrics(session_id=session_id).to_dict(),
         }
         if append_greeting and card_obj:
             greet = getattr(card_obj, "first_mes_ru", None) or getattr(card_obj, "first_mes", None)
@@ -710,6 +714,59 @@ class SessionManager:
                     pass
 
     @staticmethod
+    def record_turn_metrics(turn: TurnMetrics) -> Optional[SessionMetrics]:
+        """
+        Обновляет compact-блок metrics в сессии и атомарно сохраняет её.
+
+        Вызывается из сервисного слоя телеметрии после завершения пользовательского
+        LLM-хода. Служебные вызовы (is_service=True) и ходы без session_id игнорируются.
+        """
+        if not isinstance(turn, TurnMetrics):
+            return None
+        if turn.is_service or not turn.session_id:
+            return None
+
+        sid = str(turn.session_id)
+        with SessionManager._metrics_lock:
+            session: Optional[Dict[str, Any]] = None
+            current = SessionManager._current_session
+            if isinstance(current, dict) and str(current.get("id") or "") == sid:
+                session = current
+            if session is None:
+                cached = SessionManager._sessions_cache.get(sid)
+                if isinstance(cached, dict):
+                    session = cached
+            if session is None:
+                # Read the mirror directly instead of load_session(): a late background
+                # task must not change SessionManager._current_session.
+                for path in (
+                    HISTORY_DIR / f"chat_{sid}.json",
+                    SessionManager.get_session_dir(sid) / "session.json",
+                ):
+                    try:
+                        if path.exists():
+                            with open(path, "r", encoding="utf-8") as f:
+                                loaded = json.load(f)
+                            if isinstance(loaded, dict) and str(loaded.get("id") or sid) == sid:
+                                session = loaded
+                                SessionManager._sessions_cache[sid] = loaded
+                                break
+                    except Exception as read_exc:
+                        logger.debug("[SessionManager] metrics read skipped %s: %s", path, read_exc)
+            if session is None:
+                logger.warning("[SessionManager] Не найдена сессия %s для сохранения metrics", sid)
+                return None
+
+            current_metrics = SessionMetrics.from_dict(session.get("metrics"), session_id=sid)
+            updated = current_metrics.add_turn(turn)
+            if updated is current_metrics:
+                logger.debug("[SessionManager] metrics turn ignored (session mismatch or service)")
+                return current_metrics
+            session["metrics"] = updated.to_dict()
+            SessionManager.save_session(session)
+            return updated
+
+    @staticmethod
     def resolve_character_card_path(
         identifier: Optional[str] = None,
         char_data: Optional[Dict[str, Any]] = None,
@@ -912,6 +969,23 @@ class SessionManager:
 
                 if "background_image" not in data:
                     data["background_image"] = None
+
+                # Versioned, corruption-tolerant metrics ledger. A damaged metrics
+                # block must never make the chat itself unreadable.
+                try:
+                    data["metrics"] = SessionMetrics.from_dict(
+                        data.get("metrics"),
+                        session_id=str(data.get("id") or session_id),
+                    ).to_dict()
+                except Exception as metrics_exc:
+                    logger.warning(
+                        "[SessionManager] Повреждён блок metrics в сессии %s (%s) — fallback empty",
+                        session_id,
+                        metrics_exc,
+                    )
+                    data["metrics"] = SessionMetrics(
+                        session_id=str(data.get("id") or session_id)
+                    ).to_dict()
 
                 data["is_custom_model"] = bool(data.get("is_custom_model", False))
                 raw_thinking = data.get("thinking_enabled", None)

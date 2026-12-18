@@ -217,6 +217,8 @@ def test_clean_pc_hardware_engine_no_periodic_restart_on_error(qapp, monkeypatch
 
     # Ручной переключатель при отсутствии движков также блокирует запуск
     win.pill_lm = MagicMock(is_online=False)
+    if hasattr(win, "service_state_store"):
+        win.service_state_store.set_state("llm_server", False, "LM Studio Offline")
     win._toggle_lms_server()
     mock_start_async.assert_not_called()
 

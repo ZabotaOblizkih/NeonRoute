@@ -34,7 +34,7 @@ from qfluentwidgets import FluentTitleBar
 from config import (
     APP_NAME, DEFAULT_LM_STUDIO_URL,
     DEFAULT_FORGE_URL, DEFAULT_TTS_URL,
-    WORKSPACE_DIR
+    WORKSPACE_DIR, VRAM_MONITOR_INTERVAL_MS
 )
 from services.task_queue import TaskQueueWorker, InferenceTask
 from services.lm_studio import LMStudioClient
@@ -62,7 +62,7 @@ from ui.components.chat_list_item import ChatSessionItemWidget
 from ui.components.chat_stream_widget import ChatStreamWidget
 from ui.components.workspace_inspector import WorkspaceInspectorWidget
 from ui.components.typing_loader import TypingLoaderWidget, FloatingChatStatusWidget
-from ui.components.status_bar_widget import MainStatusBar
+from ui.components.bottom_status_bar import BottomStatusBar
 from ui.components.emoji_picker import EmojiPickerMenu
 from ui.components.search_bar import SearchBarWidget
 from ui.components.sidebar_widget import SidebarWidget
@@ -90,6 +90,9 @@ from ui.workers.shutdown_worker import ShutdownWorker
 from ui.workers.tool_execution_worker import ToolExecutionWorker
 from ui.log_console import setup_global_log_handler
 from ui.common.ui_context import UIContext, ServiceReadiness
+from ui.common.notification_presenter import LegacyStatusBarAdapter, NotificationPresenter
+from services.service_state import ServiceStateStore
+from services.telemetry_store import TelemetryStore
 from ui.styles import NEON_THEME_QSS
 
 logger = logging.getLogger("NeonRoute.MainWindow")
@@ -132,6 +135,10 @@ class MainWindow(
     def __init__(self):
         super().__init__()
         self.ui_context = UIContext(self)
+        self._status_bar_adapter = None
+        self.notification_presenter = NotificationPresenter(window=self)
+        self.service_state_store = ServiceStateStore(parent=self)
+        self.telemetry_store = TelemetryStore(self.service_state_store, parent=self)
         setup_global_log_handler()
         self.setWindowTitle(APP_NAME)
         self._is_initializing = True  # Флаг подавления фоновых триггеров при старте
@@ -201,8 +208,9 @@ class MainWindow(
         from services.vram_arbiter import VRAMArbiter
         VRAMArbiter.get_instance().set_clients(self.lm_client, self.forge_client)
         self.task_queue = TaskQueueWorker()
-        self.system_monitor = SystemMonitor(interval_ms=2800)
+        self.system_monitor = SystemMonitor(interval_ms=VRAM_MONITOR_INTERVAL_MS)
         self.forge_client.system_monitor = self.system_monitor
+        self.lm_client.system_monitor = self.system_monitor
         self.health_worker = HealthCheckWorker(interval_ms=3500)
         self.process_manager = ProcessManager(self)
         self.process_manager.lm_client = self.lm_client
@@ -373,6 +381,12 @@ class MainWindow(
             self.ui_context.current_session = val
         else:
             self._legacy_current_session = val
+        store = getattr(self, "telemetry_store", None)
+        if store is not None:
+            try:
+                store.bind_session(val)
+            except Exception as exc:
+                logger.debug("[Telemetry] bind_session failed: %s", exc)
 
     @property
     def _turn_bubble(self) -> Optional[Any]:
@@ -448,6 +462,7 @@ class MainWindow(
         root_layout = QVBoxLayout(central_widget)
         root_layout.setContentsMargins(0, self.titleBar.height(), 0, 0)
         root_layout.setSpacing(0)
+        self._root_layout = root_layout
 
         # 0.2 Меню перенесено на кнопку-шестеренку [FIF.SETTING] в нижнюю панель сайдбара
         self.setMenuBar(None)
@@ -606,17 +621,26 @@ class MainWindow(
         return container
 
     def _setup_status_bar(self):
-        status_bar = MainStatusBar(window=self)
-        self.setStatusBar(status_bar)
+        self.bottom_status_bar = BottomStatusBar(window=self)
+        if hasattr(self, "_root_layout") and self._root_layout is not None:
+            self._root_layout.addWidget(self.bottom_status_bar)
+        self._status_bar_adapter = LegacyStatusBarAdapter(
+            self.notification_presenter,
+            self.bottom_status_bar,
+        )
 
-        # Aliases for 100% backward compatibility with monitoring/process mixins
-        self.lbl_vram = status_bar.lbl_vram
-        self.lbl_ram = status_bar.lbl_ram
-        self.btn_lms_toggle = status_bar.btn_lms_toggle
-        self.pill_lm = status_bar.pill_lm
-        self.btn_forge_toggle = status_bar.btn_forge_toggle
-        self.pill_forge = status_bar.pill_forge
-        self.pill_tts = status_bar.pill_tts
+        # Aliases for backward compatibility with monitoring/process mixins.
+        self.lbl_vram = self.bottom_status_bar.lbl_vram
+        self.lbl_ram = self.bottom_status_bar.lbl_ram
+        self.btn_lms_toggle = self.bottom_status_bar.btn_lms_toggle
+        self.pill_lm = self.bottom_status_bar.pill_lm
+        self.btn_forge_toggle = self.bottom_status_bar.btn_forge_toggle
+        self.pill_forge = self.bottom_status_bar.pill_forge
+        self.pill_tts = self.bottom_status_bar.pill_tts
+
+    def statusBar(self):  # noqa: N802 (Qt compatibility)
+        """Compatibility adapter for ~104 legacy showMessage() call sites."""
+        return self._status_bar_adapter
 
     def _setup_shortcuts(self):
         MenuBuilder.setup_shortcuts(self)
@@ -637,10 +661,14 @@ class MainWindow(
         self.lm_client.response_received.connect(self._on_llm_response_received)
         self.lm_client.token_streamed.connect(self._on_token_streamed)
         self.lm_client.error_occurred.connect(self._on_llm_error_occurred)
+        if hasattr(self.lm_client, "generation_telemetry"):
+            self.lm_client.generation_telemetry.connect(self.telemetry_store.record_turn_metrics)
 
         # Process Manager Signals
         self.process_manager.action_completed.connect(self._on_process_action_completed)
         self.process_manager.server_state_changed.connect(self._on_server_state_changed)
+        if hasattr(self.process_manager, "kv_cache_invalidated"):
+            self.process_manager.kv_cache_invalidated.connect(self._on_kv_cache_invalidated)
         if hasattr(self.process_manager, "custom_server_required"):
             self.process_manager.custom_server_required.connect(self._on_custom_server_required)
         pm_init_state = str(getattr(getattr(self.process_manager, "server_state", None), "value", "")).lower()
@@ -659,6 +687,18 @@ class MainWindow(
         # Character Gallery signal from Sidebar
         if hasattr(self, "sidebar") and hasattr(self.sidebar, "character_gallery_requested"):
             self.sidebar.character_gallery_requested.connect(self._import_character)
+
+    def _on_kv_cache_invalidated(self, reason: str = "slot_cache_cleared") -> None:
+        """Смена модели/слота обнуляет показываемый cache rate (UI покажет «—»)."""
+        sess = getattr(self, "current_session", None)
+        sid = sess.get("id") if isinstance(sess, dict) else None
+        try:
+            self.telemetry_store.invalidate_cache(
+                session_id=str(sid) if sid else None,
+                reason=str(reason or "slot_cache_cleared"),
+            )
+        except Exception as exc:
+            logger.debug("[Telemetry] cache invalidation failed: %s", exc)
 
     def _load_initial_background(self, sync: Optional[bool] = None):
         """Отложенная фоновая загрузка/декодирование фона (QImage в фоне -> QPixmap в GUI-потоке)."""

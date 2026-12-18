@@ -57,8 +57,9 @@ class WindowStateMixin:
                     self.setGeometry(pre_geom)
             if hasattr(self, "sidebar"):
                 self.sidebar.setVisible(True)
-            if self.statusBar():
-                self.statusBar().setVisible(True)
+            bar = getattr(self, "bottom_status_bar", None)
+            if bar is not None:
+                bar.setVisible(True)
             if getattr(self, '_menu_bar', None):
                 self._menu_bar.setVisible(True)
             if hasattr(self, "btn_fullscreen"):
@@ -72,8 +73,10 @@ class WindowStateMixin:
                 self._pre_fullscreen_geometry = self.geometry()
             if hasattr(self, "sidebar"):
                 self.sidebar.setVisible(False)
-            if self.statusBar():
-                self.statusBar().setVisible(False)
+            bar = getattr(self, "bottom_status_bar", None)
+            if bar is not None:
+                bar.close_popovers()
+                bar.setVisible(False)
             if getattr(self, '_menu_bar', None):
                 self._menu_bar.setVisible(False)
             self.showFullScreen()
@@ -141,8 +144,10 @@ class WindowStateMixin:
             if self.isFullScreen():
                 if hasattr(self, "sidebar"):
                     self.sidebar.setVisible(False)
-                if self.statusBar():
-                    self.statusBar().setVisible(False)
+                bar = getattr(self, "bottom_status_bar", None)
+                if bar is not None:
+                    bar.close_popovers()
+                    bar.setVisible(False)
                 if getattr(self, '_menu_bar', None):
                     self._menu_bar.setVisible(False)
                 if hasattr(self, "btn_fullscreen"):
@@ -151,8 +156,9 @@ class WindowStateMixin:
             else:
                 if hasattr(self, "sidebar"):
                     self.sidebar.setVisible(True)
-                if self.statusBar():
-                    self.statusBar().setVisible(True)
+                bar = getattr(self, "bottom_status_bar", None)
+                if bar is not None:
+                    bar.setVisible(True)
                 if getattr(self, '_menu_bar', None):
                     self._menu_bar.setVisible(True)
                 if hasattr(self, "btn_fullscreen"):

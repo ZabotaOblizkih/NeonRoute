@@ -401,18 +401,13 @@ class AssistantFlowControllerMixin:
             target_max_tokens = max(256, min(int(user_max_tokens), MASTER_MAX_RESPONSE_TOKENS))
         else:
             target_max_tokens = effective_max_tokens
-        target_ctx_len = mode_profile.get("context_length", 14336)
-        if is_custom and sampling.get("context_length"):
-            try:
-                target_ctx_len = int(sampling["context_length"])
-            except (ValueError, TypeError):
-                pass
-        elif model_name:
-            try:
-                from services.layer_budgeter import LayerBudgeter
-                target_ctx_len = LayerBudgeter.get_effective_model_context(model_name)
-            except Exception:
-                pass
+        from services.telemetry import resolve_context_limit
+        target_ctx_len = resolve_context_limit(
+            mode="assistant",
+            model_name=model_name,
+            session=self.current_session,
+            app_config=_app_cfg,
+        ).limit_tokens
 
         logger.info(
             f"[SamplingResolve] Режим 'assistant' | Сессия: {curr_sess_id} | "
@@ -479,6 +474,8 @@ class AssistantFlowControllerMixin:
         )
 
         logger.info(f"[AssistantFlow] Задача инференса поставлена в очередь (Deferred RAG) [ID: {task.id}]")
+        if hasattr(self, "_attach_telemetry_context"):
+            self._attach_telemetry_context(task, curr_sess_id)
         self._active_tasks[task.id] = task
         # Инициализация потокового парсера мыслей <think>...</think>
         self._thought_stream_parser = ThoughtStreamParser()
@@ -534,7 +531,8 @@ class AssistantFlowControllerMixin:
         if target_widget is not None:
             target_widget.visual_intent = v_intent
 
-        if hasattr(self, "pill_forge") and self.pill_forge.is_online:
+        from services.service_state import service_is_online
+        if service_is_online(self, "forge", "pill_forge"):
             self._on_scene_art_requested(
                 visual_intent=v_intent,
                 widget=target_widget,

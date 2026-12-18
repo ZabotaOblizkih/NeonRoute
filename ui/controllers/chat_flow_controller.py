@@ -1029,13 +1029,13 @@ class ChatFlowControllerMixin:
         effective_temp = 0.15 if is_eng else temp
         stop_tokens = None if is_roleplay else ["\n\nПользователь:", "\n\nUser:"]
 
-        target_ctx_len = mode_profile.get("context_length", 8192)
-        if model_name:
-            try:
-                from services.layer_budgeter import LayerBudgeter
-                target_ctx_len = LayerBudgeter.get_effective_model_context(model_name)
-            except Exception:
-                pass
+        from services.telemetry import resolve_context_limit
+        target_ctx_len = resolve_context_limit(
+            mode=mode_str,
+            model_name=model_name,
+            session=current_session,
+            app_config=_app_cfg,
+        ).limit_tokens
 
         from services.assistant_flow import resolve_effective_thinking
         mode_str = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
@@ -1092,8 +1092,26 @@ class ChatFlowControllerMixin:
             }
         )
 
+        self._attach_telemetry_context(task, curr_sess_id)
         self._active_tasks[task.id] = task
         self.task_queue.enqueue(task)
+
+    def _attach_telemetry_context(self, task: Any, session_id: Optional[str]) -> None:
+        """Привязывает LLM-задачу к сервисной телеметрии без разбора ответа в UI."""
+        try:
+            from services.telemetry import TelemetryContext
+            task.kwargs["telemetry_context"] = TelemetryContext(
+                session_id=str(session_id) if session_id else None,
+                turn_id=str(getattr(task, "id", "") or uuid.uuid4()),
+                request_id=str(getattr(task, "id", "") or uuid.uuid4()),
+                purpose="dialog",
+                is_service=False,
+                enqueued_at_mono=float(
+                    getattr(task, "created_at", time.perf_counter())
+                ),
+            )
+        except Exception as exc:
+            logger.debug("[ChatFlow] Не удалось привязать telemetry context: %s", exc)
 
     def _flush_stream_buffer(self, force: bool = False):
         """Сбрасывает накопленный буфер токенов в бабл текущего хода с частотой ~28 FPS с подавлением служебных тегов."""
@@ -1122,8 +1140,12 @@ class ChatFlowControllerMixin:
         chunk_to_render, has_art_trigger = art_filter.process_buffer(buf, prior_text=prior_text, force=force)
         self._stream_token_buffer = art_filter.buffer + held_tool_tail
 
-        pill_forge = getattr(self, "pill_forge", None)
-        forge_online = True if pill_forge is None else bool(getattr(pill_forge, "is_online", False))
+        from services.service_state import service_is_online
+        if getattr(self, "service_state_store", None) is not None:
+            forge_online = service_is_online(self, "forge", "pill_forge")
+        else:
+            pill_forge = getattr(self, "pill_forge", None)
+            forge_online = True if pill_forge is None else bool(getattr(pill_forge, "is_online", False))
 
         if forge_online and has_art_trigger and bubble is not None and hasattr(bubble, "show_art_loading_placeholder"):
             extracted_prompt = None

@@ -221,7 +221,8 @@ class TaskLifecycleMixin:
                     return
 
                 # 2. Check Forge status
-                if not self.pill_forge.is_online:
+                from services.service_state import service_is_online
+                if not service_is_online(self, "forge", "pill_forge"):
                     logger.warning(f"[SD Forge] Отклонен прямой рендер '{trimmed_prompt}': сервер Forge офлайн (порт 7860 недоступен).")
                     user_msg = (
                         "⚠️ **SD WebUI Forge не запущен или еще загружается.**\n\n"

@@ -479,6 +479,7 @@ def run_assistant_inference_deferred(
     messages: Optional[List[Dict[str, Any]]] = None,
     lm_client: Optional[Any] = None,
     controller: Optional[Any] = None,
+    telemetry_context: Optional[Any] = None,
     **kwargs
 ) -> Any:
     """
@@ -504,6 +505,8 @@ def run_assistant_inference_deferred(
     if messages is not None:
         call_kwargs = dict(kwargs)
         call_kwargs["messages"] = messages
+        if telemetry_context is not None:
+            call_kwargs["telemetry_context"] = telemetry_context
         for k in _ignored_keys:
             call_kwargs.pop(k, None)
         return client.chat_completion(**call_kwargs)
@@ -522,6 +525,8 @@ def run_assistant_inference_deferred(
     call_kwargs["messages"] = assembled_messages
     call_kwargs["is_roleplay"] = False
     call_kwargs["is_engineer"] = False
+    if telemetry_context is not None:
+        call_kwargs["telemetry_context"] = telemetry_context
     for k in _ignored_keys:
         call_kwargs.pop(k, None)
 

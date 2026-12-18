@@ -21,6 +21,7 @@ from services.task_queue import InferenceTask
 from services.session_manager import SessionManager
 from services.art_director import GenerationPlan
 from services.model_router import normalize_model_choice
+from services.service_state import service_is_online
 from utils.config_manager import ConfigManager
 from ui.workers.model_discovery_worker import ModelDiscoveryWorker
 from ui.components.chat_bubble import ChatMessageWidget
@@ -69,10 +70,53 @@ class HardwareEngineMixin:
             except RuntimeError:
                 pass
 
+    def _apply_service_state(
+        self,
+        service_id: str,
+        online: bool,
+        message: str,
+        *,
+        display_name: Optional[str] = None,
+        is_cloud: bool = False,
+    ) -> None:
+        """Пишет готовность в ServiceStateStore; view обновляется как fallback для тестов."""
+        store = getattr(self, "service_state_store", None)
+        if store is not None and hasattr(store, "set_state"):
+            try:
+                store.set_state(
+                    service_id,
+                    online,
+                    message,
+                    display_name=display_name,
+                    is_cloud=is_cloud,
+                )
+                return
+            except Exception as exc:
+                logger.debug("[HardwareEngine] ServiceStateStore update failed: %s", exc)
+        attr = {
+            "llm_server": "pill_lm",
+            "forge": "pill_forge",
+            "tts": "pill_tts",
+        }.get(service_id)
+        pill = getattr(self, attr, None) if attr else None
+        if pill is not None and hasattr(pill, "set_status"):
+            pill.set_status(online, message)
+
     @pyqtSlot(str, str)
     def _on_server_state_changed(self, old_state: str, new_state: str):
         norm = resolve_server_state_name(old_state, new_state)
         logger.info(f"[ServerState] -> {norm.upper()}")
+        telemetry = getattr(self, "telemetry_store", None)
+        if telemetry is not None and hasattr(telemetry, "invalidate_cache"):
+            sess = getattr(self, "current_session", None)
+            sid = sess.get("id") if isinstance(sess, dict) else None
+            try:
+                telemetry.invalidate_cache(
+                    session_id=str(sid) if sid else None,
+                    reason=f"server_state:{norm}",
+                )
+            except Exception:
+                pass
         from utils.config_manager import is_cloud_api_enabled
         if is_cloud_api_enabled(getattr(self, "app_config", None)):
             self._set_floating_model_loading(False)
@@ -82,22 +126,22 @@ class HardwareEngineMixin:
             return
         if norm == "ready":
             self._set_floating_model_loading(False)
-            self.pill_lm.set_status(True, "llama-server Online")
+            self._apply_service_state("llm_server", True, "llama-server Online")
             self.btn_lms_toggle.setText("⚡ Стоп LLM")
             self.btn_lms_toggle.setToolTip("Остановить локальный сервер llama-server.exe (порт 1234)")
         elif norm in ("starting", "restoring", "switching_model"):
             self._set_floating_model_loading(True, "Загрузка модели...")
-            self.pill_lm.set_status(False, f"Запуск ({norm.upper()})...")
+            self._apply_service_state("llm_server", False, f"Запуск ({norm.upper()})...")
             self.btn_lms_toggle.setText("⚡ Стоп LLM")
             self.btn_lms_toggle.setToolTip("Локальный сервер llama-server.exe запускается...")
         elif norm in ("stopped", "error"):
             self._set_floating_model_loading(False)
-            self.pill_lm.set_status(False, "Offline")
+            self._apply_service_state("llm_server", False, "Offline")
             self.btn_lms_toggle.setText("⚡ Старт LLM")
             self.btn_lms_toggle.setToolTip("Запустить / остановить локальный сервер llama-server.exe (порт 1234)")
         elif norm == "evicted_for_forge":
             self._set_floating_model_loading(False)
-            self.pill_lm.set_status(False, "Выгружен для Forge")
+            self._apply_service_state("llm_server", False, "Выгружен для Forge")
             self.btn_lms_toggle.setText("⚡ Старт LLM")
             self.btn_lms_toggle.setToolTip("LLM выгружен из VRAM для работы Forge. Нажмите для ручного возврата.")
 
@@ -114,7 +158,7 @@ class HardwareEngineMixin:
                 sb.refresh_llm_cloud_status(getattr(self, "app_config", None))
             lm_ok = health.get("lm_ok", False)
             lm_msg = health.get("lm_msg", "LM Studio Offline")
-            self.pill_lm.set_status(lm_ok, lm_msg)
+            self._apply_service_state("llm_server", lm_ok, lm_msg)
         lm_ok = health.get("lm_ok", False)
         pm_state = getattr(self.process_manager, "server_state", None) if hasattr(self, "process_manager") else None
         is_lms_up = lm_ok or (pm_state is not None and getattr(pm_state, "name", "") in ("READY", "STARTING"))
@@ -176,7 +220,7 @@ class HardwareEngineMixin:
         else:
             forge_ok = health.get("forge_ok", False)
             forge_msg = health.get("forge_msg", "SD Forge Offline")
-            self.pill_forge.set_status(forge_ok, forge_msg)
+            self._apply_service_state("forge", forge_ok, forge_msg)
 
             if forge_ok:
                 self._forge_launching = False
@@ -234,7 +278,7 @@ class HardwareEngineMixin:
         # 3. F5-TTS
         tts_ok = health.get("tts_ok", False)
         tts_msg = health.get("tts_msg", "F5-TTS Offline")
-        self.pill_tts.set_status(tts_ok, tts_msg)
+        self._apply_service_state("tts", tts_ok, tts_msg)
 
     def prompt_locate_forge(self, parent_widget=None) -> bool:
         """
@@ -374,7 +418,7 @@ class HardwareEngineMixin:
             if hasattr(self, "_open_settings_dialog"):
                 self._open_settings_dialog("cloud_image")
             return
-        if self.process_manager.is_forge_running() or self.pill_forge.is_online:
+        if self.process_manager.is_forge_running() or service_is_online(self, "forge", "pill_forge"):
             self._forge_launching = False
             self.statusBar().showMessage("Остановка SD WebUI Forge и освобождение VRAM...")
             self.process_manager.stop_forge_async()
@@ -461,7 +505,7 @@ class HardwareEngineMixin:
             self.process_manager.start_lm_studio_async()
 
     def _toggle_lms_server(self):
-        if self.process_manager.is_lm_studio_running() or self.pill_lm.is_online:
+        if self.process_manager.is_lm_studio_running() or service_is_online(self, "llm_server", "pill_lm"):
             self.statusBar().showMessage("Остановка LM Studio сервера...")
             if hasattr(self, "_cancel_lms_reload") and callable(self._cancel_lms_reload):
                 self._cancel_lms_reload()
@@ -510,7 +554,7 @@ class HardwareEngineMixin:
             return
         elif action_name == "lms_stop":
             self.statusBar().showMessage(message, 5000)
-            self.pill_lm.set_status(False, "LM Studio Offline")
+            self._apply_service_state("llm_server", False, "LM Studio Offline")
             self.btn_lms_toggle.setText("⚡ Старт LLM")
             self.btn_lms_toggle.setStyleSheet("""
                 QPushButton {
@@ -559,21 +603,10 @@ class HardwareEngineMixin:
             self.statusBar().showMessage(message, 5000)
 
     def _on_hardware_stats(self, stats: dict):
-        v_used = stats.get("vram_used_mb", 0)
-        v_total = stats.get("vram_total_mb", 8192)
-        v_pct = stats.get("vram_percent", 0.0)
-        temp = stats.get("gpu_temp_c")
-        temp_str = f" • {temp}°C" if temp else ""
-
-        v_free = max(0, v_total - v_used)
-        color = "#00FF66" if v_free >= 1200 else ("#FFE600" if v_free >= EMERGENCY_VRAM_THRESHOLD_MB else "#FF007F")
-        self.lbl_vram.setText(f"VRAM: {v_used} / {v_total} MB ({v_pct}%){temp_str}")
-        self.lbl_vram.setStyleSheet(f"color: {color}; font-weight: bold; margin-right: 15px;")
-
-        r_used = stats.get("ram_used_gb", 0.0)
-        r_total = stats.get("ram_total_gb", 16.0)
-        r_pct = stats.get("ram_percent", 0.0)
-        self.lbl_ram.setText(f"RAM: {r_used} / {r_total} GB ({r_pct}%)")
+        """Адаптер SystemMonitor -> TelemetryStore; виджеты не являются источником истины."""
+        store = getattr(self, "telemetry_store", None)
+        if store is not None and hasattr(store, "update_hardware_from_stats"):
+            store.update_hardware_from_stats(stats)
 
     # -------------------------------------------------------------------------
     # 2. Обнаружение, выбор и настройка моделей

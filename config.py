@@ -146,7 +146,7 @@ LLM_CONTEXT_WINDOW_LIMIT = 12
 MAX_CONCURRENT_INFERENCE = 1
 VRAM_TOTAL_BUDGET_MB = 8192  # 8 GB VRAM
 VRAM_SAFE_LIMIT_MB = 7000    # Alert threshold for high VRAM pressure
-VRAM_MONITOR_INTERVAL_MS = 2000  # 2.0 seconds polling
+VRAM_MONITOR_INTERVAL_MS = 3500  # Единый фактический период опроса SystemMonitor (NVML/RAM)
 
 # Двухконтурная модель управления контекстом (Token Budget + Emergency VRAM Guard)
 EMERGENCY_VRAM_THRESHOLD_MB = 150  # Пожарный рубильник: критический порог свободной VRAM (< 150 МБ)
@@ -286,5 +286,4 @@ MODE_PROFILES = {
         }
     }
 }
-
 

@@ -163,6 +163,7 @@ class ProcessManager(QObject):
     action_completed = pyqtSignal(str, bool, str)  # action_name, success, message
     server_state_changed = pyqtSignal(str, str)    # state_name, message
     custom_server_required = pyqtSignal(str, str)  # server_profile, model_name
+    kv_cache_invalidated = pyqtSignal(str)         # reason
     inspect_port_occupant = staticmethod(inspect_port_occupant)
 
     def __init__(self, parent=None):
@@ -495,6 +496,7 @@ class ProcessManager(QObject):
         Если передан keep_filename, удаляются все .bin файлы, кроме keep_filename.
         Если keep_filename is None, удаляются все .bin файлы и slot_metadata.json.
         """
+        self._safe_emit("kv_cache_invalidated", "slot_cache_cleared")
         with self._process_lock:
             try:
                 if not KV_SLOTS_DIR.exists():

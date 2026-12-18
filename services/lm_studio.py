@@ -20,6 +20,15 @@ from typing import List, Dict, Optional, Tuple, Any, Iterator, Union, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from services.telemetry import (
+    CacheState,
+    ContextSnapshot,
+    TelemetryContext,
+    TurnMetrics,
+    build_cache_state,
+    extract_cached_tokens,
+)
+
 logger = logging.getLogger("NeonRoute.LMStudio")
 
 _LMS_SOCKET_LOCK = threading.RLock()
@@ -105,6 +114,8 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
     response_received = pyqtSignal(str)
     token_streamed = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
+    # Завершённый TurnMetrics для сервисного агрегатора; UI не разбирает SSE.
+    generation_telemetry = pyqtSignal(object)
 
     _instance = None
     _singleton_lock = threading.Lock()
@@ -122,11 +133,26 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         self._current_loaded_gpu: str = "1.0"
         self._last_loaded_model_id: Optional[str] = None
         self.process_manager: Optional[Any] = None
+        self.system_monitor: Optional[Any] = None
         self._reload_lock = threading.Lock()
 
     def set_process_manager(self, pm: Any) -> None:
         """Injects ProcessManager dependency for headless server coordination."""
         self.process_manager = pm
+
+    def _telemetry_vram_str(self) -> str:
+        """Форматирует VRAM из последнего snapshot SystemMonitor, не вызывая NVML."""
+        monitor = getattr(self, "system_monitor", None)
+        stats = getattr(monitor, "_last_emitted_stats", None) if monitor is not None else None
+        if not isinstance(stats, dict) or not stats.get("vram_total_mb"):
+            return "[VRAM: N/A]"
+        free_mb = max(
+            0,
+            int(stats.get("vram_total_mb", 0) or 0)
+            - int(stats.get("vram_used_mb", 0) or 0),
+        )
+        used_mb = int(stats.get("vram_used_mb", 0) or 0)
+        return f"[VRAM: Free={free_mb}MB, Used={used_mb}MB]"
 
     def _init_session(self):
         self._persistent_session = requests.Session()
@@ -454,7 +480,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 )
                 if res_unl.returncode == 0:
                     unload_ok = True
-                logger.info(f"CLI unload completed (code {res_unl.returncode}): {res_unl.stdout.strip() or res_unl.stderr.strip()} {_get_vram_telemetry_str()}")
+                logger.info(f"CLI unload completed (code {res_unl.returncode}): {res_unl.stdout.strip() or res_unl.stderr.strip()} {self._telemetry_vram_str()}")
             except Exception as e:
                 logger.warning(f"Failed to unload LMS models via CLI: {e}")
 
@@ -826,6 +852,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         purpose: Optional[str] = None,
         abort_event: Optional[threading.Event] = None,
         abort_reason: Optional[Union[str, Callable[[], Optional[str]]]] = None,
+        telemetry_context: Optional[TelemetryContext] = None,
         **kwargs
     ) -> str:
         """
@@ -844,6 +871,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         app_cfg = ConfigManager.load_config()
         cloud_cfg = self._resolve_cloud_target(model, app_cfg)
         is_cloud = cloud_cfg is not None
+        request_started_mono = time.perf_counter()
 
         if is_cloud:
             target_m = cloud_cfg["model_id"]
@@ -854,7 +882,9 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             active_model_id = target_m
             logged_model_label = f"cloud:{active_model_id}"
             t_start = time.time()
+            t_start_mono = request_started_mono
             first_token_time = None
+            first_token_mono = None
             tokens_count = 0
             logger.info(
                 f"Sending cloud chat completion to '{cloud_cfg['base_url']}' for '{logged_model_label}' (stream={stream})..."
@@ -902,9 +932,11 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             self._last_loaded_model_id = active_model_id
             logged_model_label = self._format_active_model_label(active_model_id)
             t_start = time.time()
+            t_start_mono = request_started_mono
             first_token_time = None
+            first_token_mono = None
             tokens_count = 0
-            logger.info(f"Sending chat completion to LM Studio for '{logged_model_label}' (stream={stream}) {_get_vram_telemetry_str()}...")
+            logger.info(f"Sending chat completion to LM Studio for '{logged_model_label}' (stream={stream}) {self._telemetry_vram_str()}...")
 
         from services.session_manager import SessionManager
         from services.context_window_builder import ContextWindowBuilder
@@ -1174,6 +1206,10 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             completion_tokens = 0
             cache_n = 0
             prompt_n = 0
+            cache_n_known = False
+            prompt_n_known = False
+            cached_tokens_usage: Optional[int] = None
+            cached_tokens_known = False
             draft_n = 0
             draft_n_accepted = 0
             finish_reason = "unknown"
@@ -1221,12 +1257,18 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                                         prompt_tokens = int(usage_obj.get("prompt_tokens") or 0)
                                     if "completion_tokens" in usage_obj:
                                         completion_tokens = int(usage_obj.get("completion_tokens") or 0)
+                                    found_cached = extract_cached_tokens(usage_obj)
+                                    if found_cached is not None:
+                                        cached_tokens_usage = found_cached
+                                        cached_tokens_known = True
                                 timings_obj = chunk.get("timings")
                                 if isinstance(timings_obj, dict):
                                     if "cache_n" in timings_obj:
                                         cache_n = int(timings_obj.get("cache_n") or 0)
+                                        cache_n_known = True
                                     if "prompt_n" in timings_obj:
                                         prompt_n = int(timings_obj.get("prompt_n") or 0)
+                                        prompt_n_known = True
                                     if "draft_n" in timings_obj:
                                         draft_n = int(timings_obj.get("draft_n") or 0)
                                     if "draft_n_accepted" in timings_obj:
@@ -1261,8 +1303,9 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                                 for piece in pieces_to_emit:
                                     if first_token_time is None:
                                         first_token_time = time.time()
+                                        first_token_mono = time.perf_counter()
                                         ttft = first_token_time - t_start
-                                        logger.info(f"[LMS-TELEMETRY] Time to First Token (TTFT): {ttft:.2f} сек {_get_vram_telemetry_str()}")
+                                        logger.info(f"[LMS-TELEMETRY] Time to First Token (TTFT): {ttft:.2f} сек {self._telemetry_vram_str()}")
                                     tokens_count += 1
                                     accumulated.append(piece)
 
@@ -1353,11 +1396,17 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         prompt_tokens = int(usage.get("prompt_tokens") or 0)
                     if "completion_tokens" in usage:
                         completion_tokens = int(usage.get("completion_tokens") or 0)
+                    found_cached = extract_cached_tokens(usage)
+                    if found_cached is not None:
+                        cached_tokens_usage = found_cached
+                        cached_tokens_known = True
                     timings = data.get("timings", {})
                     if "cache_n" in timings:
                         cache_n = int(timings.get("cache_n") or 0)
+                        cache_n_known = True
                     if "prompt_n" in timings:
                         prompt_n = int(timings.get("prompt_n") or 0)
+                        prompt_n_known = True
                     if "draft_n" in timings:
                         draft_n = int(timings.get("draft_n") or 0)
                     if "draft_n_accepted" in timings:
@@ -1388,13 +1437,119 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 f"(TTFT: {ttft_val:.2f} с, Генерация: {gen_duration:.2f} с | Скорость: {tok_per_sec:.1f} tok/s) "
                 f"finish_reason={finish_reason}, prompt_tokens={prompt_tokens} "
                 f"(KV hit: {cache_n} tok, eval: {prompt_n} tok) "
-                f"{mtp_telemetry_str}{_get_vram_telemetry_str()}"
+                f"{mtp_telemetry_str}{self._telemetry_vram_str()}"
             )
             if purpose is not None:
                 logger.info(
                     f"[LMS-SERVICE] DONE purpose='{purpose}' | tokens={tokens_count} | "
                     f"time={t_total:.2f}s | KV hit={cache_n} tok, eval={prompt_n} tok"
                 )
+
+            # Typed telemetry is emitted only for correlated (user) requests. Auxiliary
+            # memory/art calls do not create a TelemetryContext and therefore never
+            # pollute SessionMetrics.
+            if telemetry_context is not None:
+                resolved_completion = completion_tokens if completion_tokens > 0 else (
+                    tokens_count if tokens_count > 0 else None
+                )
+                resolved_prompt = prompt_tokens if prompt_tokens > 0 else None
+                total_ms = max(0.0, (time.perf_counter() - t_start_mono) * 1000.0)
+                ttft_ms = (
+                    max(0.0, (first_token_mono - t_start_mono) * 1000.0)
+                    if first_token_mono is not None
+                    else None
+                )
+                decode_ms = (
+                    max(0.0, total_ms - ttft_ms)
+                    if ttft_ms is not None
+                    else total_ms
+                )
+                measured_tps = (
+                    float(resolved_completion) / (decode_ms / 1000.0)
+                    if resolved_completion and decode_ms > 0
+                    else None
+                )
+                queue_wait_ms = None
+                if telemetry_context.enqueued_at_mono is not None:
+                    queue_wait_ms = max(
+                        0.0,
+                        (t_start_mono - float(telemetry_context.enqueued_at_mono)) * 1000.0,
+                    )
+                backend_kind = (
+                    "cloud"
+                    if is_cloud
+                    else ("llama_server" if has_pm_headless else "lm_studio")
+                )
+                cache_state = build_cache_state(
+                    session_id=telemetry_context.session_id,
+                    model_id=active_model_id,
+                    backend_kind=backend_kind,
+                    is_cloud=is_cloud,
+                    cache_n=cache_n,
+                    prompt_n=prompt_n,
+                    cache_n_known=cache_n_known,
+                    prompt_n_known=prompt_n_known,
+                    prompt_tokens=prompt_tokens,
+                    cached_tokens=cached_tokens_usage,
+                    updated_at=time.time(),
+                )
+
+                system_est = 0
+                try:
+                    system_est = sum(
+                        SessionManager._estimate_message_tokens(m)
+                        for m in req_messages
+                        if isinstance(m, dict) and m.get("role") == "system"
+                    )
+                except Exception:
+                    system_est = 0
+                est_total = max(0, int(est_tokens or 0))
+                history_est = max(0, est_total - system_est)
+                context_snapshot = ContextSnapshot(
+                    session_id=telemetry_context.session_id,
+                    turn_id=telemetry_context.turn_id,
+                    # Configured target wins for the UI; the runtime may serve
+                    # additional headroom from an already-loaded larger context.
+                    limit_tokens=int(target_ctx or 0),
+                    used_tokens=int(prompt_tokens if prompt_tokens > 0 else est_total),
+                    reserved_output_tokens=int(safe_max_tokens or 0),
+                    source="server_usage" if prompt_tokens > 0 else "estimate",
+                    system_tokens=system_est if system_est > 0 else None,
+                    tools_rag_tokens=None,
+                    history_tokens=history_est,
+                    other_tokens=None,
+                    breakdown_source="estimate",
+                    captured_at=time.time(),
+                )
+                turn_metrics = TurnMetrics(
+                    session_id=telemetry_context.session_id,
+                    turn_id=telemetry_context.turn_id,
+                    request_id=telemetry_context.request_id,
+                    purpose=telemetry_context.purpose,
+                    is_service=bool(telemetry_context.is_service),
+                    model_id=str(active_model_id or ""),
+                    backend_kind=backend_kind,
+                    started_at=max(0.0, time.time() - (total_ms / 1000.0)),
+                    finished_at=time.time(),
+                    queue_wait_ms=queue_wait_ms,
+                    ttft_ms=ttft_ms,
+                    decode_ms=decode_ms,
+                    total_ms=total_ms,
+                    tokens_per_second=measured_tps,
+                    prompt_tokens=resolved_prompt,
+                    completion_tokens=resolved_completion,
+                    usage_source=(
+                        "server_usage"
+                        if completion_tokens > 0
+                        else ("chunk_count" if tokens_count > 0 else "none")
+                    ),
+                    cache=cache_state,
+                    context=context_snapshot,
+                    tool_calls=None,
+                    tool_duration_ms=None,
+                    steps=1,
+                )
+                self.generation_telemetry.emit(turn_metrics)
 
             if emit_signal:
                 self.response_received.emit(content)

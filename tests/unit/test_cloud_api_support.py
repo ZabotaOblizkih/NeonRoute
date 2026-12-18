@@ -1387,7 +1387,7 @@ def test_bug_report_masks_cloud_image_prefixes_and_hides_keys(isolated_config):
 def test_parse_openrouter_image_models_and_cloud_image_settings_page(isolated_config, qapp):
     from PyQt6.QtWidgets import QMainWindow
     from ui.builders.menu_builder import MenuBuilder
-    from ui.components.status_bar_widget import MainStatusBar
+    from ui.components.bottom_status_bar import BottomStatusBar
     from ui.controllers.dialog_controller import DialogControllerMixin
     from ui.dialogs.settings_dialog import SettingsDialog, parse_openrouter_image_models
     from utils.config_manager import get_cloud_image_key_for_preset
@@ -1436,7 +1436,7 @@ def test_parse_openrouter_image_models_and_cloud_image_settings_page(isolated_co
 
     win = _HostWin()
     win.app_config = ConfigManager.load_config()
-    status = MainStatusBar(win)
+    status = BottomStatusBar(win)
     win.statusBar = MagicMock(return_value=status)
 
     # Проверяем пункт меню шестерёнки (внутри подменю «Система»)
@@ -1492,6 +1492,7 @@ def test_parse_openrouter_image_models_and_cloud_image_settings_page(isolated_co
         # Проверяем MainStatusBar в облачном режиме изображений
         assert status.refresh_forge_cloud_status(saved) is True
         assert "Cloud Art" in status.pill_forge.label.text()
+        assert status.service_state_store.is_online("forge") is True
     finally:
         dlg._stop_cloud_worker()
         dlg.reject()
@@ -2767,7 +2768,6 @@ def test_settings_dialog_cloud_cards_expand_without_vertical_clipping(isolated_c
     finally:
         dlg.close()
         dlg.deleteLater()
-
 
 
 
