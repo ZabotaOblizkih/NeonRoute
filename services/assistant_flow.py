@@ -444,8 +444,15 @@ def assemble_assistant_context(
         vision_content=kwargs.get("vision_content"),
         history_limit=effective_history_limit,
         model=kwargs.get("model") or kwargs.get("model_name"),
-        max_context_tokens=kwargs.get("max_context_tokens") or kwargs.get("context_length"),
+        max_context_tokens=(
+            kwargs.get("max_context_tokens")
+            or kwargs.get("configured_limit")
+            or kwargs.get("context_length")
+        ),
         response_reserve_tokens=kwargs.get("response_reserve_tokens") or kwargs.get("max_tokens"),
+        configured_limit=kwargs.get("configured_limit") or kwargs.get("context_length"),
+        trim_threshold=kwargs.get("trim_threshold"),
+        context_source=kwargs.get("context_source"),
         user_name=effective_user_name,
         include_memory=include_memory,
         relevant_facts=relevant_memory_facts,

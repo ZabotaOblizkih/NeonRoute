@@ -23,6 +23,10 @@ class ContextTierDecision:
         target_context_window: int,
         current_prompt_tokens: int,
         free_vram_mb: Optional[int] = None,
+        configured_limit: Optional[int] = None,
+        trim_threshold: Optional[int] = None,
+        response_reserve_tokens: Optional[int] = None,
+        source: str = "",
     ):
         self.history_limit = history_limit
         self.max_tokens = max_tokens
@@ -32,6 +36,17 @@ class ContextTierDecision:
         self.target_context_window = target_context_window
         self.current_prompt_tokens = current_prompt_tokens
         self.free_vram_mb = free_vram_mb
+        self.configured_limit = int(
+            configured_limit if configured_limit is not None else target_context_window
+        )
+        self.trim_threshold = int(
+            trim_threshold
+            if trim_threshold is not None
+            else int(self.configured_limit * 0.9)
+        )
+        self.trim_threshold_tokens = self.trim_threshold
+        self.response_reserve_tokens = max(0, int(response_reserve_tokens or 0))
+        self.source = str(source or "")
 
     def __iter__(self):
         # Позволяет распаковку: history_limit, max_tokens = decision
@@ -54,6 +69,14 @@ class ContextTierDecision:
             return self.current_prompt_tokens
         if key == "free_vram_mb":
             return self.free_vram_mb
+        if key == "configured_limit":
+            return self.configured_limit
+        if key in ("trim_threshold", "trim_threshold_tokens"):
+            return self.trim_threshold_tokens
+        if key == "response_reserve_tokens":
+            return self.response_reserve_tokens
+        if key == "source":
+            return self.source
         raise KeyError(key)
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -72,13 +95,18 @@ class ContextTierDecision:
             "target_context_window": self.target_context_window,
             "current_prompt_tokens": self.current_prompt_tokens,
             "free_vram_mb": self.free_vram_mb,
+            "configured_limit": self.configured_limit,
+            "trim_threshold": self.trim_threshold_tokens,
+            "response_reserve_tokens": self.response_reserve_tokens,
+            "source": self.source,
         }
 
     def __repr__(self) -> str:
         return (
             f"ContextTierDecision(tier={self.tier}, history_limit={self.history_limit}, "
             f"max_tokens={self.max_tokens}, ratio={self.ratio:.4f}, "
-            f"is_emergency={self.is_emergency}, target_ctx={self.target_context_window})"
+            f"is_emergency={self.is_emergency}, target_ctx={self.target_context_window}, "
+            f"trim_threshold={self.trim_threshold_tokens})"
         )
 
 
@@ -255,6 +283,10 @@ class TokenBudgetManager:
         free_vram_mb: Optional[int] = None,
         target_context_window: Optional[int] = None,
         model_name: Optional[str] = None,
+        configured_limit: Optional[int] = None,
+        trim_threshold: Optional[int] = None,
+        response_reserve_tokens: Optional[int] = None,
+        source: str = "",
     ) -> ContextTierDecision:
         """
         Двухконтурная модель управления контекстом (Token Budget + Emergency VRAM Guard).
@@ -280,13 +312,22 @@ class TokenBudgetManager:
 
         prompt_tokens = max(0, prompt_tokens)
 
-        if target_context_window is None or target_context_window <= 0:
+        if configured_limit is not None and int(configured_limit) > 0:
+            target_ctx = int(configured_limit)
+        elif target_context_window is None or target_context_window <= 0:
             target_ctx = cls.get_target_context_window(mode, model_name=model_name)
         else:
             target_ctx = int(target_context_window)
 
         if target_ctx <= 0:
             target_ctx = 14336
+
+        trim_ceiling = (
+            int(trim_threshold)
+            if trim_threshold is not None
+            else int(target_ctx * 0.9)
+        )
+        reserve_tokens = max(0, int(response_reserve_tokens or 0))
 
         ratio = prompt_tokens / float(target_ctx)
 
@@ -333,6 +374,10 @@ class TokenBudgetManager:
             target_context_window=target_ctx,
             current_prompt_tokens=prompt_tokens,
             free_vram_mb=free_vram_mb,
+            configured_limit=target_ctx,
+            trim_threshold=trim_ceiling,
+            response_reserve_tokens=reserve_tokens,
+            source=source,
         )
 
     @classmethod
@@ -342,11 +387,21 @@ class TokenBudgetManager:
         mode: str = "assistant",
         free_vram_mb: Optional[int] = None,
         target_context_window: Optional[int] = None,
+        model_name: Optional[str] = None,
+        configured_limit: Optional[int] = None,
+        trim_threshold: Optional[int] = None,
+        response_reserve_tokens: Optional[int] = None,
+        source: str = "",
     ) -> ContextTierDecision:
         """Алиас для calculate_context_budget."""
         return cls.calculate_context_budget(
             current_prompt_tokens=current_prompt_tokens,
             mode=mode,
             free_vram_mb=free_vram_mb,
-            target_context_window=target_context_window
+            target_context_window=target_context_window,
+            model_name=model_name,
+            configured_limit=configured_limit,
+            trim_threshold=trim_threshold,
+            response_reserve_tokens=response_reserve_tokens,
+            source=source,
         )

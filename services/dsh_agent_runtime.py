@@ -226,6 +226,7 @@ class DshAgentRuntime:
         self._lm_client = lm_client
         self._generation_lock = threading.Lock()
         self._local_model = str(local_model or "").strip() or None
+        self._session: Optional[Dict[str, Any]] = None
         self._enable_thinking = enable_thinking
         self._sampling_params = (
             dict(sampling_params) if isinstance(sampling_params, dict) else None
@@ -285,6 +286,7 @@ class DshAgentRuntime:
     ) -> None:
         """Фиксирует модель, thinking и sampling текущей сессии NeonRoute."""
         from services.session_manager import get_effective_sampling_params
+        from services.telemetry import resolve_context_limit
         from utils.config_manager import (
             ConfigManager,
             resolve_session_model,
@@ -306,8 +308,25 @@ class DshAgentRuntime:
             session=sess,
             app_config=app_cfg,
         )
+        context_limit = resolve_context_limit(
+            mode=self._mode,
+            model_name=model,
+            session=sess,
+            app_config=app_cfg,
+        )
+        if isinstance(sampling, dict):
+            if int(context_limit.limit_tokens or 0) > 0:
+                sampling["configured_limit"] = int(context_limit.limit_tokens)
+                sampling["trim_threshold"] = int(
+                    getattr(context_limit, "trim_threshold_tokens", 0)
+                    or int(context_limit.limit_tokens * 0.9)
+                )
+                sampling["context_source"] = str(context_limit.source or "")
+            if not sampling.get("context_length"):
+                sampling["context_length"] = int(context_limit.limit_tokens or 0)
         with self._generation_lock:
             self._local_model = str(model or "").strip() or None
+            self._session = dict(sess) if isinstance(sess, dict) else None
             self._enable_thinking = thinking
             self._sampling_params = dict(sampling) if isinstance(sampling, dict) else None
             local_model = self._local_model
@@ -327,14 +346,16 @@ class DshAgentRuntime:
         return bool(self._initialized and proc is not None and proc.poll() is None)
 
     def _resolve_generation_profile(self) -> tuple[int, int]:
-        from config import HARDWARE_MAX_CONTEXT_LENGTH, MASTER_MAX_RESPONSE_TOKENS, MODE_PROFILES
+        from config import MASTER_MAX_RESPONSE_TOKENS
         from services.session_manager import get_effective_sampling_params
+        from services.telemetry import resolve_context_limit
         from utils.config_manager import ConfigManager, resolve_session_model
 
         app_cfg = ConfigManager.load_config()
         with self._generation_lock:
             model = self._local_model
             sampling = dict(self._sampling_params) if self._sampling_params else None
+            session = self._session
         if not model:
             model = resolve_session_model(None, mode=self._mode, cfg=app_cfg)
         if sampling is None:
@@ -349,24 +370,30 @@ class DshAgentRuntime:
         )
         max_tokens = max(1, max_tokens)
 
-        cloud_cfg = self._lm_client._resolve_cloud_target(model, app_cfg)
-        if cloud_cfg is not None:
-            context_window = int(cloud_cfg.get("context_length") or 65536)
+        context_limit = resolve_context_limit(
+            mode=self._mode,
+            model_name=model,
+            session=session,
+            app_config=app_cfg,
+        )
+        raw_sampling_ctx = sampling.get("context_length") if isinstance(sampling, dict) else None
+        try:
+            explicit_ctx = int(raw_sampling_ctx) if raw_sampling_ctx is not None else 0
+        except (TypeError, ValueError):
+            explicit_ctx = 0
+        session_defines_context = isinstance(session, dict) and bool(
+            session.get("is_custom_sampling") or session.get("context_length")
+        )
+        if (
+            explicit_ctx > 0
+            and not context_limit.cloud_active
+            and not session_defines_context
+        ):
+            context_window = explicit_ctx
         else:
-            has_pm_headless = bool(
-                self._lm_client.process_manager
-                and hasattr(self._lm_client.process_manager, "has_headless_server")
-                and self._lm_client.process_manager.has_headless_server()
-            )
-            context_window = self._lm_client._resolve_target_context(
-                model_name=model,
-                context_length=sampling.get("context_length"),
-                m_key=self._mode,
-                app_cfg=app_cfg,
-                def_ctx=MODE_PROFILES.get(self._mode, {}).get("context_length", 14336),
-                has_pm_headless=has_pm_headless,
-            )
-            context_window = min(int(context_window), HARDWARE_MAX_CONTEXT_LENGTH)
+            context_window = int(context_limit.limit_tokens or 0)
+        if context_window <= 0:
+            context_window = 14336
         return max(1, context_window), max_tokens
 
     def _write_profile(self, context_window: int, max_tokens: int) -> Path:

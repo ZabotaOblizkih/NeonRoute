@@ -290,6 +290,8 @@ class ContextSnapshot:
     model_id: str = ""
     backend_kind: str = "unknown"
     context_epoch: int = 0
+    # Requested model when the server had to start a fallback file instead.
+    requested_model_id: str = ""
 
     @property
     def percent_used(self) -> Optional[float]:
@@ -337,6 +339,7 @@ class ContextSnapshot:
                 model_id=str(raw.get("model_id") or ""),
                 backend_kind=str(raw.get("backend_kind") or "unknown"),
                 context_epoch=max(0, _safe_int(raw.get("context_epoch"), 0) or 0),
+                requested_model_id=str(raw.get("requested_model_id") or ""),
             )
         except Exception:
             return None
@@ -686,10 +689,19 @@ class TelemetryContext:
 @dataclass(frozen=True)
 class ContextLimit:
     limit_tokens: int
-    source: str  # chat_override | cloud_api | mode_config | model_default
+    source: str  # chat_override | cloud_api | model_override | mode_config | model_default
     mode_target_tokens: int = 0
     model_effective_tokens: Optional[int] = None
     cloud_active: bool = False
+    trim_threshold_tokens: int = 0
+
+    @property
+    def configured_limit(self) -> int:
+        return int(self.limit_tokens)
+
+    @property
+    def trim_threshold(self) -> int:
+        return int(self.trim_threshold_tokens)
 
 
 def resolve_context_limit(
@@ -720,6 +732,7 @@ def resolve_context_limit(
         mode_target_tokens=resolved.mode_target_tokens,
         model_effective_tokens=resolved.model_effective_tokens,
         cloud_active=resolved.cloud_active,
+        trim_threshold_tokens=resolved.trim_threshold_tokens,
     )
 
 

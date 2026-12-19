@@ -40,6 +40,9 @@ def assemble_roleplay_messages(
     model_name: Optional[str] = None,
     max_context_tokens: Optional[int] = None,
     response_reserve_tokens: Optional[int] = None,
+    configured_limit: Optional[int] = None,
+    trim_threshold: Optional[int] = None,
+    context_source: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Единый SSOT-сборщик контекста для Ролевого режима (RP):
@@ -104,6 +107,9 @@ def assemble_roleplay_messages(
         model=model_name,
         max_context_tokens=max_context_tokens,
         response_reserve_tokens=response_reserve_tokens,
+        configured_limit=configured_limit,
+        trim_threshold=trim_threshold,
+        context_source=context_source,
         user_name=effective_user_name,
         session_id=curr_sess_id,
         session_persona_id=sess_persona_id,
@@ -224,6 +230,13 @@ def build_roleplay_sampling_params(
         "is_engineer": False,
         "enable_thinking": enable_thinking,
         "context_length": target_ctx_len,
+        "configured_limit": target_ctx_len,
+        "trim_threshold": int(
+            getattr(context_limit, "trim_threshold_tokens", 0)
+            or int(target_ctx_len * 0.9)
+        ),
+        "response_reserve_tokens": target_max_tokens,
+        "context_source": str(getattr(context_limit, "source", "") or ""),
         "max_tokens": target_max_tokens,
         "min_p": min_p,
         "top_p": top_p,
@@ -351,8 +364,15 @@ def run_roleplay_inference_deferred(
         art_guidance=kwargs.get("art_guidance"),
         controller=controller,
         model_name=kwargs.get("model") or kwargs.get("model_name"),
-        max_context_tokens=kwargs.get("max_context_tokens") or kwargs.get("context_length"),
+        max_context_tokens=(
+            kwargs.get("max_context_tokens")
+            or kwargs.get("configured_limit")
+            or kwargs.get("context_length")
+        ),
         response_reserve_tokens=kwargs.get("response_reserve_tokens") or kwargs.get("max_tokens"),
+        configured_limit=kwargs.get("configured_limit") or kwargs.get("context_length"),
+        trim_threshold=kwargs.get("trim_threshold"),
+        context_source=kwargs.get("context_source"),
     )
 
     call_kwargs = dict(kwargs)
@@ -949,6 +969,27 @@ class RoleplayFlowControllerMixin:
             app_config=_app_cfg,
             context_limit=_context_limit,
         )
+        from services.token_budget_manager import TokenBudgetManager
+        free_vram = None
+        if hasattr(self, "system_monitor") and self.system_monitor:
+            try:
+                free_vram = self.system_monitor.get_free_vram_mb()
+            except Exception:
+                free_vram = None
+        roleplay_prompt_tokens = TokenBudgetManager.estimate_messages_tokens(getattr(self, "chat_history", []) or [])
+        if _req and (not getattr(self, "chat_history", None) or self.chat_history[-1].get("content") != _req):
+            roleplay_prompt_tokens += TokenBudgetManager.estimate_text_tokens(_req) + 5
+        decision = TokenBudgetManager.calculate_context_budget(
+            current_prompt_tokens=roleplay_prompt_tokens,
+            mode="roleplay",
+            free_vram_mb=free_vram,
+            target_context_window=_context_limit.limit_tokens,
+            model_name=model_name,
+            configured_limit=_context_limit.limit_tokens,
+            trim_threshold=int(rp_params.get("trim_threshold") or int(_context_limit.limit_tokens * 0.9)),
+            response_reserve_tokens=int(rp_params.get("max_tokens") or 0),
+            source=_context_limit.source,
+        )
 
         llm_kwargs = {
             "user_prompt": _req,
@@ -957,6 +998,7 @@ class RoleplayFlowControllerMixin:
             "messages": None,
             "model": model_name,
             **rp_params,
+            "history_limit": decision.history_limit,
             "stream": True,
             "vision_content": vision_content,
             "art_guidance": art_guidance,

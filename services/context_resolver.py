@@ -24,6 +24,59 @@ from typing import Any, Dict, Optional
 MIN_CONTEXT_TOKENS = 4096
 CONTEXT_SAFETY_TOKENS = 64
 MIN_RESPONSE_RESERVE_TOKENS = 128
+TRIM_THRESHOLD_RATIO = 0.9
+
+
+def compute_trim_threshold(limit_tokens: Any) -> int:
+    """Target ceiling for the assembled history + system prompt (90% of limit)."""
+    parsed = _coerce_int(limit_tokens)
+    if parsed is None or parsed <= 0:
+        return 0
+    return int(parsed * TRIM_THRESHOLD_RATIO)
+
+
+@dataclass(frozen=True)
+class ContextBudget:
+    """Unified context budget passed through controllers and prompt builders."""
+
+    configured_limit: int
+    trim_threshold: int
+    response_reserve_tokens: int = 0
+    source: str = "unknown"
+    model_name: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "configured_limit": int(self.configured_limit),
+            "trim_threshold": int(self.trim_threshold),
+            "response_reserve_tokens": int(self.response_reserve_tokens),
+            "source": self.source,
+        }
+
+
+def build_context_budget(
+    configured_limit: int,
+    *,
+    response_reserve_tokens: int = 0,
+    source: str = "unknown",
+    model_name: str = "",
+) -> ContextBudget:
+    """Build the single budget contract used by all three modes."""
+    try:
+        limit = max(0, int(configured_limit))
+    except (TypeError, ValueError):
+        limit = 0
+    try:
+        reserve = max(0, int(response_reserve_tokens or 0))
+    except (TypeError, ValueError):
+        reserve = 0
+    return ContextBudget(
+        configured_limit=limit,
+        trim_threshold=compute_trim_threshold(limit),
+        response_reserve_tokens=reserve,
+        source=str(source or "unknown"),
+        model_name=str(model_name or ""),
+    )
 
 
 @dataclass(frozen=True)
@@ -31,12 +84,21 @@ class ContextResolution:
     """Resolved context target together with its provenance."""
 
     limit_tokens: int
-    source: str  # chat_override | cloud_api | mode_config | model_default
+    source: str  # chat_override | cloud_api | model_override | mode_config | model_default
     mode_target_tokens: int = 0
     model_effective_tokens: Optional[int] = None
     cloud_active: bool = False
     mode_config_explicit: bool = False
     model_name: str = ""
+    trim_threshold_tokens: int = 0
+
+    @property
+    def configured_limit(self) -> int:
+        return int(self.limit_tokens)
+
+    @property
+    def trim_threshold(self) -> int:
+        return int(self.trim_threshold_tokens)
 
 
 def _coerce_int(value: Any) -> Optional[int]:
@@ -123,10 +185,10 @@ def _resolve_model_effective_context(
     *,
     local_max: int,
     cfg: Optional[Dict[str, Any]] = None,
-) -> Optional[int]:
+) -> tuple[Optional[int], Optional[str]]:
     name = str(model_name or "").strip()
     if not name or name.lower().startswith("default"):
-        return None
+        return None, None
 
     # Prefer the explicitly supplied config (important for isolated callers
     # and tests that pass app_config without touching ConfigManager).
@@ -151,10 +213,13 @@ def _resolve_model_effective_context(
                     value = lower_map.get(str(candidate).strip().lower())
                 parsed = _coerce_int(value)
                 if parsed is not None and parsed > 0:
-                    return normalize_context_length(
-                        parsed,
-                        maximum=local_max,
-                        fallback=parsed,
+                    return (
+                        normalize_context_length(
+                            parsed,
+                            maximum=local_max,
+                            fallback=parsed,
+                        ),
+                        "model_override",
                     )
     except Exception:
         pass
@@ -166,12 +231,13 @@ def _resolve_model_effective_context(
         # Use them when available so unknown/missing models do not silently
         # fall back to a generic 14336 recommendation; test doubles often only
         # implement get_effective_model_context(), which remains supported.
+        has_manual_override = False
         if hasattr(LayerBudgeter, "_resolve_model_path_safe") and hasattr(
             LayerBudgeter, "_get_manual_context_override"
         ):
             try:
                 resolved_p = LayerBudgeter._resolve_model_path_safe(name)
-                has_override = (
+                has_manual_override = (
                     LayerBudgeter._get_manual_context_override(
                         name, resolved_path=resolved_p
                     )
@@ -179,7 +245,7 @@ def _resolve_model_effective_context(
                 )
             except Exception:
                 resolved_p = None
-                has_override = False
+                has_manual_override = False
             path_matches = False
             if resolved_p is not None and resolved_p.is_file():
                 from pathlib import Path
@@ -199,15 +265,18 @@ def _resolve_model_effective_context(
                     or requested_norm in candidate
                     for candidate in resolved_norms
                 )
-            if not (has_override or path_matches):
-                return None
+            if not (has_manual_override or path_matches):
+                return None, None
 
         value = _coerce_int(LayerBudgeter.get_effective_model_context(name))
         if value is None or value <= 0:
-            return None
-        return normalize_context_length(value, maximum=local_max, fallback=value)
+            return None, None
+        return (
+            normalize_context_length(value, maximum=local_max, fallback=value),
+            "model_override" if has_manual_override else "model_default",
+        )
     except Exception:
-        return None
+        return None, None
 
 
 def resolve_context_window(
@@ -240,16 +309,17 @@ def resolve_context_window(
     explicit_mode = _coerce_int(raw_mode)
     mode_config_explicit = explicit_mode is not None and explicit_mode > 0
 
+    model_effective: Optional[int] = None
+    model_effective_source: Optional[str] = None
     if cloud_active:
         mode_target = int(cloud_ctx or 0)
-        model_effective = None
     else:
         mode_target = normalize_context_length(
             explicit_mode if mode_config_explicit else fallback_mode,
             maximum=local_max,
             fallback=fallback_mode,
         )
-        model_effective = _resolve_model_effective_context(
+        model_effective, model_effective_source = _resolve_model_effective_context(
             model_name,
             local_max=local_max,
             cfg=cfg,
@@ -266,10 +336,13 @@ def resolve_context_window(
     elif cloud_active:
         limit = int(mode_target)
         source = "cloud_api"
-    elif not mode_config_explicit and model_effective is not None:
+    elif model_effective is not None and model_effective_source == "model_override":
         limit = int(model_effective)
-        source = "model_default"
-    elif model_effective is not None and model_effective < mode_target:
+        source = "model_override"
+    elif mode_config_explicit:
+        limit = int(mode_target)
+        source = "mode_config"
+    elif model_effective is not None:
         limit = int(model_effective)
         source = "model_default"
     else:
@@ -284,6 +357,7 @@ def resolve_context_window(
         cloud_active=bool(cloud_active),
         mode_config_explicit=bool(mode_config_explicit),
         model_name=str(model_name or ""),
+        trim_threshold_tokens=compute_trim_threshold(int(limit)),
     )
 
 
@@ -292,6 +366,9 @@ __all__ = [
     "MIN_CONTEXT_TOKENS",
     "MIN_RESPONSE_RESERVE_TOKENS",
     "ContextResolution",
+    "ContextBudget",
+    "build_context_budget",
+    "compute_trim_threshold",
     "normalize_context_length",
     "resolve_context_window",
 ]

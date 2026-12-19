@@ -21,7 +21,12 @@ from services.telemetry import (
     TurnMetrics,
     build_cache_state,
 )
-from ui.components.bottom_status_bar import BottomStatusBar, MetricFlyoutView
+from ui.components.bottom_status_bar import (
+    BottomStatusBar,
+    MetricFlyoutView,
+    StatusToolTip,
+    StatusToolTipFilter,
+)
 from ui.controllers.window_state_controller import WindowStateMixin
 
 
@@ -109,7 +114,8 @@ def test_left_group_is_flat_without_borders_and_keeps_geometry(status_window):
         assert "PillPushButton:checked" in style
         assert "PillPushButton:checked:hover" in style
         assert "PillPushButton:pressed" in style
-        assert "rgba(0, 240, 255" in style
+        assert "rgba(0, 240, 255" not in style
+        assert "gradient" not in style.lower()
 
     # The right-side service cluster follows the same flat, borderless language.
     for button in (bar.btn_lms_toggle, bar.btn_forge_toggle):
@@ -266,10 +272,156 @@ def test_cache_none_is_em_dash_not_zero_percent(status_window):
     _win, bar = status_window(width=1280)
     payload = bar.metric_payload("tokens")
     assert "0%" not in payload["badge"]
+    assert payload["badge"] == "Кэш —"
+    bar._set_metric_texts_compact(False)
+    assert bar.tokens_btn.text() == "Кэш —"
     rows = dict(payload["rows"])
     assert rows["Кэш последнего хода"] == "—"
     assert "Источник кэша" not in rows
     assert payload["footer"] == ""
+
+
+def test_cache_pill_shows_cache_percent_without_token_label(status_window):
+    _win, bar = status_window(width=1280)
+    cache = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+        cache_n=0,
+        prompt_n=100,
+        cache_n_known=True,
+        prompt_n_known=True,
+        prompt_tokens=100,
+    )
+    base = bar.telemetry_store.snapshot()
+    bar._apply_snapshot(replace(base, cache=cache))
+    bar._set_metric_texts_compact(False)
+    assert bar.tokens_btn.text() == "Кэш 0%"
+    assert "Токены" not in bar.tokens_btn.text()
+    assert bar.metric_payload("tokens", replace(base, cache=cache))["badge"] == "Кэш 0%"
+
+
+def test_metric_pills_share_fluent_tooltip_filter_with_status_bar(status_window):
+    _win, bar = status_window(width=1280)
+    for key, btn in bar._metric_buttons.items():
+        filters = btn.findChildren(StatusToolTipFilter)
+        assert filters, f"metric pill '{key}' has no ToolTipFilter"
+        assert bar._metric_tooltip_filters[key] in filters
+    for widget in (
+        bar.hardware_chip,
+        bar.pill_lm,
+        bar.btn_lms_toggle,
+        bar.btn_forge_toggle,
+    ):
+        assert widget.findChildren(StatusToolTipFilter), type(widget).__name__
+
+
+def test_status_tooltip_wraps_long_context_and_stays_flat(status_window):
+    _win, bar = status_window(width=1280)
+    bar.telemetry_store.set_context(
+        ContextSnapshot(
+            session_id="sess-1",
+            turn_id="turn-1",
+            limit_tokens=28672,
+            limit_source="model_override",
+            runtime_limit_tokens=28672,
+            used_tokens=898,
+            reserved_output_tokens=4096,
+            source="server_usage",
+        )
+    )
+    context_tip = bar.context_btn.toolTip()
+    assert "лимит" in context_tip
+    assert "использовано" in context_tip
+
+    tooltip = bar._metric_tooltip_filters["context"]._createToolTip()
+    try:
+        long_text = context_tip + " " + "детали контекста " * 80
+        tooltip.setText(long_text)
+        assert isinstance(tooltip, StatusToolTip)
+        assert tooltip.label.text() == long_text
+        assert tooltip.label.wordWrap() is True
+        assert tooltip.label.maximumWidth() == StatusToolTip.MAX_TEXT_WIDTH
+        assert tooltip.label.textFormat() == Qt.TextFormat.PlainText
+        assert tooltip.container.graphicsEffect() is None
+        # Label width is capped; outer frame adds the Fluent container margins.
+        assert tooltip.width() <= StatusToolTip.MAX_TEXT_WIDTH + 48
+        style = tooltip.styleSheet().lower()
+        assert "tooltip>#container" in style
+        assert "#00f0ff" not in style
+        assert "qlineargradient" not in style
+    finally:
+        tooltip.close()
+        tooltip.deleteLater()
+
+
+def test_native_qt_tooltip_theme_is_neutral():
+    from ui.styles import NEON_THEME_QSS
+
+    start = NEON_THEME_QSS.index("QToolTip {")
+    block = NEON_THEME_QSS[start:NEON_THEME_QSS.index("}", start) + 1]
+    assert "#00F0FF" not in block
+    assert "#2B2B2B" in block
+    assert "gradient" not in block.lower()
+
+
+def test_context_pill_is_ring_with_percent_and_token_details(status_window):
+    _win, bar = status_window(width=1280)
+    bar.telemetry_store.set_context(
+        ContextSnapshot(
+            session_id="sess-1",
+            turn_id="turn-1",
+            limit_tokens=28672,
+            limit_source="model_override",
+            runtime_limit_tokens=28672,
+            used_tokens=898,
+            reserved_output_tokens=4096,
+            source="server_usage",
+        )
+    )
+    payload = bar.metric_payload("context")
+    assert "Контекст" not in payload["badge"]
+    assert payload["badge"].startswith("3%")
+    assert "898/28.7K" in payload["badge"]
+    assert payload["ring_visible"] is True
+    assert payload["ring_percent"] == pytest.approx(898 / 28672 * 100.0, abs=0.01)
+
+    bar._set_metric_texts_compact(False)
+    assert bar.context_btn.text() == "3% · 898/28.7K"
+    assert "Контекст" not in bar.context_btn.text()
+    assert bar.context_btn._ring_visible is True
+    assert bar.context_btn._ring_percent == pytest.approx(
+        898 / 28672 * 100.0,
+        abs=0.01,
+    )
+    assert bar.context_btn.height() == 26
+    assert bar.context_btn.sizeHint().height() == 26
+
+    bar._set_metric_texts_compact(True)
+    assert bar.context_btn.text() == "3%"
+    assert bar.context_btn._ring_visible is True
+
+
+def test_context_ring_percent_is_clamped_to_0_100(status_window):
+    _win, bar = status_window(width=1280)
+    bar.telemetry_store.set_context(
+        ContextSnapshot(
+            session_id="sess-1",
+            turn_id="turn-1",
+            limit_tokens=8192,
+            limit_source="mode_config",
+            runtime_limit_tokens=8192,
+            used_tokens=12000,
+            reserved_output_tokens=1024,
+            source="server_usage",
+        )
+    )
+    payload = bar.metric_payload("context")
+    assert payload["ring_percent"] == 100.0
+    assert bar.context_btn._ring_percent == 100.0
+    bar.context_btn.set_metric_content("0%", ring_percent=-50, ring_visible=True)
+    assert bar.context_btn._ring_percent == 0.0
 
 
 def test_metric_flyout_uses_scoped_transparent_qss(qapp):

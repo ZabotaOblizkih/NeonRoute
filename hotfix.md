@@ -1,250 +1,46 @@
 # История изменений и релизов NeonRoute
 
-Патчлог: отображение deliverables/presented в режиме «Инженер»
+## v1.0.1.3-beta (2026-12-19)
 
-Контекст: ветка feat/dsh-engineer-base (базовый чекпоинт серии — 84e8aca, промежуточный коммит шага 2 — f8cebc8, шаг 3 — 64686d3; логика DSH-рантайма и санитизация хвоста summary не менялись).
-Изменения по файлам
-
-    ui/controllers/dsh_engineer_controller.py
-
-        Добавлена обработка события deliverables/presented с извлечением callId/call_id и списка файлов {path, description?}.
-
-        При наличии шага с тем же callId обновляются file_path, affected_paths, контекст кнопки «В инспектор», а блок артефакта привязывается к шагу внутри steps_body_layout.
-
-        При отсутствии шага выводится fallback-строка «Файлы результата» над финальным summary.
-
-        Состояния _dsh_result_files и _dsh_result_files_label сбрасываются при старте нового хода; сохраняются только пути и краткая подпись с лимитами (до 8 файлов, до 120 символов).
-
-        В _sync_turn передаются опциональные deliverable_paths и deliverable_label, а при наличии шага дублируются в его записи.
-
-    ui/controllers/chat_flow_controller.py
-
-        В _sync_turn добавлена валидация и ограничение опциональных полей результатов с сохранением обратной совместимости сигнатур.
-
-    ui/widgets/engineer_task_card.py
-
-        Добавлен виджет DeliverableFilesWidget с иконками Fluent (FOLDER / DOCUMENT), приглушённой палитрой (без эмодзи и ярких акцентов) и переходом в инспектор.
-
-        Добавлен метод add_deliverable_block(...): при наличии шага вставляет блок под ним в steps_body_layout, иначе — в отдельный контейнер над summary_browser.
-
-    ui/builders/chat_bubble_builder.py
-
-        Добавлено безопасное восстановление сохранённых файлов результата на уровне шага и на уровне сообщения; старые сессии без этих полей открываются без изменений.
-
-Проверки и тесты
-
-    tests/unit/test_dsh_tool_event_normalizer.py, tests/ui/test_dsh_engineer_controller.py, tests/ui/test_dsh_history_persistence.py — 47 passed.
-
-    tests/ui/test_engineer_task_card.py — 9 passed.
-
-    Полный pytest — 1518 passed, 1 skipped, 1 xfailed.
-
-    scripts/test_dsh_steps_thoughts_stand.py — ALL CHECKS PASSED.
-
-    git diff --check — без ошибок (кроме штатных CRLF-предупреждений Git).
-
-Установщик
-install.bat — L168
-
-Из некавыченного echo убраны круглые скобки: echo [7/7] Checking DeepSeek Harness CLI @deepseek-ai/dsh... → test_batch_files_hygiene зелёный, вывод в cmd не изменился.
-installer/NeonRoute.iss — полная интеграция шага DSH в Setup.exe:
-
-[CustomMessages]: TaskDownloadDsh, StatusDownloadDsh, SummaryDshLabel для ru/en; нумерация этапов 1/4 … 4/4 (L59-L72).
-[Tasks]: download_dsh включён по умолчанию (флаг unchecked снят), пользователь может снять галочку (L102).
-[Code]: переменные DshStatus/DshNote, флаг StepAbortedByUser (L175-L184, L222).
-RunSetupStep: сброс флага при старте и установка при явном выборе «Прервать» (L405, L529).
-CurStepChanged: шаг 4 RunSetupStep('dsh', ...) — нефатальный (паритет с install.bat): отмена → rollback + abort; явное «Прервать» → abort; любой другой сбой → DshStatus = 2, установка продолжается (L598-L618).
-wpFinished: строка DSH в сводке и учёт в HasMissingOrSkipped (L655-L662).
-
-
-Патчлог: переход NeonRoute на автономный @deepseek-ai/dsh (0.3.0-rc.3)
-1. Рантайм DSH (services/dsh_agent_runtime.py)
-
-    Обновлена целевая версия: DSH_EXPECTED_VERSION = "0.3.0-rc.3", добавлена проверка совместимости по префиксу 0.3.0-rc.*.
-
-    Поддержан запуск автономного CLI (node.exe + lib/bin.js --profile sdk --patch <cordis.patch.yml>) без зависимости от десктопного DeepSeek Harness.exe:
-
-        добавлен каскад _resolve_dsh_paths с поиском lib/bin.js, node_modules/@deepseek-ai/dsh/lib/bin.js и фолбэком на resources/app.asar/.../dsh-desktop-host/lib/cli.js;
-
-        добавлен _default_dsh_install_dir() — при незаданном DSH_INSTALL_DIR автоматически подхватывает bin/dsh;
-
-        если DSH_NODE_EXECUTABLE не задан (и не используется Electron), подхватывается системный node через shutil.which("node");
-
-        добавлен _is_electron_runtime: флаги --expose-internals и ELECTRON_RUN_AS_NODE=1 применяются только для Electron и очищаются для обычного node.exe.
-
-    Профиль profiles/sdk/package.json и cordis.patch.yml пишется в UTF-8 без BOM и передаётся явно через --patch.
-
-    DshModelGateway и ui/controllers/dsh_engineer_controller.py сохранены без изменений (JSON-RPC контракт 0.3.0-rc.3 полностью совместим).
-
-2. Установщик и интеграция вsetup (scripts/download_dsh.py, scripts/setup_environment.py, install.bat)
-
-    Создан scripts/download_dsh.py (по аналогии с scripts/download_llama_server.py):
-
-        ставит @deepseek-ai/dsh@0.3.0-rc.3 (явный тег, без падения ETARGET) с --no-audit --no-fund в bin/dsh;
-
-        поддерживает --if-missing, --target-dir, --version, --skip-dsh (NEONROUTE_SKIP_DSH=1);
-
-        проверяет наличие node и npm в PATH, точку входа lib/bin.js и запуск --version, возвращает ненулевой код при ошибке.
-
-    В scripts/setup_environment.py добавлен шаг dsh (--step dsh, --with-dsh, --skip-dsh).
-
-    В install.bat добавлен этап [7/7] Checking DeepSeek Harness CLI (@deepseek-ai/dsh)... с поддержкой --skip-dsh / NEONROUTE_SKIP_DSH.
-
-3. Тесты и уборка (tests/integration/test_dsh_agent_runtime.py, scripts/)
-
-    В tests/integration/test_dsh_agent_runtime.py обновлён skipif: интеграционные тесты запускаются при наличии DSH_INSTALL_DIR и DSH_NODE_EXECUTABLE либо системного node в PATH.
-
-    Удалены временные скрипты из scripts/ (apply_dsh_patch.py, apply_step3_patch.py, test_dsh_sdk_stand.py, test_dsh_neonroute_live.py, verify_step3_stand.py).
-
-4. Проверки
-
-    py_compile (services/dsh_agent_runtime.py, scripts/download_dsh.py, scripts/setup_environment.py, tests/integration/test_dsh_agent_runtime.py): без ошибок.
-
-    pytest (на C:\NeonRoute\bin\dsh): 24 passed, 0 skipped (включая все 6 интеграционных тестов DshAgentRuntime).
-
-    Живой прогон режима «Инженер» (DshAgentRuntime -> DshModelGateway -> llama-server на Vulkan1, Qwen3.5-9B): выполнен вызов инструмента read, получены reasoning, tool_result и turn/end (completed).
-
-    Стенд установщика download_dsh.py: проверены установка в bin/dsh, идемпотентный --if-missing, --skip-dsh, отсутствие node/npm (exit=1) и ошибка npm (exit=1).
-
-1. Фаза 1: Свободный выбор инструментов, очистка парсера и смешанный цикл
-
-    services/tool_specs.py
-
-        В exposed_in_prompt_modes для read_document и summarize_folder добавлен режим "engineer".
-
-    services/engineer_prompts.py
-
-        В get_engineer_system_prompt(is_analysis=False) добавлен компактный блок ### СТРАТЕГИЯ (аудит → чтение и текстовый ответ; код → чтение и правка) с сохранением бюджета <= 3500 символов даже при максимальных worker_rules.
-
-    services/engineer_parser.py
-
-        Удалены теневые локальные списки patch_blocks и git_checkpoint_results; проверки привязаны к actions.patch_blocks (устранено дублирование patch_file).
-
-        Удалён ошибочный возврат dict на ветке git_checkpoint — parse_turn_actions всегда возвращает ParsedTurnActions.
-
-        Отключён Markdown-fallback (блоки 1.5 и 2) при is_analysis=True, plan.intent in ("review", "analysis"), а также после read-only вызовов без явных мутирующих <<TOOL:...>> тегов.
-
-    services/engineer_planner.py
-
-        В ветке if is_analysis: убран хардкод main.py / intent="new" — целевой артефакт извлекается из контекста, ставятся intent="analysis" и task_type="ANALYSIS".
-
-        Снята перезапись intent="review"|"analysis" значением raw_task_type.
-
-        Убран безусловный форсинг is_maintenance = True по context_hint.
-
-        Из plan_content убраны принудительные предписания <<TOOL:replace_symbol>>, <<TOOL:write_file>>, <<TOOL:run_script>>.
-
-        IntentOverrideGuard ограничен только intent == "maintenance".
-
-    services/engineer_review.py
-
-        Добавлен fallback-импорт GitSandboxManager as GitSandbox при ImportError (с сохранением совместимости с моками в test_core_services.py).
-
-    services/subagent_engineer.py
-
-        В is_tdd_mode добавлен жёсткий запрет на запуск CodeFirstTDDPipeline при is_analysis=True и plan.intent in ("review", "analysis") (включая enable_tdd=True).
-
-        В ReviewPipeline.run перенаправляются только явные git/commit/diff-запросы при intent == "review"; обычный аудит кода идёт в цикл воркера.
-
-        В while turn < max_turns: поддержаны: выполнение read_only_calls и в смешанных ходах, штатный текстовый финал после read-only шагов без мутаций, сохранение наблюдений чтения в messages при ретраях (_build_retry_messages), а также завершение пропатченных библиотечных модулей без __main__ без принудительного run_script.
-
-    Тесты Фазы 1: создан tests/unit/test_engineer_mixed_cycle.py (7 unit-тестов; прогон pytest -q: 1444 passed, 1 xfailed).
-
-2. Фаза 2: Зачистка EngineerController, текстовый финал в UI и per-task allowlist
-
-    ui/controllers/engineer_controller.py
-
-        Удалён мёртвый _is_ephemeral_doc_request и эвристики угадывания интента (detect_document_intent, списки ключевых слов) из _dispatch_ephemeral_doc_worker.
-
-        Контроллер сохраняет явный is_analysis, извлекает image_path и context_hint (включая относительные пути к файлам в BASE_DIR) и оставляет маркер "is_ephemeral_doc": True в metadata.
-
-        В _handle_engineer_task_finished добавлена обработка elif is_analysis or (success and not artifact_path): — текстовый отчёт/ответ выводится в чат без префикса ошибки⚠️ Не удалось выполнить задачу:.
-
-    services/sandbox_manager.py & services/tool_engine.py
-
-        Глобальный SandboxManager.get_allowed_read_roots(..., mode="analysis") сохранён строго как [workspace].
-
-        Добавлены SandboxManager.session_scope(..., extra_read_files=...), resolve_repo_target(...) (с проверкой против .. traversal, .env, .git, .ssh и системных папок) и флаг allow_extra_read: bool = False в validate_read_file_path.
-
-        allow_extra_read=True передаётся только из ToolEngine.read_file и ToolEngine.get_ast_skeleton; мутирующие инструменты (patch_file, replace_symbol) extra_read_files не видят.
-
-        Исправлен WinError 3 в validate_read_file_path при отсутствии ещё не созданной папки workspace/projects/<session_id>.
-
-    services/engineer_planner.py & services/subagent_engineer.py
-
-        При is_analysis=True сохраняется относительный путь repo-файла (services/...).
-
-        В SubagentEngineer.execute_worker при аудите целевого файла из BASE_DIR (вне ws_dir) он добавляется в extra_read_files, а его AST-скелет и число строк добавляются в стартовый контекст без копирования файла в workspace.
-
-    Тесты Фазы 2: обновлён tests/ui/test_controllers_contracts.py, создан tests/unit/test_engineer_audit_routing.py (3 unit-теста; прогон pytest -q: 1447 passed, 1 xfailed).
-
-3. Хотфикс стыка plan.intent == "review" → SubagentEngineer
-
-    services/engineer_context.py
-
-        В inspect_workspace_file добавлен параметр read_only: bool = False: при read_only=True вместо фраз модификации кода («Внимание: используй существующие сигнатуры и архитектуру классов.» / «...при модификации.») вставляется директива аудита через <<TOOL:read_file>> без генерации кода файла.
-
-    services/engineer_planner.py
-
-        Передаёт read_only=bool(is_analysis or intent_val in ("review", "analysis")) в inspect_workspace_file(...).
-
-    services/subagent_engineer.py
-
-        При plan.intent in ("review", "analysis") принудительно выставляется effective_is_analysis = True (до сборки system_prompt и до while turn < max_turns:): системный промпт не содержит мутирующих инструментов, EngineerResponseParser блокирует мутации до CodeValidator, инструменты выполняются в ro_mode="analysis", а из plan_content вычищаются legacy-директивы модификации и добавляется инструкция аудита через read_file.
-
-        В возвращаемый словарь текстового финала добавлено "is_analysis": bool(is_analysis).
-
-    Тесты хотфикса: в tests/unit/test_engineer_audit_routing.py добавлены test_inspect_workspace_file_read_only_omits_codegen_directives и test_review_plan_forces_strict_readonly_worker_and_blocks_code_validator.
-
-(Напоминание: если коммит последнего хотфикса из предыдущего шага ещё не выполнен, не забудьте выполнить git commit для engineer_context.py, engineer_planner.py, subagent_engineer.py и tests/unit/test_engineer_audit_routing.py.)
-
-## Последние изменения (2026-12-15)
-
-> **Ключевое обновление:** унификация реестра и прав инструментов (`TOOL_SPECS`), закрытие контуров прав и изоляция сессий в `mobile_server`, полноценный автономный Read-Only аудит кода в режиме «Инженер» с постраничным чтением файлов и строгим ограничением доступа границами `workspace`, а также единое логирование и диагностика флагов запуска SD Forge (`--skip-torch-cuda-test`) с выводом в баг-репорты, прозрачный плавающий индикатор статуса в чате (`FloatingChatStatusWidget`) и приведение диалогов **«Руководство пользователя»**, **«Правила мира и лор»** и облачных страниц **«Настройки»** к единому стилю Fluent UI.
+> **Ключевое обновление:** переход режима «Инженер» на автономный CLI `@deepseek-ai/dsh` (`0.3.0-rc.3`) с полной интеграцией в установщик (`install.bat` и `Setup.exe`) и отображением созданных файлов результата (`deliverables/presented`), унификация реестра и прав инструментов (`TOOL_SPECS`), полноценный Read-Only аудит кода в границах `workspace`, единая диагностика стартовых флагов SD Forge (`--skip-torch-cuda-test`) с выводом в баг-репорты, прозрачный плавающий индикатор статуса в чате и приведение диалогов к единому стилю Fluent UI.
 
 ### Что изменилось
 
-#### Единый реестр инструментов, защита мобильного шлюза и Read-Only аудит в режиме «Инженер»
+#### Режим «Инженер»: автономный `@deepseek-ai/dsh`, `deliverables/presented` и Read-Only аудит
 
-- **Единый источник истины для инструментов и защита режимов:** права доступа и форматы вызова всех 13 инструментов сведены в единый декларативный реестр `TOOL_SPECS`, а `ToolEngine` проверяет допустимость инструмента для активного режима до любого обращения к файловой системе. В мобильном шлюзе режим «Ассистент» теперь строго ограничен инструментом напоминаний (`set_reminder`), а активная сессия изолируется через `SandboxManager.session_scope` без гонок при параллельных запросах.
-- **Полноценный Read-Only аудит и строгие границы `workspace` в «Инженере»:** режим анализа (`is_analysis=True`) переведён в реальный read-only контур: модель получает специализированный промпт аудитора, пошагово исследует проект через `find_files`, `get_ast_skeleton`, `summarize_folder`, `read_document` и постраничный `read_file` (до 200 строк на шаг с подсказкой `start_line` и маркером `<EOF>`), а любые попытки записи или запуска скриптов жёстко блокируются. Доступ инструментов чтения и поиска в инженерных режимах ограничен строго рамками `workspace` (без выхода в `Desktop`, `Documents`, `Downloads` и корень проекта), а мобильный шлюз теперь получает те же стандарты архетипов `EngineerSkillRouter`, что и десктопный Инженер, укладываясь в бюджет промпта до 3 500 символов.
+- **Переход на автономный `@deepseek-ai/dsh` (`0.3.0-rc.3`):** рантайм DSH теперь запускается как независимый CLI (`node.exe + lib/bin.js`) из `bin/dsh` без привязки к десктопному приложению, с автоматическим подхватом системного `node` и профилем `sdk`. Шаг установки DSH встроен в `install.bat` (`[7/7]`) и `Setup.exe` (этап `4/4`, включён по умолчанию с возможностью снять галочку).
+- **Отображение файлов результата (`deliverables/presented`):** в карточках задач Инженера появился блок готовых файлов с Fluent-иконками (`FOLDER` / `DOCUMENT`) и быстрым переходом в инспектор, привязываемый к конкретному шагу или отдельной строкой «Файлы результата» над итоговым `summary`, с сохранением и восстановлением в истории чата.
+- **Свободный выбор инструментов и полноценный Read-Only аудит в границах `workspace`:** права всех 13 инструментов сведены в единый реестр `TOOL_SPECS`, в мобильном шлюзе режим Ассистента ограничен инструментом напоминаний (`set_reminder`), а в режиме анализа/аудита (`is_analysis=True`, `plan.intent="review"|"analysis"`) модель работает строго в read-only контуре — пошагово читает файлы (до 200 строк на шаг с маркерами пагинации `<EOF>`), исследует проект и отвечает текстом без попыток перезаписи кода и выхода за пределы `workspace`.
 
-#### Диагностика флагов запуска Forge и баг-репорты
+#### Диагностика SD Forge и баг-репорты
 
-- **Единая сводка причины `--skip-torch-cuda-test`:** при каждом старте Forge в лог пишется полная причина выставления или снятия `--skip-torch-cuda-test` (статус из кэша, драйвер GPU, полнота окружения, отпечаток и итоговый список флагов), а при однократном перезапуске после сбоя — причина сброса статуса в `invalid` и хвост `logs/forge.log`.
-- **Вывод флагов Forge в баг-репорт:** в формируемый баг-репорт добавлен блок с активными стартовыми флагами Forge и причиной решения по `--skip-torch-cuda-test` с обязательным маскированием путей и секретов через `sanitize_text()` и соблюдением лимита длины отчёта.
+- **Единая сводка причины `--skip-torch-cuda-test` и вывод в баг-репорт:** при каждом запуске Forge в лог пишется полная причина выставления или снятия флага (статус в кэше, драйвер GPU, полнота окружения, отпечаток), а при сбое и однократном перезапуске — причина сброса в `invalid` и хвост `logs/forge.log`. В формируемый баг-репорт добавлен блок активных стартовых флагов Forge с обязательным маскированием путей и секретов.
 
-#### Fluent UI: плавающий статус в чате и единая стилизация диалогов
+#### Fluent UI: плавающий статус в чате и полировка диалогов
 
-- **Прозрачный плавающий индикатор в чате:** вместо отдельного бабла и процентного счётчика «Загрузка модели» реализован плавающий оверлей поверх viewport чата для состояний «Загрузка модели...» и «Элария думает / печатает...», который автоматически скрывается сразу с началом стриминга токенов ответа.
-- **Единый стиль скролла, «Правил мира и лор» и облачных настроек:** в окне «Руководство пользователя» подключён плавный Fluent-скроллбар, окно «Правила мира и лор» с поддиалогами приведено к общей Fluent-стилистике и адаптивной палитре, а в облачных вкладках «Настроек» включён перенос заголовков (`setWordWrap(True)`) для исключения горизонтального переполнения.
+- **Прозрачный плавающий индикатор в чате (`FloatingChatStatusWidget`):** вместо отдельного бабла и счётчика процентов реализован плавающий оверлей поверх viewport чата для состояний «Загрузка модели...» и «Элария думает / печатает...», который автоматически скрывается сразу с началом стриминга токенов.
+- **Единый стиль диалогов и вёрстка настроек:** окно «Руководство пользователя» получило плавный Fluent-скроллбар, окно «Правила мира и лор» с поддиалогами приведено к общей Fluent-стилистике и адаптивной палитре, а в облачных разделах «Настроек» включён перенос длинных заголовков (`setWordWrap(True)`).
+
+*(А также множество мелких незначительных правок и улучшений стабильности.)*
 
 ---
 
 ### Технический список изменений (Changelog)
 
-- **Единый реестр `TOOL_SPECS` и диспетчер инструментов (`services/tool_specs.py`, `services/tool_engine.py`, `services/assistant_prompt_builder.py`):**
-  - Выделен декларативный реестр `TOOL_SPECS` (`ToolSpec`, `render_tools_prompt()`, `is_tool_allowed()`, `normalize_tool_mode()`) с реэкспортом в `ToolEngine`.
-  - В `ToolEngine.execute_tool_call(..., mode=None)` добавлена проверка прав до обращения к ФС с сохранением обратной совместимости при `mode=None`, а в `SYSTEM_PERSONA_TEMPLATE` тег `set_reminder` переведён на `render_tools_prompt("assistant")`.
-- **Закрытие контура `mobile_server` и единые правила архетипов (`mobile_server/services/chat_service.py`, `services/context_window_builder.py`, `ui/controllers/assistant_flow_controller.py`):**
-  - В `_execute_mobile_tool_calls()` прямой `ToolEngine.set_active_session_id()` заменён на `SandboxManager.session_scope(session_id)`; вызовы из `AppMode.ASSISTANT` и `assistant_flow_controller.py` переведены на явный `mode="assistant"`.
-  - В `ContextWindowBuilder.build_system_prompt()` для `is_engineer=True` подключена маршрутизация через `EngineerSkillRouter` с инъекцией `worker_rules` в `get_engineer_system_prompt()`.
-- **Read-Only аудит, постраничный `read_file` и границы `workspace` (`services/engineer_prompts.py`, `services/engineer_parser.py`, `services/subagent_engineer.py`, `services/sandbox_manager.py`, `services/tool_engine.py`):**
-  - В `engineer_prompts.py` добавлены 4 инженерных инварианта (`_ENGINEER_INVARIANTS`) в промпты рабочего и архитектора, выделен Read-Only Audit Prompt при `is_analysis=True`, в `engineer`-промпт добавлены `patch_file`, `get_ast_skeleton`, `read_file`, `find_files`, а `MINI_ANTIGRAVITY_SYSTEM_PROMPT` переведён на ленивый PEP 562 `__getattr__`.
-  - В `EngineerResponseParser.parse_turn_actions(..., is_analysis=False)` и цикле `SubagentEngineer.execute_worker()` реализован многошаговый разбор и выполнение `read_only_calls` в `SandboxManager.session_scope`, восстановлен проброс `is_analysis` в системный промпт воркера и жёстко заблокированы мутации, git-чекпоинты и fallback-генерация при `is_analysis=True`.
-  - В `ToolEngine.read_file()` для `engineer`/`analysis` введён лимит чанка до 200 строк с явными маркерами пагинации (`start_line={end + 1}` / `<EOF>`), а в `SandboxManager` (`get_allowed_read_roots()`, `validate_find_roots()`, `validate_read_path()`, `validate_read_file_path()`) и `ToolEngine.find_files()` чтение и поиск сужены строго до `workspace`.
-- **Тесты (`tests/unit/test_engineer_tool_specs.py`):**
-  - Добавлены модульные тесты бюджета промпта (`<= 3500` символов), Read-Only изоляции `is_analysis=True`, сквозного цикла `SubagentEngineer`, защиты `mobile_server`, пагинации `read_file` и границ `workspace`.
-- **Единое логирование и диагностика Forge (`services/art_director/vram_policy.py`, `services/process_manager.py`, `services/bug_report_service.py`):**
-  - В `vram_policy.py` добавлены общие хелперы `build_forge_cuda_test_summary()`, `format_forge_cuda_test_summary()`, `format_forge_startup_flags_summary()` и `collect_forge_startup_diagnostics()` для переиспользования без дублирования между стартом Forge, ретраем и сбором баг-репорта.
-  - В `ProcessManager._run_forge_start()` и `ProcessManager._retry_forge_without_skip_cuda_test()` логирование стартовых флагов и причины сброса `cuda_test` в `'invalid'` переведено на единые форматтеры `vram_policy`.
-  - В `bug_report_service.py` добавлен `try/except`-изолированный сбор `forge_startup` в `collect_environment_summary()` и секция `## Флаги запуска Forge` в `build_bug_report_payload()` с фильтрацией через `sanitize_text()` и сохранением усечения по `max_body_chars`.
-- **Плавающий индикатор чата и Fluent UI-диалоги (`ui/components/typing_loader.py`, `ui/main_window.py`, `ui/controllers/*.py`, `ui/dialogs/help_dialog.py`, `ui/dialogs/campaign_info_dialog.py`, `ui/dialogs/campaign_subdialogs.py`, `ui/dialogs/settings_dialog.py`):**
-  - Реализован `FloatingChatStatusWidget` на базе Fluent UI и интегрирован в `MainWindow` и контроллеры (`chat_flow_controller.py`, `engineer_controller.py`, `hardware_engine.py`, `task_lifecycle_controller.py`).
-  - В `HelpDialog` добавлен `SmoothScrollDelegate` с отключённым системным горизонтальным скроллом; в `CampaignInfoDialog` и `campaign_subdialogs.py` обновлены стили на `IsolatedFramelessDialog`, `SegmentedWidget`, `SmoothScrollDelegate` и адаптивную палитру.
-  - В `SettingsDialog` для заголовков разделов «Настройка облачных моделей» и «Облачные модели генерации изображения» включён `setWordWrap(True)`.
-- **Тесты (`tests/unit/test_forge_cuda_test.py`, `tests/unit/test_bug_report_service.py`, `tests/ui/test_floating_chat_status.py`):**
-  - Добавлены модульные тесты на единую сводку `cuda_test`, логи старта/ретрая с хвостом `forge.log`, санитизацию и усечение блока флагов Forge в баг-репорте, а также UI-тесты плавающего статуса чата.
+- **Автономный `@deepseek-ai/dsh` (`0.3.0-rc.3`) и установщик (`services/dsh_agent_runtime.py`, `scripts/download_dsh.py`, `scripts/setup_environment.py`, `install.bat`, `installer/NeonRoute.iss`):**
+  - В `DshAgentRuntime` задан `DSH_EXPECTED_VERSION = "0.3.0-rc.3"`, реализованы каскад `_resolve_dsh_paths`, `_default_dsh_install_dir()` (`bin/dsh`), автопоиск системного `node`, разделение флагов Electron/Node через `_is_electron_runtime` и запись UTF-8 профилей `cordis.patch.yml`.
+  - Создан `scripts/download_dsh.py` (`--if-missing`, `--target-dir`, `--version`, `--skip-dsh`); в `setup_environment.py` добавлен шаг `dsh`, в `install.bat` — этап `[7/7]` (убраны лишние круглые скобки в `echo`), в `installer/NeonRoute.iss` — нефатальный шаг `4/4` (`download_dsh`), переменные `DshStatus`/`DshNote`/`StepAbortedByUser` и строка DSH в сводке `wpFinished`.
+- **Отображение `deliverables/presented` (`ui/controllers/dsh_engineer_controller.py`, `chat_flow_controller.py`, `ui/widgets/engineer_task_card.py`, `ui/builders/chat_bubble_builder.py`):**
+  - Реализована обработка события `deliverables/presented` (лимиты до 8 файлов и 120 символов), привязка к шагу по `callId` или fallback «Файлы результата» над `summary`, валидация опциональных полей `deliverable_paths` / `deliverable_label` в `_sync_turn`.
+  - Добавлены виджет `DeliverableFilesWidget` с иконками Fluent и методом `add_deliverable_block(...)`, а также безопасное восстановление артефактов из истории в `chat_bubble_builder.py`.
+- **Единый реестр `TOOL_SPECS`, смешанный цикл и Read-Only аудит (`services/tool_specs.py`, `tool_engine.py`, `engineer_prompts.py`, `engineer_parser.py`, `engineer_planner.py`, `engineer_context.py`, `engineer_review.py`, `subagent_engineer.py`, `sandbox_manager.py`, `ui/controllers/engineer_controller.py`, `mobile_server/services/chat_service.py`, `services/context_window_builder.py`):**
+  - Выделен реестр `TOOL_SPECS` (`render_tools_prompt()`, `is_tool_allowed()`, `normalize_tool_mode()`) с проверкой прав в `ToolEngine.execute_tool_call()` до обращения к ФС; в `mobile_server` подключена изоляция `SandboxManager.session_scope(session_id)`, режим Ассистента ограничен `set_reminder`, а для Инженера подключён `EngineerSkillRouter`.
+  - В `engineer_parser.py`, `engineer_planner.py`, `engineer_context.py` и `subagent_engineer.py` устранено дублирование `patch_file`, отключён Markdown-fallback при анализе и после read-only шагов, принудительно выставляется `effective_is_analysis = True` при `plan.intent in ("review", "analysis")`, запрещён `CodeFirstTDDPipeline` для аудита и добавлена поддержка смешанных циклов и постраничного `read_file` (до 200 строк на шаг с маркерами `start_line`/`<EOF>`).
+  - В `SandboxManager` чтение и поиск ограничены строго границами `workspace` с per-task allowlist (`session_scope(..., extra_read_files=...)`, `resolve_repo_target`, защита от `..` traversal и `.env`/`.git`/`.ssh`) и исправлением `WinError 3`; из `engineer_controller.py` удалены эвристики угадывания интента и добавлен чистый текстовый финал без префикса ошибки.
+- **Диагностика SD Forge и баг-репорты (`services/art_director/vram_policy.py`, `services/process_manager.py`, `services/bug_report_service.py`):**
+  - Добавлены хелперы `build_forge_cuda_test_summary()`, `format_forge_cuda_test_summary()`, `format_forge_startup_flags_summary()`, `collect_forge_startup_diagnostics()`, интегрированные в `_run_forge_start()` / `_retry_forge_without_skip_cuda_test()` и в секцию `## Флаги запуска Forge` баг-репорта (с очисткой через `sanitize_text()`).
+- **Плавающий статус чата и Fluent UI-диалоги (`ui/components/typing_loader.py`, `ui/main_window.py`, `ui/controllers/*.py`, `ui/dialogs/help_dialog.py`, `campaign_info_dialog.py`, `campaign_subdialogs.py`, `settings_dialog.py`):**
+  - Реализован `FloatingChatStatusWidget` поверх viewport чата; добавлены `SmoothScrollDelegate` в `HelpDialog`, перевод `CampaignInfoDialog` и `campaign_subdialogs.py` на `IsolatedFramelessDialog` / `SegmentedWidget` / адаптивную палитру и `setWordWrap(True)` в облачных заголовках `SettingsDialog`.
 
 ## v1.0.1.2-beta (2026-12-14)
 

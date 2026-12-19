@@ -398,7 +398,7 @@ def test_resolve_context_limit_applies_model_overrides_and_cloud(monkeypatch, tm
         app_config=cfg,
     )
     assert smaller.limit_tokens == 7680
-    assert smaller.source == "model_default"
+    assert smaller.source == "model_override"
 
     _FakeBudgeter.effective_ctx = 28672
     larger = resolve_context_limit(
@@ -407,8 +407,8 @@ def test_resolve_context_limit_applies_model_overrides_and_cloud(monkeypatch, tm
         session={"id": "s1", "is_custom_sampling": False, "sampling_params": {}},
         app_config=cfg,
     )
-    assert larger.limit_tokens == 14336
-    assert larger.source == "mode_config"
+    assert larger.limit_tokens == 28672
+    assert larger.source == "model_override"
 
     cfg_override = {
         "context_length_assistant": 14336,
@@ -421,7 +421,7 @@ def test_resolve_context_limit_applies_model_overrides_and_cloud(monkeypatch, tm
         app_config=cfg_override,
     )
     assert explicit_override.limit_tokens == 7680
-    assert explicit_override.source == "model_default"
+    assert explicit_override.source == "model_override"
 
     cloud_cfg = {
         "context_length_assistant": 14336,
@@ -440,6 +440,122 @@ def test_resolve_context_limit_applies_model_overrides_and_cloud(monkeypatch, tm
     assert cloud.cloud_active is True
     assert cloud.limit_tokens == 131072
     assert cloud.source == "cloud_api"
+
+
+@pytest.mark.parametrize("mode", ["assistant", "roleplay", "engineer"])
+def test_model_override_beats_mode_config_for_all_modes(mode):
+    base_cfg = {
+        f"context_length_{mode}": 14336,
+        "model_context_overrides": {"model.gguf": 28672},
+    }
+    session = {
+        "id": f"s-{mode}",
+        "mode": mode,
+        "is_custom_sampling": False,
+        "sampling_params": {},
+    }
+    high = resolve_context_limit(
+        mode=mode,
+        model_name="model.gguf",
+        session=session,
+        app_config=base_cfg,
+    )
+    assert high.limit_tokens == 28672
+    assert high.source == "model_override"
+    assert high.trim_threshold_tokens == int(28672 * 0.9)
+
+    low_cfg = {
+        f"context_length_{mode}": 14336,
+        "model_context_overrides": {"model.gguf": 7680},
+    }
+    low = resolve_context_limit(
+        mode=mode,
+        model_name="model.gguf",
+        session=session,
+        app_config=low_cfg,
+    )
+    assert low.limit_tokens == 7680
+    assert low.source == "model_override"
+    assert low.trim_threshold_tokens == int(7680 * 0.9)
+
+    chat_session = {
+        "id": f"s-{mode}-chat",
+        "mode": mode,
+        "is_custom_sampling": True,
+        "sampling_params": {"context_length": 12288},
+    }
+    chat = resolve_context_limit(
+        mode=mode,
+        model_name="model.gguf",
+        session=chat_session,
+        app_config=base_cfg,
+    )
+    assert chat.limit_tokens == 12288
+    assert chat.source == "chat_override"
+    assert chat.trim_threshold_tokens == int(12288 * 0.9)
+
+
+@pytest.mark.parametrize("mode", ["assistant", "roleplay", "engineer"])
+def test_token_budget_passes_configured_limit_trim_threshold_and_source(mode):
+    from services.token_budget_manager import TokenBudgetManager
+
+    configured = 14336
+    trim = int(configured * 0.9)
+    decision = TokenBudgetManager.calculate_context_budget(
+        1000,
+        mode=mode,
+        configured_limit=configured,
+        trim_threshold=trim,
+        response_reserve_tokens=2048,
+        source="model_override",
+    )
+    assert decision.configured_limit == configured
+    assert decision.trim_threshold == trim
+    assert decision.trim_threshold_tokens == trim
+    assert decision.response_reserve_tokens == 2048
+    assert decision.source == "model_override"
+    data = decision.to_dict()
+    assert data["configured_limit"] == configured
+    assert data["trim_threshold"] == trim
+    assert data["response_reserve_tokens"] == 2048
+    assert data["source"] == "model_override"
+
+
+@pytest.mark.parametrize("mode", ["assistant", "roleplay", "engineer"])
+def test_context_window_builder_respects_trim_threshold_for_all_modes(mode):
+    from services.context_window_builder import ContextWindowBuilder
+    from services.token_budget_manager import TokenBudgetManager
+
+    history = [
+        {
+            "role": "user" if i % 2 == 0 else "assistant",
+            "content": f"Сообщение {i}: " + "слово " * 80,
+        }
+        for i in range(80)
+    ]
+    kwargs = {
+        "history": history,
+        "mode": mode,
+        "is_roleplay": mode == "roleplay",
+        "is_engineer": mode == "engineer",
+        "user_name": "Иван",
+    }
+    if mode == "roleplay":
+        from services.tavern_parser import CharacterCard
+
+        kwargs["character_card"] = CharacterCard(name="Каэли", first_mes="Привет, путник!")
+
+    configured = 12000
+    trim = int(configured * 0.9)
+    messages = ContextWindowBuilder.get_lm_studio_messages(
+        configured_limit=configured,
+        trim_threshold=trim,
+        max_context_tokens=configured,
+        response_reserve_tokens=1024,
+        **kwargs,
+    )
+    total_tokens = sum(TokenBudgetManager.estimate_message_tokens(m) for m in messages)
+    assert total_tokens <= trim
 
 
 def test_legacy_v1_session_metrics_drop_stale_context():
@@ -1180,6 +1296,150 @@ def test_lm_client_cloud_snapshot_does_not_report_target_as_loaded(monkeypatch):
         assert context.limit_source == "cloud_api"
         assert context.runtime_limit_tokens is None
         assert context.has_limit_mismatch is False
+    finally:
+        LMStudioClient._instance = old_instance
+
+
+def test_lm_client_shrinks_large_max_tokens_at_window_tail(monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+
+    from services.lm_studio import LMStudioClient
+    from services.session_manager import SessionManager
+
+    old_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient()
+    try:
+        client.process_manager = MagicMock()
+        client.process_manager.has_headless_server.return_value = True
+        client._last_loaded_model_id = "test-model"
+        client._is_model_unloaded = False
+        client._current_loaded_ctx = 14336
+        client._current_loaded_ctx_confirmed = True
+        client._current_ctx = 14336
+        client.is_model_loaded = MagicMock(return_value=True)
+        client.ensure_model_loaded = MagicMock(return_value=True)
+        client._resolve_cloud_target = lambda _model, _cfg: None
+
+        monkeypatch.setattr(
+            SessionManager,
+            "_estimate_message_tokens",
+            staticmethod(lambda m: 14150 if m.get("role") == "user" else 0),
+        )
+        final_chunk = json.dumps(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 14150, "completion_tokens": 10},
+            }
+        )
+        sse_lines = [
+            b'data: {"choices": [{"delta": {"content": "Hi"}}]}',
+            f"data: {final_chunk}".encode("utf-8"),
+            b"data: [DONE]",
+        ]
+
+        def _response():
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.iter_lines.return_value = iter(sse_lines)
+            resp.content = b"{}"
+            resp.text = "{}"
+            resp.encoding = "utf-8"
+            return resp
+
+        captured = {}
+
+        def _post(*_args, **kwargs):
+            captured.update(kwargs)
+            return _response()
+
+        monkeypatch.setattr(client._persistent_session, "post", _post)
+        client.chat_completion(
+            messages=[{"role": "user", "content": "x " * 100}],
+            model="test-model",
+            context_length=14336,
+            max_tokens=12288,
+            stream=True,
+            emit_signal=False,
+            is_roleplay=False,
+        )
+        payload = captured.get("json") or {}
+        sent_max = int(payload.get("max_tokens") or 0)
+        assert 128 <= sent_max < 12288
+        assert payload.get("model") == "test-model"
+    finally:
+        LMStudioClient._instance = old_instance
+
+
+def test_lm_client_snapshot_records_fallback_launched_model(monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+
+    from services.lm_studio import LMStudioClient
+
+    old_instance = LMStudioClient._instance
+    LMStudioClient._instance = None
+    client = LMStudioClient()
+    try:
+        client.process_manager = MagicMock()
+        client.process_manager.has_headless_server.return_value = True
+        client.process_manager.current_model_path = (
+            r"C:\models\Melody1437-12B-v0.5.i1-IQ3_XS_hb16.gguf"
+        )
+        client._last_loaded_model_id = "requested-model.gguf"
+        client._is_model_unloaded = False
+        client._current_loaded_ctx = 8192
+        client._current_loaded_ctx_confirmed = True
+        client._current_ctx = 8192
+        client.is_model_loaded = MagicMock(return_value=True)
+        client.ensure_model_loaded = MagicMock(return_value=True)
+        client._resolve_cloud_target = lambda _model, _cfg: None
+
+        final_chunk = json.dumps(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+            }
+        )
+        sse_lines = [
+            b'data: {"choices": [{"delta": {"content": "Hi"}}]}',
+            f"data: {final_chunk}".encode("utf-8"),
+            b"data: [DONE]",
+        ]
+
+        def _response():
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.iter_lines.return_value = iter(sse_lines)
+            resp.content = b"{}"
+            resp.text = "{}"
+            resp.encoding = "utf-8"
+            return resp
+
+        monkeypatch.setattr(client._persistent_session, "post", lambda *a, **kw: _response())
+        emitted = []
+        client.generation_telemetry.connect(lambda metrics: emitted.append(metrics))
+        ctx = TelemetryContext(
+            session_id="sess-fallback",
+            turn_id="turn-fallback",
+            request_id="req-fallback",
+            context_limit_source="model_override",
+        )
+        client.chat_completion(
+            messages=[{"role": "user", "content": "hello"}],
+            model="requested-model.gguf",
+            context_length=8192,
+            stream=True,
+            emit_signal=False,
+            telemetry_context=ctx,
+        )
+        assert len(emitted) == 1
+        context = emitted[0].context
+        assert context is not None
+        assert context.model_id == "Melody1437-12B-v0.5.i1-IQ3_XS_hb16.gguf"
+        assert context.requested_model_id == "requested-model.gguf"
+        assert emitted[0].model_id == "Melody1437-12B-v0.5.i1-IQ3_XS_hb16.gguf"
     finally:
         LMStudioClient._instance = old_instance
 

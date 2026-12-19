@@ -922,46 +922,6 @@ class ChatFlowControllerMixin:
         mode_profile = get_mode_profile(active_mode, model_name=model_name, app_config=_app_cfg)
         base_history_limit = mode_profile.get("history_limit", 35)
 
-        # ── ДИНАМИЧЕСКИЙ РАСЧЕТ БЮДЖЕТА ПАМЯТИ И ТОКЕНОВ (ДВУХКОНТУРНАЯ МОДЕЛЬ) ──
-        decision = None
-        if is_eng:
-            # РЕЖИМ «ИНЖЕНЕР»: Никаких урезаний! Максимум возможностей модели для кода и инструментов
-            effective_history_limit = base_history_limit
-            effective_max_tokens = mode_profile.get("sampling", {}).get("max_tokens", 4096)
-            history_slice = self.chat_history
-        elif _should_art:
-            # ЗАПРОС НА АРТ: Ультра-компактный бюджет (мгновенный Prefill за 1-2 сек)
-            effective_history_limit = 6
-            effective_max_tokens = 512
-            history_slice = AssistantPromptBuilder.slice_history(self.chat_history, max_history_messages=effective_history_limit)
-        else:
-            # ОБЫЧНЫЙ ДИАЛОГ: Двухконтурная модель управления контекстом (Token Budget + Emergency VRAM Guard)
-            free_vram = None
-            if hasattr(self, "system_monitor") and self.system_monitor:
-                try:
-                    free_vram = self.system_monitor.get_free_vram_mb()
-                except Exception:
-                    free_vram = None
-
-            prompt_tokens = TokenBudgetManager.estimate_messages_tokens(self.chat_history)
-            if _req and (not self.chat_history or self.chat_history[-1].get("content") != _req):
-                prompt_tokens += TokenBudgetManager.estimate_text_tokens(_req) + 5
-
-            decision = TokenBudgetManager.calculate_context_budget(
-                current_prompt_tokens=prompt_tokens,
-                mode=active_mode,
-                free_vram_mb=free_vram,
-                target_context_window=target_ctx_len,
-                model_name=model_name,
-            )
-            effective_history_limit = decision.history_limit
-            effective_max_tokens = decision.max_tokens
-
-            if is_roleplay:
-                history_slice = RoleplayPromptBuilder.slice_history(self.chat_history, max_history_messages=effective_history_limit)
-            else:
-                history_slice = AssistantPromptBuilder.slice_history(self.chat_history, max_history_messages=effective_history_limit)
-
         active_cast_block = ""
         recalled_lore_block = ""
         meta_context_block = ""
@@ -1003,6 +963,47 @@ class ChatFlowControllerMixin:
         xtc_prob = 0.00 if is_eng else float(effective_sampling.get("xtc_probability", 0.30 if self.current_mode == "roleplay" else 0.20))
         xtc_thresh = float(effective_sampling.get("xtc_threshold", 0.10))
 
+        # ── ЕДИНЫЙ БЮДЖЕТ КОНТЕКСТА ДЛЯ ВСЕХ ТРЁХ РЕЖИМОВ ──
+        decision = None
+        trim_threshold_tokens = int(
+            getattr(context_limit, "trim_threshold_tokens", 0)
+            or int(target_ctx_len * 0.9)
+        )
+        if _should_art:
+            effective_history_limit = 6
+            effective_max_tokens = 512
+            history_slice = AssistantPromptBuilder.slice_history(self.chat_history, max_history_messages=effective_history_limit)
+        else:
+            free_vram = None
+            if hasattr(self, "system_monitor") and self.system_monitor:
+                try:
+                    free_vram = self.system_monitor.get_free_vram_mb()
+                except Exception:
+                    free_vram = None
+            prompt_tokens = TokenBudgetManager.estimate_messages_tokens(self.chat_history)
+            if _req and (not self.chat_history or self.chat_history[-1].get("content") != _req):
+                prompt_tokens += TokenBudgetManager.estimate_text_tokens(_req) + 5
+            decision = TokenBudgetManager.calculate_context_budget(
+                current_prompt_tokens=prompt_tokens,
+                mode=active_mode,
+                free_vram_mb=free_vram,
+                target_context_window=target_ctx_len,
+                model_name=model_name,
+                configured_limit=target_ctx_len,
+                trim_threshold=trim_threshold_tokens,
+                response_reserve_tokens=int(effective_sampling.get("max_tokens") or mode_profile.get("sampling", {}).get("max_tokens", 0) or 0),
+                source=target_ctx_source,
+            )
+            effective_history_limit = decision.history_limit
+            effective_max_tokens = decision.max_tokens
+            if is_eng:
+                # Engineer keeps root anchors; ContextWindowBuilder trims by trim_threshold.
+                history_slice = self.chat_history
+            elif is_roleplay:
+                history_slice = RoleplayPromptBuilder.slice_history(self.chat_history, max_history_messages=effective_history_limit)
+            else:
+                history_slice = AssistantPromptBuilder.slice_history(self.chat_history, max_history_messages=effective_history_limit)
+
         has_custom_max_tok = ("max_tokens" in effective_sampling)
         user_max_tokens = effective_sampling.get("max_tokens")
         if _should_art:
@@ -1032,6 +1033,9 @@ class ChatFlowControllerMixin:
             model=model_name,
             max_context_tokens=target_ctx_len,
             response_reserve_tokens=target_max_tokens,
+            configured_limit=target_ctx_len,
+            trim_threshold=trim_threshold_tokens,
+            context_source=target_ctx_source,
             user_name=effective_user_name,
             session_id=curr_sess_id,
             session_persona_id=sess_persona_id,
@@ -1068,6 +1072,10 @@ class ChatFlowControllerMixin:
             "is_engineer": is_eng,
             "context_length": target_ctx_len,
             "max_tokens": target_max_tokens,
+            "configured_limit": target_ctx_len,
+            "trim_threshold": trim_threshold_tokens,
+            "response_reserve_tokens": target_max_tokens,
+            "context_source": target_ctx_source,
             "min_p": min_p,
             "top_p": top_p,
             "repetition_penalty": rep_pen,

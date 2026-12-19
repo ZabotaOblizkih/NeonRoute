@@ -223,6 +223,11 @@ class ProcessManager(QObject):
                 pass
 
     @property
+    def current_model_path(self) -> Optional[str]:
+        """Path of the model actually running in the current llama-server process."""
+        return getattr(self, "_current_running_model_path", None)
+
+    @property
     def server_state(self) -> ServerState:
         return self._server_state
 

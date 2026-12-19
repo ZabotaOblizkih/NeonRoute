@@ -310,32 +310,6 @@ class AssistantFlowControllerMixin:
         mode_profile = get_mode_profile("assistant", model_name=model_name, app_config=_app_cfg)
         base_history_limit = mode_profile.get("history_limit", 60)
 
-        # ── ДИНАМИЧЕСКИЙ РАСЧЕТ БЮДЖЕТА ПАМЯТИ И ТОКЕНОВ (ДВУХКОНТУРНАЯ МОДЕЛЬ) ──
-        if _should_art:
-            effective_history_limit = 6
-            effective_max_tokens = 512
-        else:
-            free_vram = None
-            if hasattr(self, "system_monitor") and self.system_monitor:
-                try:
-                    free_vram = self.system_monitor.get_free_vram_mb()
-                except Exception:
-                    free_vram = None
-
-            prompt_tokens = TokenBudgetManager.estimate_messages_tokens(self.chat_history)
-            if _req and (not self.chat_history or self.chat_history[-1].get("content") != _req):
-                prompt_tokens += TokenBudgetManager.estimate_text_tokens(_req) + 5
-
-            decision = TokenBudgetManager.calculate_context_budget(
-                current_prompt_tokens=prompt_tokens,
-                mode="assistant",
-                free_vram_mb=free_vram,
-                target_context_window=target_ctx_len,
-                model_name=model_name,
-            )
-            effective_history_limit = decision.history_limit
-            effective_max_tokens = decision.max_tokens
-
         curr_sess = getattr(self, "current_session", None) or {}
         curr_sess_id = curr_sess.get("id") if isinstance(curr_sess, dict) else (self.current_session.get("id") if self.current_session else None)
         sess_persona_id = curr_sess.get("user_persona_id") if isinstance(curr_sess, dict) else (self.current_session.get("user_persona_id") if self.current_session else None)
@@ -364,6 +338,41 @@ class AssistantFlowControllerMixin:
             source_tag = f"Кастомный чат (PKM) [ID: {curr_sess_id}]"
         else:
             source_tag = "Каскадный профиль (model_sampling_overrides / config.json / MODE_PROFILES)"
+
+        trim_threshold_tokens = int(
+            getattr(context_limit, "trim_threshold_tokens", 0)
+            or int(target_ctx_len * 0.9)
+        )
+
+        # ── ДИНАМИЧЕСКИЙ РАСЧЕТ БЮДЖЕТА ПАМЯТИ И ТОКЕНОВ (ДВУХКОНТУРНАЯ МОДЕЛЬ) ──
+        if _should_art:
+            effective_history_limit = 6
+            effective_max_tokens = 512
+        else:
+            free_vram = None
+            if hasattr(self, "system_monitor") and self.system_monitor:
+                try:
+                    free_vram = self.system_monitor.get_free_vram_mb()
+                except Exception:
+                    free_vram = None
+
+            prompt_tokens = TokenBudgetManager.estimate_messages_tokens(self.chat_history)
+            if _req and (not self.chat_history or self.chat_history[-1].get("content") != _req):
+                prompt_tokens += TokenBudgetManager.estimate_text_tokens(_req) + 5
+
+            decision = TokenBudgetManager.calculate_context_budget(
+                current_prompt_tokens=prompt_tokens,
+                mode="assistant",
+                free_vram_mb=free_vram,
+                target_context_window=target_ctx_len,
+                model_name=model_name,
+                configured_limit=target_ctx_len,
+                trim_threshold=trim_threshold_tokens,
+                response_reserve_tokens=int(user_max_tokens or 0),
+                source=target_ctx_source,
+            )
+            effective_history_limit = decision.history_limit
+            effective_max_tokens = decision.max_tokens
 
         # Определение активного скилла для точечного сэмплинга
         sess_meta = curr_sess.get("metadata", {}) if isinstance(curr_sess, dict) else {}
@@ -428,6 +437,10 @@ class AssistantFlowControllerMixin:
             "is_engineer": False,
             "context_length": target_ctx_len,
             "max_tokens": target_max_tokens,
+            "configured_limit": target_ctx_len,
+            "trim_threshold": trim_threshold_tokens,
+            "response_reserve_tokens": target_max_tokens,
+            "context_source": target_ctx_source,
             "min_p": min_p,
             "top_p": top_p,
             "repetition_penalty": rep_pen,

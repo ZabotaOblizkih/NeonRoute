@@ -100,6 +100,9 @@ def get_mode_profile(
     )
     profile["mode_target_context"] = resolution.mode_target_tokens
     profile["context_length"] = resolution.limit_tokens
+    profile["configured_limit"] = resolution.limit_tokens
+    profile["trim_threshold"] = resolution.trim_threshold_tokens
+    profile["context_source"] = resolution.source
     if resolution.model_effective_tokens is not None:
         profile["model_effective_context"] = resolution.model_effective_tokens
 
@@ -783,7 +786,15 @@ class SessionManager:
                     or effective_turn.model_id
                     or ""
                 ).strip()
-                if context_model and not model_ids_match(context_model, session_model):
+                requested_model = str(
+                    getattr(effective_turn.context, "requested_model_id", "") or ""
+                ).strip()
+                matches_session = bool(
+                    context_model and model_ids_match(context_model, session_model)
+                ) or bool(
+                    requested_model and model_ids_match(requested_model, session_model)
+                )
+                if context_model and not matches_session:
                     effective_turn = replace(effective_turn, context=None)
             updated = current_metrics.add_turn(effective_turn)
             if updated is current_metrics:
@@ -818,6 +829,56 @@ class SessionManager:
                 reason,
             )
             return updated
+
+    @staticmethod
+    def find_session_ids_for_model(
+        model_id: Optional[str],
+        *,
+        cfg: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        """Return ids of sessions whose effective model resolves to ``model_id``."""
+        target = str(model_id or "").strip()
+        if not target:
+            return []
+        try:
+            from utils.config_manager import ConfigManager, resolve_session_model
+            config = cfg if isinstance(cfg, dict) else (ConfigManager.load_config() or {})
+        except Exception:
+            return []
+        found: List[str] = []
+        try:
+            entries = SessionManager.list_sessions()
+        except Exception:
+            return found
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sid = str(entry.get("id") or "").strip()
+            if not sid:
+                continue
+            raw_mode = str(entry.get("mode") or "assistant").strip().lower()
+            raw_type = str(entry.get("type") or "").strip().lower()
+            if raw_type == "engineering" or raw_mode in ("engineer", "engineering"):
+                mode = "engineer"
+            elif raw_mode in ("rp", "roleplay"):
+                mode = "roleplay"
+            else:
+                mode = "assistant"
+            try:
+                effective = str(
+                    resolve_session_model(
+                        entry,
+                        mode=mode,
+                        cfg=config,
+                        fallback_model=entry.get("model_id") or "",
+                    )
+                    or ""
+                ).strip()
+            except Exception:
+                effective = str(entry.get("model_id") or "").strip()
+            if effective and model_ids_match(effective, target):
+                found.append(sid)
+        return found
 
     @staticmethod
     def resolve_character_card_path(

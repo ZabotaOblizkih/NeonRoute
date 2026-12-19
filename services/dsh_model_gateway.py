@@ -260,6 +260,8 @@ class DshModelGateway:
                 context_length = None
                 if isinstance(sampling_params, dict):
                     raw_ctx = sampling_params.get("context_length")
+                    if raw_ctx is None:
+                        raw_ctx = sampling_params.get("configured_limit")
                     if raw_ctx is not None:
                         try:
                             context_length = int(raw_ctx)

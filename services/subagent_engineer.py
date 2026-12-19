@@ -391,8 +391,16 @@ class SubagentEngineer:
         effective_eng_ctx = SubagentEngineer.ENGINEER_CONTEXT_LENGTH
         if target_model:
             try:
-                from services.layer_budgeter import LayerBudgeter
-                effective_eng_ctx = LayerBudgeter.get_effective_model_context(target_model)
+                from services.telemetry import resolve_context_limit
+                from utils.config_manager import ConfigManager
+
+                resolved_ctx = resolve_context_limit(
+                    mode="engineer",
+                    model_name=target_model,
+                    session=sess,
+                    app_config=ConfigManager.load_config(),
+                )
+                effective_eng_ctx = int(resolved_ctx.limit_tokens or 0) or effective_eng_ctx
             except Exception:
                 pass
 

@@ -4,7 +4,7 @@ NeonRoute BottomStatusBar (QWidget).
 Replaces the native QStatusBar permanent/message layout with an explicit,
 responsive row:
 
-    [compact RAM/VRAM chip] [Session] [Tokens/Cache] [Context] [stretch] [services]
+    [compact RAM/VRAM chip] [Session] [Cache] [Context ring] [stretch] [services]
 
 The three metric pills are clickable and lazily create Fluent Flyout popovers.
 Hardware and service data come from service-layer stores, never from NVML or
@@ -17,7 +17,8 @@ import logging
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -44,6 +45,7 @@ from qfluentwidgets import (
     ToolTipFilter,
     ToolTipPosition,
     TransparentToolButton,
+    ToolTip,
 )
 from qfluentwidgets.components.widgets.flyout import PullUpFlyoutAnimationManager
 
@@ -71,27 +73,187 @@ PillPushButton {
     font-weight: 600;
 }
 PillPushButton:hover {
-    background-color: rgba(56, 189, 248, 0.14);
+    background-color: rgba(255, 255, 255, 0.08);
     border: none;
     color: #E2E8F0;
 }
 PillPushButton:checked {
-    background-color: rgba(0, 240, 255, 0.18);
+    background-color: rgba(255, 255, 255, 0.14);
     border: none;
     color: #F8FAFC;
 }
 PillPushButton:checked:hover {
-    background-color: rgba(0, 240, 255, 0.24);
+    background-color: rgba(255, 255, 255, 0.18);
     border: none;
 }
 PillPushButton:pressed {
-    background-color: rgba(14, 116, 144, 0.30);
+    background-color: rgba(255, 255, 255, 0.18);
     border: none;
     color: #E2E8F0;
     padding-top: 4px;
     padding-bottom: 2px;
 }
 """
+
+
+class MetricPillButton(PillPushButton):
+    """Flat metric pill with an optional leading ring gauge.
+
+    The payload drives structured ring data (percent + visibility), so the
+    widget never parses display strings.  The class keeps the checkable
+    behaviour and Flyout integration of ``PillPushButton`` while painting a
+    compact Fluent-style flat pill with a thin anti-aliased ring.
+    """
+
+    _PAD_X = 9
+    _RING_SIZE = 14
+    _RING_WIDTH = 2.0
+    _RING_GAP = 4
+    _ring_visible = False
+    _ring_percent: Optional[float] = None
+
+    @staticmethod
+    def _clamp_percent(value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            return max(0.0, min(100.0, float(value)))
+        except (TypeError, ValueError):
+            return None
+
+    def set_metric_content(
+        self,
+        text: str,
+        *,
+        ring_percent: Optional[float] = None,
+        ring_visible: bool = False,
+    ) -> None:
+        """Update display text and ring state without rebuilding the widget."""
+        text = str(text or "")
+        new_percent = self._clamp_percent(ring_percent)
+        new_visible = bool(ring_visible)
+        text_changed = self.text() != text
+        visibility_changed = new_visible != self._ring_visible
+        ring_changed = (
+            new_percent != self._ring_percent or visibility_changed
+        )
+        if not text_changed and not ring_changed:
+            return
+        if text_changed:
+            super().setText(text)
+        self._ring_percent = new_percent
+        self._ring_visible = new_visible
+        if text_changed or visibility_changed:
+            self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        text_width = self.fontMetrics().horizontalAdvance(self.text() or "")
+        ring_width = (
+            self._RING_SIZE + self._RING_GAP
+            if self._ring_visible
+            else 0
+        )
+        return QSize(
+            max(0, int(self._PAD_X * 2 + ring_width + text_width)),
+            26,
+        )
+
+    def paintEvent(self, event):  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.TextAntialiasing,
+            True,
+        )
+        rect = self.rect()
+        radius = rect.height() / 2.0
+
+        if not self.isEnabled():
+            bg_color = QColor(255, 255, 255, 10)
+        elif self.isChecked():
+            bg_color = QColor(255, 255, 255, 36)
+        elif getattr(self, "isPressed", False):
+            bg_color = QColor(255, 255, 255, 28)
+        elif getattr(self, "isHover", False):
+            bg_color = QColor(255, 255, 255, 18)
+        else:
+            bg_color = QColor(0, 0, 0, 0)
+        if bg_color.alpha() > 0:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg_color)
+            painter.drawRoundedRect(QRectF(rect), radius, radius)
+
+        content_left = float(self._PAD_X)
+        if self._ring_visible:
+            ring_top = (rect.height() - self._RING_SIZE) / 2.0
+            ring_rect = QRectF(content_left, ring_top, self._RING_SIZE, self._RING_SIZE)
+            track_pen = QPen(QColor(148, 163, 184, 95), self._RING_WIDTH)
+            track_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(track_pen)
+            painter.drawEllipse(ring_rect)
+
+            percent = self._ring_percent
+            if percent is not None and percent > 0.0:
+                if percent >= 95.0:
+                    active_color = QColor(_COLOR_BAD)
+                elif percent >= 75.0:
+                    active_color = QColor(_COLOR_WARN)
+                else:
+                    active_color = QColor("#E2E8F0")
+                active_pen = QPen(active_color, self._RING_WIDTH)
+                active_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(active_pen)
+                if percent >= 100.0:
+                    painter.drawEllipse(ring_rect)
+                else:
+                    span_angle = int(round(-360.0 * 16.0 * percent / 100.0))
+                    painter.drawArc(ring_rect, 90 * 16, span_angle)
+            content_left += self._RING_SIZE + self._RING_GAP
+
+        if not self.isEnabled():
+            text_color = QColor("#64748B")
+        elif self.isChecked():
+            text_color = QColor("#F8FAFC")
+        elif getattr(self, "isHover", False):
+            text_color = QColor("#E2E8F0")
+        else:
+            text_color = QColor("#CBD5E1")
+        painter.setPen(text_color)
+        painter.setFont(self.font())
+        text_rect = QRectF(
+            content_left,
+            0.0,
+            max(0.0, rect.width() - content_left - self._PAD_X),
+            float(rect.height()),
+        )
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self.text() or "",
+        )
+
+
+class StatusToolTip(ToolTip):
+    """Fluent status-bar tooltip with wrapping and no drop shadow."""
+
+    MAX_TEXT_WIDTH = 360
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        if getattr(self, "container", None) is not None:
+            self.container.setGraphicsEffect(None)
+        self.label.setWordWrap(True)
+        self.label.setMaximumWidth(self.MAX_TEXT_WIDTH)
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+
+
+class StatusToolTipFilter(ToolTipFilter):
+    """Shared Fluent tooltip mechanism for every interactive status-bar item."""
+
+    def _createToolTip(self):  # noqa: N802
+        return StatusToolTip(self.parent().toolTip(), self.parent().window())
 
 
 def _fmt_duration(ms: Optional[float]) -> str:
@@ -161,6 +323,7 @@ def _fmt_limit_source(source: str) -> str:
     label = {
         "chat_override": "переопределение чата",
         "cloud_api": "облачный API",
+        "model_override": "ручной лимит модели",
         "mode_config": "конфиг режима",
         "model_default": "значение модели",
     }.get(raw)
@@ -203,6 +366,7 @@ class HardwareChip(QFrame):
         layout.addWidget(self.lbl_ram)
         layout.addWidget(self.bar_ram)
         self.setToolTip("Ресурсы: ожидание телеметрии SystemMonitor")
+        self.installEventFilter(StatusToolTipFilter(self, showDelay=250, position=ToolTipPosition.TOP))
 
     def apply_snapshot(self, hw: HardwareSnapshot) -> None:
         if hw.vram_total_mb <= 0:
@@ -333,7 +497,7 @@ class ServiceStatusBadge(QWidget):
             }
         """)
         self.setToolTip(f"{self.name} ({self.port}) — Офлайн: Сервис недоступен")
-        self.installEventFilter(ToolTipFilter(self, showDelay=250, position=ToolTipPosition.TOP))
+        self.installEventFilter(StatusToolTipFilter(self, showDelay=250, position=ToolTipPosition.TOP))
 
     def set_status(self, online: bool, message: str = ""):
         self.is_online = bool(online)
@@ -947,26 +1111,54 @@ class BottomStatusBar(QWidget):
         self.bar_vram = self.hardware_chip.bar_vram
         self.bar_ram = self.hardware_chip.bar_ram
 
-        self.session_btn = PillPushButton("Сеанс · —", self)
-        self.tokens_btn = PillPushButton("Токены · —", self)
-        self.context_btn = PillPushButton("Контекст · —", self)
-        self._metric_buttons: Dict[str, PillPushButton] = {
+        self.session_btn = MetricPillButton("Сеанс · —", self)
+        self.tokens_btn = MetricPillButton("Кэш —", self)
+        self.context_btn = MetricPillButton("—", self)
+        self.context_btn.set_metric_content("—", ring_visible=True)
+        self._metric_buttons: Dict[str, MetricPillButton] = {
             "session": self.session_btn,
             "tokens": self.tokens_btn,
             "context": self.context_btn,
         }
         self._metric_short_names = {
             "session": "Сеанс",
-            "tokens": "Токены",
-            "context": "Контекст",
+            "tokens": "Кэш",
+            "context": "",
         }
-        self._metric_badge_texts: Dict[str, str] = {}
+        self._metric_badge_texts: Dict[str, str] = {
+            "session": "Сеанс · —",
+            "tokens": "Кэш —",
+            "context": "—",
+        }
+        self._metric_compact_texts: Dict[str, str] = {
+            "session": "Сеанс",
+            "tokens": "Кэш",
+            "context": "—",
+        }
+        self._metric_ring_percents: Dict[str, Optional[float]] = {
+            "session": None,
+            "tokens": None,
+            "context": None,
+        }
+        self._metric_ring_visible: Dict[str, bool] = {
+            "session": False,
+            "tokens": False,
+            "context": True,
+        }
+        self._metric_tooltip_filters: Dict[str, StatusToolTipFilter] = {}
         self._metric_texts_compact = False
         for key, btn in self._metric_buttons.items():
             btn.setCheckable(True)
             btn.setFixedHeight(26)
             btn.setStyleSheet(_METRIC_PILL_QSS)
             btn.setToolTip("Нажмите, чтобы открыть подробности")
+            tooltip_filter = StatusToolTipFilter(
+                btn,
+                showDelay=250,
+                position=ToolTipPosition.TOP,
+            )
+            btn.installEventFilter(tooltip_filter)
+            self._metric_tooltip_filters[key] = tooltip_filter
             btn.clicked.connect(lambda checked, k=key: self._on_metric_clicked(k))
             layout.addWidget(btn)
 
@@ -981,7 +1173,12 @@ class BottomStatusBar(QWidget):
         self.btn_lms_toggle = AdaptiveActionButton("⚡ Старт LLM", self.service_cluster)
         self.btn_forge_toggle = AdaptiveActionButton("▶ Запустить Forge", self.service_cluster)
         self.btn_lms_toggle.setToolTip("Запустить / остановить локальный сервер llama-server.exe (порт 1234)")
-        self.btn_forge_toggle.installEventFilter(ToolTipFilter(self.btn_forge_toggle, showDelay=250, position=ToolTipPosition.TOP))
+        self.btn_lms_toggle.installEventFilter(
+            StatusToolTipFilter(self.btn_lms_toggle, showDelay=250, position=ToolTipPosition.TOP)
+        )
+        self.btn_forge_toggle.installEventFilter(
+            StatusToolTipFilter(self.btn_forge_toggle, showDelay=250, position=ToolTipPosition.TOP)
+        )
         self.btn_lms_toggle.setStyleSheet(self._action_button_style("#38BDF8"))
         self.btn_forge_toggle.setStyleSheet(self._action_button_style("#00F0FF"))
         if hasattr(self.window, "_toggle_lms_server"):
@@ -1083,14 +1280,23 @@ class BottomStatusBar(QWidget):
     def _set_metric_texts_compact(self, compact: bool) -> None:
         compact = bool(compact)
         self._metric_texts_compact = compact
-        for key, btn in self._metric_buttons.items():
-            text = (
-                self._metric_short_names[key]
-                if compact
-                else self._metric_badge_texts.get(key, self._metric_short_names[key])
-            )
-            if btn.text() != text:
-                btn.setText(text)
+        for key in self._metric_buttons:
+            self._refresh_metric_button(key)
+
+    def _refresh_metric_button(self, key: str) -> None:
+        btn = self._metric_buttons.get(key)
+        if btn is None:
+            return
+        texts = (
+            self._metric_compact_texts
+            if self._metric_texts_compact
+            else self._metric_badge_texts
+        )
+        btn.set_metric_content(
+            texts.get(key, btn.text()),
+            ring_percent=self._metric_ring_percents.get(key),
+            ring_visible=bool(self._metric_ring_visible.get(key, False)),
+        )
 
     # ------------------------------------------------------------------
     # State rendering
@@ -1113,13 +1319,27 @@ class BottomStatusBar(QWidget):
                 pill.apply_state(state)
 
         payload = self._metric_payloads(snapshot)
-        self._metric_badge_texts = {key: payload[key]["badge"] for key in self._metric_buttons}
-        for key, btn in self._metric_buttons.items():
-            btn.setText(
-                self._metric_short_names[key]
-                if self._metric_texts_compact
-                else self._metric_badge_texts[key]
+        self._metric_badge_texts = {
+            key: str(payload[key].get("badge") or "")
+            for key in self._metric_buttons
+        }
+        self._metric_compact_texts = {
+            key: str(
+                payload[key].get("compact_badge", payload[key].get("badge"))
+                or ""
             )
+            for key in self._metric_buttons
+        }
+        self._metric_ring_percents = {
+            key: payload[key].get("ring_percent")
+            for key in self._metric_buttons
+        }
+        self._metric_ring_visible = {
+            key: bool(payload[key].get("ring_visible", False))
+            for key in self._metric_buttons
+        }
+        for key, btn in self._metric_buttons.items():
+            self._refresh_metric_button(key)
             btn.setToolTip(str(payload[key].get("tooltip") or btn.toolTip()))
         self._apply_responsive_mode()
 
@@ -1145,6 +1365,9 @@ class BottomStatusBar(QWidget):
         ]
         session_payload = {
             "badge": session_badge,
+            "compact_badge": "Сеанс",
+            "ring_visible": False,
+            "ring_percent": None,
             "title": "Сеанс и скорость",
             "subtitle": f"Сессия {str(snapshot.session_id or '—')[:8]} · revision {revision}",
             "rows": session_rows,
@@ -1165,12 +1388,7 @@ class BottomStatusBar(QWidget):
             if cache is not None and cache.source == "server_usage" and cache.hit_rate is not None
             else "—"
         )
-        if cache is not None and cache.source == "server_usage" and cache.hit_rate is not None:
-            tokens_badge = f"Токены · кэш {cache_hit}"
-        elif metrics.total_tokens:
-            tokens_badge = f"Токены · {_fmt_k(metrics.total_tokens)}"
-        else:
-            tokens_badge = "Токены · —"
+        tokens_badge = f"Кэш {cache_hit}"
         token_rows = [
             ("Prompt (сессия)", _fmt_int(metrics.total_prompt_tokens)),
             ("Completion (сессия)", _fmt_int(metrics.total_completion_tokens)),
@@ -1185,6 +1403,9 @@ class BottomStatusBar(QWidget):
         )
         tokens_payload = {
             "badge": tokens_badge,
+            "compact_badge": tokens_badge,
+            "ring_visible": False,
+            "ring_percent": None,
             "title": "Токены и KV-кэш",
             "subtitle": (
                 f"{cache.model_id if cache is not None else '—'} · "
@@ -1197,7 +1418,9 @@ class BottomStatusBar(QWidget):
 
         # Context.
         if context is None or context.limit_tokens <= 0:
-            context_badge = "Контекст · —"
+            context_badge = "—"
+            context_compact_badge = "—"
+            ring_percent = None
             context_rows = [
                 ("Лимит", "—"),
                 ("Загружено у модели", "—"),
@@ -1217,9 +1440,15 @@ class BottomStatusBar(QWidget):
         else:
             pct = context.percent_used
             pct_text = f"{pct:.0f}%" if pct is not None else "—"
-            context_badge = (
-                f"Контекст · {pct_text} · {_fmt_k(context.used_tokens)}/{_fmt_k(context.limit_tokens)}"
+            ring_percent = (
+                max(0.0, min(100.0, float(pct)))
+                if pct is not None
+                else None
             )
+            context_badge = (
+                f"{pct_text} · {_fmt_k(context.used_tokens)}/{_fmt_k(context.limit_tokens)}"
+            )
+            context_compact_badge = pct_text
             runtime = context.runtime_limit_tokens
             has_runtime = runtime is not None and runtime > 0
             mismatch = context.has_limit_mismatch
@@ -1277,6 +1506,9 @@ class BottomStatusBar(QWidget):
             context_tooltip = "; ".join(tooltip_parts)
         context_payload = {
             "badge": context_badge,
+            "compact_badge": context_compact_badge,
+            "ring_visible": True,
+            "ring_percent": ring_percent,
             "title": "Контекст",
             "subtitle": context_subtitle,
             "rows": context_rows,

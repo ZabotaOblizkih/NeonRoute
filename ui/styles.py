@@ -310,10 +310,10 @@ QSlider::handle:horizontal:hover {
 
 /* Tooltips */
 QToolTip {
-    background-color: #151B27;
-    color: #00F0FF;
-    border: 1px solid #28334A;
-    padding: 4px 8px;
+    background-color: #2B2B2B;
+    color: #F1F5F9;
+    border: 1px solid #3A3A3A;
+    padding: 6px 8px;
     border-radius: 4px;
 }
 """

@@ -92,13 +92,17 @@ class EngineerControllerMixin:
 
             # 2. Чистая загрузка назначенной модели инженера (ensure_model_loaded проверяет под _reload_lock)
             if hasattr(self, "lm_client") and hasattr(self.lm_client, "ensure_model_loaded"):
-                from services.layer_budgeter import LayerBudgeter
                 from config import MODE_PROFILES
+                from services.telemetry import resolve_context_limit
                 try:
-                    eng_ctx = (
-                        LayerBudgeter.get_effective_model_context(eng_model)
-                        if eng_model
-                        else int(MODE_PROFILES.get("engineer", {}).get("context_length", 28672))
+                    resolved = resolve_context_limit(
+                        mode="engineer",
+                        model_name=eng_model or None,
+                        session=getattr(self, "current_session", None),
+                        app_config=getattr(self, "app_config", None),
+                    )
+                    eng_ctx = int(resolved.limit_tokens or 0) or int(
+                        MODE_PROFILES.get("engineer", {}).get("context_length", 28672)
                     )
                     self.lm_client.ensure_model_loaded(
                         preferred_model=eng_model,

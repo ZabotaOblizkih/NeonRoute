@@ -533,18 +533,44 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         """Выгрузка текущей модели из VRAM (обратная совместимость)."""
         return self.unload_models_cli()
 
+    def _fallback_model_id(self, requested_model: str) -> str:
+        """Return the actually started model id when it differs from the request."""
+        label = str(requested_model or "").strip()
+        pm = self.process_manager
+        if pm is None:
+            return ""
+        raw_path = None
+        try:
+            candidate = getattr(pm, "current_model_path", None)
+            if isinstance(candidate, (str, Path)) and str(candidate).strip():
+                raw_path = candidate
+            if raw_path is None:
+                fallback = getattr(pm, "_current_running_model_path", None)
+                if isinstance(fallback, (str, Path)) and str(fallback).strip():
+                    raw_path = fallback
+        except Exception:
+            raw_path = None
+        if raw_path is None:
+            return ""
+        try:
+            actual = Path(str(raw_path)).name
+        except Exception:
+            actual = str(raw_path)
+        actual = str(actual or "").strip()
+        if not actual:
+            return ""
+        from services.telemetry import model_ids_match
+
+        if model_ids_match(actual, label):
+            return ""
+        return actual
+
     def _format_active_model_label(self, requested_model: str) -> str:
         """Возвращает имя фактически запущенной модели (без I/O) с пометкой fallback при расхождении."""
         label = str(requested_model or "")
-        if self.process_manager is not None:
-            try:
-                cur_path = getattr(self.process_manager, "current_model_path", None)
-            except RuntimeError:
-                cur_path = None
-            if cur_path:
-                cur_stem = Path(cur_path).stem
-                if cur_stem and cur_stem.lower() != label.strip().lower():
-                    return f"{cur_stem} (fallback для '{label}')"
+        fallback_model = self._fallback_model_id(label)
+        if fallback_model:
+            return f"{fallback_model} (fallback для '{label}')"
         return label
 
     @staticmethod
@@ -966,6 +992,13 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             tokens_count = 0
             logger.info(f"Sending chat completion to LM Studio for '{logged_model_label}' (stream={stream}) {self._telemetry_vram_str()}...")
 
+        requested_model_id = str(active_model_id or "")
+        recorded_model_id = requested_model_id
+        if not is_cloud:
+            fallback_model_id = self._fallback_model_id(requested_model_id)
+            if fallback_model_id:
+                recorded_model_id = fallback_model_id
+
         from services.session_manager import SessionManager
         from services.context_window_builder import ContextWindowBuilder
 
@@ -989,8 +1022,9 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             )
         raw_req = int(max_tokens or 1536)
         requested = min(raw_req, MASTER_MAX_RESPONSE_TOKENS) if respect_master_cap else raw_req
+        effective_max_tokens = max(1, int(requested or 0))
         available_tokens = context_limit - est_tokens - CONTEXT_SAFETY_TOKENS
-        if context_limit <= 0 or available_tokens < MIN_RESPONSE_RESERVE_TOKENS:
+        if context_limit <= 0 or est_tokens + MIN_RESPONSE_RESERVE_TOKENS > context_limit:
             logger.error(
                 "[LMS-BUDGET] Prompt overflow: prompt=%s, context_limit=%s, "
                 "available=%s, min_reserve=%s",
@@ -1004,9 +1038,14 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 context_limit,
                 MIN_RESPONSE_RESERVE_TOKENS,
             )
-        safe_max_tokens = max(
-            MIN_RESPONSE_RESERVE_TOKENS,
-            min(requested, available_tokens),
+        if est_tokens + effective_max_tokens <= context_limit:
+            safe_max_tokens = effective_max_tokens
+        else:
+            safe_max_tokens = min(effective_max_tokens, available_tokens)
+        safe_max_tokens = max(MIN_RESPONSE_RESERVE_TOKENS, int(safe_max_tokens))
+        safe_max_tokens = min(
+            safe_max_tokens,
+            max(1, context_limit - est_tokens),
         )
 
         payload: Dict[str, Any] = {
@@ -1535,7 +1574,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 )
                 cache_state = build_cache_state(
                     session_id=telemetry_context.session_id,
-                    model_id=active_model_id,
+                    model_id=recorded_model_id,
                     backend_kind=backend_kind,
                     is_cloud=is_cloud,
                     cache_n=cache_n,
@@ -1577,7 +1616,12 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     other_tokens=None,
                     breakdown_source="estimate",
                     captured_at=time.time(),
-                    model_id=str(active_model_id or ""),
+                    model_id=str(recorded_model_id or ""),
+                    requested_model_id=(
+                        requested_model_id
+                        if recorded_model_id != requested_model_id
+                        else ""
+                    ),
                     backend_kind=backend_kind,
                 )
                 turn_metrics = TurnMetrics(
@@ -1586,7 +1630,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     request_id=telemetry_context.request_id,
                     purpose=telemetry_context.purpose,
                     is_service=bool(telemetry_context.is_service),
-                    model_id=str(active_model_id or ""),
+                    model_id=str(recorded_model_id or ""),
                     backend_kind=backend_kind,
                     started_at=max(0.0, time.time() - (total_ms / 1000.0)),
                     finished_at=time.time(),

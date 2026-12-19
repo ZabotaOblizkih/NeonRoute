@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Union
 
 from config import MASTER_MAX_RESPONSE_TOKENS
+from services.context_resolver import compute_trim_threshold
 from services.token_budget_manager import TokenBudgetManager
 from services.tavern_parser import CharacterCard, TavernParser
 from services.roleplay_prompt_builder import RoleplayPromptBuilder
@@ -66,6 +67,56 @@ class ContextWindowBuilder:
     @staticmethod
     def _estimate_message_tokens(m: Dict[str, Any]) -> int:
         return TokenBudgetManager.estimate_message_tokens(m)
+
+    @staticmethod
+    def _resolve_budget_params(
+        *,
+        profile: Dict[str, Any],
+        max_context_tokens: Optional[int],
+        configured_limit: Optional[int],
+        trim_threshold: Optional[int],
+        response_reserve_tokens: Optional[int],
+        context_source: Optional[str],
+    ) -> Dict[str, Any]:
+        """Resolve explicit unified budget or fall back to the mode profile."""
+        profile_limit = int(
+            (profile or {}).get("configured_limit")
+            or (profile or {}).get("context_length")
+            or 14336
+        )
+        raw_limit = None
+        if configured_limit is not None and int(configured_limit) > 0:
+            raw_limit = int(configured_limit)
+        elif max_context_tokens is not None and int(max_context_tokens) > 0:
+            raw_limit = int(max_context_tokens)
+        resolved_limit = int(raw_limit if raw_limit is not None else profile_limit)
+        if resolved_limit <= 0:
+            resolved_limit = 14336
+
+        if trim_threshold is not None and int(trim_threshold) > 0:
+            resolved_trim = int(trim_threshold)
+        elif raw_limit is not None:
+            resolved_trim = compute_trim_threshold(resolved_limit)
+        else:
+            resolved_trim = int(
+                (profile or {}).get("trim_threshold")
+                or compute_trim_threshold(resolved_limit)
+            )
+        try:
+            reserve = int(response_reserve_tokens or 0)
+        except (TypeError, ValueError):
+            reserve = 0
+        if reserve <= 0:
+            try:
+                reserve = int((profile or {}).get("sampling", {}).get("max_tokens", 0) or 0)
+            except (TypeError, ValueError, AttributeError):
+                reserve = 0
+        return {
+            "configured_limit": resolved_limit,
+            "trim_threshold": max(0, resolved_trim),
+            "response_reserve_tokens": max(0, reserve),
+            "source": str(context_source or (profile or {}).get("context_source") or "unknown"),
+        }
 
     @staticmethod
     def extract_world_facts_from_history(history: List[Dict[str, Any]]) -> List[str]:
@@ -639,6 +690,9 @@ class ContextWindowBuilder:
         enable_reasoning: bool = False,
         mode: Optional[str] = None,
         response_reserve_tokens: Optional[int] = None,
+        configured_limit: Optional[int] = None,
+        trim_threshold: Optional[int] = None,
+        context_source: Optional[str] = None,
         **kwargs
     ) -> List[Dict[str, Any]]:
         effective_mode = (mode or "").strip().lower() or ("engineer" if is_engineer else ("roleplay" if is_roleplay else "assistant"))
@@ -852,7 +906,15 @@ class ContextWindowBuilder:
             # 5. Определение бюджета токенов max_context_tokens (с учетом адаптивного лимита модели)
             req_model_name = kwargs.get("model") or kwargs.get("model_name")
             rp_profile = get_mode_profile("roleplay", model_name=req_model_name)
-            target_ctx_len = int(rp_profile.get("context_length", 24576))
+            budget = ContextWindowBuilder._resolve_budget_params(
+                profile=rp_profile,
+                max_context_tokens=max_context_tokens,
+                configured_limit=configured_limit,
+                trim_threshold=trim_threshold,
+                response_reserve_tokens=effective_response_reserve,
+                context_source=context_source,
+            )
+            target_ctx_len = int(budget["configured_limit"])
             mode_tgt = int(rp_profile.get("mode_target_context") or target_ctx_len)
             if target_ctx_len < mode_tgt:
                 base_h = int(rp_profile.get("base_history_tokens") or rp_profile.get("history_tokens", 18000))
@@ -861,29 +923,9 @@ class ContextWindowBuilder:
                     f"[AdaptiveCtx] Mode 'roleplay' clamped by model budget: "
                     f"{mode_tgt} -> {target_ctx_len}, history_tokens: {base_h} -> {scaled_h}"
                 )
-            # Резерв на генерацию ответа модели (обычно 1024–2048 токенов, до 4096)
-            configured_max_resp = int(rp_profile.get("sampling", {}).get("max_tokens", 4096))
-            if effective_response_reserve is not None:
-                generation_reserve = max(
-                    128,
-                    min(int(effective_response_reserve), MASTER_MAX_RESPONSE_TOKENS),
-                )
-            else:
-                generation_reserve = max(1024, min(configured_max_resp, MASTER_MAX_RESPONSE_TOKENS))
-            SCENE_INJECTION_RESERVE = 1200
-            SAFETY_MARGIN = 128
-
-            total_reserve = max(2560, generation_reserve + SCENE_INJECTION_RESERVE + SAFETY_MARGIN)
-            max_allowed_context = max(2048, target_ctx_len - total_reserve)
-
-            effective_max_tokens = max_context_tokens if max_context_tokens is not None else kwargs.get("max_context_tokens")
-            if effective_max_tokens is None:
-                effective_max_tokens = max_allowed_context
-            else:
-                effective_max_tokens = int(effective_max_tokens)
-                # Если передан сырой общий лимит контекста, гарантируем вычет резерва на генерацию
-                if effective_max_tokens >= target_ctx_len - generation_reserve:
-                    effective_max_tokens = max_allowed_context
+            # The unified trim threshold is the ceiling for history + system prompt.
+            # The generation reserve is carried separately by the LM client budget.
+            effective_max_tokens = int(budget["trim_threshold"])
 
             # 6. Архитектура «Трёх якорей» и логика вытеснения из середины (Eviction Zone)
             deep_history = []
@@ -977,56 +1019,22 @@ class ContextWindowBuilder:
             target_history_tokens = int(mode_prof.get("history_tokens", 11000))
             mode_tgt = int(mode_prof.get("mode_target_context") or mode_prof.get("context_length", 14336))
             active_ctx_val = int(mode_prof.get("context_length", mode_tgt))
-            if active_ctx_val < mode_tgt:
+            budget = ContextWindowBuilder._resolve_budget_params(
+                profile=mode_prof,
+                max_context_tokens=max_context_tokens,
+                configured_limit=configured_limit,
+                trim_threshold=trim_threshold,
+                response_reserve_tokens=effective_response_reserve,
+                context_source=context_source,
+            )
+            configured_ctx = int(budget["configured_limit"])
+            trim_ceiling = int(budget["trim_threshold"])
+            if configured_ctx < mode_tgt:
                 base_h = int(mode_prof.get("base_history_tokens") or target_history_tokens)
                 logger.info(
                     f"[AdaptiveCtx] Mode '{active_mode_key}' clamped by model budget: "
-                    f"{mode_tgt} -> {active_ctx_val}, history_tokens: {base_h} -> {target_history_tokens}"
+                    f"{mode_tgt} -> {configured_ctx}, history_tokens: {base_h} -> {target_history_tokens}"
                 )
-            if max_context_tokens is not None and int(max_context_tokens) > 0:
-                reserve_delta = int(effective_response_reserve or 0)
-                target_history_tokens = min(
-                    target_history_tokens,
-                    max(2048, int(max_context_tokens) - reserve_delta - 2560),
-                )
-            if len(history) <= 4:
-                recent_history = [dict(m) for m in history]
-            elif is_engineer:
-                # Якорь 1 (Root Anchor): Первые 2 сообщения сессии (старт диалога / исходная задача) строго для engineer
-                root_anchor = [dict(history[0]), dict(history[1])]
-                root_tok = sum(TokenBudgetManager.estimate_message_tokens(m) for m in root_anchor)
-
-                min_budget = 4000
-                remaining_budget = max(min_budget, target_history_tokens - root_tok)
-                tail_reversed = []
-                tail_tok = 0
-
-                for m in reversed(history[2:]):
-                    m_tok = TokenBudgetManager.estimate_message_tokens(m)
-                    if tail_tok + m_tok <= remaining_budget:
-                        tail_reversed.append(dict(m))
-                        tail_tok += m_tok
-                    else:
-                        break
-
-                tail_reversed.reverse()
-                recent_history = root_anchor + tail_reversed
-            else:
-                # Для assistant: чистое скользящее окно по токенному бюджету tail_reversed без root_anchor
-                remaining_budget = max(2400, target_history_tokens)
-                tail_reversed = []
-                tail_tok = 0
-
-                for m in reversed(history):
-                    m_tok = TokenBudgetManager.estimate_message_tokens(m)
-                    if tail_tok + m_tok <= remaining_budget:
-                        tail_reversed.append(dict(m))
-                        tail_tok += m_tok
-                    else:
-                        break
-
-                tail_reversed.reverse()
-                recent_history = tail_reversed
 
             system_prompt = ContextWindowBuilder.build_system_prompt(
                 is_roleplay=False,
@@ -1060,6 +1068,48 @@ class ContextWindowBuilder:
             )
             safe_user_name = str(user_name).strip() if user_name else "пользователь"
             system_content = system_prompt.replace("{user_name}", safe_user_name)
+            system_message = {"role": "system", "content": system_content}
+            system_tokens = TokenBudgetManager.estimate_message_tokens(system_message)
+            history_budget = max(0, trim_ceiling - system_tokens)
+            target_history_tokens = min(target_history_tokens, history_budget)
+
+            if len(history) <= 4:
+                recent_history = [dict(m) for m in history]
+            elif is_engineer:
+                # Якорь 1 (Root Anchor): Первые 2 сообщения сессии (старт диалога / исходная задача) строго для engineer
+                root_anchor = [dict(history[0]), dict(history[1])]
+                root_tok = sum(TokenBudgetManager.estimate_message_tokens(m) for m in root_anchor)
+
+                remaining_budget = max(0, target_history_tokens - root_tok)
+                tail_reversed = []
+                tail_tok = 0
+
+                for m in reversed(history[2:]):
+                    m_tok = TokenBudgetManager.estimate_message_tokens(m)
+                    if tail_tok + m_tok <= remaining_budget:
+                        tail_reversed.append(dict(m))
+                        tail_tok += m_tok
+                    else:
+                        break
+
+                tail_reversed.reverse()
+                recent_history = root_anchor + tail_reversed
+            else:
+                # Для assistant: чистое скользящее окно по токенному бюджету tail_reversed без root_anchor
+                remaining_budget = max(0, target_history_tokens)
+                tail_reversed = []
+                tail_tok = 0
+
+                for m in reversed(history):
+                    m_tok = TokenBudgetManager.estimate_message_tokens(m)
+                    if tail_tok + m_tok <= remaining_budget:
+                        tail_reversed.append(dict(m))
+                        tail_tok += m_tok
+                    else:
+                        break
+
+                tail_reversed.reverse()
+                recent_history = tail_reversed
 
             messages = [{"role": "system", "content": system_content}]
 

@@ -326,6 +326,67 @@ class DialogControllerMixin:
             m_str = str(getattr(getattr(self, "lm_client", None), "_last_loaded_model_id", "") or getattr(self, "active_lms_model", "") or "").strip()
         return "" if m_str.lower().startswith("default") else m_str
 
+    def _invalidate_session_context(self, session_id: Optional[str], reason: str) -> None:
+        """Drop stale context for one session after its override changed."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        store = getattr(self, "telemetry_store", None)
+        if store is None or not hasattr(store, "invalidate_context"):
+            return
+        try:
+            store.invalidate_context(reason, session_id=sid)
+        except Exception as exc:
+            logger.debug("[DialogController] Context invalidation failed for %s: %s", sid, exc)
+
+    def _invalidate_contexts_for_model(self, model_id: str, reason: str) -> None:
+        """Drop stale context for every session that uses the affected model."""
+        target = str(model_id or "").strip()
+        if not target:
+            return
+        store = getattr(self, "telemetry_store", None)
+        if store is None or not hasattr(store, "invalidate_context"):
+            return
+        affected = set()
+        try:
+            affected.update(
+                SessionManager.find_session_ids_for_model(
+                    target,
+                    cfg=getattr(self, "app_config", None),
+                )
+            )
+        except Exception as exc:
+            logger.debug("[DialogController] Model session lookup failed: %s", exc)
+        current = getattr(self, "current_session", None)
+        if isinstance(current, dict):
+            sid = str(current.get("id") or "").strip()
+            if sid:
+                try:
+                    from utils.config_manager import resolve_session_model
+                    from services.telemetry import model_ids_match
+                    raw_mode = str(current.get("mode") or "assistant").strip().lower()
+                    raw_type = str(current.get("type") or "").strip().lower()
+                    mode = (
+                        "engineer"
+                        if raw_type == "engineering" or raw_mode in ("engineer", "engineering")
+                        else ("roleplay" if raw_mode in ("rp", "roleplay") else "assistant")
+                    )
+                    effective = str(
+                        resolve_session_model(
+                            current,
+                            mode=mode,
+                            cfg=getattr(self, "app_config", None) or {},
+                            fallback_model=current.get("model_id") or "",
+                        )
+                        or ""
+                    ).strip()
+                    if model_ids_match(effective or current.get("model_id"), target):
+                        affected.add(sid)
+                except Exception:
+                    pass
+        for sid in affected:
+            self._invalidate_session_context(sid, reason)
+
     def _open_global_model_sampling_dialog(self, parent=None):
         """Opens ModelSamplingDialog for setting persistent defaults in config.json."""
         from services.session_manager import get_effective_sampling_params
@@ -400,6 +461,9 @@ class DialogControllerMixin:
                     self._save_current_session()
                     logger.info(f"[SessionManager] Текущая сессия {self.current_session.get('id')} синхронизирована с новыми дефолтами {active_mode}.")
 
+            if getattr(dlg, "context_changed", False) and target_model:
+                self._invalidate_contexts_for_model(target_model, "model_override_changed")
+
             self.statusBar().showMessage(
                 f"Глобальные параметры для режима '{active_mode}' сохранены в config.json (MaxTok: {new_params['max_tokens']}).",
                 4000
@@ -440,13 +504,18 @@ class DialogControllerMixin:
                     f"min_p={new_params.get('min_p')}, max_tok={new_params.get('max_tokens')} (is_custom={self.current_session['is_custom_sampling']})"
                 )
 
-            if getattr(dlg, "context_changed", False):
+            if getattr(dlg, "context_changed", False) or getattr(dlg, "was_reset_to_defaults", False):
                 pm = getattr(self, "process_manager", None)
                 if pm and hasattr(pm, "clear_kv_slot_cache"):
                     pm.clear_kv_slot_cache()
                 if pm and hasattr(pm, "is_lm_studio_running") and pm.is_lm_studio_running():
                     if hasattr(pm, "restart_llama_server_async"):
                         pm.restart_llama_server_async()
+                if self.current_session:
+                    self._invalidate_session_context(
+                        self.current_session.get("id"),
+                        "chat_override_changed",
+                    )
 
             self.statusBar().showMessage(
                 f"Параметры сессии сохранены (MaxTok: {new_params['max_tokens']}).",

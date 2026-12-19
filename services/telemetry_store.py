@@ -200,7 +200,14 @@ class TelemetryStore(QObject):
         if not active_model and last_turn is not None and last_turn.model_id:
             active_model = str(last_turn.model_id).strip()
         if active_model and context_model and not model_ids_match(active_model, context_model):
-            return False
+            requested_context_model = str(
+                getattr(context, "requested_model_id", "") or ""
+            ).strip()
+            if not (
+                requested_context_model
+                and model_ids_match(active_model, requested_context_model)
+            ):
+                return False
         if (
             last_turn is not None
             and last_turn.model_id
