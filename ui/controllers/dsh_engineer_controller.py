@@ -223,6 +223,7 @@ class DshEngineerControllerMixin:
                     workspace=workspace,
                     session=session_snapshot,
                     fallback_model=fallback_model,
+                    neonroute_session_id=session_id,
                     event_callback=self._dsh_emit_event,
                     status_callback=self._dsh_emit_status,
                     approval_handler=self._dsh_approval_handler,
@@ -235,6 +236,9 @@ class DshEngineerControllerMixin:
                     session_snapshot,
                     fallback_model=fallback_model,
                 )
+                set_session_id = getattr(runtime, "set_neonroute_session_id", None)
+                if callable(set_session_id):
+                    set_session_id(session_id)
 
             self._dsh_runtime_session_id = dsh_session_id
 

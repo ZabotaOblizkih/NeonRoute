@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -641,3 +642,340 @@ def test_dsh_runtime_cancel_closes_gateway_and_process(tmp_path, monkeypatch):
             upstream.shutdown()
             upstream.server_close()
             upstream_thread.join(timeout=2.0)
+
+
+class _FakeTelemetrySignal:
+    def __init__(self):
+        self._slots = []
+
+    def connect(self, slot):
+        self._slots.append(slot)
+
+    def emit(self, value):
+        for slot in list(self._slots):
+            slot(value)
+
+
+class _FakeTelemetryLmClient:
+    def __init__(self):
+        self.generation_telemetry = _FakeTelemetrySignal()
+
+
+def _agent_call_metrics(
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    decode_ms: float,
+    ttft_ms: float,
+    cache_n: int,
+    prompt_n: int,
+):
+    from services.telemetry import build_cache_state
+
+    now = time.time()
+    return {
+        "model_id": "fake-engineer.gguf",
+        "backend_kind": "llama_server",
+        "usage_source": "server_usage",
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "cache_n": cache_n,
+        "prompt_n": prompt_n,
+        "cached_tokens": None,
+        "cache_state": build_cache_state(
+            session_id="__dsh_agent_call__",
+            model_id="fake-engineer.gguf",
+            backend_kind="llama_server",
+            is_cloud=False,
+            cache_n=cache_n,
+            prompt_n=prompt_n,
+            cache_n_known=True,
+            prompt_n_known=True,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=None,
+            updated_at=now,
+        ),
+        "ttft_ms": ttft_ms,
+        "decode_ms": decode_ms,
+        "total_ms": decode_ms + ttft_ms,
+        "tokens_per_second": completion_tokens / (decode_ms / 1000.0),
+        "is_cloud": False,
+        "context_limit": 4096,
+        "context_limit_source": "mode_config",
+        "runtime_limit_tokens": 4096,
+        "reserved_output_tokens": 512,
+        "estimated_prompt_tokens": prompt_tokens,
+        "system_tokens": 20,
+        "history_tokens": max(0, prompt_tokens - 20),
+        "started_at": now,
+        "finished_at": now,
+    }
+
+
+def _engineer_turn_events():
+    return [
+        {"type": "turn/start", "data": {"turn": 1}},
+        {
+            "type": "assistant/live-chunk",
+            "data": {
+                "step": 1,
+                "chunk": {
+                    "type": "reasoning-delta",
+                    "index": 0,
+                    "text": "plan",
+                },
+            },
+        },
+        {
+            "type": "tool/call",
+            "time": 1000,
+            "data": {
+                "callId": "call-1",
+                "name": "read",
+                "arguments": '{"file_path": "x.txt"}',
+                "step": 1,
+            },
+        },
+        {
+            "type": "tool/result",
+            "time": 1250,
+            "data": {
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-1",
+                    "content": [{"type": "text", "text": "body"}],
+                    "isError": False,
+                },
+                "step": 1,
+            },
+        },
+        {
+            "type": "assistant/live-chunk",
+            "data": {
+                "step": 2,
+                "chunk": {"type": "text-delta", "index": 0, "text": "Готово"},
+            },
+        },
+        {
+            "type": "turn/end",
+            "data": {
+                "turn": 1,
+                "reason": {"kind": "completed"},
+                "usage": {},
+            },
+        },
+    ]
+
+
+def _make_telemetry_runtime(
+    tmp_path,
+    monkeypatch,
+    *,
+    session_id,
+    calls,
+    events,
+    fail_on_prompt=False,
+):
+    from services.session_manager import SessionManager
+
+    cfg = {
+        "engineer_model_name": "fake-engineer.gguf",
+        "context_length_engineer": 4096,
+    }
+    monkeypatch.setattr("utils.config_manager.ConfigManager.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "services.session_manager.get_effective_sampling_params",
+        lambda **kwargs: {
+            "temperature": 0.2,
+            "max_tokens": 512,
+            "context_length": 4096,
+            "context_source": "mode_config",
+        },
+    )
+    monkeypatch.setattr(
+        SessionManager,
+        "record_turn_metrics",
+        staticmethod(lambda turn: None),
+    )
+    client = _FakeTelemetryLmClient()
+    runtime = DshAgentRuntime(
+        client,
+        workspace=tmp_path,
+        dsh_home=tmp_path / "dsh_home",
+        dsh_install_dir=tmp_path / "dsh",
+        dsh_node_executable="node",
+        session={
+            "id": session_id,
+            "mode": "assistant",
+            "type": "engineering",
+            "model_id": "fake-engineer.gguf",
+        },
+        neonroute_session_id=session_id,
+    )
+    runtime._initialized = True
+
+    def _fake_request(method, params=None, *, timeout=120.0):
+        if method == "session/prompt":
+            for metric in calls:
+                runtime._on_gateway_call_metrics(metric)
+            with runtime._event_log_lock:
+                for event in events:
+                    runtime._event_log.append(
+                        {"sessionId": "dsh-session-uuid", "event": event}
+                    )
+            if fail_on_prompt:
+                raise RuntimeError("simulated prompt failure")
+        return {}
+
+    monkeypatch.setattr(runtime, "request", _fake_request)
+    return runtime, client
+
+
+def test_runtime_aggregates_llm_calls_into_one_turn_and_updates_store(
+    tmp_path,
+    monkeypatch,
+):
+    from services.service_state import ServiceStateStore
+    from services.telemetry_store import TelemetryStore
+
+    calls = [
+        _agent_call_metrics(
+            prompt_tokens=100,
+            completion_tokens=10,
+            decode_ms=100.0,
+            ttft_ms=50.0,
+            cache_n=0,
+            prompt_n=100,
+        ),
+        _agent_call_metrics(
+            prompt_tokens=200,
+            completion_tokens=20,
+            decode_ms=200.0,
+            ttft_ms=80.0,
+            cache_n=150,
+            prompt_n=50,
+        ),
+    ]
+    runtime, client = _make_telemetry_runtime(
+        tmp_path,
+        monkeypatch,
+        session_id="neon-session",
+        calls=calls,
+        events=_engineer_turn_events(),
+    )
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(
+        {
+            "id": "neon-session",
+            "mode": "assistant",
+            "type": "engineering",
+            "model_id": "fake-engineer.gguf",
+        }
+    )
+    client.generation_telemetry.connect(store.record_turn_metrics)
+
+    events = runtime.prompt("dsh-session-uuid", "do the work", timeout=1.0)
+
+    assert events
+    snapshot = store.snapshot()
+    assert snapshot.session_id == "neon-session"
+    assert snapshot.session.turns == 1
+    assert snapshot.session.total_prompt_tokens == 300
+    assert snapshot.session.total_completion_tokens == 30
+    assert snapshot.session.total_steps == 2
+    assert snapshot.session.total_tool_ms == pytest.approx(250.0)
+    turn = snapshot.session.last_turn
+    assert turn is not None
+    assert turn.session_id == "neon-session"
+    assert turn.purpose == "engineer"
+    assert turn.is_service is False
+    assert turn.prompt_tokens == 300
+    assert turn.completion_tokens == 30
+    assert turn.decode_ms == pytest.approx(300.0)
+    assert turn.ttft_ms == pytest.approx(50.0)
+    assert turn.tokens_per_second == pytest.approx(100.0)
+    assert turn.usage_source == "server_usage"
+    assert turn.cache is not None
+    assert turn.cache.session_id == "neon-session"
+    assert turn.cache.source == "server_usage"
+    assert turn.cache.hit_rate == pytest.approx(0.75)
+    assert snapshot.cache is not None
+    assert snapshot.cache.hit_rate == pytest.approx(0.75)
+    assert turn.context is not None
+    assert turn.context.session_id == "neon-session"
+    assert turn.context.limit_tokens == 4096
+    assert turn.context.limit_source == "mode_config"
+    assert turn.context.used_tokens == 200
+    assert turn.context.source == "server_usage"
+    assert snapshot.context is not None
+    assert snapshot.context.used_tokens == 200
+    assert turn.steps == 2
+    assert turn.tool_calls == 1
+    assert turn.tool_duration_ms == pytest.approx(250.0)
+
+
+def test_runtime_turn_metrics_use_neonroute_session_id_not_dsh_uuid(
+    tmp_path,
+    monkeypatch,
+):
+    runtime, client = _make_telemetry_runtime(
+        tmp_path,
+        monkeypatch,
+        session_id="neon-session",
+        calls=[
+            _agent_call_metrics(
+                prompt_tokens=50,
+                completion_tokens=5,
+                decode_ms=50.0,
+                ttft_ms=20.0,
+                cache_n=30,
+                prompt_n=20,
+            )
+        ],
+        events=_engineer_turn_events(),
+    )
+    emitted = []
+    client.generation_telemetry.connect(emitted.append)
+
+    runtime.prompt("dsh-session-uuid", "do the work", timeout=1.0)
+
+    assert len(emitted) == 1
+    turn = emitted[0]
+    assert turn.session_id == "neon-session"
+    assert turn.session_id != "dsh-session-uuid"
+    assert turn.context is not None
+    assert turn.context.session_id == "neon-session"
+    assert turn.cache is not None
+    assert turn.cache.session_id == "neon-session"
+
+
+def test_runtime_emits_metrics_when_prompt_fails_after_model_call(
+    tmp_path,
+    monkeypatch,
+):
+    runtime, client = _make_telemetry_runtime(
+        tmp_path,
+        monkeypatch,
+        session_id="neon-session",
+        calls=[
+            _agent_call_metrics(
+                prompt_tokens=40,
+                completion_tokens=4,
+                decode_ms=40.0,
+                ttft_ms=10.0,
+                cache_n=0,
+                prompt_n=40,
+            )
+        ],
+        events=_engineer_turn_events(),
+        fail_on_prompt=True,
+    )
+    emitted = []
+    client.generation_telemetry.connect(emitted.append)
+
+    with pytest.raises(RuntimeError, match="simulated prompt failure"):
+        runtime.prompt("dsh-session-uuid", "do the work", timeout=1.0)
+
+    assert len(emitted) == 1
+    assert emitted[0].session_id == "neon-session"
+    assert emitted[0].is_service is False

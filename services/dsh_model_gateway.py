@@ -89,6 +89,7 @@ class DshModelGateway:
         model: Optional[str] = None,
         enable_thinking: Optional[bool] = None,
         sampling_params: Optional[Dict[str, Any]] = None,
+        on_call_metrics: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self._lm_client = lm_client
         self._mode = mode
@@ -100,6 +101,9 @@ class DshModelGateway:
         self._model = str(model or "").strip() or None
         self._enable_thinking = enable_thinking
         self._sampling_params = dict(sampling_params) if isinstance(sampling_params, dict) else None
+        self._on_call_metrics = on_call_metrics
+        self._active_streams_cond = threading.Condition()
+        self._active_streams = 0
 
         self._app = self._build_app()
         self._server: Optional[uvicorn.Server] = None
@@ -267,7 +271,7 @@ class DshModelGateway:
                             context_length = int(raw_ctx)
                         except (TypeError, ValueError):
                             context_length = None
-                for chunk in self._lm_client.stream_agent_completion(
+                upstream = self._lm_client.stream_agent_completion(
                     messages,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -280,23 +284,45 @@ class DshModelGateway:
                     extra_payload=extra_payload,
                     abort_event=abort_event,
                     purpose="dsh-agent",
-                ):
-                    if abort_event.is_set():
-                        break
-                    _put("chunk", chunk)
+                    on_call_metrics=self._on_call_metrics,
+                )
+                try:
+                    for chunk in upstream:
+                        if abort_event.is_set():
+                            break
+                        _put("chunk", chunk)
+                finally:
+                    close_upstream = getattr(upstream, "close", None)
+                    if callable(close_upstream):
+                        try:
+                            close_upstream()
+                        except Exception:
+                            pass
                 _put("cancelled" if abort_event.is_set() else "done")
             except InterruptedError:
                 _put("cancelled")
             except Exception as exc:
                 logger.error(f"[DSH-Gateway] Ошибка upstream-потока: {exc}")
                 _put("error", str(exc))
+            finally:
+                with self._active_streams_cond:
+                    self._active_streams -= 1
+                    self._active_streams_cond.notify_all()
 
+        with self._active_streams_cond:
+            self._active_streams += 1
         thread = threading.Thread(
             target=_producer,
             name="DSHModelGatewayStream",
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            with self._active_streams_cond:
+                self._active_streams -= 1
+                self._active_streams_cond.notify_all()
+            raise
 
         try:
             while True:
@@ -331,6 +357,17 @@ class DshModelGateway:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((_LOOPBACK_HOST, 0))
             return int(sock.getsockname()[1])
+
+    def wait_for_idle(self, timeout: float = 5.0) -> bool:
+        """Wait until every active upstream producer has finished its finally block."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._active_streams_cond:
+            while self._active_streams > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._active_streams_cond.wait(timeout=remaining)
+            return True
 
     def start(self, timeout: float = 10.0) -> str:
         """Запускает шлюз в фоновом потоке и возвращает его base URL."""

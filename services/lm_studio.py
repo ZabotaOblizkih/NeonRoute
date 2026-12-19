@@ -16,6 +16,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 from pathlib import Path
+from dataclasses import replace
 from typing import List, Dict, Optional, Tuple, Any, Iterator, Union, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -42,6 +43,65 @@ def _is_default_model_placeholder(model_name: Optional[str]) -> bool:
     if s.endswith((".gguf", ".bin", ".safetensors")) or "/" in s or "\\" in s:
         return False
     return s.startswith("default") or s == "auto"
+
+
+def _new_sse_usage_state() -> Dict[str, Any]:
+    """Mutable accumulator for OpenAI-compatible usage/timings across SSE chunks."""
+    return {
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "cache_n": None,
+        "prompt_n": None,
+        "cached_tokens": None,
+        "draft_n": 0,
+        "draft_n_accepted": 0,
+        "finish_reason": "unknown",
+    }
+
+
+def _optional_int(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _apply_sse_usage_and_timings(chunk: Any, state: Dict[str, Any]) -> None:
+    """Extract usage/timings from one SSE chunk or non-stream response payload.
+
+    Missing fields stay ``None`` in ``state`` so callers can distinguish
+    "the backend did not report it" from a real zero.
+    """
+    if not isinstance(chunk, dict) or not isinstance(state, dict):
+        return
+
+    usage_obj = chunk.get("usage")
+    if isinstance(usage_obj, dict):
+        if "prompt_tokens" in usage_obj:
+            value = _optional_int(usage_obj.get("prompt_tokens"))
+            if value is not None:
+                state["prompt_tokens"] = value
+        if "completion_tokens" in usage_obj:
+            value = _optional_int(usage_obj.get("completion_tokens"))
+            if value is not None:
+                state["completion_tokens"] = value
+        found_cached = extract_cached_tokens(usage_obj)
+        if found_cached is not None:
+            state["cached_tokens"] = found_cached
+
+    timings_obj = chunk.get("timings")
+    if isinstance(timings_obj, dict):
+        for key in ("cache_n", "prompt_n", "draft_n", "draft_n_accepted"):
+            if key in timings_obj:
+                value = _optional_int(timings_obj.get(key))
+                if value is not None:
+                    state[key] = value
+
+    choices = chunk.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict) and first.get("finish_reason"):
+            state["finish_reason"] = str(first["finish_reason"])
 
 
 class ModelNotFoundError(RuntimeError):
@@ -1294,17 +1354,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 raise RuntimeError(err_text)
 
             content = ""
-            prompt_tokens = 0
-            completion_tokens = 0
-            cache_n = 0
-            prompt_n = 0
-            cache_n_known = False
-            prompt_n_known = False
-            cached_tokens_usage: Optional[int] = None
-            cached_tokens_known = False
-            draft_n = 0
-            draft_n_accepted = 0
-            finish_reason = "unknown"
+            usage_state = _new_sse_usage_state()
 
             if stream:
                 accumulated = []
@@ -1343,35 +1393,12 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
                             try:
                                 # Извлекаем usage и timings до проверки choices (в финальном служебном чанке choices=[])
-                                usage_obj = chunk.get("usage")
-                                if isinstance(usage_obj, dict):
-                                    if "prompt_tokens" in usage_obj:
-                                        prompt_tokens = int(usage_obj.get("prompt_tokens") or 0)
-                                    if "completion_tokens" in usage_obj:
-                                        completion_tokens = int(usage_obj.get("completion_tokens") or 0)
-                                    found_cached = extract_cached_tokens(usage_obj)
-                                    if found_cached is not None:
-                                        cached_tokens_usage = found_cached
-                                        cached_tokens_known = True
-                                timings_obj = chunk.get("timings")
-                                if isinstance(timings_obj, dict):
-                                    if "cache_n" in timings_obj:
-                                        cache_n = int(timings_obj.get("cache_n") or 0)
-                                        cache_n_known = True
-                                    if "prompt_n" in timings_obj:
-                                        prompt_n = int(timings_obj.get("prompt_n") or 0)
-                                        prompt_n_known = True
-                                    if "draft_n" in timings_obj:
-                                        draft_n = int(timings_obj.get("draft_n") or 0)
-                                    if "draft_n_accepted" in timings_obj:
-                                        draft_n_accepted = int(timings_obj.get("draft_n_accepted") or 0)
+                                _apply_sse_usage_and_timings(chunk, usage_state)
 
                                 choices = chunk.get("choices", [])
                                 if not choices:
                                     continue
                                 delta = choices[0].get("delta", {})
-                                if choices[0].get("finish_reason"):
-                                    finish_reason = choices[0].get("finish_reason")
                                 rc_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
                                 content_piece = delta.get("content") or ""
 
@@ -1481,32 +1508,21 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         reasoning = msg.get("reasoning_content", "") or msg.get("reasoning", "") or ""
                         if reasoning and "<think>" not in content:
                             content = f"<think>\n{reasoning}\n</think>\n{content}"
-                        if choices[0].get("finish_reason"):
-                            finish_reason = choices[0].get("finish_reason")
-                    usage = data.get("usage", {})
-                    if "prompt_tokens" in usage:
-                        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-                    if "completion_tokens" in usage:
-                        completion_tokens = int(usage.get("completion_tokens") or 0)
-                    found_cached = extract_cached_tokens(usage)
-                    if found_cached is not None:
-                        cached_tokens_usage = found_cached
-                        cached_tokens_known = True
-                    timings = data.get("timings", {})
-                    if "cache_n" in timings:
-                        cache_n = int(timings.get("cache_n") or 0)
-                        cache_n_known = True
-                    if "prompt_n" in timings:
-                        prompt_n = int(timings.get("prompt_n") or 0)
-                        prompt_n_known = True
-                    if "draft_n" in timings:
-                        draft_n = int(timings.get("draft_n") or 0)
-                    if "draft_n_accepted" in timings:
-                        draft_n_accepted = int(timings.get("draft_n_accepted") or 0)
-                    if completion_tokens > 0:
-                        tokens_count = completion_tokens
+                    _apply_sse_usage_and_timings(data, usage_state)
                 except Exception:
                     pass
+
+            prompt_tokens = usage_state["prompt_tokens"] or 0
+            completion_tokens = usage_state["completion_tokens"] or 0
+            cache_n = usage_state["cache_n"] or 0
+            prompt_n = usage_state["prompt_n"] or 0
+            cache_n_known = usage_state["cache_n"] is not None
+            prompt_n_known = usage_state["prompt_n"] is not None
+            cached_tokens_usage = usage_state["cached_tokens"]
+            cached_tokens_known = cached_tokens_usage is not None
+            draft_n = int(usage_state["draft_n"] or 0)
+            draft_n_accepted = int(usage_state["draft_n_accepted"] or 0)
+            finish_reason = str(usage_state["finish_reason"] or "unknown")
 
             if tokens_count == 0 and completion_tokens > 0:
                 tokens_count = completion_tokens
@@ -1781,6 +1797,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         extra_payload: Optional[Dict[str, Any]] = None,
         abort_event: Optional[threading.Event] = None,
         purpose: Optional[str] = "dsh-agent",
+        on_call_metrics: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """
         Низкоуровневый OpenAI-compatible streaming для агентного рантайма DSH.
@@ -1792,7 +1809,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         """
         from config import HARDWARE_MAX_CONTEXT_LENGTH, MASTER_MAX_RESPONSE_TOKENS, MODE_PROFILES
         from services.assistant_flow import resolve_effective_thinking
-        from services.session_manager import get_effective_sampling_params
+        from services.session_manager import SessionManager, get_effective_sampling_params
         from utils.config_manager import ConfigManager, resolve_session_model
 
         if abort_event is not None and abort_event.is_set():
@@ -1922,6 +1939,29 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
 
+        estimated_prompt_tokens: Optional[int] = None
+        system_est = 0
+        try:
+            est_total = sum(
+                SessionManager._estimate_message_tokens(m)
+                for m in (messages or [])
+                if isinstance(m, dict)
+            )
+            estimated_prompt_tokens = max(0, int(est_total))
+            system_est = sum(
+                SessionManager._estimate_message_tokens(m)
+                for m in (messages or [])
+                if isinstance(m, dict) and m.get("role") == "system"
+            )
+        except Exception:
+            estimated_prompt_tokens = None
+            system_est = 0
+        history_est = (
+            max(0, int(estimated_prompt_tokens or 0) - int(system_est or 0))
+            if estimated_prompt_tokens is not None
+            else None
+        )
+
         logger.info(
             f"[DSH-MODEL] START purpose='{purpose}' | model='{active_model_id}' | "
             f"ctx={target_ctx} | tools={len(tools) if tools is not None else 0} | "
@@ -1931,6 +1971,11 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         if abort_event is not None and abort_event.is_set():
             raise InterruptedError(f"LLM call aborted ({purpose})")
 
+        call_started_mono = time.perf_counter()
+        call_started_at = time.time()
+        usage_state = _new_sse_usage_state()
+        first_token_mono: Optional[float] = None
+        response_ok = False
         try:
             resp = self._persistent_session.post(
                 endpoint,
@@ -1948,6 +1993,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             if resp.status_code != 200:
                 raw_err = (resp.text or "").strip().replace("\n", " ")[:500]
                 raise RuntimeError(f"HTTP {resp.status_code} от сервера модели: {raw_err}")
+            response_ok = True
 
             if abort_event is not None:
                 def _abort_watcher(local_resp: requests.Response = resp) -> None:
@@ -1992,6 +2038,24 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     else:
                         err_msg = str(err_payload)
                     raise RuntimeError(f"LLM stream error: {err_msg}")
+                if isinstance(chunk, dict):
+                    _apply_sse_usage_and_timings(chunk, usage_state)
+                    if first_token_mono is None:
+                        choices = chunk.get("choices")
+                        if isinstance(choices, list) and choices:
+                            choice = choices[0]
+                            delta = choice.get("delta") if isinstance(choice, dict) else None
+                            if isinstance(delta, dict) and any(
+                                delta.get(key)
+                                for key in (
+                                    "content",
+                                    "reasoning_content",
+                                    "reasoning",
+                                    "tool_calls",
+                                    "function_call",
+                                )
+                            ):
+                                first_token_mono = time.perf_counter()
                 yield chunk
 
             if abort_event is not None and abort_event.is_set():
@@ -2010,6 +2074,97 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 pass
             if watcher is not None:
                 watcher.join(timeout=0.2)
+            if on_call_metrics is not None and response_ok:
+                try:
+                    total_ms = max(
+                        0.0,
+                        (time.perf_counter() - call_started_mono) * 1000.0,
+                    )
+                    ttft_ms = (
+                        max(0.0, (first_token_mono - call_started_mono) * 1000.0)
+                        if first_token_mono is not None
+                        else None
+                    )
+                    decode_ms = (
+                        max(0.0, total_ms - ttft_ms)
+                        if ttft_ms is not None
+                        else total_ms
+                    )
+                    prompt_tokens = usage_state.get("prompt_tokens")
+                    completion_tokens = usage_state.get("completion_tokens")
+                    usage_source = (
+                        "server_usage"
+                        if prompt_tokens is not None or completion_tokens is not None
+                        else "none"
+                    )
+                    measured_tps = (
+                        float(completion_tokens) / (decode_ms / 1000.0)
+                        if completion_tokens is not None
+                        and completion_tokens > 0
+                        and decode_ms > 0
+                        else None
+                    )
+                    cache_n = usage_state.get("cache_n")
+                    prompt_n = usage_state.get("prompt_n")
+                    backend_kind = (
+                        "cloud"
+                        if is_cloud
+                        else ("llama_server" if has_pm_headless else "lm_studio")
+                    )
+                    cache_state = build_cache_state(
+                        # The session identity is owned by the caller/aggregator.
+                        # A non-empty placeholder lets build_cache_state compute
+                        # the hit rate; the unbound session is cleared below.
+                        session_id="__dsh_agent_call__",
+                        model_id=str(active_model_id or ""),
+                        backend_kind=backend_kind,
+                        is_cloud=is_cloud,
+                        cache_n=int(cache_n or 0),
+                        prompt_n=int(prompt_n or 0),
+                        cache_n_known=cache_n is not None,
+                        prompt_n_known=prompt_n is not None,
+                        prompt_tokens=int(prompt_tokens or 0),
+                        cached_tokens=usage_state.get("cached_tokens"),
+                        updated_at=time.time(),
+                    )
+                    cache_state = replace(cache_state, session_id="")
+                    runtime_limit_tokens = None
+                    if not is_cloud:
+                        try:
+                            runtime_limit_tokens = self.confirmed_loaded_context()
+                        except Exception:
+                            runtime_limit_tokens = None
+                    on_call_metrics({
+                        "model_id": str(active_model_id or ""),
+                        "backend_kind": backend_kind,
+                        "usage_source": usage_source,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "cache_n": cache_n,
+                        "prompt_n": prompt_n,
+                        "cached_tokens": usage_state.get("cached_tokens"),
+                        "cache_state": cache_state,
+                        "ttft_ms": ttft_ms,
+                        "decode_ms": decode_ms,
+                        "total_ms": total_ms,
+                        "tokens_per_second": measured_tps,
+                        "is_cloud": bool(is_cloud),
+                        "context_limit": int(target_ctx or 0),
+                        "context_limit_source": str(
+                            (sampling or {}).get("context_source") or "unknown"
+                        ),
+                        "runtime_limit_tokens": runtime_limit_tokens,
+                        "reserved_output_tokens": int(payload.get("max_tokens") or 0),
+                        "estimated_prompt_tokens": estimated_prompt_tokens,
+                        "system_tokens": system_est if system_est > 0 else None,
+                        "history_tokens": history_est,
+                        "started_at": call_started_at,
+                        "finished_at": time.time(),
+                    })
+                except Exception:
+                    logger.exception(
+                        "[DSH-MODEL] Не удалось передать метрики LLM-вызова"
+                    )
 
     def stream_chat_completion(
         self,

@@ -17,12 +17,16 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import uuid
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 from services.dsh_model_gateway import DshModelGateway
 from services.lm_studio import LMStudioClient
+from services.telemetry import CacheState, ContextSnapshot, TurnMetrics, build_cache_state
 
 
 logger = logging.getLogger("NeonRoute.DshAgentRuntime")
@@ -196,6 +200,9 @@ class DshAgentRuntime:
         enable_thinking: Optional[bool] = None,
         sampling_params: Optional[Dict[str, Any]] = None,
         fallback_model: str = "",
+        neonroute_session_id: Optional[str] = None,
+        context_limit: Optional[int] = None,
+        context_limit_source: Optional[str] = None,
         event_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         status_callback: Optional[Callable[[str, str], None]] = None,
         approval_handler: Optional[Callable[[Dict[str, Any]], str]] = None,
@@ -231,6 +238,21 @@ class DshAgentRuntime:
         self._sampling_params = (
             dict(sampling_params) if isinstance(sampling_params, dict) else None
         )
+        self._neonroute_session_id = (
+            str(neonroute_session_id or "").strip() or None
+        )
+        try:
+            self._context_limit_tokens = max(0, int(context_limit or 0))
+        except (TypeError, ValueError):
+            self._context_limit_tokens = 0
+        self._context_limit_explicit = context_limit is not None
+        self._context_limit_source = (
+            str(context_limit_source or "").strip() or "unknown"
+        )
+        self._context_limit_source_explicit = context_limit_source is not None
+        self._telemetry_lock = threading.Lock()
+        self._telemetry_turn_active = False
+        self._turn_call_metrics: List[Dict[str, Any]] = []
         self._node_executable, self._cli_path = _resolve_dsh_paths(
             dsh_install_dir,
             dsh_node_executable,
@@ -244,6 +266,7 @@ class DshAgentRuntime:
             model=self._local_model,
             enable_thinking=self._enable_thinking,
             sampling_params=self._sampling_params,
+            on_call_metrics=self._on_gateway_call_metrics,
         )
         self._process: Optional[subprocess.Popen] = None
         self._stdout_thread: Optional[threading.Thread] = None
@@ -314,6 +337,10 @@ class DshAgentRuntime:
             session=sess,
             app_config=app_cfg,
         )
+        resolved_context_limit = max(0, int(getattr(context_limit, "limit_tokens", 0) or 0))
+        resolved_context_source = str(
+            getattr(context_limit, "source", "") or "unknown"
+        )
         if isinstance(sampling, dict):
             if int(context_limit.limit_tokens or 0) > 0:
                 sampling["configured_limit"] = int(context_limit.limit_tokens)
@@ -329,6 +356,14 @@ class DshAgentRuntime:
             self._session = dict(sess) if isinstance(sess, dict) else None
             self._enable_thinking = thinking
             self._sampling_params = dict(sampling) if isinstance(sampling, dict) else None
+            if not self._context_limit_explicit:
+                self._context_limit_tokens = resolved_context_limit
+            if not self._context_limit_source_explicit:
+                self._context_limit_source = resolved_context_source
+            if self._neonroute_session_id is None:
+                session_id = sess.get("id") if isinstance(sess, dict) else None
+                if session_id:
+                    self._neonroute_session_id = str(session_id).strip() or None
             local_model = self._local_model
             enable_thinking = self._enable_thinking
             sampling_params = (
@@ -714,22 +749,376 @@ class DshAgentRuntime:
             raise waiter["error"]
         return waiter.get("result")
 
-    def prompt(self, session_id: str, text: str, *, timeout: float = 300.0) -> List[Dict[str, Any]]:
+    def set_neonroute_session_id(self, session_id: Optional[str]) -> None:
+        """Bind telemetry to the owning NeonRoute chat, never to the DSH UUID."""
+        self._neonroute_session_id = str(session_id or "").strip() or None
+
+    def _begin_telemetry_turn(self) -> None:
+        with self._telemetry_lock:
+            self._turn_call_metrics = []
+            self._telemetry_turn_active = True
+
+    def _on_gateway_call_metrics(self, metrics: Dict[str, Any]) -> None:
+        """Thread-safe sink called by the loopback gateway's upstream producer."""
+        if not isinstance(metrics, dict):
+            return
+        with self._telemetry_lock:
+            if not self._telemetry_turn_active:
+                return
+            self._turn_call_metrics.append(dict(metrics))
+
+    def _collect_turn_call_metrics(self) -> List[Dict[str, Any]]:
+        with self._telemetry_lock:
+            calls = [
+                dict(item)
+                for item in self._turn_call_metrics
+                if isinstance(item, dict)
+            ]
+            self._turn_call_metrics = []
+            self._telemetry_turn_active = False
+        return calls
+
+    @staticmethod
+    def _event_payload(record: Any) -> Dict[str, Any]:
+        if not isinstance(record, dict):
+            return {}
+        inner = record.get("event")
+        if isinstance(inner, dict):
+            return inner
+        return record
+
+    @staticmethod
+    def _sum_optional(calls: List[Dict[str, Any]], key: str) -> Optional[int]:
+        values: List[int] = []
+        for call in calls:
+            value = call.get(key)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                values.append(int(value))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return sum(values) if values else None
+
+    @staticmethod
+    def _as_optional_int(value: Any) -> Optional[int]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    @staticmethod
+    def _as_optional_float(value: Any) -> Optional[float]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _collect_event_stats(
+        self,
+        events: List[Dict[str, Any]],
+    ) -> tuple[Optional[int], Optional[int], Optional[float]]:
+        """Derive real model-step/tool facts from DSH events.
+
+        Reuses the existing tool-event normalizer for duration_ms instead of
+        parsing tool payloads a second time in this module.
+        """
+        steps: set[int] = set()
+        tool_call_count = 0
+        tool_result_count = 0
+        tool_durations: List[float] = []
+        try:
+            from services.dsh_tool_event_normalizer import DshToolEventNormalizer
+
+            normalizer = DshToolEventNormalizer()
+        except Exception:
+            normalizer = None
+
+        for record in events or []:
+            event = self._event_payload(record)
+            if not isinstance(event, dict):
+                continue
+            event_type = str(event.get("type") or "")
+            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+            raw_step = data.get("step")
+            if (
+                isinstance(raw_step, int)
+                and not isinstance(raw_step, bool)
+                and raw_step >= 0
+            ):
+                steps.add(raw_step)
+            if normalizer is None:
+                continue
+            try:
+                if event_type == "tool/call":
+                    normalized = normalizer.normalize_tool_call(
+                        event,
+                        workspace_dir=self._workspace,
+                    )
+                    tool_call_count += 1
+                    if normalized.step is not None and normalized.step >= 0:
+                        steps.add(int(normalized.step))
+                elif event_type == "tool/result":
+                    normalized = normalizer.normalize_tool_result(
+                        event,
+                        workspace_dir=self._workspace,
+                    )
+                    tool_result_count += 1
+                    if normalized.step is not None and normalized.step >= 0:
+                        steps.add(int(normalized.step))
+                    if normalized.duration_ms is not None:
+                        tool_durations.append(float(normalized.duration_ms))
+            except Exception:
+                logger.debug(
+                    "[DSH-Runtime] Не удалось нормализовать tool-событие для телеметрии",
+                    exc_info=True,
+                )
+
+        tool_calls: Optional[int] = None
+        if tool_call_count or tool_result_count:
+            tool_calls = tool_call_count if tool_call_count > 0 else tool_result_count
+        steps_count = len(steps) if steps else None
+        tool_duration_ms = sum(tool_durations) if tool_durations else None
+        return steps_count, tool_calls, tool_duration_ms
+
+    def _build_context_snapshot(
+        self,
+        final_call: Dict[str, Any],
+        *,
+        turn_id: str,
+        captured_at: float,
+    ) -> Optional[ContextSnapshot]:
+        prompt_tokens = self._as_optional_int(final_call.get("prompt_tokens"))
+        used_tokens = prompt_tokens
+        source = "server_usage"
+        if used_tokens is None:
+            used_tokens = self._as_optional_int(
+                final_call.get("estimated_prompt_tokens")
+            )
+            source = "estimate"
+        if used_tokens is None:
+            return None
+
+        limit_tokens = self._as_optional_int(final_call.get("context_limit"))
+        if limit_tokens is None or limit_tokens <= 0:
+            limit_tokens = int(self._context_limit_tokens or 0)
+        limit_source = str(final_call.get("context_limit_source") or "").strip()
+        if not limit_source or limit_source == "unknown":
+            limit_source = self._context_limit_source or "unknown"
+        runtime_limit = self._as_optional_int(
+            final_call.get("runtime_limit_tokens")
+        )
+        reserved_output = self._as_optional_int(
+            final_call.get("reserved_output_tokens")
+        )
+        system_tokens = self._as_optional_int(final_call.get("system_tokens"))
+        history_tokens = self._as_optional_int(final_call.get("history_tokens"))
+        return ContextSnapshot(
+            session_id=self._neonroute_session_id,
+            turn_id=turn_id,
+            limit_tokens=max(0, int(limit_tokens or 0)),
+            limit_source=str(limit_source or "unknown"),
+            runtime_limit_tokens=runtime_limit,
+            used_tokens=max(0, int(used_tokens)),
+            reserved_output_tokens=max(0, int(reserved_output or 0)),
+            source=source,
+            system_tokens=system_tokens,
+            tools_rag_tokens=None,
+            history_tokens=history_tokens,
+            other_tokens=None,
+            breakdown_source="estimate",
+            captured_at=float(captured_at),
+            model_id=str(final_call.get("model_id") or ""),
+            requested_model_id=str(final_call.get("requested_model_id") or ""),
+            backend_kind=str(final_call.get("backend_kind") or "unknown"),
+            context_epoch=0,
+        )
+
+    def _build_turn_metrics(
+        self,
+        calls: List[Dict[str, Any]],
+        events: List[Dict[str, Any]],
+        *,
+        started_at: float,
+        started_mono: float,
+    ) -> TurnMetrics:
+        final_call = calls[-1]
+        prompt_tokens = self._sum_optional(calls, "prompt_tokens")
+        completion_tokens = self._sum_optional(calls, "completion_tokens")
+        decode_values = [
+            value
+            for value in (
+                self._as_optional_float(call.get("decode_ms"))
+                for call in calls
+            )
+            if value is not None
+        ]
+        decode_ms = sum(decode_values) if decode_values else None
+        ttft_ms = self._as_optional_float(calls[0].get("ttft_ms"))
+        tokens_per_second = None
+        if (
+            completion_tokens is not None
+            and completion_tokens > 0
+            and decode_ms is not None
+            and decode_ms > 0
+        ):
+            tokens_per_second = float(completion_tokens) / (decode_ms / 1000.0)
+
+        turn_id = uuid.uuid4().hex
+        finished_at = time.time()
+        total_ms = max(0.0, (time.perf_counter() - started_mono) * 1000.0)
+        model_id = str(final_call.get("model_id") or "")
+        backend_kind = str(final_call.get("backend_kind") or "unknown")
+        usage_source = (
+            "server_usage"
+            if prompt_tokens is not None or completion_tokens is not None
+            else "none"
+        )
+
+        cache = final_call.get("cache_state")
+        if isinstance(cache, CacheState):
+            cache = replace(cache, session_id=self._neonroute_session_id or "")
+        else:
+            cache_n = self._as_optional_int(final_call.get("cache_n"))
+            prompt_n = self._as_optional_int(final_call.get("prompt_n"))
+            cached_tokens = self._as_optional_int(final_call.get("cached_tokens"))
+            if model_id and (
+                cache_n is not None
+                or prompt_n is not None
+                or cached_tokens is not None
+            ):
+                cache = build_cache_state(
+                    session_id=str(self._neonroute_session_id or ""),
+                    model_id=model_id,
+                    backend_kind=backend_kind,
+                    is_cloud=bool(final_call.get("is_cloud"))
+                    or backend_kind == "cloud",
+                    cache_n=int(cache_n or 0),
+                    prompt_n=int(prompt_n or 0),
+                    cache_n_known=cache_n is not None,
+                    prompt_n_known=prompt_n is not None,
+                    prompt_tokens=int(
+                        self._as_optional_int(final_call.get("prompt_tokens")) or 0
+                    ),
+                    cached_tokens=cached_tokens,
+                    updated_at=finished_at,
+                )
+            else:
+                cache = None
+
+        context = self._build_context_snapshot(
+            final_call,
+            turn_id=turn_id,
+            captured_at=finished_at,
+        )
+        steps, tool_calls, tool_duration_ms = self._collect_event_stats(events)
+
+        return TurnMetrics(
+            session_id=self._neonroute_session_id,
+            turn_id=turn_id,
+            request_id=uuid.uuid4().hex,
+            purpose="engineer",
+            is_service=False,
+            model_id=model_id,
+            backend_kind=backend_kind,
+            started_at=float(started_at) if started_at is not None else finished_at,
+            finished_at=finished_at,
+            queue_wait_ms=None,
+            ttft_ms=ttft_ms,
+            decode_ms=decode_ms,
+            total_ms=total_ms,
+            tokens_per_second=tokens_per_second,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            usage_source=usage_source,
+            cache=cache,
+            context=context,
+            tool_calls=tool_calls,
+            tool_duration_ms=tool_duration_ms,
+            steps=steps,
+        )
+
+    def _finalize_telemetry_turn(
+        self,
+        *,
+        started_at: float,
+        started_mono: float,
+        start_index: int,
+    ) -> None:
+        try:
+            wait_for_idle = getattr(self._gateway, "wait_for_idle", None)
+            if callable(wait_for_idle):
+                try:
+                    wait_for_idle(timeout=5.0)
+                except Exception:
+                    logger.debug(
+                        "[DSH-Runtime] Не удалось дождаться завершения upstream-потоков",
+                        exc_info=True,
+                    )
+            events = self.events_since(start_index)
+            calls = self._collect_turn_call_metrics()
+            if not calls:
+                return
+            metrics = self._build_turn_metrics(
+                calls,
+                events,
+                started_at=started_at,
+                started_mono=started_mono,
+            )
+            signal_obj = getattr(self._lm_client, "generation_telemetry", None)
+            emit = getattr(signal_obj, "emit", None)
+            if callable(emit):
+                emit(metrics)
+            else:
+                logger.debug(
+                    "[DSH-Runtime] lm_client не предоставляет generation_telemetry"
+                )
+        except Exception:
+            logger.exception("[DSH-Runtime] Не удалось собрать телеметрию инженерного хода")
+        finally:
+            with self._telemetry_lock:
+                self._telemetry_turn_active = False
+                self._turn_call_metrics = []
+
+    def prompt(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        timeout: float = 300.0,
+        neonroute_session_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         if not self._initialized:
             raise DshProtocolError("DSH-рантайм не инициализирован.")
+        if neonroute_session_id is not None:
+            self.set_neonroute_session_id(neonroute_session_id)
         with self._event_log_lock:
             start_index = len(self._event_log)
-        self.request(
-            "session/prompt",
-            {
-                "sessionId": session_id,
-                "contentBlocks": [{"type": "text", "text": text}],
-            },
-            timeout=30.0,
-        )
-        self.request("session/wait", {"sessionId": session_id}, timeout=timeout)
-        with self._event_log_lock:
-            return list(self._event_log[start_index:])
+        turn_started_at = time.time()
+        turn_started_mono = time.perf_counter()
+        self._begin_telemetry_turn()
+        try:
+            self.request(
+                "session/prompt",
+                {
+                    "sessionId": session_id,
+                    "contentBlocks": [{"type": "text", "text": text}],
+                },
+                timeout=30.0,
+            )
+            self.request("session/wait", {"sessionId": session_id}, timeout=timeout)
+            with self._event_log_lock:
+                return list(self._event_log[start_index:])
+        finally:
+            self._finalize_telemetry_turn(
+                started_at=turn_started_at,
+                started_mono=turn_started_mono,
+                start_index=start_index,
+            )
 
     def resume_session(self, session_id: str, *, permission_mode: Optional[str] = None) -> None:
         """Восстанавливает сохранённую DSH-сессию после перезапуска рантайма."""

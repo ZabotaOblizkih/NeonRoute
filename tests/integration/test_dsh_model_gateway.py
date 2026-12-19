@@ -268,6 +268,145 @@ def test_stream_agent_completion_abort_closes_upstream(
         _stop_upstream(server, thread, state)
 
 
+def test_stream_agent_completion_reports_usage_timings_and_cache_metrics(
+    lm_client_factory,
+    dsh_model_config,
+    monkeypatch,
+):
+    chunks = [
+        {"id": "c1", "choices": [{"delta": {"content": "ok"}}]},
+        {"id": "c1", "choices": [{"delta": {}, "finish_reason": "stop"}]},
+        {
+            "id": "c1",
+            "choices": [],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 8},
+            "timings": {"cache_n": 90, "prompt_n": 30},
+        },
+    ]
+    server, thread, state = _start_sse_upstream(chunks, delay=0.005)
+    client = lm_client_factory(f"http://127.0.0.1:{server.server_address[1]}/v1")
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    captured = []
+
+    try:
+        result = list(
+            client.stream_agent_completion(
+                _messages(),
+                tools=_tools(),
+                context_length=2048,
+                enable_thinking=False,
+                on_call_metrics=captured.append,
+            )
+        )
+    finally:
+        _stop_upstream(server, thread, state)
+
+    assert result == chunks
+    assert len(captured) == 1
+    metrics = captured[0]
+    assert metrics["model_id"] == "fake-engineer.gguf"
+    assert metrics["backend_kind"] == "llama_server"
+    assert metrics["prompt_tokens"] == 120
+    assert metrics["completion_tokens"] == 8
+    assert metrics["usage_source"] == "server_usage"
+    assert metrics["cache_n"] == 90
+    assert metrics["prompt_n"] == 30
+    assert metrics["cache_state"].source == "server_usage"
+    assert metrics["cache_state"].hit_rate == pytest.approx(90 / 120.0)
+    assert metrics["context_limit"] == 2048
+    assert metrics["ttft_ms"] is not None
+    assert metrics["decode_ms"] is not None
+    assert metrics["total_ms"] is not None
+    assert metrics["decode_ms"] > 0
+    assert metrics["tokens_per_second"] == pytest.approx(
+        8.0 / (metrics["decode_ms"] / 1000.0)
+    )
+
+
+def test_stream_agent_completion_without_usage_does_not_invent_zeros(
+    lm_client_factory,
+    dsh_model_config,
+    monkeypatch,
+):
+    chunks = [
+        {"id": "c1", "choices": [{"delta": {"content": "ok"}}]},
+        {"id": "c1", "choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    server, thread, state = _start_sse_upstream(chunks)
+    client = lm_client_factory(f"http://127.0.0.1:{server.server_address[1]}/v1")
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    captured = []
+
+    try:
+        list(
+            client.stream_agent_completion(
+                _messages(),
+                enable_thinking=False,
+                on_call_metrics=captured.append,
+            )
+        )
+    finally:
+        _stop_upstream(server, thread, state)
+
+    assert len(captured) == 1
+    metrics = captured[0]
+    assert metrics["prompt_tokens"] is None
+    assert metrics["completion_tokens"] is None
+    assert metrics["cache_n"] is None
+    assert metrics["prompt_n"] is None
+    assert metrics["usage_source"] == "none"
+    assert metrics["tokens_per_second"] is None
+    assert metrics["cache_state"].source == "none"
+    assert metrics["cache_state"].hit_rate is None
+    assert metrics["estimated_prompt_tokens"] is not None
+    assert metrics["ttft_ms"] is not None
+
+
+def test_gateway_forwards_upstream_call_metrics(
+    lm_client_factory,
+    dsh_model_config,
+    monkeypatch,
+):
+    chunks = [
+        {"id": "c1", "choices": [{"delta": {"content": "ok"}}]},
+        {"id": "c1", "choices": [{"delta": {}, "finish_reason": "stop"}]},
+        {
+            "id": "c1",
+            "choices": [],
+            "usage": {"prompt_tokens": 33, "completion_tokens": 7},
+            "timings": {"cache_n": 20, "prompt_n": 13},
+        },
+    ]
+    server, thread, state = _start_sse_upstream(chunks)
+    client = lm_client_factory(f"http://127.0.0.1:{server.server_address[1]}/v1")
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    captured = []
+    gateway = DshModelGateway(
+        client,
+        prepare_task=lambda: None,
+        on_call_metrics=captured.append,
+    )
+
+    try:
+        base_url = gateway.start()
+        response = requests.post(
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {gateway.token}"},
+            json={"messages": _messages(), "stream": True},
+            timeout=10.0,
+        )
+        response.close()
+        assert gateway.wait_for_idle(timeout=5.0)
+    finally:
+        gateway.stop()
+        _stop_upstream(server, thread, state)
+
+    assert len(captured) == 1
+    assert captured[0]["prompt_tokens"] == 33
+    assert captured[0]["completion_tokens"] == 7
+    assert captured[0]["cache_state"].source == "server_usage"
+
+
 def test_gateway_requires_token_streams_tools_and_ignores_generation_fields(
     lm_client_factory,
     dsh_model_config,

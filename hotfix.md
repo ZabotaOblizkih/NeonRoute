@@ -20,10 +20,22 @@
 - **Санитайзер strict-шаблонов:** остаточные `system`-сообщения в хвосте больше не дописываются в `messages[0]`, а вливаются в последний `user`-месседж.
 - **`Prompt prefix hash`:** диагностический MD5 считается по полному тексту `messages[0]`, а не по первым 300 символам; в лог выводятся `m0_len` и `m1_len`.
 
+#### Телеметрия статус-бара для режима «Инженер» (DSH)
+
+- **DSH-пайплайн подключён к `TelemetryStore`:** `LMStudioClient.stream_agent_completion` измеряет TTFT, decode/total и разбирает SSE `usage`/`timings` общим helper-ом с `chat_completion`; `DshModelGateway` прокидывает измерения в `DshAgentRuntime`.
+- **Агрегация на ход модели:** `DshAgentRuntime` собирает все LLM-вызовы одного `prompt` в один `TurnMetrics` (`purpose="engineer"`, `is_service=False`), с суммарными токенами, реальным `tokens_per_second`, кэшем и `ContextSnapshot` от финального вызова, а также `steps`/`tool_calls`/`tool_duration_ms` из реальных DSH-событий и существующего нормализатора.
+- **Честные значения:** при отсутствии `usage`/`timings` поля остаются `None`, `usage_source="none"`, UI показывает «—»; идентификатор сессии берётся из NeonRoute, а не из DSH UUID; легаси-путь `SubagentEngineer` не инструментирован.
+
 ---
 
 ### Технический список изменений (Changelog)
 
+- **Телеметрия «Инженера» (`services/lm_studio.py`, `services/dsh_model_gateway.py`, `services/dsh_agent_runtime.py`, `ui/controllers/dsh_engineer_controller.py`, `tests/integration/test_dsh_model_gateway.py`, `tests/integration/test_dsh_agent_runtime.py`):**
+  - `stream_agent_completion()` получил `on_call_metrics` и metrics-словарь одного LLM-вызова; общий разбор SSE `usage`/`timings` вынесен в `_apply_sse_usage_and_timings()`.
+  - `DshModelGateway` передаёт колбэк метрик и отслеживает завершение активных upstream-потоков через `wait_for_idle()`.
+  - `DshAgentRuntime` принимает `neonroute_session_id`/`context_limit`/`context_limit_source`, потокобезопасно копит метрики вызовов, агрегирует ход в `finally` и эмитит `TurnMetrics` через `lm_client.generation_telemetry`.
+  - `DshEngineerController` передаёт в рантайм ID инженерной сессии NeonRoute при создании и переиспользовании.
+  - Добавлены тесты на разбор `usage`/`timings`, отсутствие выдуманных нулей, агрегацию нескольких вызовов в один `TurnMetrics` с обновлением `TelemetryStore`, корреляцию с NeonRoute session id (не DSH UUID) и эмит метрик при ошибке после вызова модели.
 - **Сохранение KV-слота и контекста (`services/process_manager.py`, `services/session_manager.py`, `services/telemetry_store.py`, `ui/main_window.py`, `ui/workers/shutdown_worker.py`, `ui/controllers/session_controller.py`):**
   - `MainWindow._on_kv_cache_invalidated()` оставляет `TelemetryStore.invalidate_context()` только обработчикам реальной смены модели/лимита/сэмплинга; для KV-событий сбрасывается только `invalidate_cache()`.
   - `ProcessManager.shutdown_all()` получил `session_id` и `preserve_kv_slot`; сохранение при закрытии выполняется с короткими таймаутами (`http_timeout=4.0`, `max_attempts=1`, `idle_timeout_s=1.0`).
