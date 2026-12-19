@@ -1,5 +1,43 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог текущей сессии (2026-12-19)
+
+> **Ключевое обновление:** сохранение `ContextSnapshot` и KV-слота между перезапусками приложения, устойчивость `messages[0]` к переключению Excel/Word-формата и достоверная диагностика изменений системного префикса.
+
+### Что изменилось
+
+#### Сохранение контекста и KV-слота
+
+- **`ContextSnapshot` больше не сбрасывается при остановке LLM и приложении:** сигнал очистки KV-слота теперь инвалидирует только живой `cache_rate`; сохранённый в сессии контекст остаётся доступным после graceful shutdown, Forge-выгрузки и повторного запуска.
+- **KV-слот переживает Forge и перезапуск приложения:** менеджер процессов сохраняет слот при остановке, не удаляет валидный дамп при старте и восстанавливает его только при совпадении сессии, полного пути модели, её mtime и параметров запуска.
+- **Надёжная работа с файлами слотов:** метаданные записываются атомарно после успешного `POST /slots/0?action=save`, недописанные дампы удаляются, а после успешного restore, несовпадения параметров или ошибки удаляются и `.bin`, и `slot_metadata.json`.
+- **Активная сессия и shutdown:** `ShutdownWorker` получает `session_id` до запуска и передаёт его в `ProcessManager.shutdown_all()`, который выполняет одну короткую попытку сохранения слота в пределах watchdog и не стирает уже сохранённый дамп.
+
+#### Стабильность системного промпта и диагностика KV
+
+- **`is_excel` / `is_word` вынесены из статического `messages[0]`:** указание формата ответа теперь добавляется в `<TurnContext>` последнего пользовательского сообщения, поэтому упоминание таблицы или документа в текущем запросе не меняет системный префикс.
+- **Legacy-контракт сохранён:** ветка `static_core_only=False` по-прежнему поддерживает прежнюю сборку полного промпта для legacy-тестов.
+- **Санитайзер strict-шаблонов:** остаточные `system`-сообщения в хвосте больше не дописываются в `messages[0]`, а вливаются в последний `user`-месседж.
+- **`Prompt prefix hash`:** диагностический MD5 считается по полному тексту `messages[0]`, а не по первым 300 символам; в лог выводятся `m0_len` и `m1_len`.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Сохранение KV-слота и контекста (`services/process_manager.py`, `services/session_manager.py`, `services/telemetry_store.py`, `ui/main_window.py`, `ui/workers/shutdown_worker.py`, `ui/controllers/session_controller.py`):**
+  - `MainWindow._on_kv_cache_invalidated()` оставляет `TelemetryStore.invalidate_context()` только обработчикам реальной смены модели/лимита/сэмплинга; для KV-событий сбрасывается только `invalidate_cache()`.
+  - `ProcessManager.shutdown_all()` получил `session_id` и `preserve_kv_slot`; сохранение при закрытии выполняется с короткими таймаутами (`http_timeout=4.0`, `max_attempts=1`, `idle_timeout_s=1.0`).
+  - `ProcessManager` больше не очищает KV-слоты в `__init__`, не удаляет валидный слот при `start_llama_server_sync()` с `skip_kv_restore=False`, поддерживает `preserve_kv_slot` в `_kill_llama_server_instance()` и не повторяет остановку llama-server из `unload_all_lms_models()` при отсутствии живого процесса.
+  - `_save_kv_slot_for_eviction()` сохраняет `session_id` и нормализованный полный `model_path`, пишет метаданные атомарно через `atomic_write_json()` и удаляет частичный `.bin` при ошибке; `_restore_kv_slot_after_start()` сверяет полный путь и `session_id` и удаляет оба файла после попытки восстановления.
+  - В `ShutdownWorker` удалён прямой `clear_kv_slot_cache()`; `session_id` захватывается в GUI-потоке до старта worker и передаётся в `shutdown_all(..., preserve_kv_slot=True)`. Стартовая привязка к последней сессии больше не удаляет восстановленный слот.
+- **Стабильность `messages[0]` и диагностика (`services/assistant_prompt_builder.py`, `services/context_window_builder.py`, `tests/unit/test_static_prefix_anchoring.py`):**
+  - `AssistantPromptBuilder.build()` исключает `format_modifiers` из `static_core` при `static_core_only=True` и сохраняет прежнее поведение при `static_core_only=False`.
+  - `AssistantPromptBuilder.build_turn_context()` принимает `is_excel` / `is_word` и добавляет `<OutputFormat>...</OutputFormat>` в `<TurnContext>`.
+  - `ContextWindowBuilder` больше не передаёт `is_excel` / `is_word` в статическую сборку системного промпта, но передаёт их в `build_turn_context()`.
+  - `sanitize_messages_for_strict_template()` при остаточных `system`-сообщениях вливает их в последний `user`, а при его отсутствии создаёт `user`-сообщение, не изменяя `messages[0]`.
+  - `Prompt prefix hash` считается по `m0 + "|||" + m1[:300]`; лог использует поля `m0_len` и `m1_len`.
+  - Добавлены тесты на стабильность `messages[0]` при `is_excel` / `is_word`, отсутствие мутации head-system санитайзером и изменение хэша при правке `messages[0]` за пределами первых 300 символов.
+
 ## v1.0.1.3-beta (2026-12-19)
 
 > **Ключевое обновление:** переход режима «Инженер» на автономный CLI `@deepseek-ai/dsh` (`0.3.0-rc.3`) с полной интеграцией в установщик (`install.bat` и `Setup.exe`) и отображением созданных файлов результата (`deliverables/presented`), унификация реестра и прав инструментов (`TOOL_SPECS`), полноценный Read-Only аудит кода в границах `workspace`, единая диагностика стартовых флагов SD Forge (`--skip-torch-cuda-test`) с выводом в баг-репорты, прозрачный плавающий индикатор статуса в чате и приведение диалогов к единому стилю Fluent UI.
