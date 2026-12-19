@@ -10,7 +10,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget
 
@@ -861,6 +861,42 @@ def test_action_buttons_show_clean_labels_and_icons(status_window):
     assert bar.btn_forge_toggle.full_text() == "Запустить Forge"
     assert not bar.btn_lms_toggle.icon().isNull()
     assert not bar.btn_forge_toggle.icon().isNull()
+
+
+def test_adaptive_action_button_icon_layout_uses_size_hint_and_padding(qapp):
+    qss = (
+        "QPushButton { background-color: #2D1A15; color: #FB923C; "
+        "border: 1px solid #F97316; border-radius: 4px; "
+        "padding: 2px 7px; font-size: 11px; font-weight: bold; }"
+    )
+    button = AdaptiveActionButton("Остановить Forge")
+    try:
+        button.setStyleSheet(qss)
+        assert button.iconSize() == QSize(13, 13)
+        assert "#FB923C" in button.styleSheet()
+        assert "4px 10px 4px 31px" in button.styleSheet()
+        full_hint = button.sizeHint().width()
+        assert button.minimumWidth() == full_hint
+
+        button.setText("Запустить Forge")
+        assert button.text() == "Запустить Forge"
+        assert button.minimumWidth() == button.sizeHint().width()
+
+        button.set_compact(True)
+        assert button.text() == ""
+        assert button.full_text() == "Запустить Forge"
+        assert button.minimumWidth() == button.sizeHint().width()
+        assert button.minimumWidth() < full_hint
+
+        button.set_compact(False)
+        assert button.text() == "Запустить Forge"
+        assert button.minimumWidth() == button.sizeHint().width()
+
+        button.setStyleSheet(qss.replace("#FB923C", "#00F0FF"))
+        assert "#00F0FF" in button.styleSheet()
+        assert "4px 10px 4px 31px" in button.styleSheet()
+    finally:
+        button.deleteLater()
 
 
 def test_service_badges_keep_readable_online_offline_and_cloud_labels(status_window):

@@ -66,6 +66,16 @@ _TOGGLE_REOPEN_GUARD_SECONDS = 0.25
 _ACTION_EMOJI_RE = re.compile(
     r"^[\s\u2190-\u2BFF\u2600-\u27BF\uFE0F\u200D\U0001F000-\U0001FAFF]+"
 )
+# QFluent paints the leading icon from x=12; 31px left padding reserves
+# 12px origin + 13px icon + 6px icon/text gap.
+_ICON_PADDING_QSS = """
+QPushButton[hasIcon=true], PillPushButton[hasIcon=true] {
+    padding: 4px 10px 4px 31px;
+}
+QPushButton[hasIcon=false], PillPushButton[hasIcon=false] {
+    padding: 4px 10px;
+}
+"""
 
 _METRIC_PILL_QSS = """
 PillPushButton {
@@ -428,10 +438,19 @@ class AdaptiveActionButton(PillPushButton):
         self._full_text = full
         self._apply_action_icon(full)
         super().setText(self._compact_display(full) if self._compact else full)
+        self._refresh_size_from_hint()
         self.full_text_changed.emit(full)
 
     def full_text(self) -> str:
         return self._full_text
+
+    def setStyleSheet(self, styleSheet: str):  # noqa: N802 (Qt API)
+        base = str(styleSheet or "")
+        if hasattr(self, "_full_text"):
+            base = f"{base}\n{_ICON_PADDING_QSS}"
+        super().setStyleSheet(base)
+        if hasattr(self, "_full_text"):
+            self._refresh_size_from_hint()
 
     def set_compact(self, compact: bool) -> None:
         compact = bool(compact)
@@ -440,6 +459,28 @@ class AdaptiveActionButton(PillPushButton):
         self._compact = compact
         self._apply_action_icon(self._full_text)
         super().setText(self._compact_display(self._full_text) if compact else self._full_text)
+        self._refresh_size_from_hint()
+
+    def _uses_icon_only_compact(self) -> bool:
+        if not getattr(self, "_compact", False):
+            return False
+        return bool(self._action_icon_key(getattr(self, "_full_text", "")))
+
+    def sizeHint(self):  # noqa: N802 (Qt API)
+        if self._uses_icon_only_compact():
+            return QSize(max(13, self.iconSize().width()) + 24, 24)
+        return super().sizeHint()
+
+    def minimumSizeHint(self):  # noqa: N802 (Qt API)
+        if self._uses_icon_only_compact():
+            return self.sizeHint()
+        return super().minimumSizeHint()
+
+    def _refresh_size_from_hint(self) -> None:
+        self.setMinimumWidth(0)
+        self.ensurePolished()
+        self.setMinimumWidth(self.sizeHint().width())
+        self.updateGeometry()
 
     @staticmethod
     def _action_icon_key(text: str) -> str:
@@ -457,7 +498,7 @@ class AdaptiveActionButton(PillPushButton):
         icon_key = self._action_icon_key(text)
         if icon_key:
             self.setIcon(get_tool_qicon(icon_key, alpha=175))
-            self.setIconSize(QSize(14, 14))
+            self.setIconSize(QSize(13, 13))
         else:
             self.setIcon(QIcon())
 
