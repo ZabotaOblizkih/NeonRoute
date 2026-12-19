@@ -24,6 +24,7 @@ from services.telemetry import (
 from ui.components.bottom_status_bar import (
     AdaptiveActionButton,
     BottomStatusBar,
+    ContextUsageBar,
     MetricFlyoutView,
     StatusToolTip,
     StatusToolTipFilter,
@@ -537,12 +538,209 @@ def test_context_payload_uses_reserve_sources_and_runtime_mismatch(status_window
     rows = dict(payload["rows"])
     assert rows["Свободно"] == "8 208 ток."
     assert rows["Загружено у модели"] == "28 672 ток. (28.7K) ≠ лимит настройки"
+    assert rows["Системный промт"] == "1 049"
+    assert rows["История / ход"] == "1 955"
+    assert "System" not in rows
     assert "mode_config" not in str(rows)
     assert "server_usage" not in str(rows)
     assert "estimate" not in str(rows)
     assert payload["subtitle"] == ""
     assert payload["footer"] == ""
+    usage = payload["usage_segments"]
+    assert usage is not None
+    assert usage["overflow"] is False
+    assert sum(ratio for _key, ratio in usage["segments"]) == pytest.approx(1.0)
     assert "отличается от лимита настройки" in payload["tooltip"]
+
+
+def test_context_usage_bar_is_visible_only_for_loaded_context_popup(status_window):
+    _win, bar = status_window(width=1280)
+    app = QApplication.instance()
+    try:
+        bar.context_btn.click()
+        app.processEvents()
+        view = bar._popovers._view
+        assert view is not None
+        assert isinstance(view.context_usage_bar, ContextUsageBar)
+        assert view.context_usage_bar.isHidden() is True
+
+        bar.telemetry_store.set_context(
+            ContextSnapshot(
+                session_id="sess-1",
+                turn_id="turn-zero",
+                limit_tokens=0,
+                used_tokens=10,
+                reserved_output_tokens=5,
+                limit_source="mode_config",
+                runtime_limit_tokens=0,
+                source="server_usage",
+            )
+        )
+        app.processEvents()
+        assert view.context_usage_bar.isHidden() is True
+        assert view.context_usage_bar.has_segments() is False
+
+        bar.telemetry_store.set_context(
+            ContextSnapshot(
+                session_id="sess-1",
+                turn_id="turn-one",
+                limit_tokens=28672,
+                used_tokens=2137,
+                reserved_output_tokens=4096,
+                limit_source="mode_config",
+                runtime_limit_tokens=28672,
+                source="server_usage",
+                breakdown_source="estimate",
+                system_tokens=1049,
+                history_tokens=1957,
+            )
+        )
+        app.processEvents()
+        assert view.context_usage_bar.isHidden() is False
+        assert view.context_usage_bar.has_segments() is True
+
+        bar.telemetry_store.invalidate_context("test")
+        app.processEvents()
+        assert view.context_usage_bar.isHidden() is True
+        assert view.context_usage_bar.has_segments() is False
+
+        bar.telemetry_store.set_context(
+            ContextSnapshot(
+                session_id="sess-1",
+                limit_tokens=28672,
+                used_tokens=2137,
+                reserved_output_tokens=4096,
+                limit_source="mode_config",
+                runtime_limit_tokens=28672,
+                source="server_usage",
+            )
+        )
+        bar.close_popovers()
+        bar.session_btn.click()
+        app.processEvents()
+        session_view = bar._popovers._view
+        assert session_view is not None
+        assert session_view.context_usage_bar.isHidden() is True
+    finally:
+        bar.close_popovers()
+
+
+def test_context_usage_bar_ignores_segments_for_non_context_views(qapp):
+    usage = {
+        "segments": [
+            ("system", 0.1),
+            ("history", 0.2),
+            ("reserve", 0.3),
+            ("free", 0.4),
+        ],
+        "overflow": False,
+    }
+    view = MetricFlyoutView(
+        "tokens",
+        {
+            "title": "Токены и KV-кэш",
+            "usage_segments": usage,
+            "usage_overflow": False,
+        },
+    )
+    try:
+        assert view.key == "tokens"
+        assert view.context_usage_bar.isHidden() is True
+    finally:
+        view.deleteLater()
+
+
+def test_open_context_popover_updates_usage_segments_in_place(status_window):
+    _win, bar = status_window(width=1280)
+    app = QApplication.instance()
+    try:
+        bar.telemetry_store.set_context(
+            ContextSnapshot(
+                session_id="sess-1",
+                turn_id="turn-1",
+                limit_tokens=14336,
+                used_tokens=2032,
+                reserved_output_tokens=4096,
+                limit_source="mode_config",
+                runtime_limit_tokens=28672,
+                source="server_usage",
+                breakdown_source="estimate",
+                system_tokens=1049,
+                history_tokens=1955,
+            )
+        )
+        bar.context_btn.click()
+        app.processEvents()
+        view = bar._popovers._view
+        assert view is not None
+        widget = view.context_usage_bar
+        initial = dict(view._payload["usage_segments"]["segments"])
+
+        bar.telemetry_store.set_context(
+            ContextSnapshot(
+                session_id="sess-1",
+                turn_id="turn-2",
+                limit_tokens=28672,
+                used_tokens=2137,
+                reserved_output_tokens=4096,
+                limit_source="mode_config",
+                runtime_limit_tokens=28672,
+                source="server_usage",
+                breakdown_source="estimate",
+                system_tokens=1049,
+                history_tokens=1957,
+            )
+        )
+        app.processEvents()
+        assert bar._popovers._view is view
+        assert view.context_usage_bar is widget
+        assert widget.isHidden() is False
+        updated = dict(view._payload["usage_segments"]["segments"])
+        assert updated != initial
+        assert updated["system"] == pytest.approx(
+            2137 * 1049 / 3006 / 28672
+        )
+        assert sum(updated.values()) == pytest.approx(1.0)
+    finally:
+        bar.close_popovers()
+
+
+def test_context_usage_bar_overflow_keeps_empty_footer(status_window):
+    _win, bar = status_window(width=1280)
+    app = QApplication.instance()
+    try:
+        bar.telemetry_store.set_context(
+            ContextSnapshot(
+                session_id="sess-1",
+                turn_id="turn-overflow",
+                limit_tokens=1000,
+                used_tokens=1200,
+                reserved_output_tokens=100,
+                limit_source="mode_config",
+                runtime_limit_tokens=1000,
+                source="server_usage",
+                breakdown_source="estimate",
+                system_tokens=100,
+                history_tokens=100,
+            )
+        )
+        payload = bar.metric_payload("context")
+        assert payload["footer"] == ""
+        assert payload["usage_overflow"] is True
+        usage = payload["usage_segments"]
+        assert usage is not None
+        assert usage["overflow"] is True
+        assert sum(ratio for _key, ratio in usage["segments"]) == pytest.approx(1.0)
+
+        bar.context_btn.click()
+        app.processEvents()
+        view = bar._popovers._view
+        assert view is not None
+        assert view.context_usage_bar.isHidden() is False
+        assert view.context_usage_bar._overflow is True
+        assert "Превышен лимит контекста." in view.context_usage_bar.toolTip()
+    finally:
+        bar.close_popovers()
 
 
 def test_context_payload_cloud_runtime_and_unknown_label(status_window):

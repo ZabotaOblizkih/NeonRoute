@@ -300,6 +300,16 @@ class ContextSnapshot:
         return (self.used_tokens / float(self.limit_tokens)) * 100.0
 
     @property
+    def free_tokens(self) -> int:
+        """Available prompt headroom after actual usage and output reserve."""
+        return max(
+            0,
+            max(0, int(self.limit_tokens))
+            - max(0, int(self.used_tokens))
+            - max(0, int(self.reserved_output_tokens)),
+        )
+
+    @property
     def has_limit_mismatch(self) -> bool:
         runtime = self.runtime_limit_tokens
         if runtime is None or runtime <= 0:
@@ -343,6 +353,50 @@ class ContextSnapshot:
             )
         except Exception:
             return None
+
+
+def context_usage_segments(context: Optional[ContextSnapshot]) -> Optional[Dict[str, Any]]:
+    """Normalize a context snapshot into a 100% usage-bar breakdown.
+
+    The server-reported ``used_tokens`` is authoritative, while system/history
+    values are estimates.  Split the occupied part proportionally instead of
+    drawing raw estimates that can exceed the actual total.  ``reserve`` is a
+    neutral segment and ``free`` closes the bar to exactly 100%.
+    """
+    if context is None:
+        return None
+    limit = max(0, int(context.limit_tokens))
+    if limit <= 0:
+        return None
+
+    used = max(0, int(context.used_tokens))
+    reserve = max(0, int(context.reserved_output_tokens))
+    system = max(0, int(context.system_tokens or 0))
+    history = max(0, int(context.history_tokens or 0))
+
+    used_clamped = min(used, limit)
+    reserve_clamped = min(reserve, limit - used_clamped)
+    free = max(0, limit - used - reserve)
+
+    if system + history > 0:
+        system_part = used_clamped * (system / float(system + history))
+        history_part = used_clamped - system_part
+    else:
+        # No layer estimate: keep the occupied remainder in the neutral
+        # history bucket so the segment ratios still sum to 1.0.
+        system_part = 0.0
+        history_part = float(used_clamped)
+
+    segments = [
+        ("system", system_part / float(limit)),
+        ("history", history_part / float(limit)),
+        ("reserve", reserve_clamped / float(limit)),
+        ("free", free / float(limit)),
+    ]
+    return {
+        "segments": segments,
+        "overflow": bool(used > limit or used + reserve > limit),
+    }
 
 
 def canonical_model_id(value: Any) -> str:

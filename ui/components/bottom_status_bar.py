@@ -19,7 +19,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPen
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -47,11 +47,17 @@ from qfluentwidgets import (
     ToolTipPosition,
     TransparentToolButton,
     ToolTip,
+    isDarkTheme,
 )
 from qfluentwidgets.components.widgets.flyout import PullUpFlyoutAnimationManager
 
 from services.service_state import ServiceStateStore
-from services.telemetry import HardwareSnapshot, ServiceStateSnapshot, TelemetrySnapshot
+from services.telemetry import (
+    HardwareSnapshot,
+    ServiceStateSnapshot,
+    TelemetrySnapshot,
+    context_usage_segments,
+)
 from services.telemetry_store import TelemetryStore
 from ui.common.tool_icons import get_tool_qicon
 
@@ -746,6 +752,166 @@ class MetricScrollArea(QScrollArea):
         self._refresh_scroll_mode()
 
 
+class ContextUsageBar(QWidget):
+    """Multi-segment context usage bar with rounded clipping and live updates."""
+
+    HEIGHT = 6
+    _TOOLTIP_BASE = (
+        "Доли системного промта и истории — оценка, нормализованы к "
+        "«Использовано». Резерв ответа недоступен для промпта."
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ContextUsageBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedHeight(self.HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._segments: List[Tuple[str, float]] = []
+        self._overflow = False
+        self.setVisible(False)
+
+    def set_segments(self, segments: Any, overflow: bool = False) -> None:
+        normalized: List[Tuple[str, float]] = []
+        for segment in segments or []:
+            try:
+                key, ratio = segment
+            except (TypeError, ValueError):
+                continue
+            try:
+                value = max(0.0, float(ratio))
+            except (TypeError, ValueError):
+                continue
+            if value > 0.0:
+                normalized.append((str(key), value))
+        self._segments = normalized
+        self._overflow = bool(overflow)
+        self._update_tooltip()
+        if not normalized:
+            self.hide()
+            self.update()
+            return
+        self.show()
+        self.updateGeometry()
+        self.update()
+
+    def clear(self) -> None:
+        self._segments = []
+        self._overflow = False
+        self._update_tooltip()
+        self.hide()
+        self.updateGeometry()
+        self.update()
+
+    def has_segments(self) -> bool:
+        return bool(self._segments)
+
+    def _update_tooltip(self) -> None:
+        text = self._TOOLTIP_BASE
+        if self._overflow:
+            text += " Превышен лимит контекста."
+        self.setToolTip(text)
+        self.setAccessibleDescription(text)
+
+    def _colors(self) -> Dict[str, QColor]:
+        if isDarkTheme():
+            return {
+                "system": QColor("#FCA5A5"),
+                "history": QColor("#93C5FD"),
+                "reserve": QColor(148, 163, 184, 128),
+                "free": QColor("#6EE7B7"),
+            }
+        return {
+            "system": QColor("#F87171"),
+            "history": QColor("#60A5FA"),
+            "reserve": QColor(100, 116, 139, 115),
+            "free": QColor("#34D399"),
+        }
+
+    def _track_color(self) -> QColor:
+        if isDarkTheme():
+            return QColor(255, 255, 255, 22)
+        return QColor(15, 23, 42, 24)
+
+    @staticmethod
+    def _pixel_widths(ratios: List[float], width: int) -> List[int]:
+        if width <= 0 or not ratios:
+            return []
+        count = len(ratios)
+        widths = [0] * count
+        cumulative = 0.0
+        previous = 0
+        for index, ratio in enumerate(ratios):
+            cumulative += max(0.0, float(ratio))
+            if index == count - 1:
+                edge = width
+            else:
+                edge = int(round(cumulative * width))
+            edge = max(previous, min(width, edge))
+            widths[index] = edge - previous
+            previous = edge
+
+        required = [1 if float(ratio) > 0.0 else 0 for ratio in ratios]
+        if width < sum(required):
+            return widths
+        for index in range(count):
+            while widths[index] < required[index]:
+                deficit = required[index] - widths[index]
+                donor = -1
+                donor_spare = 0
+                for candidate in range(count):
+                    if candidate == index:
+                        continue
+                    spare = widths[candidate] - required[candidate]
+                    if spare > donor_spare:
+                        donor = candidate
+                        donor_spare = spare
+                if donor < 0:
+                    break
+                take = min(deficit, donor_spare)
+                widths[index] += take
+                widths[donor] -= take
+        return widths
+
+    def paintEvent(self, event):  # noqa: N802 (Qt API)
+        if not self._segments or self.width() <= 0 or self.height() <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect())
+        radius = rect.height() / 2.0
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(clip_path)
+        painter.fillRect(rect, self._track_color())
+
+        colors = self._colors()
+        ratios = [ratio for _key, ratio in self._segments]
+        widths = self._pixel_widths(ratios, int(rect.width()))
+        x = 0.0
+        for (key, _ratio), segment_width in zip(self._segments, widths):
+            if segment_width <= 0:
+                continue
+            painter.fillRect(
+                QRectF(x, 0.0, float(segment_width), rect.height()),
+                colors.get(key, self._track_color()),
+            )
+            x += float(segment_width)
+
+    def changeEvent(self, event):  # noqa: N802 (Qt API)
+        super().changeEvent(event)
+        event_type = event.type()
+        theme_event = getattr(QEvent.Type, "ThemeChange", None)
+        palette_event = getattr(QEvent.Type, "PaletteChange", None)
+        app_palette_event = getattr(QEvent.Type, "ApplicationPaletteChange", None)
+        if event_type in {
+            value
+            for value in (theme_event, palette_event, app_palette_event)
+            if value is not None
+        }:
+            self.update()
+
+
 class MetricFlyoutView(FlyoutViewBase):
     """Fluent-карточка с заголовком, строками метрик и footer."""
 
@@ -779,6 +945,9 @@ class MetricFlyoutView(FlyoutViewBase):
         self.close_btn.clicked.connect(self.close_requested.emit)
         self.close_btn.setVisible(False)
         self._root_layout.addLayout(header)
+
+        self.context_usage_bar = ContextUsageBar(self)
+        self._root_layout.addWidget(self.context_usage_bar)
 
         self.scroll_area = MetricScrollArea(self)
         self.body = QWidget(self.scroll_area)
@@ -838,6 +1007,15 @@ class MetricFlyoutView(FlyoutViewBase):
         footer = str(self._payload.get("footer") or "")
         self.footer_label.setText(footer)
         self.footer_label.setVisible(bool(footer))
+        usage = self._payload.get("usage_segments")
+        segments = usage.get("segments") if isinstance(usage, dict) else None
+        if self.key == "context" and segments:
+            self.context_usage_bar.set_segments(
+                segments,
+                overflow=bool(self._payload.get("usage_overflow")),
+            )
+        else:
+            self.context_usage_bar.clear()
 
         while self._grid.count():
             item = self._grid.takeAt(0)
@@ -879,9 +1057,17 @@ class MetricFlyoutView(FlyoutViewBase):
             margins = self._root_layout.contentsMargins()
             spacing = self._root_layout.spacing()
             header_height = self.title_label.sizeHint().height()
+            bar_height = 0
+            if not self.context_usage_bar.isHidden():
+                bar_height = ContextUsageBar.HEIGHT + spacing
             body_cap = max(
                 0,
-                total - margins.top() - margins.bottom() - header_height - spacing,
+                total
+                - margins.top()
+                - margins.bottom()
+                - header_height
+                - spacing
+                - bar_height,
             )
             self.scroll_area.set_height_cap(body_cap)
             self.setMaximumHeight(total)
@@ -1475,6 +1661,7 @@ class BottomStatusBar(QWidget):
         }
 
         # Context.
+        context_usage = context_usage_segments(context)
         if context is None or context.limit_tokens <= 0:
             context_badge = "—"
             context_compact_badge = "—"
@@ -1485,7 +1672,7 @@ class BottomStatusBar(QWidget):
                 ("Использовано", "—"),
                 ("Резерв ответа", "—"),
                 ("Свободно", "—"),
-                ("System", "—"),
+                ("Системный промт", "—"),
                 ("История / ход", "—"),
             ]
             context_subtitle = ""
@@ -1518,17 +1705,14 @@ class BottomStatusBar(QWidget):
                     runtime_text += " ≠ лимит настройки"
                 else:
                     runtime_text += " (= лимит настройки)"
-            free_tokens = max(
-                0,
-                context.limit_tokens - context.used_tokens - context.reserved_output_tokens,
-            )
+            free_tokens = context.free_tokens
             context_rows = [
                 ("Лимит", f"{_fmt_int(context.limit_tokens)} ток. ({_fmt_k(context.limit_tokens)})"),
                 ("Загружено у модели", runtime_text),
                 ("Использовано", f"{_fmt_int(context.used_tokens)} ток. ({pct_text})"),
                 ("Резерв ответа", f"{_fmt_int(context.reserved_output_tokens)} ток."),
                 ("Свободно", f"{_fmt_int(free_tokens)} ток."),
-                ("System", _fmt_int(context.system_tokens)),
+                ("Системный промт", _fmt_int(context.system_tokens)),
                 ("История / ход", _fmt_int(context.history_tokens)),
             ]
             context_subtitle = ""
@@ -1572,6 +1756,8 @@ class BottomStatusBar(QWidget):
             "rows": context_rows,
             "footer": "",
             "tooltip": context_tooltip,
+            "usage_segments": context_usage,
+            "usage_overflow": bool(context_usage and context_usage.get("overflow")),
         }
 
         self._log_metric_details(

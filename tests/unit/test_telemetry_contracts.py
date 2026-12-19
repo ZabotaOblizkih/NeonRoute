@@ -14,6 +14,7 @@ from services.telemetry import (
     TelemetryContext,
     TurnMetrics,
     build_cache_state,
+    context_usage_segments,
     extract_cached_tokens,
     resolve_context_limit,
 )
@@ -199,6 +200,134 @@ def test_session_metrics_roundtrip_and_corruption_fallback():
     assert SessionMetrics.from_dict("broken", session_id="s1").turns == 0
     assert SessionMetrics.from_dict({"schema_version": 999, "turns": 4}, session_id="s1").turns == 0
     assert loaded.to_dict()["schema_version"] == SESSION_METRICS_SCHEMA_VERSION
+
+
+def test_context_usage_segments_returns_none_when_limit_is_zero_or_negative():
+    for limit in (0, -1):
+        context = ContextSnapshot(
+            limit_tokens=limit,
+            used_tokens=10,
+            reserved_output_tokens=5,
+            system_tokens=3,
+            history_tokens=4,
+        )
+        assert context.free_tokens == 0
+        assert context_usage_segments(context) is None
+    assert context_usage_segments(None) is None
+
+
+def test_context_usage_segments_handles_zero_used_and_zero_reserve():
+    context = ContextSnapshot(
+        limit_tokens=1000,
+        used_tokens=0,
+        reserved_output_tokens=0,
+        system_tokens=50,
+        history_tokens=50,
+    )
+    result = context_usage_segments(context)
+    assert result is not None
+    assert dict(result["segments"]) == pytest.approx(
+        {"system": 0.0, "history": 0.0, "reserve": 0.0, "free": 1.0}
+    )
+    assert result["overflow"] is False
+    assert context.free_tokens == 1000
+
+
+def test_context_usage_segments_split_used_by_estimate_when_estimates_exceed_used():
+    context = ContextSnapshot(
+        limit_tokens=1000,
+        used_tokens=100,
+        reserved_output_tokens=200,
+        system_tokens=80,
+        history_tokens=80,
+    )
+    result = context_usage_segments(context)
+    assert result is not None
+    ratios = dict(result["segments"])
+    assert ratios["system"] == pytest.approx(0.05)
+    assert ratios["history"] == pytest.approx(0.05)
+    assert ratios["reserve"] == pytest.approx(0.2)
+    assert ratios["free"] == pytest.approx(0.7)
+    assert sum(ratios.values()) == pytest.approx(1.0)
+    assert result["overflow"] is False
+    assert context.free_tokens == 700
+
+
+def test_context_usage_segments_clamps_estimates_over_the_limit():
+    context = ContextSnapshot(
+        limit_tokens=100,
+        used_tokens=1000,
+        reserved_output_tokens=0,
+        system_tokens=900,
+        history_tokens=900,
+    )
+    result = context_usage_segments(context)
+    assert result is not None
+    ratios = dict(result["segments"])
+    assert ratios["system"] == pytest.approx(0.5)
+    assert ratios["history"] == pytest.approx(0.5)
+    assert ratios["reserve"] == pytest.approx(0.0)
+    assert ratios["free"] == pytest.approx(0.0)
+    assert sum(ratios.values()) == pytest.approx(1.0)
+    assert result["overflow"] is True
+    assert context.free_tokens == 0
+
+
+def test_context_usage_segments_clamps_negative_values():
+    context = ContextSnapshot(
+        limit_tokens=100,
+        used_tokens=-10,
+        reserved_output_tokens=-20,
+        system_tokens=-5,
+        history_tokens=-5,
+    )
+    result = context_usage_segments(context)
+    assert result is not None
+    ratios = dict(result["segments"])
+    assert ratios == pytest.approx(
+        {"system": 0.0, "history": 0.0, "reserve": 0.0, "free": 1.0}
+    )
+    assert result["overflow"] is False
+    assert context.free_tokens == 100
+
+
+def test_context_usage_segments_handles_reserve_overflow():
+    context = ContextSnapshot(
+        limit_tokens=100,
+        used_tokens=70,
+        reserved_output_tokens=50,
+        system_tokens=20,
+        history_tokens=30,
+    )
+    result = context_usage_segments(context)
+    assert result is not None
+    ratios = dict(result["segments"])
+    assert ratios["system"] == pytest.approx(0.28)
+    assert ratios["history"] == pytest.approx(0.42)
+    assert ratios["reserve"] == pytest.approx(0.30)
+    assert ratios["free"] == pytest.approx(0.0)
+    assert sum(ratios.values()) == pytest.approx(1.0)
+    assert result["overflow"] is True
+    assert context.free_tokens == 0
+
+
+def test_context_usage_segments_keeps_occupied_remainder_without_estimates():
+    context = ContextSnapshot(
+        limit_tokens=100,
+        used_tokens=30,
+        reserved_output_tokens=10,
+        system_tokens=0,
+        history_tokens=0,
+    )
+    result = context_usage_segments(context)
+    assert result is not None
+    ratios = dict(result["segments"])
+    assert ratios["system"] == pytest.approx(0.0)
+    assert ratios["history"] == pytest.approx(0.30)
+    assert ratios["reserve"] == pytest.approx(0.10)
+    assert ratios["free"] == pytest.approx(0.60)
+    assert sum(ratios.values()) == pytest.approx(1.0)
+    assert result["overflow"] is False
 
 
 def test_context_snapshot_limit_source_and_free_space_with_reserve():
