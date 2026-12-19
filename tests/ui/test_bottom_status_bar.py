@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget
 
 from services.telemetry import (
     ContextSnapshot,
+    ServiceStateSnapshot,
     SessionMetrics,
     TurnMetrics,
     build_cache_state,
@@ -110,11 +111,25 @@ def test_left_group_is_flat_without_borders_and_keeps_geometry(status_window):
         assert "PillPushButton:pressed" in style
         assert "rgba(0, 240, 255" in style
 
-    # The right-side service cluster keeps its existing framed hover controls.
-    assert "border: 1px solid" in bar.pill_lm.styleSheet()
-    assert "border-color: rgba(0, 240, 255, 0.35)" in bar.pill_lm.styleSheet()
-    assert "border: 1px solid" in bar.btn_lms_toggle.styleSheet()
-    assert "border: 1px solid" in bar.btn_forge_toggle.styleSheet()
+    # The right-side service cluster follows the same flat, borderless language.
+    for button in (bar.btn_lms_toggle, bar.btn_forge_toggle):
+        style = button.styleSheet()
+        assert button.height() == 24
+        assert "background-color: transparent" in style
+        assert "border: none" in style
+        assert ":hover" in style
+        assert ":pressed" in style
+        assert ":checked" in style
+        assert "1px solid" not in style
+
+    for badge in (bar.pill_lm, bar.pill_forge, bar.pill_tts):
+        style = badge.styleSheet()
+        assert badge.height() == 24
+        assert "background-color: transparent" in style
+        assert "border: none" in style
+        assert "ServiceStatusBadge:hover" in style
+        assert "border-radius: 12px" in style
+        assert "1px solid" not in style
 
 
 def test_popovers_are_lazy_single_instance_and_cleanup(status_window):
@@ -507,9 +522,9 @@ def test_tokens_payload_cache_is_consistent_after_session_reload(status_window):
     assert rows["Cached (сессия)"] == "80"
 
 
-def test_metric_service_details_are_logged_once_per_revision(status_window, caplog):
+def test_metric_details_are_debug_only_on_unchanged_telemetry_revisions(status_window, caplog):
     _win, bar = status_window(width=1280)
-    with caplog.at_level(logging.INFO, logger="NeonRoute.BottomStatusBar"):
+    with caplog.at_level(logging.DEBUG, logger="NeonRoute.BottomStatusBar"):
         bar.telemetry_store.set_context(
             ContextSnapshot(
                 session_id="sess-1",
@@ -531,8 +546,7 @@ def test_metric_service_details_are_logged_once_per_revision(status_window, capl
         first = replace(base, revision=base.revision + 100)
         bar._metric_payloads(first)
         bar._metric_payloads(first)
-        second = replace(first, revision=first.revision + 1)
-        bar._metric_payloads(second)
+        bar._metric_payloads(replace(first, revision=first.revision + 1))
 
     records = [
         record
@@ -540,23 +554,85 @@ def test_metric_service_details_are_logged_once_per_revision(status_window, capl
         if record.name == "NeonRoute.BottomStatusBar"
         and "[StatusMetricDetail]" in record.getMessage()
     ]
-    context_records = [record for record in records if "key=context" in record.getMessage()]
-    session_records = [record for record in records if "key=session" in record.getMessage()]
-    token_records = [record for record in records if "key=tokens" in record.getMessage()]
-    assert len(context_records) == 2
-    assert len(session_records) == 2
-    assert len(token_records) == 2
+    info_records = [record for record in records if record.levelno >= logging.INFO]
+    debug_records = [record for record in records if record.levelno == logging.DEBUG]
+    assert info_records == []
+    assert len(debug_records) == 2
+    first_debug = debug_records[0].getMessage()
+    assert "mode_config" in first_debug
+    assert "server_usage" in first_debug
+    assert "Лимит настройки (14 336) ≠ загруженному контексту (28 672)." in first_debug
+    assert "TTFT" in first_debug
+    assert "продюсера" in first_debug
+    assert "Источник кэша" in first_debug
+    assert "cache usage" in first_debug
 
-    first_context = context_records[0].getMessage()
-    assert "Источник лимита" in first_context
-    assert "mode_config" in first_context
-    assert "server_usage" in first_context
-    assert "estimate" in first_context
-    assert "Лимит настройки (14 336) ≠ загруженному контексту (28 672)." in first_context
-    assert "TTFT" in session_records[0].getMessage()
-    assert "продюсера" in session_records[0].getMessage()
-    assert "Источник кэша" in token_records[0].getMessage()
-    assert "cache usage" in token_records[0].getMessage()
+
+def test_metric_digest_logs_once_for_session_model_and_reload_events(status_window, caplog):
+    _win, bar = status_window(width=1280)
+    cache_a = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+    )
+    cache_b = build_cache_state(
+        session_id="sess-1",
+        model_id="model-b",
+        backend_kind="llama_server",
+        is_cloud=False,
+    )
+    context = ContextSnapshot(
+        session_id="sess-1",
+        turn_id="turn-1",
+        limit_tokens=14336,
+        limit_source="mode_config",
+        runtime_limit_tokens=14336,
+        used_tokens=2032,
+        reserved_output_tokens=4096,
+        source="server_usage",
+        breakdown_source="estimate",
+    )
+    with caplog.at_level(logging.INFO, logger="NeonRoute.BottomStatusBar"):
+        bar.telemetry_store.set_context(context)
+        base = replace(
+            bar.telemetry_store.snapshot(),
+            session_id="sess-1",
+            cache=cache_a,
+            revision=bar.telemetry_store.revision() + 100,
+        )
+        bar._metric_payloads(base)
+        caplog.clear()
+
+        # 1. Session switch.
+        session_b = replace(base, session_id="sess-2", revision=base.revision + 1)
+        bar._metric_payloads(session_b)
+        bar._metric_payloads(replace(session_b, revision=session_b.revision + 1))
+
+        # 2. Different model selected in the same session.
+        model_b = replace(session_b, cache=cache_b, revision=session_b.revision + 2)
+        bar._metric_payloads(model_b)
+        bar._metric_payloads(replace(model_b, revision=model_b.revision + 1))
+
+        # 3. Model restart/reload: context and cache are reset.
+        reloaded = replace(model_b, context=None, cache=None, revision=model_b.revision + 2)
+        bar._metric_payloads(reloaded)
+        bar._metric_payloads(replace(reloaded, revision=reloaded.revision + 1))
+
+    info_records = [
+        record
+        for record in caplog.records
+        if record.name == "NeonRoute.BottomStatusBar"
+        and record.levelno == logging.INFO
+        and "[StatusMetricDetail]" in record.getMessage()
+    ]
+    assert len(info_records) == 3
+    messages = [record.getMessage() for record in info_records]
+    assert "session=sess-2" in messages[0]
+    assert "model=model-a" in messages[0]
+    assert "model=model-b" in messages[1]
+    assert "context_limit=0" in messages[2]
+    assert "has_context=False" in messages[2]
 
 
 def test_open_popover_updates_from_revision_snapshot(status_window):
@@ -594,11 +670,41 @@ def test_bottom_bar_uses_compact_services_at_1280_and_full_at_1920(status_window
     app.processEvents()
     assert bar._compact is True
     assert bar.pill_lm.label.isVisible() is False
+    assert bar.pill_lm.dot.isVisible() is True
 
     win.resize(1920, 900)
     app.processEvents()
     assert bar._compact is False
     assert bar.pill_lm.label.isVisible() is True
+
+
+def test_service_badges_keep_readable_online_offline_and_cloud_labels(status_window):
+    _win, bar = status_window(width=1920)
+    pill = bar.pill_lm
+    assert pill.label.text() == "LLM Server (1234)"
+
+    pill.set_status(True, "Готов")
+    assert "#E2E8F0" in pill.label.styleSheet()
+    assert "Онлайн" in pill.toolTip()
+
+    pill.set_status(False, "Недоступен")
+    assert "#64748B" in pill.label.styleSheet()
+    assert "Офлайн" in pill.toolTip()
+
+    pill.apply_state(
+        ServiceStateSnapshot(
+            service_id="llm_server",
+            name="LLM Server",
+            port=1234,
+            online=True,
+            message="Cloud API: provider/model",
+            display_name="Cloud API (model)",
+            is_cloud=True,
+        )
+    )
+    assert pill.label.text() == "Cloud API (model)"
+    assert "#E2E8F0" in pill.label.styleSheet()
+    assert "Cloud API" in pill.toolTip()
 
 
 def test_fullscreen_hides_bar_and_closes_open_popover(qapp):

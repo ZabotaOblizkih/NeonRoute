@@ -1577,6 +1577,8 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     other_tokens=None,
                     breakdown_source="estimate",
                     captured_at=time.time(),
+                    model_id=str(active_model_id or ""),
+                    backend_kind=backend_kind,
                 )
                 turn_metrics = TurnMetrics(
                     session_id=telemetry_context.session_id,

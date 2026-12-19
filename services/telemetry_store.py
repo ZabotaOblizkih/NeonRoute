@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import weakref
 from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple
 
@@ -24,9 +25,12 @@ from services.telemetry import (
     SessionMetrics,
     TelemetrySnapshot,
     TurnMetrics,
+    model_ids_match,
 )
 
 logger = logging.getLogger("NeonRoute.TelemetryStore")
+_CONTEXT_STORES: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_CONTEXT_STORES_LOCK = threading.RLock()
 
 
 class TelemetryStore(QObject):
@@ -40,15 +44,19 @@ class TelemetryStore(QObject):
         self._lock = threading.RLock()
         self._revision = 0
         self._session_id: Optional[str] = None
+        self._active_session_model: str = ""
         self._hardware = HardwareSnapshot()
         self._session_metrics = SessionMetrics()
         self._last_turn: Optional[TurnMetrics] = None
         self._context: Optional[ContextSnapshot] = None
+        self._context_cache: Dict[str, ContextSnapshot] = {}
         self._cache_by_key: Dict[Tuple[str, str, str], CacheState] = {}
         self._cache: Optional[CacheState] = None
         self._service_store = service_state_store or ServiceStateStore(parent=self)
         self._services = self._service_store.snapshots()
         self._service_store.snapshot_changed.connect(self._on_service_snapshot_changed)
+        with _CONTEXT_STORES_LOCK:
+            _CONTEXT_STORES.add(self)
 
     @property
     def service_state_store(self) -> ServiceStateStore:
@@ -74,11 +82,199 @@ class TelemetryStore(QObject):
     # ------------------------------------------------------------------
     # Session binding / persistence
     # ------------------------------------------------------------------
+    @classmethod
+    def forget_session(cls, session_id: str) -> None:
+        """Drop per-session context/cache state from every live telemetry store."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        with _CONTEXT_STORES_LOCK:
+            stores = list(_CONTEXT_STORES)
+        for store in stores:
+            try:
+                store._forget_session(sid)
+            except Exception as exc:
+                logger.debug("[TelemetryStore] forget_session failed: %s", exc)
+
+    def _forget_session(self, session_id: str) -> None:
+        with self._lock:
+            self._context_cache.pop(session_id, None)
+            for key in [k for k in self._cache_by_key if k[0] == session_id]:
+                self._cache_by_key.pop(key, None)
+            if self._session_id != session_id:
+                return
+            self._session_id = None
+            self._active_session_model = ""
+            self._session_metrics = SessionMetrics()
+            self._last_turn = None
+            self._context = None
+            self._cache = None
+            self._cache_by_key.clear()
+        self._publish()
+
+    def _stash_current_context_locked(self) -> None:
+        """Keep the outgoing session's valid runtime context for switch-back."""
+        sid = self._session_id
+        if not sid:
+            return
+        if self._context is not None:
+            self._context_cache[sid] = self._context
+        else:
+            self._context_cache.pop(sid, None)
+
+    @staticmethod
+    def _resolve_session_mode(session: Optional[Dict[str, Any]]) -> str:
+        """Resolve the mode key used by ``resolve_session_model``."""
+        if not isinstance(session, dict):
+            return "assistant"
+        raw_mode = str(session.get("mode") or "assistant").strip().lower()
+        raw_type = str(session.get("type") or "").strip().lower()
+        if raw_type == "engineering" or raw_mode in ("engineer", "engineering"):
+            return "engineer"
+        if raw_mode in ("rp", "roleplay"):
+            return "roleplay"
+        return "assistant"
+
+    @classmethod
+    def _effective_session_model(
+        cls,
+        session: Optional[Dict[str, Any]],
+        *,
+        mode: Optional[str] = None,
+    ) -> str:
+        """Return the model the session will actually use for the next turn.
+
+        A per-chat custom override wins; otherwise the mode default from the
+        live config is authoritative and the stored ``session["model_id"]`` is
+        only a legacy display hint.  Falls back to that stored value when
+        config resolution is unavailable.
+        """
+        if not isinstance(session, dict):
+            return ""
+        raw_model = str(session.get("model_id") or "").strip()
+        try:
+            from utils.config_manager import ConfigManager, resolve_session_model
+
+            resolved = str(
+                resolve_session_model(
+                    session,
+                    mode=mode or cls._resolve_session_mode(session),
+                    cfg=ConfigManager.load_config() or {},
+                    fallback_model=raw_model,
+                )
+                or ""
+            ).strip()
+            if resolved:
+                return resolved
+        except Exception:
+            pass
+        return raw_model
+
+    @staticmethod
+    def _context_matches_provenance(
+        context: Optional[ContextSnapshot],
+        session_id: Optional[str],
+        metrics: SessionMetrics,
+        *,
+        session_model: str = "",
+    ) -> bool:
+        if not isinstance(context, ContextSnapshot):
+            return False
+        effective_sid = str(session_id or "").strip()
+        if effective_sid and context.session_id and str(context.session_id) != effective_sid:
+            return False
+        if (
+            effective_sid
+            and metrics.session_id
+            and str(metrics.session_id) != effective_sid
+        ):
+            return False
+        if int(context.context_epoch or 0) != int(metrics.context_epoch or 0):
+            return False
+
+        last_turn = metrics.last_turn
+        context_model = str(context.model_id or "").strip()
+        if not context_model and last_turn is not None and last_turn.model_id:
+            context_model = str(last_turn.model_id).strip()
+        active_model = str(session_model or "").strip()
+        if not active_model and last_turn is not None and last_turn.model_id:
+            active_model = str(last_turn.model_id).strip()
+        if active_model and context_model and not model_ids_match(active_model, context_model):
+            return False
+        if (
+            last_turn is not None
+            and last_turn.model_id
+            and context_model
+            and not model_ids_match(last_turn.model_id, context_model)
+        ):
+            return False
+
+        context_backend = str(context.backend_kind or "").strip().lower()
+        last_backend = (
+            str(last_turn.backend_kind or "").strip().lower()
+            if last_turn is not None
+            else ""
+        )
+        if (
+            context_backend
+            and context_backend != "unknown"
+            and last_backend
+            and last_backend != "unknown"
+            and context_backend != last_backend
+        ):
+            return False
+        if active_model and context_backend and context_backend != "unknown":
+            try:
+                from utils.config_manager import is_cloud_model_ref
+
+                cloud_model = bool(is_cloud_model_ref(active_model))
+            except Exception:
+                cloud_model = False
+            if cloud_model and context_backend != "cloud":
+                return False
+            if not cloud_model and context_backend == "cloud":
+                return False
+        return True
+
+    def _resolve_context_for_session_locked(
+        self,
+        session: Dict[str, Any],
+        metrics: SessionMetrics,
+        session_id: str,
+    ) -> Optional[ContextSnapshot]:
+        session_model = self._effective_session_model(session)
+        candidates = []
+        cached = self._context_cache.get(session_id) if session_id else None
+        if cached is not None:
+            candidates.append(cached)
+        if metrics.last_context is not None:
+            candidates.append(metrics.last_context)
+        valid = [
+            candidate
+            for candidate in candidates
+            if self._context_matches_provenance(
+                candidate,
+                session_id,
+                metrics,
+                session_model=session_model,
+            )
+        ]
+        if not valid:
+            if session_id:
+                self._context_cache.pop(session_id, None)
+            return None
+        selected = max(valid, key=lambda item: float(item.captured_at or 0.0))
+        if session_id:
+            self._context_cache[session_id] = selected
+        return selected
+
     def bind_session(self, session: Optional[Dict[str, Any]]) -> None:
         """Loads the persisted SessionMetrics block when the active chat changes."""
         if session is None or not isinstance(session, dict):
             with self._lock:
+                self._stash_current_context_locked()
                 self._session_id = None
+                self._active_session_model = ""
                 self._session_metrics = SessionMetrics()
                 self._last_turn = None
                 self._context = None
@@ -89,11 +285,24 @@ class TelemetryStore(QObject):
 
         session_id = str(session.get("id") or "")
         metrics = SessionMetrics.from_dict(session.get("metrics"), session_id=session_id)
+        session_mode = self._resolve_session_mode(session)
         with self._lock:
+            self._stash_current_context_locked()
             self._session_id = session_id or None
-            self._session_metrics = metrics
+            self._active_session_model = self._effective_session_model(
+                session,
+                mode=session_mode,
+            )
             self._last_turn = metrics.last_turn
-            self._context = metrics.last_context
+            context = self._resolve_context_for_session_locked(
+                session,
+                metrics,
+                session_id,
+            )
+            if context is not metrics.last_context:
+                metrics = replace(metrics, last_context=context)
+            self._session_metrics = metrics
+            self._context = context
             # KV-slot 0 is shared between chats; never show another chat's cache rate.
             self._cache = None
             self._cache_by_key.clear()
@@ -128,12 +337,34 @@ class TelemetryStore(QObject):
                 # The user switched chats while a background task was finishing; persist only.
                 return updated
             if updated is not None:
-                self._session_metrics = updated
+                metrics = updated
             else:
-                self._session_metrics = self._session_metrics.add_turn(turn)
-            self._last_turn = turn
-            if turn.context is not None:
-                self._context = turn.context
+                metrics = self._session_metrics.add_turn(turn)
+            session_model = self._active_session_model or str(turn.model_id or "").strip()
+            context = metrics.last_context
+            if context is not None and not self._context_matches_provenance(
+                context,
+                self._session_id,
+                metrics,
+                session_model=session_model,
+            ):
+                context = None
+            if context is None and metrics.last_turn is not None and metrics.last_turn.context is not None:
+                metrics = replace(
+                    metrics,
+                    last_context=None,
+                    last_turn=replace(metrics.last_turn, context=None),
+                )
+            elif context is not metrics.last_context:
+                metrics = replace(metrics, last_context=context)
+            self._session_metrics = metrics
+            self._last_turn = metrics.last_turn
+            self._context = context
+            if self._session_id:
+                if context is not None:
+                    self._context_cache[self._session_id] = context
+                else:
+                    self._context_cache.pop(self._session_id, None)
             if turn.cache is not None and turn.cache.session_id == self._session_id:
                 self._cache_by_key[turn.cache.key] = turn.cache
                 self._cache = turn.cache
@@ -142,23 +373,75 @@ class TelemetryStore(QObject):
 
     def set_context(self, context: Optional[ContextSnapshot]) -> None:
         with self._lock:
+            if (
+                context is not None
+                and self._session_id
+                and context.session_id
+                and str(context.session_id) != self._session_id
+            ):
+                logger.warning(
+                    "[TelemetryStore] Ignored context for another session: active=%s context=%s",
+                    self._session_id,
+                    context.session_id,
+                )
+                return
             self._context = context
+            if self._session_id:
+                if context is not None:
+                    if (
+                        not context.session_id
+                        or str(context.session_id) == self._session_id
+                    ):
+                        self._context_cache[self._session_id] = context
+                    else:
+                        self._context_cache.pop(self._session_id, None)
+                else:
+                    self._context_cache.pop(self._session_id, None)
         self._publish()
 
-    def invalidate_context(self, reason: str = "context_invalidated") -> None:
-        """Drop the current context snapshot and its persisted session mirror."""
+    def invalidate_context(
+        self,
+        reason: str = "context_invalidated",
+        session_id: Optional[str] = None,
+    ) -> None:
+        """Invalidate one session context in memory and in its persisted metrics."""
+        invalidated_at = time.time()
         with self._lock:
-            self._context = None
-            last_turn = self._session_metrics.last_turn
-            if last_turn is not None and last_turn.context is not None:
-                self._session_metrics = replace(
-                    self._session_metrics,
-                    last_turn=replace(last_turn, context=None),
+            target_sid = str(
+                session_id
+                or self._session_id
+                or (self._context.session_id if self._context is not None else "")
+                or ""
+            ).strip()
+            if target_sid:
+                self._context_cache.pop(target_sid, None)
+            target_is_active = (
+                not target_sid
+                or self._session_id is None
+                or target_sid == self._session_id
+            )
+            if target_is_active:
+                self._context = None
+                self._session_metrics = self._session_metrics.invalidate_context(
+                    at=invalidated_at
                 )
-            if self._session_metrics.last_context is not None:
-                self._session_metrics = replace(self._session_metrics, last_context=None)
-            if self._last_turn is not None and self._last_turn.context is not None:
-                self._last_turn = replace(self._last_turn, context=None)
+                self._last_turn = self._session_metrics.last_turn
+                if self._session_id:
+                    self._context_cache.pop(self._session_id, None)
+        if target_sid:
+            try:
+                from services.session_manager import SessionManager
+
+                SessionManager.invalidate_session_context(
+                    target_sid,
+                    reason=reason,
+                    invalidated_at=invalidated_at,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "[TelemetryStore] Persisted context invalidation failed: %s",
+                    exc,
+                )
         logger.debug("[TelemetryStore] Context invalidated (reason=%s)", reason)
         self._publish()
 

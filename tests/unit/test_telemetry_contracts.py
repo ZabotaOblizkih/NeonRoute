@@ -26,11 +26,16 @@ def _session_metrics(session_id: str) -> SessionMetrics:
     return SessionMetrics(session_id=session_id)
 
 
-def _turn(session_id: str = "sess-1", *, service: bool = False) -> TurnMetrics:
+def _turn(
+    session_id: str = "sess-1",
+    *,
+    service: bool = False,
+    model_id: str = "model-a",
+) -> TurnMetrics:
     now = time.time()
     cache = build_cache_state(
         session_id=session_id,
-        model_id="model-a",
+        model_id=model_id,
         backend_kind="llama_server",
         is_cloud=False,
         cache_n=80,
@@ -45,7 +50,7 @@ def _turn(session_id: str = "sess-1", *, service: bool = False) -> TurnMetrics:
         request_id="req-1",
         purpose="dialog",
         is_service=service,
-        model_id="model-a",
+        model_id=model_id,
         backend_kind="llama_server",
         started_at=now - 1,
         finished_at=now,
@@ -71,6 +76,45 @@ def _turn(session_id: str = "sess-1", *, service: bool = False) -> TurnMetrics:
         ),
         steps=1,
     )
+
+
+@pytest.fixture
+def isolated_session_storage(tmp_path, monkeypatch):
+    import config
+    import services.session_manager as sm
+
+    monkeypatch.setattr(sm, "HISTORY_DIR", tmp_path / "history")
+    monkeypatch.setattr(sm, "OUTPUTS_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(sm, "CHARACTERS_DIR", tmp_path / "characters", raising=False)
+    monkeypatch.setattr(config, "OUTPUTS_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path / "workspace")
+    monkeypatch.setattr(config, "AUDIO_DIR", tmp_path / "audio")
+    monkeypatch.setattr(
+        "utils.config_manager.ConfigManager.load_config",
+        staticmethod(lambda: {"cloud_api": {"enabled": False}}),
+    )
+    sm.SessionManager._sessions_cache.clear()
+    sm.SessionManager.set_active_session(None)
+    try:
+        yield tmp_path
+    finally:
+        sm.SessionManager._sessions_cache.clear()
+        sm.SessionManager.set_active_session(None)
+
+
+def _create_context_session(mode: str = "assistant", model_id: str = "model-a") -> dict:
+    from services.session_manager import SessionManager
+
+    session = SessionManager.create_session(
+        mode=mode,
+        title=f"Context {mode}",
+        model_id=model_id,
+    )
+    SessionManager.save_session(session)
+    SessionManager.record_turn_metrics(_turn(session["id"], model_id=model_id))
+    loaded = SessionManager.load_session(session["id"])
+    assert loaded is not None
+    return loaded
 
 
 def test_cache_state_source_is_optional_and_never_fake_zero():
@@ -431,27 +475,32 @@ def test_store_invalidate_context_clears_snapshot_and_session_mirror():
     assert snap.revision > before.revision
 
 
-def test_mode_transition_invalidates_context(monkeypatch):
+def test_mode_transition_restores_target_context_and_preserves_switch_back_cache(monkeypatch):
     from types import SimpleNamespace
 
     from services.mode_coordinator import AppMode, ModeCoordinator
 
+    old_session = {
+        "id": "sess-old",
+        "mode": "assistant",
+        "model_id": "model-a",
+        "metrics": _session_metrics("sess-old").add_turn(_turn("sess-old")).to_dict(),
+    }
+    target_session = {
+        "id": "sess-roleplay",
+        "mode": "roleplay",
+        "model_id": "model-a",
+        "metrics": _session_metrics("sess-roleplay").add_turn(_turn("sess-roleplay")).to_dict(),
+    }
     store = TelemetryStore(ServiceStateStore())
-    store.set_context(
-        ContextSnapshot(
-            session_id="s1",
-            turn_id="turn-1",
-            limit_tokens=14336,
-            limit_source="mode_config",
-            used_tokens=100,
-            source="estimate",
-        )
-    )
+    store.bind_session(old_session)
+    store.bind_session(target_session)
+    store.bind_session(old_session)
     mw = SimpleNamespace(
         current_mode="assistant",
         _is_switching_session=False,
         chat_history=[],
-        current_session=None,
+        current_session=old_session,
         telemetry_store=store,
     )
     coordinator = ModeCoordinator(mw)
@@ -460,16 +509,26 @@ def test_mode_transition_invalidates_context(monkeypatch):
     monkeypatch.setattr(
         coordinator,
         "_find_latest_session_for_mode",
-        lambda mode: {"id": "sess-roleplay", "mode": "roleplay", "chat_history": []},
+        lambda mode: target_session,
     )
-    monkeypatch.setattr(
-        coordinator,
-        "_mount_session",
-        lambda target_mode, session_data, is_new=False: None,
-    )
+
+    def _mount_session(_target_mode, session_data, is_new=False):
+        mw.current_session = session_data
+        store.bind_session(session_data)
+
+    monkeypatch.setattr(coordinator, "_mount_session", _mount_session)
     assert coordinator.transition_to(AppMode.ROLEPLAY) is True
-    assert store.snapshot().context is None
-    assert store.snapshot().session.last_context is None
+    snap = store.snapshot()
+    assert snap.session_id == "sess-roleplay"
+    assert snap.context is not None
+    assert snap.context.session_id == "sess-roleplay"
+    assert snap.session.last_context is not None
+
+    store.bind_session(old_session)
+    restored = store.snapshot()
+    assert restored.session_id == "sess-old"
+    assert restored.context is not None
+    assert restored.context.session_id == "sess-old"
 
 
 def test_model_switch_invalidates_context():
@@ -522,8 +581,10 @@ def test_notification_presenter_routes_to_channels():
     presenter.notify("⚠️ Ошибка доступа", 3000)
     presenter.notify("⏳ Запуск сервера", 0)
     presenter.notify("Служебная заметка", 3000)
-    assert [item[0] for item in dispatched] == ["toast", "header", "log"]
-    assert len(toasts) == 1
+    presenter.notify("Профиль обновлён", 3000)
+    assert [item[0] for item in dispatched] == ["toast", "header", "log", "toast"]
+    assert dispatched[-1] == ("toast", "success", "Профиль обновлён")
+    assert len(toasts) == 2
 
 
 def test_legacy_status_adapter_still_accepts_qt_show_message_signature():
@@ -582,6 +643,369 @@ def test_session_metrics_persist_across_reload(tmp_path, monkeypatch):
     finally:
         SessionManager.set_active_session(None)
         SessionManager._sessions_cache.clear()
+
+
+def test_restart_same_session_restores_context_and_tokens(isolated_session_storage):
+    import services.session_manager as sm
+    from services.session_manager import SessionManager
+
+    session = _create_context_session(mode="assistant", model_id="model-a")
+    sid = session["id"]
+
+    # Simulate a fresh process: only the persisted session remains.
+    sm.SessionManager._sessions_cache.clear()
+    sm.SessionManager.set_active_session(None)
+    loaded = SessionManager.load_session(sid)
+    assert loaded is not None
+
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(loaded)
+    snap = store.snapshot()
+    assert snap.session_id == sid
+    assert snap.context is not None
+    assert snap.context.session_id == sid
+    assert snap.context.model_id == "model-a"
+    assert snap.context.backend_kind == "llama_server"
+    assert snap.session.total_tokens == 150
+    assert snap.session.last_context is not None
+    assert snap.session.last_context.limit_tokens == 28000
+
+
+def test_session_switch_restores_each_context_without_cross_session_leak(isolated_session_storage):
+    from services.session_manager import SessionManager
+
+    session_a = _create_context_session(mode="assistant", model_id="model-a")
+    session_b = _create_context_session(mode="roleplay", model_id="model-a")
+    store = TelemetryStore(ServiceStateStore())
+
+    store.bind_session(session_a)
+    snap_a = store.snapshot()
+    assert snap_a.session_id == session_a["id"]
+    assert snap_a.context is not None
+    assert snap_a.context.session_id == session_a["id"]
+
+    store.bind_session(session_b)
+    snap_b = store.snapshot()
+    assert snap_b.session_id == session_b["id"]
+    assert snap_b.context is not None
+    assert snap_b.context.session_id == session_b["id"]
+    assert snap_b.context.session_id != session_a["id"]
+    assert snap_b.session.total_tokens == 150
+
+    # Switching back restores the cached target context instead of dropping it.
+    store.bind_session(SessionManager.load_session(session_a["id"]))
+    snap_back = store.snapshot()
+    assert snap_back.session_id == session_a["id"]
+    assert snap_back.context is not None
+    assert snap_back.context.session_id == session_a["id"]
+    assert snap_back.context.session_id != session_b["id"]
+    assert set(store._context_cache) == {session_a["id"], session_b["id"]}
+
+
+def test_model_switch_invalidates_active_context_and_accepts_only_new_model_context(
+    isolated_session_storage,
+):
+    import services.session_manager as sm
+    from services.session_manager import SessionManager
+
+    session = _create_context_session(mode="assistant", model_id="model-a")
+    sid = session["id"]
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(session)
+    assert store.snapshot().context is not None
+
+    # Even before explicit invalidation, context from model-a must not be
+    # presented for a session that now uses model-b.
+    stale_view = dict(session)
+    stale_view["model_id"] = "model-b"
+    store.bind_session(stale_view)
+    assert store.snapshot().context is None
+
+    store.bind_session(session)
+    assert store.snapshot().context is not None
+    session["model_id"] = "model-b"
+    store.invalidate_context("model_changed")
+    assert store.snapshot().context is None
+
+    reloaded = SessionManager.load_session(sid)
+    assert reloaded is not None
+    persisted_metrics = SessionMetrics.from_dict(reloaded.get("metrics"), session_id=sid)
+    assert persisted_metrics.last_context is None
+    assert persisted_metrics.context_invalidated_at is not None
+
+    fresh_store = TelemetryStore(ServiceStateStore())
+    fresh_store.bind_session(reloaded)
+    assert fresh_store.snapshot().context is None
+
+    new_turn = _turn(sid, model_id="model-b")
+    updated = SessionManager.record_turn_metrics(new_turn)
+    assert updated is not None
+    assert updated.last_context is not None
+    assert updated.last_context.model_id == "model-b"
+    assert updated.context_epoch == persisted_metrics.context_epoch
+
+    sm.SessionManager._sessions_cache.clear()
+    sm.SessionManager.set_active_session(None)
+    fresh_store.bind_session(SessionManager.load_session(sid))
+    snap = fresh_store.snapshot()
+    assert snap.context is not None
+    assert snap.context.model_id == "model-b"
+    assert snap.context.session_id == sid
+
+
+def test_short_session_model_keeps_full_context_across_reload(
+    isolated_session_storage,
+    monkeypatch,
+):
+    import services.session_manager as sm
+    from services.session_manager import SessionManager
+    from dataclasses import replace
+
+    short_model = "gemma-4-12B-it-uncensored-heretic.IQ4_XS"
+    full_model = (
+        "gemma-4-12b-vision-it-uncensored/"
+        "gemma-4-12B-it-uncensored-heretic.IQ4_XS.gguf"
+    )
+    monkeypatch.setattr(
+        "utils.config_manager.ConfigManager.load_config",
+        staticmethod(
+            lambda: {
+                "assistant_model_name": full_model,
+                "cloud_api": {"enabled": False},
+            }
+        ),
+    )
+    session = SessionManager.create_session(
+        mode="assistant",
+        title="Short and full model id",
+        model_id=short_model,
+    )
+    sid = session["id"]
+    SessionManager.save_session(session)
+
+    turn = _turn(sid, model_id=full_model)
+    turn = replace(
+        turn,
+        context=replace(
+            turn.context,
+            model_id=full_model,
+            backend_kind="llama_server",
+        ),
+    )
+    updated = SessionManager.record_turn_metrics(turn)
+    assert updated is not None
+    assert updated.last_context is not None
+    assert updated.last_context.model_id == full_model
+    assert updated.last_turn is not None
+    assert updated.last_turn.context is not None
+    assert updated.total_prompt_tokens == 100
+
+    # Fresh process: only the persisted session remains.
+    sm.SessionManager._sessions_cache.clear()
+    sm.SessionManager.set_active_session(None)
+    loaded = SessionManager.load_session(sid)
+    assert loaded is not None
+    assert loaded["model_id"] == short_model
+    restored = SessionMetrics.from_dict(loaded.get("metrics"), session_id=sid)
+    assert restored.last_context is not None
+    assert restored.last_context.model_id == full_model
+
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(loaded)
+    assert store._active_session_model == full_model
+    snap = store.snapshot()
+    assert snap.context is not None
+    assert snap.context.session_id == sid
+    assert snap.context.model_id == full_model
+    assert snap.session.last_context is not None
+
+
+def test_session_switch_restores_short_model_context_without_cross_leak(
+    isolated_session_storage,
+):
+    import services.session_manager as sm
+    from services.session_manager import SessionManager
+    from dataclasses import replace
+
+    pairs = [
+        ("alpha", "dir/alpha.gguf", "assistant"),
+        ("beta", "other/SubDir/beta.gguf", "roleplay"),
+    ]
+    created = []
+    for short_model, full_model, mode in pairs:
+        session = SessionManager.create_session(
+            mode=mode,
+            title=f"Switch {mode}",
+            model_id=short_model,
+        )
+        sid = session["id"]
+        SessionManager.save_session(session)
+        turn = _turn(sid, model_id=full_model)
+        turn = replace(
+            turn,
+            context=replace(
+                turn.context,
+                model_id=full_model,
+                backend_kind="llama_server",
+            ),
+        )
+        updated = SessionManager.record_turn_metrics(turn)
+        assert updated is not None
+        assert updated.last_context is not None
+        created.append((sid, full_model))
+
+    sm.SessionManager._sessions_cache.clear()
+    sm.SessionManager.set_active_session(None)
+    loaded_a = SessionManager.load_session(created[0][0])
+    loaded_b = SessionManager.load_session(created[1][0])
+    assert loaded_a is not None and loaded_b is not None
+
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(loaded_a)
+    snap_a = store.snapshot()
+    assert snap_a.context is not None
+    assert snap_a.context.session_id == created[0][0]
+    assert snap_a.context.model_id == created[0][1]
+
+    store.bind_session(loaded_b)
+    snap_b = store.snapshot()
+    assert snap_b.context is not None
+    assert snap_b.context.session_id == created[1][0]
+    assert snap_b.context.model_id == created[1][1]
+
+    store.bind_session(loaded_a)
+    snap_back = store.snapshot()
+    assert snap_back.context is not None
+    assert snap_back.context.session_id == created[0][0]
+    assert snap_back.context.model_id == created[0][1]
+
+
+def test_custom_model_mismatch_still_drops_context_and_keeps_tokens_cache(
+    isolated_session_storage,
+    monkeypatch,
+):
+    from services.session_manager import SessionManager
+
+    session = SessionManager.create_session(
+        mode="assistant",
+        title="Explicit model guard",
+        model_id="model-a",
+        is_custom_model=True,
+    )
+    sid = session["id"]
+    SessionManager.save_session(session)
+    updated = SessionManager.record_turn_metrics(_turn(sid, model_id="model-b"))
+    assert updated is not None
+    assert updated.last_context is None
+    assert updated.last_turn is not None
+    assert updated.last_turn.context is None
+    assert updated.last_turn.cache is not None
+    assert updated.total_prompt_tokens == 100
+    assert updated.total_completion_tokens == 50
+
+    # The live store guard mirrors the explicit custom-model rule when the
+    # persistence layer is bypassed.
+    live_session = SessionManager.create_session(
+        mode="assistant",
+        title="Explicit model guard live",
+        model_id="model-a",
+        is_custom_model=True,
+    )
+    live_sid = live_session["id"]
+    SessionManager.save_session(live_session)
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(live_session)
+    assert store._active_session_model == "model-a"
+    monkeypatch.setattr(
+        SessionManager,
+        "record_turn_metrics",
+        staticmethod(
+            lambda turn_obj: SessionMetrics.from_dict(
+                live_session.get("metrics"),
+                session_id=live_sid,
+            ).add_turn(turn_obj)
+        ),
+    )
+    store.record_turn_metrics(_turn(live_sid, model_id="model-b"))
+    snap = store.snapshot()
+    assert snap.context is None
+    assert snap.session.last_context is None
+    assert snap.cache is not None
+    assert snap.cache.hit_rate == pytest.approx(0.8)
+
+
+def test_model_invalidation_preserves_other_session_context_cache(isolated_session_storage):
+    from services.session_manager import SessionManager
+
+    session_a = _create_context_session(mode="assistant", model_id="model-a")
+    session_b = _create_context_session(mode="roleplay", model_id="model-a")
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(session_a)
+    store.bind_session(session_b)
+    store.bind_session(session_a)
+    assert session_a["id"] in store._context_cache
+    assert session_b["id"] in store._context_cache
+
+    store.invalidate_context("model_changed")
+    assert store.snapshot().context is None
+    assert session_a["id"] not in store._context_cache
+    assert session_b["id"] in store._context_cache
+
+    store.bind_session(SessionManager.load_session(session_b["id"]))
+    snap_b = store.snapshot()
+    assert snap_b.session_id == session_b["id"]
+    assert snap_b.context is not None
+    assert snap_b.context.session_id == session_b["id"]
+
+    store.bind_session(SessionManager.load_session(session_a["id"]))
+    assert store.snapshot().context is None
+    loaded_b = SessionManager.load_session(session_b["id"])
+    assert SessionMetrics.from_dict(loaded_b.get("metrics"), session_id=session_b["id"]).last_context is not None
+
+
+def test_delete_session_clears_context_caches_and_blocks_late_background_turns(
+    isolated_session_storage,
+):
+    import services.session_manager as sm
+    from services.session_manager import SessionManager
+
+    active = _create_context_session(mode="assistant", model_id="model-a")
+    inactive = _create_context_session(mode="roleplay", model_id="model-a")
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(active)
+    store.bind_session(inactive)
+    store.bind_session(active)
+    assert active["id"] in store._context_cache
+    assert inactive["id"] in store._context_cache
+
+    # Deleting an inactive session removes only its cached context.
+    assert SessionManager.delete_session(inactive["id"]) is True
+    assert inactive["id"] not in store._context_cache
+    assert store.snapshot().session_id == active["id"]
+    assert store.snapshot().context is not None
+    assert store.snapshot().context.session_id == active["id"]
+    assert SessionManager.load_session(inactive["id"]) is None
+
+    # A late turn from the deleted inactive chat must not resurrect it or touch
+    # the active chat's context.
+    store.record_turn_metrics(_turn(inactive["id"], model_id="model-a"))
+    assert not (sm.HISTORY_DIR / f"chat_{inactive['id']}.json").exists()
+    assert store.snapshot().session_id == active["id"]
+    assert store.snapshot().context is not None
+    assert store.snapshot().context.session_id == active["id"]
+
+    # Direct service deletion of the active session also clears live telemetry.
+    assert SessionManager.delete_session(active["id"]) is True
+    snap = store.snapshot()
+    assert snap.session_id is None
+    assert snap.context is None
+    assert store._context_cache == {}
+    assert active["id"] not in sm.SessionManager._sessions_cache
+
+    store.record_turn_metrics(_turn(active["id"], model_id="model-a"))
+    assert not (sm.HISTORY_DIR / f"chat_{active['id']}.json").exists()
+    assert SessionManager.load_session(active["id"]) is None
+    assert store.snapshot().context is None
 
 
 def test_lm_client_emits_telemetry_only_for_correlated_user_turns(monkeypatch):

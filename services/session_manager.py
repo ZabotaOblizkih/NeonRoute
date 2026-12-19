@@ -13,6 +13,7 @@ import uuid
 import sqlite3
 import logging
 import threading
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Union
@@ -30,7 +31,7 @@ from services.tavern_parser import CharacterCard, TavernParser
 from services.memory_db import memory_db
 from services.rp_cast_manager import RPCastManager
 from services.token_budget_manager import TokenBudgetManager
-from services.telemetry import SessionMetrics, TurnMetrics
+from services.telemetry import SessionMetrics, TurnMetrics, model_ids_match
 
 logger = logging.getLogger("NeonRoute.SessionManager")
 
@@ -709,6 +710,39 @@ class SessionManager:
                     pass
 
     @staticmethod
+    def _find_session_for_metrics_locked(session_id: str) -> Optional[Dict[str, Any]]:
+        """Locate the live/cached/on-disk session object while holding _metrics_lock."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        session: Optional[Dict[str, Any]] = None
+        current = SessionManager._current_session
+        if isinstance(current, dict) and str(current.get("id") or "") == sid:
+            session = current
+        if session is None:
+            cached = SessionManager._sessions_cache.get(sid)
+            if isinstance(cached, dict):
+                session = cached
+        if session is None:
+            # Read the mirror directly instead of load_session(): a late background
+            # task must not change SessionManager._current_session.
+            for path in (
+                HISTORY_DIR / f"chat_{sid}.json",
+                SessionManager.get_session_dir(sid) / "session.json",
+            ):
+                try:
+                    if path.exists():
+                        with open(path, "r", encoding="utf-8") as f:
+                            loaded = json.load(f)
+                        if isinstance(loaded, dict) and str(loaded.get("id") or sid) == sid:
+                            session = loaded
+                            SessionManager._sessions_cache[sid] = loaded
+                            break
+                except Exception as read_exc:
+                    logger.debug("[SessionManager] metrics read skipped %s: %s", path, read_exc)
+        return session
+
+    @staticmethod
     def record_turn_metrics(turn: TurnMetrics) -> Optional[SessionMetrics]:
         """
         Обновляет compact-блок metrics в сессии и атомарно сохраняет её.
@@ -723,42 +757,66 @@ class SessionManager:
 
         sid = str(turn.session_id)
         with SessionManager._metrics_lock:
-            session: Optional[Dict[str, Any]] = None
-            current = SessionManager._current_session
-            if isinstance(current, dict) and str(current.get("id") or "") == sid:
-                session = current
-            if session is None:
-                cached = SessionManager._sessions_cache.get(sid)
-                if isinstance(cached, dict):
-                    session = cached
-            if session is None:
-                # Read the mirror directly instead of load_session(): a late background
-                # task must not change SessionManager._current_session.
-                for path in (
-                    HISTORY_DIR / f"chat_{sid}.json",
-                    SessionManager.get_session_dir(sid) / "session.json",
-                ):
-                    try:
-                        if path.exists():
-                            with open(path, "r", encoding="utf-8") as f:
-                                loaded = json.load(f)
-                            if isinstance(loaded, dict) and str(loaded.get("id") or sid) == sid:
-                                session = loaded
-                                SessionManager._sessions_cache[sid] = loaded
-                                break
-                    except Exception as read_exc:
-                        logger.debug("[SessionManager] metrics read skipped %s: %s", path, read_exc)
+            session = SessionManager._find_session_for_metrics_locked(sid)
             if session is None:
                 logger.warning("[SessionManager] Не найдена сессия %s для сохранения metrics", sid)
                 return None
 
             current_metrics = SessionMetrics.from_dict(session.get("metrics"), session_id=sid)
-            updated = current_metrics.add_turn(turn)
+            effective_turn = turn
+            if effective_turn.context is not None:
+                context_sid = str(effective_turn.context.session_id or "").strip()
+                if context_sid and context_sid != sid:
+                    effective_turn = replace(effective_turn, context=None)
+            # A stale short/default model_id on the session is not proof that
+            # the model changed: only an explicit per-chat override owns the
+            # model identity and may reject a mismatching context snapshot.
+            is_custom_model = bool(session.get("is_custom_model", False))
+            session_model = str(session.get("model_id") or "").strip()
+            if (
+                effective_turn.context is not None
+                and is_custom_model
+                and session_model
+            ):
+                context_model = str(
+                    effective_turn.context.model_id
+                    or effective_turn.model_id
+                    or ""
+                ).strip()
+                if context_model and not model_ids_match(context_model, session_model):
+                    effective_turn = replace(effective_turn, context=None)
+            updated = current_metrics.add_turn(effective_turn)
             if updated is current_metrics:
                 logger.debug("[SessionManager] metrics turn ignored (session mismatch or service)")
                 return current_metrics
             session["metrics"] = updated.to_dict()
             SessionManager.save_session(session)
+            return updated
+
+    @staticmethod
+    def invalidate_session_context(
+        session_id: str,
+        *,
+        reason: str = "",
+        invalidated_at: Optional[float] = None,
+    ) -> Optional[SessionMetrics]:
+        """Persist context invalidation for one session so it cannot resurrect on reload."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with SessionManager._metrics_lock:
+            session = SessionManager._find_session_for_metrics_locked(sid)
+            if session is None:
+                return None
+            current_metrics = SessionMetrics.from_dict(session.get("metrics"), session_id=sid)
+            updated = current_metrics.invalidate_context(at=invalidated_at)
+            session["metrics"] = updated.to_dict()
+            SessionManager.save_session(session)
+            logger.debug(
+                "[SessionManager] Context invalidated for session %s (reason=%s)",
+                sid,
+                reason,
+            )
             return updated
 
     @staticmethod
@@ -1274,12 +1332,29 @@ class SessionManager:
                     pass
 
         try:
-            SessionManager._sessions_cache.pop(sid, None)
+            with SessionManager._metrics_lock:
+                SessionManager._sessions_cache.pop(sid, None)
+                current = SessionManager._current_session
+                if (
+                    isinstance(current, dict)
+                    and str(current.get("id") or "") == sid
+                ):
+                    SessionManager._current_session = None
             SessionManager._delete_session_from_sqlite(sid)
+        except Exception as e:
+            logger.debug(f"[Cleanup] Ошибка очистки памяти сессии {sid}: {e}")
+
+        try:
             from services.memory_db import memory_db
             memory_db.clear_rp_session_memory(sid)
         except Exception as e:
-            logger.debug(f"[Cleanup] Ошибка очистки памяти сессии {sid}: {e}")
+            logger.debug(f"[Cleanup] Ошибка очистки RP-памяти сессии {sid}: {e}")
+
+        try:
+            from services.telemetry_store import TelemetryStore
+            TelemetryStore.forget_session(sid)
+        except Exception as e:
+            logger.debug(f"[Cleanup] Ошибка очистки telemetry-кэша сессии {sid}: {e}")
 
         return success
 

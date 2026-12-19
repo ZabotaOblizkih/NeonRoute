@@ -489,14 +489,19 @@ class ProcessManager(QObject):
     # KV Slot Cache Management (Save / Restore across Forge eviction)
     # =========================================================================
 
-    def clear_kv_slot_cache(self, keep_filename: Optional[str] = None) -> None:
+    def clear_kv_slot_cache(
+        self,
+        keep_filename: Optional[str] = None,
+        *,
+        reason: str = "slot_cache_cleared",
+    ) -> None:
         """
         Публичный потокобезопасный метод безопасного удаления файлов дампов KV-слотов
         из KV_SLOTS_DIR.
         Если передан keep_filename, удаляются все .bin файлы, кроме keep_filename.
         Если keep_filename is None, удаляются все .bin файлы и slot_metadata.json.
         """
-        self._safe_emit("kv_cache_invalidated", "slot_cache_cleared")
+        self._safe_emit("kv_cache_invalidated", str(reason or "slot_cache_cleared"))
         with self._process_lock:
             try:
                 if not KV_SLOTS_DIR.exists():

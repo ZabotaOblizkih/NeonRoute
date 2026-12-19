@@ -1435,6 +1435,17 @@ class ChatFlowControllerMixin:
             "height": actual_h,
         }
 
+    @staticmethod
+    def _is_normal_model_completion(task: Any, is_background: bool) -> bool:
+        """True for a foreground LLM/engineer answer, not for long background work."""
+        if task is None or is_background:
+            return False
+        metadata = getattr(task, "metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        task_type = getattr(task, "task_type", None)
+        return task_type == "llm" or bool(metadata.get("is_ephemeral_doc"))
+
     def _on_task_finished(self, task_id: str, result: any):
         self._remove_typing_loader()
         if hasattr(self, "_stream_flush_timer") and self._stream_flush_timer is not None:
@@ -1454,7 +1465,15 @@ class ChatFlowControllerMixin:
             self._turn_bubble = None
             self._current_streaming_widget = None
 
-        self.statusBar().showMessage("Задача успешно завершена.", 4000)
+        if self._is_normal_model_completion(task, is_background):
+            logger.info(
+                "[TaskLifecycle] Штатное завершение ответа модели: task_id=%s type=%s session=%s",
+                task_id,
+                getattr(task, "task_type", None),
+                task_sess_id,
+            )
+        else:
+            self.statusBar().showMessage("Задача успешно завершена.", 4000)
         self._update_header_for_current_state()
 
         if not is_background:

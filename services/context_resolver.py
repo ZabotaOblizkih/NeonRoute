@@ -180,7 +180,26 @@ def _resolve_model_effective_context(
             except Exception:
                 resolved_p = None
                 has_override = False
-            if not (has_override or (resolved_p is not None and resolved_p.is_file())):
+            path_matches = False
+            if resolved_p is not None and resolved_p.is_file():
+                from pathlib import Path
+
+                requested_path = Path(name)
+
+                def _norm_stem(value: str) -> str:
+                    return "".join(ch for ch in str(value).lower() if ch.isalnum())
+
+                requested_norm = _norm_stem(requested_path.stem)
+                resolved_norms = (
+                    _norm_stem(resolved_p.stem),
+                    _norm_stem(resolved_p.parent.name),
+                )
+                path_matches = bool(requested_norm) and any(
+                    requested_norm == candidate
+                    or requested_norm in candidate
+                    for candidate in resolved_norms
+                )
+            if not (has_override or path_matches):
                 return None
 
         value = _coerce_int(LayerBudgeter.get_effective_model_context(name))

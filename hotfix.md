@@ -1,5 +1,48 @@
 # История изменений и релизов NeonRoute
 
+Патчлог: отображение deliverables/presented в режиме «Инженер»
+
+Контекст: ветка feat/dsh-engineer-base (базовый чекпоинт серии — 84e8aca, промежуточный коммит шага 2 — f8cebc8, шаг 3 — 64686d3; логика DSH-рантайма и санитизация хвоста summary не менялись).
+Изменения по файлам
+
+    ui/controllers/dsh_engineer_controller.py
+
+        Добавлена обработка события deliverables/presented с извлечением callId/call_id и списка файлов {path, description?}.
+
+        При наличии шага с тем же callId обновляются file_path, affected_paths, контекст кнопки «В инспектор», а блок артефакта привязывается к шагу внутри steps_body_layout.
+
+        При отсутствии шага выводится fallback-строка «Файлы результата» над финальным summary.
+
+        Состояния _dsh_result_files и _dsh_result_files_label сбрасываются при старте нового хода; сохраняются только пути и краткая подпись с лимитами (до 8 файлов, до 120 символов).
+
+        В _sync_turn передаются опциональные deliverable_paths и deliverable_label, а при наличии шага дублируются в его записи.
+
+    ui/controllers/chat_flow_controller.py
+
+        В _sync_turn добавлена валидация и ограничение опциональных полей результатов с сохранением обратной совместимости сигнатур.
+
+    ui/widgets/engineer_task_card.py
+
+        Добавлен виджет DeliverableFilesWidget с иконками Fluent (FOLDER / DOCUMENT), приглушённой палитрой (без эмодзи и ярких акцентов) и переходом в инспектор.
+
+        Добавлен метод add_deliverable_block(...): при наличии шага вставляет блок под ним в steps_body_layout, иначе — в отдельный контейнер над summary_browser.
+
+    ui/builders/chat_bubble_builder.py
+
+        Добавлено безопасное восстановление сохранённых файлов результата на уровне шага и на уровне сообщения; старые сессии без этих полей открываются без изменений.
+
+Проверки и тесты
+
+    tests/unit/test_dsh_tool_event_normalizer.py, tests/ui/test_dsh_engineer_controller.py, tests/ui/test_dsh_history_persistence.py — 47 passed.
+
+    tests/ui/test_engineer_task_card.py — 9 passed.
+
+    Полный pytest — 1518 passed, 1 skipped, 1 xfailed.
+
+    scripts/test_dsh_steps_thoughts_stand.py — ALL CHECKS PASSED.
+
+    git diff --check — без ошибок (кроме штатных CRLF-предупреждений Git).
+
 Установщик
 install.bat — L168
 

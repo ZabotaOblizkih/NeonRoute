@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("NeonRoute.Telemetry")
 
-SESSION_METRICS_SCHEMA_VERSION = 2
+SESSION_METRICS_SCHEMA_VERSION = 3
 TELEMETRY_SCHEMA_VERSION = 1
 
 
@@ -285,6 +285,11 @@ class ContextSnapshot:
     # card can show the mismatch instead of silently presenting a stale target.
     limit_source: str = "unknown"
     runtime_limit_tokens: Optional[int] = None
+    # Provenance for per-session cache validation; empty/unknown keeps old
+    # snapshots loadable until they are rebuilt with current metadata.
+    model_id: str = ""
+    backend_kind: str = "unknown"
+    context_epoch: int = 0
 
     @property
     def percent_used(self) -> Optional[float]:
@@ -329,9 +334,54 @@ class ContextSnapshot:
                 captured_at=_safe_float(raw.get("captured_at"), time.time()) or time.time(),
                 limit_source=str(raw.get("limit_source") or "unknown"),
                 runtime_limit_tokens=_safe_int(raw.get("runtime_limit_tokens")),
+                model_id=str(raw.get("model_id") or ""),
+                backend_kind=str(raw.get("backend_kind") or "unknown"),
+                context_epoch=max(0, _safe_int(raw.get("context_epoch"), 0) or 0),
             )
         except Exception:
             return None
+
+
+def canonical_model_id(value: Any) -> str:
+    """Canonical model identity used to compare telemetry provenance.
+
+    Local models can be stored as full relative paths (``dir/model.gguf``) while
+    legacy session fields contain only the short name (``model``).  Cloud
+    models additionally carry a ``cloud::<preset>::`` prefix in session fields
+    but only the provider model id in telemetry.  Both forms describe the same
+    model, so the comparison is done on the case-folded basename without the
+    ``.gguf`` suffix.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        from utils.config_manager import is_cloud_model_ref, parse_cloud_model_ref
+
+        if is_cloud_model_ref(raw):
+            parsed = parse_cloud_model_ref(raw)
+            if parsed and parsed[1]:
+                raw = str(parsed[1])
+    except Exception:
+        pass
+    raw = raw.replace("\\", "/").rstrip("/")
+    base = raw.rsplit("/", 1)[-1].strip().lower()
+    if base.endswith(".gguf"):
+        base = base[:-len(".gguf")]
+    return base
+
+
+def model_ids_match(left: Any, right: Any) -> bool:
+    """Return True when two model identifiers refer to the same known model.
+
+    An empty identifier is treated as unknown provenance and never blocks a
+    match; callers that need presence checks test the raw values separately.
+    """
+    left_norm = canonical_model_id(left)
+    right_norm = canonical_model_id(right)
+    if not left_norm or not right_norm:
+        return True
+    return left_norm == right_norm
 
 
 @dataclass(frozen=True)
@@ -429,6 +479,8 @@ class SessionMetrics:
     total_completion_tokens: int = 0
     total_cached_tokens: int = 0
     last_updated_at: Optional[float] = None
+    context_epoch: int = 0
+    context_invalidated_at: Optional[float] = None
     last_turn: Optional[TurnMetrics] = None
     last_context: Optional[ContextSnapshot] = None
 
@@ -469,6 +521,31 @@ class SessionMetrics:
         cached_tokens = 0
         if turn.cache is not None and turn.cache.source == "server_usage":
             cached_tokens = int(turn.cache.cached_tokens or 0)
+        context = turn.context
+        if context is not None:
+            model_id = str(context.model_id or turn.model_id or "")
+            backend_kind = str(context.backend_kind or "")
+            if not backend_kind or backend_kind == "unknown":
+                backend_kind = str(turn.backend_kind or "unknown")
+            if context.model_id != model_id or context.backend_kind != backend_kind:
+                context = replace(
+                    context,
+                    model_id=model_id,
+                    backend_kind=backend_kind,
+                )
+            if int(context.context_epoch or 0) != int(self.context_epoch or 0):
+                context = replace(context, context_epoch=self.context_epoch)
+        last_context = context or self.last_context
+        if (
+            last_context is not None
+            and int(last_context.context_epoch or 0) != int(self.context_epoch or 0)
+        ):
+            last_context = None
+        stored_turn = (
+            turn
+            if turn.context is context
+            else replace(turn, context=context)
+        )
         return replace(
             self,
             session_id=turn.session_id or self.session_id,
@@ -484,8 +561,24 @@ class SessionMetrics:
             total_completion_tokens=self.total_completion_tokens + int(turn.completion_tokens or 0),
             total_cached_tokens=self.total_cached_tokens + cached_tokens,
             last_updated_at=time.time(),
-            last_turn=turn,
-            last_context=turn.context or self.last_context,
+            last_turn=stored_turn,
+            last_context=last_context,
+        )
+
+    def invalidate_context(self, at: Optional[float] = None) -> "SessionMetrics":
+        """Return metrics with the persisted context provenance explicitly invalidated."""
+        invalidated_at = time.time() if at is None else float(at)
+        if self.context_invalidated_at is not None:
+            invalidated_at = max(invalidated_at, float(self.context_invalidated_at))
+        last_turn = self.last_turn
+        if last_turn is not None and last_turn.context is not None:
+            last_turn = replace(last_turn, context=None)
+        return replace(
+            self,
+            last_context=None,
+            last_turn=last_turn,
+            context_epoch=int(self.context_epoch or 0) + 1,
+            context_invalidated_at=invalidated_at,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -503,10 +596,18 @@ class SessionMetrics:
             return cls(session_id=sid)
         try:
             version = _safe_int(raw.get("schema_version"), 0)
-            if version not in (1, SESSION_METRICS_SCHEMA_VERSION):
+            if version not in (1, 2, SESSION_METRICS_SCHEMA_VERSION):
                 logger.warning(
                     "[Telemetry] SessionMetrics: неподдерживаемая версия схемы %r — fallback empty",
                     raw.get("schema_version"),
+                )
+                return cls(session_id=sid)
+            raw_session_id = str(raw.get("session_id") or "")
+            if sid and raw_session_id and raw_session_id != sid:
+                logger.warning(
+                    "[Telemetry] SessionMetrics session mismatch: expected %s, got %s — fallback empty",
+                    sid,
+                    raw_session_id,
                 )
                 return cls(session_id=sid)
             last_turn = TurnMetrics.from_dict(raw.get("last_turn"))
@@ -515,6 +616,33 @@ class SessionMetrics:
             # remain persisted, but the last-turn cache rate is invalidated.
             if last_turn is not None and last_turn.cache is not None:
                 last_turn = replace(last_turn, cache=None)
+            invalidated_at = _safe_float(raw.get("context_invalidated_at"))
+            context_epoch = max(0, _safe_int(raw.get("context_epoch"), 0) or 0)
+            last_context = ContextSnapshot.from_dict(raw.get("last_context"))
+            effective_sid = sid or raw_session_id
+            if last_context is not None:
+                if (
+                    effective_sid
+                    and last_context.session_id
+                    and str(last_context.session_id) != effective_sid
+                ):
+                    last_context = None
+                elif int(last_context.context_epoch or 0) != context_epoch:
+                    last_context = None
+            if (
+                last_context is None
+                and last_turn is not None
+                and last_turn.context is not None
+                and (
+                    (
+                        effective_sid
+                        and last_turn.context.session_id
+                        and str(last_turn.context.session_id) != effective_sid
+                    )
+                    or int(last_turn.context.context_epoch or 0) != context_epoch
+                )
+            ):
+                last_turn = replace(last_turn, context=None)
             return cls(
                 schema_version=SESSION_METRICS_SCHEMA_VERSION,
                 session_id=str(raw.get("session_id") or sid),
@@ -529,8 +657,10 @@ class SessionMetrics:
                 total_completion_tokens=max(0, _safe_int(raw.get("total_completion_tokens"), 0) or 0),
                 total_cached_tokens=max(0, _safe_int(raw.get("total_cached_tokens"), 0) or 0),
                 last_updated_at=_safe_float(raw.get("last_updated_at")),
+                context_epoch=context_epoch,
+                context_invalidated_at=invalidated_at,
                 last_turn=last_turn,
-                last_context=ContextSnapshot.from_dict(raw.get("last_context")),
+                last_context=last_context,
             )
         except Exception as exc:
             logger.warning("[Telemetry] SessionMetrics повреждены (%s) — fallback empty", exc)

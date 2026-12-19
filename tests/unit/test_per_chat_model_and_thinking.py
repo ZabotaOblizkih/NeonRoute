@@ -1,5 +1,6 @@
 """Integration and unit tests for per-chat model/thinking isolation and streaming guards."""
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -14,6 +15,7 @@ from ui.controllers.chat_flow_controller import ChatFlowControllerMixin
 from ui.controllers.engineer_controller import EngineerControllerMixin
 from ui.controllers.session_controller import SessionControllerMixin
 from ui.controllers.task_lifecycle_controller import TaskLifecycleMixin
+from ui.common.notification_presenter import LegacyStatusBarAdapter, NotificationPresenter
 from utils.config_manager import (
     ConfigManager,
     resolve_session_model,
@@ -468,3 +470,53 @@ def test_busy_guard_and_streaming_isolation_across_chat_switches(tmp_path, monke
 
     container.close()
     container.deleteLater()
+
+
+def test_model_completion_logs_without_generic_toast_but_background_keeps_toast(caplog):
+    cfg = {"assistant_model_name": "Qwen3-8B-Instruct-Q4_K_M.gguf"}
+    ctrl = _HarnessController(cfg)
+    toasts = []
+    dispatched = []
+    presenter = NotificationPresenter(
+        window=None,
+        toast_fn=lambda **kwargs: toasts.append(kwargs),
+        parent=None,
+    )
+    presenter.notification_dispatched.connect(
+        lambda channel, kind, text: dispatched.append((channel, kind, text))
+    )
+    ctrl._status = LegacyStatusBarAdapter(presenter, bar=None)
+    ctrl.current_session = {"id": "current-session", "mode": "assistant"}
+
+    # A normal foreground model answer must go to the log, not the generic toast.
+    task_llm = SimpleNamespace(
+        id="task_llm",
+        task_type="llm",
+        metadata={"session_id": "other-session", "mode": "assistant"},
+    )
+    ctrl._active_tasks[task_llm.id] = task_llm
+    with caplog.at_level(logging.INFO, logger="NeonRoute.ChatFlowController"):
+        ctrl._on_task_finished(task_llm.id, "Ответ модели")
+
+    completion_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "Штатное завершение ответа модели" in record.getMessage()
+    ]
+    assert completion_logs
+    assert "task_llm" in completion_logs[-1]
+    assert dispatched == []
+    assert toasts == []
+
+    # Long/silent background work still uses the generic success toast exactly once.
+    task_bg = SimpleNamespace(
+        id="task_bg",
+        task_type="llm",
+        metadata={"session_id": "other-session", "silent": True},
+    )
+    ctrl._active_tasks[task_bg.id] = task_bg
+    ctrl._on_task_finished(task_bg.id, None)
+
+    assert len(dispatched) == 1
+    assert dispatched[0] == ("toast", "success", "Задача успешно завершена.")
+    assert len(toasts) == 1

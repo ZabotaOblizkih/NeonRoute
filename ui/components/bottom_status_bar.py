@@ -323,13 +323,13 @@ class ServiceStatusBadge(QWidget):
 
         self.setStyleSheet("""
             ServiceStatusBadge {
-                background-color: rgba(17, 24, 39, 0.70);
-                border: 1px solid rgba(255, 255, 255, 0.08);
+                background-color: transparent;
+                border: none;
                 border-radius: 12px;
             }
             ServiceStatusBadge:hover {
-                border-color: rgba(0, 240, 255, 0.35);
-                background-color: rgba(17, 24, 39, 0.90);
+                background-color: rgba(56, 189, 248, 0.12);
+                border: none;
             }
         """)
         self.setToolTip(f"{self.name} ({self.port}) — Офлайн: Сервис недоступен")
@@ -894,7 +894,8 @@ class BottomStatusBar(QWidget):
         self.window = window
         self._responsive_busy = False
         self._compact = False
-        self._metric_detail_log_revisions: Dict[str, int] = {}
+        self._metric_detail_last_signature: Optional[Tuple[Any, ...]] = None
+        self._metric_detail_last_debug_revision: Optional[int] = None
 
         self.service_state_store = getattr(window, "service_state_store", None)
         telemetry_store = getattr(window, "telemetry_store", None)
@@ -981,8 +982,8 @@ class BottomStatusBar(QWidget):
         self.btn_forge_toggle = AdaptiveActionButton("▶ Запустить Forge", self.service_cluster)
         self.btn_lms_toggle.setToolTip("Запустить / остановить локальный сервер llama-server.exe (порт 1234)")
         self.btn_forge_toggle.installEventFilter(ToolTipFilter(self.btn_forge_toggle, showDelay=250, position=ToolTipPosition.TOP))
-        self.btn_lms_toggle.setStyleSheet(self._action_button_style("#38BDF8", "rgba(56,189,248,0.40)"))
-        self.btn_forge_toggle.setStyleSheet(self._action_button_style("#00F0FF", "rgba(0,240,255,0.45)"))
+        self.btn_lms_toggle.setStyleSheet(self._action_button_style("#38BDF8"))
+        self.btn_forge_toggle.setStyleSheet(self._action_button_style("#00F0FF"))
         if hasattr(self.window, "_toggle_lms_server"):
             self.btn_lms_toggle.clicked.connect(self.window._toggle_lms_server)
         if hasattr(self.window, "_toggle_forge_server"):
@@ -1003,18 +1004,29 @@ class BottomStatusBar(QWidget):
         layout.addWidget(self.service_cluster)
 
     @staticmethod
-    def _action_button_style(color: str, border: str) -> str:
+    def _action_button_style(color: str) -> str:
         return f"""
             QPushButton, PillPushButton {{
-                background-color: rgba(17, 26, 40, 0.85);
+                background-color: transparent;
                 color: {color};
-                border: 1px solid {border};
+                border: none;
                 border-radius: 12px;
                 padding: 2px 9px;
                 font-size: 11px;
                 font-weight: 600;
             }}
-            QPushButton:hover {{ background-color: rgba(56, 189, 248, 0.18); }}
+            QPushButton:hover, PillPushButton:hover {{
+                background-color: rgba(56, 189, 248, 0.14);
+                border: none;
+            }}
+            QPushButton:pressed, PillPushButton:pressed {{
+                background-color: rgba(14, 116, 144, 0.30);
+                border: none;
+            }}
+            QPushButton:checked, PillPushButton:checked {{
+                background-color: rgba(0, 240, 255, 0.16);
+                border: none;
+            }}
         """
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
@@ -1286,22 +1298,50 @@ class BottomStatusBar(QWidget):
             "context": context_payload,
         }
 
+    @staticmethod
+    def _metric_state_signature(snapshot: TelemetrySnapshot) -> Tuple[Any, ...]:
+        """Stable state signature used to suppress repeated metric-detail INFO lines."""
+        cache = snapshot.cache
+        context = snapshot.context
+        context_limit = int(context.limit_tokens) if context is not None else 0
+        return (
+            str(snapshot.session_id or ""),
+            str(cache.model_id) if cache is not None else "",
+            str(cache.backend_kind) if cache is not None else "",
+            context_limit,
+            str(cache.source) if cache is not None else "",
+            str(context.limit_source) if context is not None else "",
+            bool(context is not None and context_limit > 0),
+        )
+
     def _log_metric_details(self, snapshot: TelemetrySnapshot, details: Dict[str, str]) -> None:
-        """Log card service details once per snapshot revision and metric key."""
+        """Emit the service digest on state changes; keep unchanged ticks at DEBUG."""
         try:
             revision = int(snapshot.revision)
         except (TypeError, ValueError):
             revision = 0
-        for key, detail in details.items():
-            if self._metric_detail_log_revisions.get(key) == revision:
-                continue
-            self._metric_detail_log_revisions[key] = revision
-            logger.info(
-                "[StatusMetricDetail] key=%s revision=%s %s",
-                key,
-                revision,
-                detail,
-            )
+        signature = self._metric_state_signature(snapshot)
+        digest = " | ".join(f"{key}: {detail}" for key, detail in details.items())
+
+        if signature != self._metric_detail_last_signature:
+            self._metric_detail_last_signature = signature
+            self._metric_detail_last_debug_revision = revision
+            # An empty startup state is not a lifecycle event; keep it at DEBUG.
+            if any(signature):
+                logger.info(
+                    "[StatusMetricDetail] session=%s model=%s backend=%s context_limit=%s "
+                    "cache_source=%s limit_source=%s has_context=%s revision=%s %s",
+                    *signature,
+                    revision,
+                    digest,
+                )
+            else:
+                logger.debug("[StatusMetricDetail] revision=%s %s", revision, digest)
+            return
+
+        if revision != self._metric_detail_last_debug_revision:
+            self._metric_detail_last_debug_revision = revision
+            logger.debug("[StatusMetricDetail] revision=%s %s", revision, digest)
 
     def metric_payload(self, key: str, snapshot: Optional[TelemetrySnapshot] = None) -> Dict[str, Any]:
         snap = snapshot if isinstance(snapshot, TelemetrySnapshot) else self.telemetry_store.snapshot()

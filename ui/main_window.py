@@ -690,6 +690,10 @@ class MainWindow(
 
     def _on_kv_cache_invalidated(self, reason: str = "slot_cache_cleared") -> None:
         """Смена модели/слота обнуляет показываемый cache rate (UI покажет «—»)."""
+        if str(reason) == "session_switch":
+            # Per-session context survives switching chats; target binding selects
+            # the restored snapshot from its own cache/session metrics.
+            return
         sess = getattr(self, "current_session", None)
         sid = sess.get("id") if isinstance(sess, dict) else None
         try:

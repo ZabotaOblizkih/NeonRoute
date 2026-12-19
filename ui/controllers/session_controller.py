@@ -313,7 +313,7 @@ class SessionControllerMixin:
         self._current_streaming_widget = None
         if hasattr(self, "process_manager") and self.process_manager:
             try:
-                self.process_manager.clear_kv_slot_cache()
+                self.process_manager.clear_kv_slot_cache(reason="session_switch")
             except Exception:
                 pass
         if self.current_session and not is_initial:
@@ -695,7 +695,7 @@ class SessionControllerMixin:
         if sync or not hasattr(self, "_sig_session_switch_loaded"):
             if hasattr(self, "process_manager") and self.process_manager:
                 try:
-                    self.process_manager.clear_kv_slot_cache()
+                    self.process_manager.clear_kv_slot_cache(reason="session_switch")
                 except Exception:
                     pass
             session_data = SessionManager.load_session(session_id)
@@ -705,7 +705,7 @@ class SessionControllerMixin:
         def _worker():
             if hasattr(self, "process_manager") and self.process_manager:
                 try:
-                    self.process_manager.clear_kv_slot_cache()
+                    self.process_manager.clear_kv_slot_cache(reason="session_switch")
                 except Exception:
                     pass
             try:
@@ -758,9 +758,6 @@ class SessionControllerMixin:
             self.mode_coordinator.transition_to(target_app_mode, session_data=session_data)
 
             self.current_session = session_data
-            store = getattr(self, "telemetry_store", None)
-            if store is not None and hasattr(store, "invalidate_context"):
-                store.invalidate_context("session_changed")
             session_history = session_data.get("chat_history", [])
             if not session_history and session_data.get("messages"):
                 session_history = SessionManager.reconstruct_chat_history_from_messages(
