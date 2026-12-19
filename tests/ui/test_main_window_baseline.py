@@ -121,6 +121,25 @@ def test_mode_switching_contract_engineer_vs_assistant(main_window):
     assert main_window.workspace_inspector.isVisible() is False
 
 
+def test_engineer_mode_status_message_has_no_emoji(main_window):
+    """Строка режима «Инженер» использует чистую текстовую подпись без эмодзи."""
+    messages = []
+    main_window.notification_presenter.notification_dispatched.connect(
+        lambda _channel, _kind, text: messages.append(text)
+    )
+
+    assert main_window.mode_coordinator.transition_to(AppMode.ENGINEER) is True
+    main_window._update_mode_ui()
+
+    message = next(
+        (text for text in messages if text.startswith("Режим: Инженер")),
+        "",
+    )
+    assert message.startswith("Режим: Инженер (Песочница ")
+    assert "\U0001F6E0" not in message
+    assert "\u2699" not in message
+
+
 # =============================================================================
 # 3. Событийная цепочка отправки сообщения (_on_send_clicked)
 # =============================================================================

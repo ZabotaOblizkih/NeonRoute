@@ -1,26 +1,41 @@
 import os
+import re
 import logging
 from pathlib import Path
 from typing import Optional, Set
-from PyQt6.QtCore import Qt, pyqtSignal, QRect, QTimer, QFileSystemWatcher
+from PyQt6.QtCore import Qt, pyqtSignal, QRect, QSize, QTimer, QFileSystemWatcher
 from PyQt6.QtGui import QColor, QTextFormat, QPainter, QFont, QSyntaxHighlighter, QTextCharFormat, QKeyEvent
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
-    QPlainTextEdit, QTextEdit, QTreeWidgetItem, QTreeWidget, QHeaderView, QLabel, QFrame,
-    QPushButton, QApplication
+    QPlainTextEdit, QTextEdit, QTreeWidgetItem, QApplication
 )
 import qfluentwidgets
 from qfluentwidgets import (
-    CardWidget, TransparentToolButton, ToolButton, FluentIcon, FluentIcon as FIF,
-    TreeWidget, CaptionLabel, SubtitleLabel, SimpleCardWidget, BodyLabel, InfoBadge,
-    MessageBoxBase, LineEdit, RoundMenu, Action
+    CardWidget, IconWidget, InfoLevel, TransparentPushButton, TransparentToolButton,
+    FluentIcon, FluentIcon as FIF, TreeWidget, CaptionLabel, SubtitleLabel,
+    SimpleCardWidget, BodyLabel, StrongBodyLabel, InfoBadge, MessageBoxBase, LineEdit,
+    RoundMenu, Action, isDarkTheme
 )
 from services.sandbox_manager import SandboxManager
+from ui.common.tool_icons import get_tool_qicon
 
 logger = logging.getLogger(__name__)
 
 
-class InteractiveTitleChip(QPushButton):
+def _file_icon_key(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in (".py", ".pyw"):
+        return "CODE"
+    if suffix in (".xlsx", ".xls", ".csv", ".tsv"):
+        return "TILES"
+    if suffix in (".docx", ".doc", ".rtf", ".md", ".txt"):
+        return "DOCUMENT"
+    if suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+        return "PHOTO"
+    return "DOCUMENT"
+
+
+class InteractiveTitleChip(TransparentPushButton):
     """Интерактивный заголовок-чип песочницы без рамок.
     ЛКМ — открытие директории песочницы.
     ПКМ — переименование сессии.
@@ -28,29 +43,13 @@ class InteractiveTitleChip(QPushButton):
     left_clicked = pyqtSignal()
     right_clicked = pyqtSignal()
 
-    def __init__(self, text: str = "📁 Песочница", parent=None):
-        super().__init__(text, parent)
+    def __init__(self, text: str = "Песочница", parent=None):
+        super().__init__(parent)
+        self.setText(str(text or "Песочница"))
+        self.setIcon(get_tool_qicon("FOLDER", alpha=170))
+        self.setIconSize(QSize(16, 16))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("ЛКМ: Открыть папку песочницы в Проводнике\nПКМ: Переименовать диалог")
-        self.setStyleSheet("""
-            InteractiveTitleChip {
-                background-color: rgba(255, 255, 255, 0.06);
-                border: none;
-                border-radius: 6px;
-                color: #00F0FF;
-                font-size: 13px;
-                font-weight: bold;
-                padding: 4px 10px;
-                text-align: left;
-            }
-            InteractiveTitleChip:hover {
-                background-color: rgba(255, 255, 255, 0.12);
-                color: #38BDF8;
-            }
-            InteractiveTitleChip:pressed {
-                background-color: rgba(255, 255, 255, 0.18);
-            }
-        """)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -105,12 +104,13 @@ class LineNumberArea(QWidget):
 
 
 class PythonHighlighter(QSyntaxHighlighter):
-    """Легковесная неоновая подсветка синтаксиса Python."""
+    """Лёгкая theme-aware подсветка синтаксиса Python."""
     def __init__(self, document):
         super().__init__(document)
+        dark = isDarkTheme()
         self.rules = []
         kw_fmt = QTextCharFormat()
-        kw_fmt.setForeground(QColor("#00F0FF"))
+        kw_fmt.setForeground(QColor("#8AB4F8" if dark else "#2F5FBF"))
         kw_fmt.setFontWeight(QFont.Weight.Bold)
         keywords = [
             "def", "class", "return", "if", "elif", "else", "while", "for",
@@ -119,15 +119,14 @@ class PythonHighlighter(QSyntaxHighlighter):
         ]
         for kw in keywords:
             pattern = rf"\b{kw}\b"
-            import re
             self.rules.append((re.compile(pattern), kw_fmt))
 
         str_fmt = QTextCharFormat()
-        str_fmt.setForeground(QColor("#FBBF24"))
+        str_fmt.setForeground(QColor("#D19A66" if dark else "#A15C00"))
         self.rules.append((re.compile(r"(['\"].*?['\"])"), str_fmt))
 
         comm_fmt = QTextCharFormat()
-        comm_fmt.setForeground(QColor("#64748B"))
+        comm_fmt.setForeground(QColor("#8A8A8A" if dark else "#6E7781"))
         self.rules.append((re.compile(r"#[^\n]*"), comm_fmt))
 
     def highlightBlock(self, text: str):
@@ -152,18 +151,27 @@ class CodeEditorViewer(QPlainTextEdit):
 
         font = QFont("Cascadia Code, Consolas, Courier New", 10)
         self.setFont(font)
-        self.setStyleSheet("""
-            QPlainTextEdit {
-                background-color: #0A0E17;
-                color: #CBD5E1;
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 8px;
-            }
-        """)
+        self._apply_theme()
 
         self.blockCountChanged.connect(self.updateLineNumberAreaWidth)
         self.updateRequest.connect(self.updateLineNumberArea)
         self.updateLineNumberAreaWidth(0)
+
+    def _apply_theme(self) -> None:
+        dark = isDarkTheme()
+        background = "#111111" if dark else "#FAFAFA"
+        foreground = "#E6E6E6" if dark else "#1F1F1F"
+        border = "rgba(255, 255, 255, 0.10)" if dark else "rgba(0, 0, 0, 0.12)"
+        self.setStyleSheet(
+            f"""
+            QPlainTextEdit {{
+                background-color: {background};
+                color: {foreground};
+                border: 1px solid {border};
+                border-radius: 8px;
+            }}
+            """
+        )
 
     def keyPressEvent(self, event: QKeyEvent):
         if (event.modifiers() == Qt.KeyboardModifier.ControlModifier) and event.key() == Qt.Key.Key_S:
@@ -198,7 +206,11 @@ class CodeEditorViewer(QPlainTextEdit):
 
     def lineNumberAreaPaintEvent(self, event):
         painter = QPainter(self.line_number_area)
-        painter.fillRect(event.rect(), QColor("#06090F"))
+        dark = isDarkTheme()
+        painter.fillRect(
+            event.rect(),
+            QColor("#0B0B0B" if dark else "#F2F2F2"),
+        )
         block = self.firstVisibleBlock()
         block_num = block.blockNumber()
         top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
@@ -208,9 +220,14 @@ class CodeEditorViewer(QPlainTextEdit):
             if block.isVisible() and bottom >= event.rect().top():
                 line_str = str(block_num + 1)
                 is_err = (self.error_lineno == (block_num + 1))
-                painter.setPen(QColor("#F43F5E") if is_err else QColor("#475569"))
+                painter.setPen(
+                    QColor("#FF9A9A" if dark else "#B42318")
+                    if is_err
+                    else QColor("#9A9A9A" if dark else "#606060")
+                )
                 if is_err:
-                    painter.drawText(2, top, 12, self.fontMetrics().height(), Qt.AlignmentFlag.AlignCenter, "❌")
+                    error_icon = get_tool_qicon("CANCEL", alpha=190)
+                    painter.drawPixmap(2, top, error_icon.pixmap(12, 12))
                 painter.drawText(
                     0, top, self.line_number_area.width() - 4, self.fontMetrics().height(),
                     Qt.AlignmentFlag.AlignRight, line_str
@@ -229,7 +246,8 @@ class CodeEditorViewer(QPlainTextEdit):
             block = self.document().findBlockByNumber(line_num - 1)
             if block.isValid():
                 sel = QTextEdit.ExtraSelection()
-                sel.format.setBackground(QColor(244, 63, 94, 60))
+                dark = isDarkTheme()
+                sel.format.setBackground(QColor(180, 50, 50, 65 if dark else 35))
                 sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
                 cursor = self.textCursor()
                 cursor.setPosition(block.position())
@@ -279,60 +297,75 @@ class VerificationStatusWidget(SimpleCardWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(72)
-        self.setStyleSheet("""
-            VerificationStatusWidget {
-                background-color: #0F172A;
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 6px;
-            }
-        """)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
         layout.setSpacing(3)
 
-        top_row = QHBoxLayout()
-        self.badge_status = InfoBadge.info("Ожидание")
-        self.lbl_title = BodyLabel("Статус песочницы: готов к работе", self)
-        self.lbl_title.setStyleSheet("font-weight: bold; color: #CBD5E1;")
+        self._top_row = QHBoxLayout()
+        self.status_icon = IconWidget(FIF.INFO, self)
+        self.status_icon.setFixedSize(16, 16)
+        self.badge_status = InfoBadge.info("Ожидание", self)
+        self.lbl_title = StrongBodyLabel("Статус песочницы: готов к работе", self)
+        self.lbl_title.setTextColor(QColor(55, 55, 55), QColor(225, 225, 225))
 
-        top_row.addWidget(self.badge_status)
-        top_row.addWidget(self.lbl_title)
-        top_row.addStretch(1)
+        self._top_row.addWidget(self.status_icon)
+        self._top_row.addWidget(self.badge_status)
+        self._top_row.addWidget(self.lbl_title)
+        self._top_row.addStretch(1)
 
         self.lbl_details = CaptionLabel("Тесты не запускались", self)
-        self.lbl_details.setStyleSheet("color: #64748B;")
+        self.lbl_details.setTextColor(QColor(95, 95, 95), QColor(165, 165, 165))
 
-        layout.addLayout(top_row)
+        layout.addLayout(self._top_row)
         layout.addWidget(self.lbl_details)
 
+    def _set_state(self, level: InfoLevel, badge_text: str, icon_key: str, title: str) -> None:
+        self.badge_status.setLevel(level)
+        self.badge_status.setText(badge_text)
+        self.badge_status.adjustSize()
+        self.status_icon.setIcon(get_tool_qicon(icon_key, alpha=180))
+        self.lbl_title.setText(title)
+
     def set_success(self, text: str = "Все проверки пройдены (AST-синтаксис, импорты, Smoke GUI)."):
-        self.badge_status.setText("УСПЕХ")
-        self.badge_status.setStyleSheet("background-color: #10B981; color: white; padding: 2px 6px;")
-        self.lbl_title.setText("✅ Код стабилен (exit_code == 0)")
-        self.lbl_title.setStyleSheet("font-weight: bold; color: #34D399;")
+        self._set_state(
+            InfoLevel.SUCCESS,
+            "УСПЕХ",
+            "ACCEPT",
+            "Код стабилен (exit_code == 0)",
+        )
+        self.lbl_title.setTextColor(QColor(35, 95, 55), QColor(145, 205, 160))
         self.lbl_details.setText(text)
 
     def set_error(self, err_type: str, details: str, line: int = None):
-        self.badge_status.setText("СБОЙ")
-        self.badge_status.setStyleSheet("background-color: #EF4444; color: white; padding: 2px 6px;")
         line_str = f" [Строка {line}]" if line and line > 0 else ""
-        self.lbl_title.setText(f"❌ Ошибка: {err_type}{line_str}")
-        self.lbl_title.setStyleSheet("font-weight: bold; color: #F87171;")
+        self._set_state(
+            InfoLevel.ERROR,
+            "СБОЙ",
+            "CANCEL",
+            f"Ошибка: {err_type}{line_str}",
+        )
+        self.lbl_title.setTextColor(QColor(135, 40, 40), QColor(230, 145, 145))
         first_line = details.strip().splitlines()[0] if details else "Скрипт завершился с ошибкой"
         self.lbl_details.setText(first_line[:120])
 
     def set_running(self, text: str = "Выполняется проверка скрипта в песочнице..."):
-        self.badge_status.setText("ТЕСТ")
-        self.badge_status.setStyleSheet("background-color: #3B82F6; color: white; padding: 2px 6px;")
-        self.lbl_title.setText("⏳ Проверка кода")
-        self.lbl_title.setStyleSheet("font-weight: bold; color: #60A5FA;")
+        self._set_state(
+            InfoLevel.ATTENTION,
+            "ТЕСТ",
+            "SYNC",
+            "Проверка кода",
+        )
+        self.lbl_title.setTextColor(QColor(45, 80, 140), QColor(150, 185, 235))
         self.lbl_details.setText(text)
 
     def reset_status(self):
-        self.badge_status.setText("Ожидание")
-        self.badge_status.setStyleSheet("")
-        self.lbl_title.setText("Статус песочницы: готов к работе")
-        self.lbl_title.setStyleSheet("font-weight: bold; color: #CBD5E1;")
+        self._set_state(
+            InfoLevel.INFOAMTION,
+            "Ожидание",
+            "INFO",
+            "Статус песочницы: готов к работе",
+        )
+        self.lbl_title.setTextColor(QColor(55, 55, 55), QColor(225, 225, 225))
         self.lbl_details.setText("Тесты не запускались")
 
 
@@ -357,7 +390,7 @@ class WorkspaceInspectorWidget(CardWidget):
 
         # Шапка панели: интерактивный чип-заголовок + кнопка обновления
         header_layout = QHBoxLayout()
-        self.title_btn = InteractiveTitleChip("📁 Песочница", self)
+        self.title_btn = InteractiveTitleChip("Песочница", self)
         self.title_btn.left_clicked.connect(self.open_workspace_folder)
         self.title_btn.right_clicked.connect(self._on_right_click_rename)
         self.title_lbl = self.title_btn  # Сохраняем обратную совместимость атрибута
@@ -387,8 +420,10 @@ class WorkspaceInspectorWidget(CardWidget):
         code_layout.setSpacing(4)
 
         editor_header = QHBoxLayout()
+        self.file_icon = IconWidget(FIF.DOCUMENT, self)
+        self.file_icon.setFixedSize(16, 16)
         self.file_name_lbl = CaptionLabel("Файл не выбран", self)
-        self.file_name_lbl.setStyleSheet("color: #94A3B8; font-weight: bold;")
+        self.file_name_lbl.setTextColor(QColor(55, 55, 55), QColor(215, 215, 215))
         self.file_name_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.file_name_lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.file_name_lbl.customContextMenuRequested.connect(self._show_file_label_context_menu)
@@ -400,6 +435,7 @@ class WorkspaceInspectorWidget(CardWidget):
         self.btn_test = TransparentToolButton(FIF.PLAY, self)
         self.btn_test.setToolTip("Запустить проверку (F5)")
 
+        editor_header.addWidget(self.file_icon)
         editor_header.addWidget(self.file_name_lbl)
         editor_header.addStretch(1)
         editor_header.addWidget(self.btn_save)
@@ -464,9 +500,8 @@ class WorkspaceInspectorWidget(CardWidget):
         clean = (title or "").strip()
         if not clean or clean.lower() == "диалог":
             clean = "Песочница"
-        display_text = f"📁 {clean}" if not clean.startswith("📁") else clean
         if hasattr(self, "title_btn"):
-            self.title_btn.setText(display_text)
+            self.title_btn.setText(clean)
 
     @property
     def current_file_path(self) -> Optional[Path]:
@@ -527,12 +562,13 @@ class WorkspaceInspectorWidget(CardWidget):
             if len(rel.parts) > 1:
                 parent_dir = rel.parts[0]
                 if parent_dir not in items_map:
-                    dir_item = QTreeWidgetItem(self.file_tree, [f"📁 {parent_dir}"])
+                    dir_item = QTreeWidgetItem(self.file_tree, [parent_dir])
+                    dir_item.setIcon(0, get_tool_qicon("FOLDER", alpha=170))
                     items_map[parent_dir] = dir_item
                 parent_item = items_map[parent_dir]
 
-            icon = "🐍" if p.suffix == ".py" else ("📊" if p.suffix in (".xlsx", ".csv") else ("📝" if p.suffix == ".docx" else "📄"))
-            item = QTreeWidgetItem(parent_item, [f"{icon} {p.name}"])
+            item = QTreeWidgetItem(parent_item, [p.name])
+            item.setIcon(0, get_tool_qicon(_file_icon_key(p), alpha=165))
             p_res = str(p.resolve())
             item.setData(0, Qt.ItemDataRole.UserRole, p_res)
 
@@ -577,7 +613,7 @@ class WorkspaceInspectorWidget(CardWidget):
             file_name = file_path.name
         else:
             raw_text = item.text(0)
-            file_name = raw_text.split()[-1] if raw_text else ""
+            file_name = raw_text.strip() if raw_text else ""
 
         if not file_name:
             return
@@ -638,8 +674,9 @@ class WorkspaceInspectorWidget(CardWidget):
 
     def open_file(self, file_path: Path, line: Optional[int] = None):
         self.active_file_path = file_path
-        self.file_name_lbl.setText(f"📄 {file_path.name}")
-        self.file_name_lbl.setStyleSheet("color: #94A3B8; font-weight: bold;")
+        self.file_name_lbl.setText(file_path.name)
+        self.file_name_lbl.setTextColor(QColor(55, 55, 55), QColor(215, 215, 215))
+        self.file_icon.setIcon(get_tool_qicon(_file_icon_key(file_path), alpha=175))
         self.is_dirty = False
         self._reload_active_file()
         if line is not None:
@@ -674,8 +711,8 @@ class WorkspaceInspectorWidget(CardWidget):
         """Отслеживание изменений в редакторе (грязный буфер)."""
         if not self.is_dirty and self.active_file_path:
             self.is_dirty = True
-            self.lbl_current_file.setText(f"📄 {self.active_file_path.name} *")
-            self.lbl_current_file.setStyleSheet("color: #FBBF24; font-weight: bold;")
+            self.lbl_current_file.setText(f"{self.active_file_path.name} *")
+            self.lbl_current_file.setTextColor(QColor(150, 90, 20), QColor(230, 180, 100))
 
     def save_manual_edits(self):
         """Сохраняет правки файла, анализирует git diff, запрашивает комментарий и фиксирует коммит."""
@@ -700,8 +737,8 @@ class WorkspaceInspectorWidget(CardWidget):
             SandboxManager.commit_manual_edit(ws_dir, filename, user_comment, line_ranges)
 
         self.is_dirty = False
-        self.lbl_current_file.setText(f"📄 {filename}")
-        self.lbl_current_file.setStyleSheet("color: #CBD5E1; font-weight: normal;")
+        self.lbl_current_file.setText(filename)
+        self.lbl_current_file.setTextColor(QColor(55, 55, 55), QColor(215, 215, 215))
         self.verification_panel.lbl_details.setText(f"Сохранено: {line_ranges}")
 
     def run_manual_test(self):
@@ -720,8 +757,8 @@ class WorkspaceInspectorWidget(CardWidget):
 
     def _on_stream_started(self, filename: str):
         self.is_dirty = False
-        self.lbl_current_file.setText(f"📄 {filename} (генерация...)")
-        self.lbl_current_file.setStyleSheet("color: #38BDF8; font-weight: bold;")
+        self.lbl_current_file.setText(f"{filename} (генерация...)")
+        self.lbl_current_file.setTextColor(QColor(40, 80, 140), QColor(150, 185, 235))
         self.editor.start_streaming_mode(filename)
         self.verification_panel.set_running(f"Генерация исходного кода {filename}...")
 
@@ -729,8 +766,8 @@ class WorkspaceInspectorWidget(CardWidget):
         self.editor.append_stream_chunk(chunk)
 
     def _on_stream_finished(self, filename: str, final_code: str):
-        self.lbl_current_file.setText(f"📄 {filename}")
-        self.lbl_current_file.setStyleSheet("color: #CBD5E1; font-weight: normal;")
+        self.lbl_current_file.setText(filename)
+        self.lbl_current_file.setTextColor(QColor(55, 55, 55), QColor(215, 215, 215))
         self.editor.blockSignals(True)
         self.editor.finish_streaming_mode(final_code)
         self.editor.blockSignals(False)

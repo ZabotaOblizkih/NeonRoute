@@ -14,11 +14,12 @@ QVariant polling in widgets.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -52,6 +53,7 @@ from qfluentwidgets.components.widgets.flyout import PullUpFlyoutAnimationManage
 from services.service_state import ServiceStateStore
 from services.telemetry import HardwareSnapshot, ServiceStateSnapshot, TelemetrySnapshot
 from services.telemetry_store import TelemetryStore
+from ui.common.tool_icons import get_tool_qicon
 
 logger = logging.getLogger("NeonRoute.BottomStatusBar")
 
@@ -61,6 +63,9 @@ _COLOR_WARN = "#F59E0B"
 _COLOR_BAD = "#EF4444"
 _COLOR_RAM = "#38BDF8"
 _TOGGLE_REOPEN_GUARD_SECONDS = 0.25
+_ACTION_EMOJI_RE = re.compile(
+    r"^[\s\u2190-\u2BFF\u2600-\u27BF\uFE0F\u200D\U0001F000-\U0001FAFF]+"
+)
 
 _METRIC_PILL_QSS = """
 PillPushButton {
@@ -419,8 +424,9 @@ class AdaptiveActionButton(PillPushButton):
         self.setText(text)
 
     def setText(self, text: str):  # noqa: N802 (Qt API)
-        full = str(text or "")
+        full = _ACTION_EMOJI_RE.sub("", str(text or ""))
         self._full_text = full
+        self._apply_action_icon(full)
         super().setText(self._compact_display(full) if self._compact else full)
         self.full_text_changed.emit(full)
 
@@ -432,21 +438,32 @@ class AdaptiveActionButton(PillPushButton):
         if compact == self._compact:
             return
         self._compact = compact
+        self._apply_action_icon(self._full_text)
         super().setText(self._compact_display(self._full_text) if compact else self._full_text)
 
-    def _compact_display(self, text: str) -> str:
+    @staticmethod
+    def _action_icon_key(text: str) -> str:
         if "Cloud Art" in text:
-            return "☁"
-        if "Останов" in text:
-            return "⏹"
+            return "CLOUD"
+        if "Останов" in text or "Стоп" in text:
+            return "PAUSE"
+        if "Запустить" in text or "Старт" in text:
+            return "PLAY"
         if "Запуск" in text:
-            return "⏳"
-        if "Старт" in text:
-            return "⚡"
-        if "Стоп" in text:
-            return "⏹"
-        if "Запустить" in text:
-            return "▶"
+            return "SYNC"
+        return ""
+
+    def _apply_action_icon(self, text: str) -> None:
+        icon_key = self._action_icon_key(text)
+        if icon_key:
+            self.setIcon(get_tool_qicon(icon_key, alpha=175))
+            self.setIconSize(QSize(14, 14))
+        else:
+            self.setIcon(QIcon())
+
+    def _compact_display(self, text: str) -> str:
+        if self._action_icon_key(text):
+            return ""
         return (text or "")[:1]
 
 
@@ -1170,8 +1187,8 @@ class BottomStatusBar(QWidget):
         svc_layout.setSpacing(4)
         self._service_layout = svc_layout
 
-        self.btn_lms_toggle = AdaptiveActionButton("⚡ Старт LLM", self.service_cluster)
-        self.btn_forge_toggle = AdaptiveActionButton("▶ Запустить Forge", self.service_cluster)
+        self.btn_lms_toggle = AdaptiveActionButton("Старт LLM", self.service_cluster)
+        self.btn_forge_toggle = AdaptiveActionButton("Запустить Forge", self.service_cluster)
         self.btn_lms_toggle.setToolTip("Запустить / остановить локальный сервер llama-server.exe (порт 1234)")
         self.btn_lms_toggle.installEventFilter(
             StatusToolTipFilter(self.btn_lms_toggle, showDelay=250, position=ToolTipPosition.TOP)

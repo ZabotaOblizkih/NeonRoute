@@ -22,6 +22,7 @@ from services.telemetry import (
     build_cache_state,
 )
 from ui.components.bottom_status_bar import (
+    AdaptiveActionButton,
     BottomStatusBar,
     MetricFlyoutView,
     StatusToolTip,
@@ -828,6 +829,38 @@ def test_bottom_bar_uses_compact_services_at_1280_and_full_at_1920(status_window
     app.processEvents()
     assert bar._compact is False
     assert bar.pill_lm.label.isVisible() is True
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected"),
+    [
+        ("\u2601\ufe0f Cloud Art API", "Cloud Art API"),
+        ("\u23f9 \u041e\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c Forge", "\u041e\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c Forge"),
+        ("\u23f3 \u0417\u0430\u043f\u0443\u0441\u043a Forge... (\u043e\u0436\u0438\u0434\u0430\u043d\u0438\u0435 7860)", "\u0417\u0430\u043f\u0443\u0441\u043a Forge... (\u043e\u0436\u0438\u0434\u0430\u043d\u0438\u0435 7860)"),
+        ("\u26a1 \u0421\u0442\u0430\u0440\u0442 LLM", "\u0421\u0442\u0430\u0440\u0442 LLM"),
+        ("\u25b6 \u0417\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u044c Forge", "\u0417\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u044c Forge"),
+    ],
+)
+def test_adaptive_action_button_strips_legacy_symbols(qapp, raw_text, expected):
+    button = AdaptiveActionButton(raw_text)
+    try:
+        assert button.full_text() == expected
+        assert button.text() == expected
+        assert not button.icon().isNull()
+        button.set_compact(True)
+        assert button.text() == ""
+        assert button.full_text() == expected
+        assert not button.icon().isNull()
+    finally:
+        button.deleteLater()
+
+
+def test_action_buttons_show_clean_labels_and_icons(status_window):
+    _win, bar = status_window(width=1920)
+    assert bar.btn_lms_toggle.full_text() == "Старт LLM"
+    assert bar.btn_forge_toggle.full_text() == "Запустить Forge"
+    assert not bar.btn_lms_toggle.icon().isNull()
+    assert not bar.btn_forge_toggle.icon().isNull()
 
 
 def test_service_badges_keep_readable_online_offline_and_cloud_labels(status_window):

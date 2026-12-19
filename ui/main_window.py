@@ -1235,7 +1235,7 @@ class MainWindow(
             if hasattr(self, "btn_forge_toggle"):
                 self.btn_forge_toggle.setVisible(False)
             workspace_path = SandboxManager.get_workspace_dir() if hasattr(SandboxManager, "get_workspace_dir") else WORKSPACE_DIR
-            self.statusBar().showMessage(f"Режим: 🛠️ Инженер (Песочница {workspace_path})")
+            self.statusBar().showMessage(f"Режим: Инженер (Песочница {workspace_path})")
         elif self.current_mode == "assistant":
             if hasattr(self, "btn_forge_toggle"):
                 self.btn_forge_toggle.setVisible(True)
