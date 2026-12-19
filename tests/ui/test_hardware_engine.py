@@ -64,7 +64,7 @@ def test_scene_art_burst_requests_never_trigger_vram_release(qapp):
         host.deleteLater()
 
 
-def test_clear_kv_slot_cache_invoked_on_session_switch_and_shutdown(qapp):
+def test_clear_kv_slot_cache_invoked_on_session_switch_and_shutdown_preserves_slot(qapp):
     class DummyWindow(QWidget, SessionControllerMixin):
         def __init__(self):
             super().__init__()
@@ -101,10 +101,14 @@ def test_clear_kv_slot_cache_invoked_on_session_switch_and_shutdown(qapp):
     mock_main_win = MagicMock()
     mock_pm = MagicMock()
     mock_main_win.process_manager = mock_pm
+    mock_main_win.current_session = {"id": "sess-shutdown"}
     worker = ShutdownWorker(mock_main_win)
     with patch.object(mock_main_win, "_save_current_session"), \
          patch("utils.config_manager.ConfigManager.save_config"), \
          patch("services.memory_db.memory_db.close"):
         worker.run()
-    mock_pm.clear_kv_slot_cache.assert_called_once()
-    mock_pm.shutdown_all.assert_called_once()
+    mock_pm.clear_kv_slot_cache.assert_not_called()
+    mock_pm.shutdown_all.assert_called_once_with(
+        session_id="sess-shutdown",
+        preserve_kv_slot=True,
+    )

@@ -37,6 +37,7 @@ from config import (
 from core.forge_locator import get_clean_forge_env
 from core.win32_job import Win32JobManager
 from services.server_config import ServerConfigResolver, resolve_kv_cache_types
+from utils.file_utils import atomic_write_json
 
 logger = logging.getLogger("NeonRoute.ProcessManager")
 
@@ -202,9 +203,7 @@ class ProcessManager(QObject):
         self._current_running_mtp_draft_max: int = 0
         self._current_running_mtp_draft_path: Optional[str] = None
         self._current_running_port: Optional[int] = None
-
-        # Зачистка остатков KV-слотов после аварийного закрытия
-        self.clear_kv_slot_cache()
+        self._active_session_id: Optional[str] = None
 
         global _GLOBAL_PROCESS_MANAGER
         _GLOBAL_PROCESS_MANAGER = self
@@ -221,6 +220,14 @@ class ProcessManager(QObject):
                 client.set_process_manager(self)
             except Exception:
                 pass
+
+    @property
+    def active_session_id(self) -> Optional[str]:
+        return self._active_session_id
+
+    def set_active_session_id(self, session_id: Optional[str]) -> None:
+        """Bind KV-slot persistence to the currently active chat session."""
+        self._active_session_id = str(session_id).strip() if session_id else None
 
     @property
     def current_model_path(self) -> Optional[str]:
@@ -356,7 +363,11 @@ class ProcessManager(QObject):
             return True
         return self.is_port_open("127.0.0.1", 1234, timeout=0.8)
 
-    def _kill_llama_server_instance(self, for_forge_eviction: bool = False):
+    def _kill_llama_server_instance(
+        self,
+        for_forge_eviction: bool = False,
+        preserve_kv_slot: bool = False,
+    ):
         """
         Gracefully terminates llama-server.exe process tree:
         - Terminates self._llama_process via taskkill /F /T /PID <pid>
@@ -364,6 +375,7 @@ class ProcessManager(QObject):
         - Terminates any orphaned llama-server.exe processes
         - Waits for port 1234 to close (up to 3.0s with 0.1s step)
         - Sets ServerState to EVICTED_FOR_FORGE or STOPPED
+        - Deletes KV dumps unless preserve_kv_slot is true
         """
         with self._process_lock:
             # 1. Kill tracked process
@@ -407,7 +419,8 @@ class ProcessManager(QObject):
                 else:
                     self._evicted_for_forge_ngl = None
                     self._evicted_for_forge_model = None
-                    self.clear_kv_slot_cache()
+                    if not preserve_kv_slot:
+                        self.clear_kv_slot_cache()
 
                 self._llama_process = None
                 self._current_running_ngl = None
@@ -487,7 +500,7 @@ class ProcessManager(QObject):
                     except Exception:
                         pass
                 self.clear_kv_slot_cache(keep_filename=active_fn)
-            else:
+            elif not preserve_kv_slot:
                 self.clear_kv_slot_cache()
 
     # =========================================================================
@@ -499,14 +512,17 @@ class ProcessManager(QObject):
         keep_filename: Optional[str] = None,
         *,
         reason: str = "slot_cache_cleared",
+        emit_signal: bool = True,
     ) -> None:
         """
         Публичный потокобезопасный метод безопасного удаления файлов дампов KV-слотов
         из KV_SLOTS_DIR.
         Если передан keep_filename, удаляются все .bin файлы, кроме keep_filename.
         Если keep_filename is None, удаляются все .bin файлы и slot_metadata.json.
+        Сигнал kv_cache_invalidated не испускается при keep_filename или emit_signal=False.
         """
-        self._safe_emit("kv_cache_invalidated", str(reason or "slot_cache_cleared"))
+        if emit_signal and not keep_filename:
+            self._safe_emit("kv_cache_invalidated", str(reason or "slot_cache_cleared"))
         with self._process_lock:
             try:
                 if not KV_SLOTS_DIR.exists():
@@ -619,10 +635,39 @@ class ProcessManager(QObject):
 
             time.sleep(0.05)
 
-    def _save_kv_slot_for_eviction(self) -> bool:
+    @staticmethod
+    def _normalize_model_path(model_path: Any) -> str:
+        """Returns a resolved absolute path for KV-slot metadata comparisons."""
+        if not model_path:
+            return ""
+        try:
+            return str(Path(str(model_path)).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            try:
+                return os.path.abspath(str(model_path))
+            except Exception:
+                return str(model_path)
+
+    @classmethod
+    def _same_model_path(cls, left: Any, right: Any) -> bool:
+        left_norm = os.path.normcase(cls._normalize_model_path(left))
+        right_norm = os.path.normcase(cls._normalize_model_path(right))
+        return bool(left_norm and right_norm and left_norm == right_norm)
+
+    def _save_kv_slot_for_eviction(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        http_timeout: Optional[float] = None,
+        max_attempts: int = 3,
+        idle_timeout_s: float = 1.5,
+    ) -> bool:
         """
-        Сохраняет снимок KV-кэша слота 0 и метаданные перед выгрузкой llama-server в пользу SD Forge.
-        Вызывается внутри evict_llm_for_forge_sync() непосредственно перед остановкой процесса.
+        Сохраняет снимок KV-кэша слота 0 и метаданные перед остановкой llama-server.
+
+        Вызывается как при выгрузке под Forge, так и при штатном shutdown.
+        Для shutdown передаются короткие таймауты и одна попытка, чтобы не
+        превысить watchdog завершения приложения.
         """
         import uuid
 
@@ -641,7 +686,11 @@ class ProcessManager(QObject):
             return False
 
         # Wait for slot 0 to finish post-stream processing without holding _process_lock
-        if not self._wait_slot_idle(port=int(port), slot_id=0, timeout_s=1.5):
+        if not self._wait_slot_idle(
+            port=int(port),
+            slot_id=0,
+            timeout_s=max(0.0, float(idle_timeout_s)),
+        ):
             return False
 
         with self._process_lock:
@@ -663,7 +712,7 @@ class ProcessManager(QObject):
             else:
                 resolved_p = None
 
-            norm_path = str(resolved_p.resolve()) if (resolved_p and resolved_p.exists()) else str(model_path or "")
+            norm_path = self._normalize_model_path(resolved_p or model_path)
             try:
                 model_mtime = os.path.getmtime(resolved_p) if (resolved_p and resolved_p.exists()) else 0.0
             except OSError:
@@ -702,10 +751,16 @@ class ProcessManager(QObject):
             except Exception:
                 expected_kv_mb = 500.0
 
-            save_timeout = max(15.0, float(expected_kv_mb) / 50.0)
+            if http_timeout is None:
+                save_timeout = max(15.0, float(expected_kv_mb) / 50.0)
+            else:
+                save_timeout = max(0.1, float(http_timeout))
+
+            attempts = max(1, int(max_attempts))
 
             # Формируем уникальное имя файла дампа для исключения гонок WinError 32
             unique_filename = f"evicted_slot_0_{uuid.uuid4().hex[:8]}.bin"
+            slot_file = KV_SLOTS_DIR / unique_filename
 
             meta = {
                 "filename": unique_filename,
@@ -719,20 +774,39 @@ class ProcessManager(QObject):
                 "mtp_enabled": bool(getattr(self, "_current_running_mtp", False)),
                 "mtp_draft_max": int(getattr(self, "_current_running_mtp_draft_max", 0) or 0),
             }
+            effective_sid = str(session_id or self._active_session_id or "").strip()
+            if effective_sid:
+                meta["session_id"] = effective_sid
+
+            def _cleanup_partial() -> None:
+                try:
+                    if slot_file.exists():
+                        slot_file.unlink()
+                except OSError as cleanup_err:
+                    logger.debug(
+                        "[ProcessManager] Не удалось удалить недописанный KV-дамп %s: %s",
+                        slot_file.name,
+                        cleanup_err,
+                    )
 
             t0 = time.time()
             url = f"http://127.0.0.1:{port}/slots/0?action=save"
-            max_attempts = 3
             try:
-                logger.info(f"[ProcessManager] Сохранение KV-слота 0 в {KV_SLOTS_DIR / unique_filename} (timeout={save_timeout:.1f}с)...")
-                for attempt in range(1, max_attempts + 1):
+                logger.info(
+                    f"[ProcessManager] Сохранение KV-слота 0 в {slot_file} "
+                    f"(timeout={save_timeout:.1f}с, attempts={attempts})..."
+                )
+                for attempt in range(1, attempts + 1):
                     resp = requests.post(url, json={"filename": unique_filename}, timeout=save_timeout)
                     elapsed_ms = (time.time() - t0) * 1000.0
                     if resp.status_code == 200:
                         meta_path = KV_SLOTS_DIR / "slot_metadata.json"
-                        with open(meta_path, "w", encoding="utf-8") as f:
-                            json.dump(meta, f, indent=2, ensure_ascii=False)
-                        slot_file = KV_SLOTS_DIR / unique_filename
+                        if not atomic_write_json(meta_path, meta):
+                            logger.warning(
+                                "[ProcessManager] Не удалось атомарно записать slot_metadata.json после сохранения KV-слота."
+                            )
+                            _cleanup_partial()
+                            return False
                         size_mb = 0.0
                         try:
                             if slot_file.exists():
@@ -740,14 +814,14 @@ class ProcessManager(QObject):
                         except OSError:
                             pass
                         logger.info(
-                            f"[ProcessManager] KV-слот 0 и метаданные сохранены перед выгрузкой под Forge ({size_mb} MB за {elapsed_ms:.1f} мс)."
+                            f"[ProcessManager] KV-слот 0 и метаданные сохранены ({size_mb} MB за {elapsed_ms:.1f} мс)."
                         )
                         return True
 
                     err_preview = (getattr(resp, "text", "") or "")[:160]
-                    if resp.status_code in (500, 503) and attempt < max_attempts:
+                    if resp.status_code in (500, 503) and attempt < attempts:
                         logger.debug(
-                            f"[ProcessManager] Попытка {attempt}/{max_attempts} сохранения KV-слота 0 "
+                            f"[ProcessManager] Попытка {attempt}/{attempts} сохранения KV-слота 0 "
                             f"вернула HTTP {resp.status_code}: {err_preview}. Повтор через 0.1с..."
                         )
                         time.sleep(0.1)
@@ -755,21 +829,26 @@ class ProcessManager(QObject):
 
                     logger.warning(
                         f"[ProcessManager] Ошибка сервера при сохранении KV-слота 0 "
-                        f"(HTTP {resp.status_code}, попытка {attempt}/{max_attempts}): {err_preview}"
+                        f"(HTTP {resp.status_code}, попытка {attempt}/{attempts}): {err_preview}"
                     )
+                    _cleanup_partial()
                     return False
+                _cleanup_partial()
                 return False
             except Exception as e:
                 logger.warning(f"[ProcessManager] Исключение при сохранении KV-слота 0: {e}")
+                _cleanup_partial()
                 return False
 
     def _restore_kv_slot_after_start(self, expected_meta: Dict[str, Any]) -> bool:
         """
         Восстанавливает снимок KV-слота 0 после перезапуска llama-server, если снимок совместим.
-        Всегда очищает дамп после попытки восстановления (одноразовый дамп).
+        После попытки удаляет и metadata, и сам .bin (одноразовый дамп, без сирот).
         """
         meta_file = KV_SLOTS_DIR / "slot_metadata.json"
         if not meta_file.exists():
+            # A dump without metadata can never be validated or restored.
+            self.clear_kv_slot_cache(emit_signal=False)
             return False
 
         try:
@@ -791,6 +870,18 @@ class ProcessManager(QObject):
                 self.clear_kv_slot_cache()
                 return False
 
+        def _discard_dump() -> None:
+            for path in (meta_file, slot_file):
+                try:
+                    if path.exists():
+                        path.unlink()
+                except OSError as cleanup_err:
+                    logger.debug(
+                        "[ProcessManager] Не удалось удалить KV-дамп %s: %s",
+                        path.name,
+                        cleanup_err,
+                    )
+
         # Сверка метаданных с актуальными expected_meta
         mismatch_reasons = []
         for key in ("model_path", "model_mtime", "context_length", "gpu_layers", "kv_cache_type_k", "kv_cache_type_v", "flash_attn", "mtp_enabled", "mtp_draft_max"):
@@ -803,9 +894,7 @@ class ProcessManager(QObject):
                 except (ValueError, TypeError):
                     mismatch_reasons.append(f"{key}: parse error")
             elif key == "model_path":
-                s_name = Path(str(saved_val)).name.lower() if saved_val else ""
-                e_name = Path(str(exp_val)).name.lower() if exp_val else ""
-                if s_name != e_name:
+                if not self._same_model_path(saved_val, exp_val):
                     mismatch_reasons.append(f"{key}: saved={saved_val} != expected={exp_val}")
             elif key == "gpu_layers":
                 try:
@@ -830,6 +919,13 @@ class ProcessManager(QObject):
                 if str(saved_val) != str(exp_val):
                     mismatch_reasons.append(f"{key}: saved={saved_val} != expected={exp_val}")
 
+        saved_sid = str(saved_meta.get("session_id") or "").strip()
+        expected_sid = str(expected_meta.get("session_id") or "").strip()
+        if saved_sid and expected_sid and saved_sid != expected_sid:
+            mismatch_reasons.append(
+                f"session_id: saved={saved_sid} != expected={expected_sid}"
+            )
+
         # [KV-DIAG] Диагностический замер валидации метаданных слота
         try:
             s_ngl_val = saved_meta.get("gpu_layers")
@@ -850,11 +946,7 @@ class ProcessManager(QObject):
                 f"[ProcessManager] Инвалидация KV-слота: параметры запуска не совпадают ({'; '.join(mismatch_reasons)}). "
                 f"Кэш очищен, выполняется стандартный холодный prefill."
             )
-            try:
-                if meta_file.exists():
-                    meta_file.unlink()
-            except OSError:
-                pass
+            _discard_dump()
             return False
 
         # Проверка аномального размера дампа перед restore
@@ -900,11 +992,7 @@ class ProcessManager(QObject):
                 f"Восстановление пропущено во избежание OOM. Слот будет очищен."
             )
             self.erase_kv_slot_sync(slot_id=0)
-            try:
-                if meta_file.exists():
-                    meta_file.unlink()
-            except OSError:
-                pass
+            _discard_dump()
             return False
 
         port = getattr(self, "_current_running_port", None) or 1234
@@ -918,31 +1006,19 @@ class ProcessManager(QObject):
             elapsed_ms = (time.time() - t0) * 1000.0
             if resp.status_code == 200:
                 logger.info(f"[ProcessManager] KV-слот 0 успешно восстановлен ({size_mb} MB за {elapsed_ms:.1f} мс).")
-                try:
-                    if meta_file.exists():
-                        meta_file.unlink()
-                except OSError:
-                    pass
+                _discard_dump()
                 return True
             else:
                 logger.warning(
                     f"[ProcessManager] Ошибка восстановления KV-слота 0 (HTTP {resp.status_code}): {resp.text[:100]}"
                 )
                 self.erase_kv_slot_sync(slot_id=0)
-                try:
-                    if meta_file.exists():
-                        meta_file.unlink()
-                except OSError:
-                    pass
+                _discard_dump()
                 return False
         except Exception as e:
             logger.warning(f"[ProcessManager] Исключение при восстановлении KV-слота 0: {e}")
             self.erase_kv_slot_sync(slot_id=0)
-            try:
-                if meta_file.exists():
-                    meta_file.unlink()
-            except OSError:
-                pass
+            _discard_dump()
             return False
 
     def _extract_llama_startup_error(self) -> Tuple[str, bool]:
@@ -1353,6 +1429,7 @@ class ProcessManager(QObject):
         is_restore: bool = False,
         skip_kv_restore: bool = False,
         force_restart: bool = False,
+        session_id: Optional[str] = None,
     ) -> bool:
         """
         Synchronously launches headless llama-server.exe:
@@ -1364,6 +1441,8 @@ class ProcessManager(QObject):
         - Polls GET /v1/models (up to 60s) until HTTP 200 OK
         - Sets state to READY and synchronizes lm_client
         """
+        if session_id is not None:
+            self.set_active_session_id(session_id)
         is_auto_ngl = (
             gpu_layers is None
             or str(gpu_layers).strip().lower() == "auto"
@@ -1434,7 +1513,7 @@ class ProcessManager(QObject):
                 return False
 
             # Kill existing instance if running
-            self._kill_llama_server_instance()
+            self._kill_llama_server_instance(preserve_kv_slot=not skip_kv_restore)
 
             # 2. Update state to STARTING or RESTORING
             start_state = ServerState.RESTORING if is_restore else ServerState.STARTING
@@ -1925,7 +2004,7 @@ class ProcessManager(QObject):
                         norm_expected_ngl = int(total_model_layers)
 
                     expected_meta = {
-                        "model_path": str(resolved_p.resolve()) if (resolved_p and resolved_p.exists()) else str(model_path),
+                        "model_path": self._normalize_model_path(resolved_p or model_path),
                         "model_mtime": mtime,
                         "context_length": int(effective_ctx),
                         "gpu_layers": norm_expected_ngl,
@@ -1934,6 +2013,7 @@ class ProcessManager(QObject):
                         "flash_attn": str(fa_str),
                         "mtp_enabled": bool(mtp_active),
                         "mtp_draft_max": int(mtp_draft_max) if mtp_active else 0,
+                        "session_id": str(self._active_session_id or "").strip(),
                     }
                     if skip_kv_restore:
                         logger.info("[ProcessManager] Восстановление KV-слота пропущено (skip_kv_restore=True). Кэш очищен.")
@@ -1952,13 +2032,13 @@ class ProcessManager(QObject):
                     if self._server_state != ServerState.ERROR:
                         err_msg = f"Превышено время ожидания запуска llama-server ({timeout_s} с)."
                         logger.warning(err_msg)
-                        self._kill_llama_server_instance()
+                        self._kill_llama_server_instance(preserve_kv_slot=not skip_kv_restore)
                         self._set_server_state(ServerState.ERROR, err_msg)
                         self._safe_emit("lms_status_changed", False, err_msg)
                     return False
             except Exception as e:
                 logger.error(f"Error starting llama-server: {e}")
-                self._kill_llama_server_instance()
+                self._kill_llama_server_instance(preserve_kv_slot=not skip_kv_restore)
                 self._set_server_state(ServerState.ERROR, str(e))
                 self._safe_emit("lms_status_changed", False, str(e))
                 return False
@@ -3185,7 +3265,8 @@ class ProcessManager(QObject):
     def unload_all_lms_models(self):
         """Выгрузка всех моделей LM Studio / llama-server для освобождения VRAM при закрытии приложения."""
         logger.info("ProcessManager: выгрузка всех моделей LM Studio / llama-server...")
-        if self.has_headless_server() or self._llama_process is not None:
+        llama_proc = self._llama_process
+        if llama_proc is not None and llama_proc.poll() is None:
             self._kill_llama_server_instance(for_forge_eviction=False)
             return
 
@@ -3223,11 +3304,49 @@ class ProcessManager(QObject):
         """Standard shutdown interface for terminating managed AI processes and freeing VRAM."""
         self.shutdown_all()
 
-    def shutdown_all(self):
-        """Called upon MainWindow close to terminate background subprocesses and free VRAM."""
+    def shutdown_all(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        preserve_kv_slot: bool = False,
+    ):
+        """Called upon MainWindow close to terminate background subprocesses and free VRAM.
+
+        When ``preserve_kv_slot`` is true, a live READY llama-server is given one
+        short attempt to dump slot 0 before its process tree is terminated, and
+        the existing KV dump is not deleted by the shutdown cleanup.
+        """
         logger.info("ProcessManager: shutting down managed processes and releasing VRAM...")
         if hasattr(self, "_shutdown_event") and self._shutdown_event is not None:
             self._shutdown_event.set()
+        if session_id:
+            self.set_active_session_id(session_id)
+
+        # 0. Сохраняем KV-слот до остановки llama-server, если это разрешено.
+        llama_proc = self._llama_process
+        if (
+            preserve_kv_slot
+            and self._server_state == ServerState.READY
+            and llama_proc is not None
+            and llama_proc.poll() is None
+        ):
+            try:
+                saved = self._save_kv_slot_for_eviction(
+                    session_id=session_id,
+                    http_timeout=4.0,
+                    max_attempts=1,
+                    idle_timeout_s=1.0,
+                )
+                if not saved:
+                    logger.warning(
+                        "[ProcessManager] KV-слот не сохранён перед shutdown; "
+                        "существующий дамп не изменяется."
+                    )
+            except Exception as save_err:
+                logger.warning(
+                    "[ProcessManager] Ошибка сохранения KV-слота перед shutdown: %s",
+                    save_err,
+                )
 
         # 1. Сначала мгновенно глушим дерево процессов Forge (занимает <0.1 сек)
         if self._forge_process is not None and self._forge_process.pid:
@@ -3269,7 +3388,10 @@ class ProcessManager(QObject):
             logger.debug(f"Residual Forge cleanup error: {e}")
 
         # 2. Глушим дерево процессов llama-server.exe
-        self._kill_llama_server_instance(for_forge_eviction=False)
+        self._kill_llama_server_instance(
+            for_forge_eviction=False,
+            preserve_kv_slot=preserve_kv_slot,
+        )
 
         # 3. Выгружаем модели LM Studio для освобождения VRAM (сохраняет совместимость с тестами)
         self.unload_all_lms_models()

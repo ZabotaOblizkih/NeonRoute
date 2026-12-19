@@ -387,6 +387,13 @@ class MainWindow(
                 store.bind_session(val)
             except Exception as exc:
                 logger.debug("[Telemetry] bind_session failed: %s", exc)
+        process_manager = getattr(self, "process_manager", None)
+        if process_manager is not None and hasattr(process_manager, "set_active_session_id"):
+            try:
+                sid = val.get("id") if isinstance(val, dict) else None
+                process_manager.set_active_session_id(str(sid) if sid else None)
+            except Exception as exc:
+                logger.debug("[KV] bind active session failed: %s", exc)
 
     @property
     def _turn_bubble(self) -> Optional[Any]:
@@ -689,7 +696,12 @@ class MainWindow(
             self.sidebar.character_gallery_requested.connect(self._import_character)
 
     def _on_kv_cache_invalidated(self, reason: str = "slot_cache_cleared") -> None:
-        """Смена модели/слота обнуляет показываемый cache rate (UI покажет «—»)."""
+        """Смена модели/слота обнуляет показываемый cache rate (UI покажет «—»).
+
+        ContextSnapshot описывает последний собранный контекст сессии и не
+        зависит от жизни KV-слота сервера. Его сбрасывают только обработчики
+        реальной смены модели/лимита/настроек сэмплинга.
+        """
         if str(reason) == "session_switch":
             # Per-session context survives switching chats; target binding selects
             # the restored snapshot from its own cache/session metrics.
@@ -699,9 +711,6 @@ class MainWindow(
         try:
             self.telemetry_store.invalidate_cache(
                 session_id=str(sid) if sid else None,
-                reason=str(reason or "slot_cache_cleared"),
-            )
-            self.telemetry_store.invalidate_context(
                 reason=str(reason or "slot_cache_cleared"),
             )
         except Exception as exc:
@@ -1478,7 +1487,13 @@ class MainWindow(
         self._shutdown_dialog.show()
 
         # Run shutdown sequence in background worker thread
-        self._shutdown_worker = ShutdownWorker(self)
+        active_session = getattr(self, "current_session", None)
+        active_session_id = (
+            str(active_session.get("id") or "")
+            if isinstance(active_session, dict)
+            else ""
+        )
+        self._shutdown_worker = ShutdownWorker(self, session_id=active_session_id or None)
         self._shutdown_worker.finished.connect(self._on_shutdown_finished)
         self._shutdown_worker.start()
 

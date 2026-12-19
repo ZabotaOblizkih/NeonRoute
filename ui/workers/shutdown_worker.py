@@ -2,7 +2,7 @@ import os
 import time
 import logging
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 from PyQt6.QtCore import QThread
 from utils.config_manager import ConfigManager
 
@@ -17,10 +17,15 @@ class ShutdownWorker(QThread):
     Background worker thread that runs ProcessManager.shutdown() and state persistence
     to prevent GUI event loop freeze on application exit.
     """
-    def __init__(self, main_window: 'MainWindow'):
+    def __init__(self, main_window: 'MainWindow', session_id: Optional[str] = None):
         super().__init__()
         self.main_window = main_window
         self._stop_watchdog = threading.Event()
+        if session_id is None:
+            current_session = getattr(main_window, "current_session", None)
+            if isinstance(current_session, dict):
+                session_id = str(current_session.get("id") or "")
+        self.session_id = str(session_id).strip() or None
 
     def run(self):
         # Аварийный сторожевой таймер на 8.0 сек
@@ -132,12 +137,12 @@ class ShutdownWorker(QThread):
                 logger.debug(f"Error stopping mobile server on shutdown: {e}")
 
             try:
-                if hasattr(self.main_window, "process_manager") and self.main_window.process_manager:
-                    try:
-                        self.main_window.process_manager.clear_kv_slot_cache()
-                    except Exception:
-                        pass
-                self.main_window.process_manager.shutdown_all()
+                process_manager = getattr(self.main_window, "process_manager", None)
+                if process_manager:
+                    process_manager.shutdown_all(
+                        session_id=self.session_id,
+                        preserve_kv_slot=True,
+                    )
             except Exception as e:
                 logger.error(f"Error in process_manager.shutdown_all: {e}")
         finally:

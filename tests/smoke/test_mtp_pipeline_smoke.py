@@ -218,7 +218,7 @@ class TestMTPPipelineSmoke:
         pm = ProcessManager()
         monkeypatch.setattr(pm, "inspect_port_occupant", lambda port: (False, None, None))
         monkeypatch.setattr(pm, "_wait_for_server_ready", lambda **kw: True)
-        monkeypatch.setattr(pm, "_kill_llama_server_instance", lambda: None)
+        monkeypatch.setattr(pm, "_kill_llama_server_instance", lambda *a, **kw: None)
         monkeypatch.setattr("services.process_manager.subprocess.Popen", fake_popen)
 
         with caplog.at_level("INFO", logger="NeonRoute.ProcessManager"):

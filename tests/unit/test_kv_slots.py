@@ -6,6 +6,7 @@ and llama-server CLI / crash diagnostics.
 import ctypes
 import json
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,9 @@ import requests
 from services.layer_budgeter import LayerBudgeter
 from services.lm_studio import LMStudioClient, LlamaServerStartupError
 from services.process_manager import ProcessManager, ServerState
+from services.service_state import ServiceStateStore
+from services.telemetry import ContextSnapshot, SessionMetrics
+from services.telemetry_store import TelemetryStore
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +33,25 @@ def mock_kv_dir(tmp_path, monkeypatch):
     kv_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("services.process_manager.KV_SLOTS_DIR", kv_dir)
     return kv_dir
+
+
+@pytest.fixture
+def isolated_session_storage(tmp_path, monkeypatch):
+    import services.session_manager as sm
+
+    monkeypatch.setattr(sm, "HISTORY_DIR", tmp_path / "history")
+    monkeypatch.setattr(sm, "OUTPUTS_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(
+        "utils.config_manager.ConfigManager.load_config",
+        staticmethod(lambda: {"cloud_api": {"enabled": False}}),
+    )
+    sm.SessionManager._sessions_cache.clear()
+    sm.SessionManager.set_active_session(None)
+    try:
+        yield tmp_path
+    finally:
+        sm.SessionManager._sessions_cache.clear()
+        sm.SessionManager.set_active_session(None)
 
 
 def test_clear_kv_slot_cache_removes_dump_and_metadata(mock_kv_dir):
@@ -580,3 +603,332 @@ def test_swa_checkpoint_min_step_skipped_for_legacy_binary_and_injected_in_cli(t
 
     assert "--checkpoint-min-step" in captured_cmd
     assert captured_cmd[captured_cmd.index("--checkpoint-min-step") + 1] == "896"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["app_shutdown", "forge_eviction", "slot_cache_cleared", "session_switch"],
+)
+def test_kv_cache_invalidation_preserves_session_context(
+    mock_kv_dir,
+    isolated_session_storage,
+    reason,
+):
+    from services.session_manager import SessionManager
+    from ui.main_window import MainWindow
+
+    session = SessionManager.create_session(
+        mode="assistant",
+        title="KV context",
+        model_id="model-a",
+    )
+    sid = session["id"]
+    ctx = ContextSnapshot(
+        session_id=sid,
+        turn_id="turn-1",
+        limit_tokens=28672,
+        used_tokens=1200,
+        reserved_output_tokens=4096,
+        source="server_usage",
+        system_tokens=800,
+        history_tokens=1400,
+        limit_source="mode_config",
+        runtime_limit_tokens=28672,
+        model_id="model-a",
+        backend_kind="llama_server",
+        context_epoch=0,
+    )
+    session["metrics"] = SessionMetrics(
+        session_id=sid,
+        context_epoch=0,
+        last_context=ctx,
+    ).to_dict()
+    SessionManager.save_session(session)
+
+    store = TelemetryStore(ServiceStateStore())
+    store.bind_session(session)
+    assert store.snapshot().context is not None
+
+    fake_window = SimpleNamespace(current_session=session, telemetry_store=store)
+    MainWindow._on_kv_cache_invalidated(fake_window, reason)
+
+    snapshot = store.snapshot()
+    assert snapshot.context is not None
+    assert snapshot.context.limit_tokens == 28672
+
+    reloaded = SessionManager.load_session(sid)
+    assert reloaded is not None
+    persisted = SessionMetrics.from_dict(reloaded.get("metrics"), session_id=sid)
+    assert persisted.last_context is not None
+    assert persisted.last_context.limit_tokens == 28672
+    assert persisted.last_context.used_tokens == 1200
+
+
+def test_clear_kv_slot_cache_suppresses_signal_for_keep_or_emit_false(mock_kv_dir):
+    pm = ProcessManager()
+    signals = []
+    pm.kv_cache_invalidated.connect(signals.append)
+
+    keep_file = mock_kv_dir / "evicted_slot_0_keep.bin"
+    other_file = mock_kv_dir / "evicted_slot_0_other.bin"
+    meta_file = mock_kv_dir / "slot_metadata.json"
+    keep_file.write_bytes(b"keep")
+    other_file.write_bytes(b"other")
+    meta_file.write_text('{"filename": "evicted_slot_0_keep.bin"}', encoding="utf-8")
+
+    pm.clear_kv_slot_cache(keep_filename=keep_file.name, reason="forge_eviction")
+    assert keep_file.exists()
+    assert not other_file.exists()
+    assert meta_file.exists()
+    assert signals == []
+
+    pm.clear_kv_slot_cache(reason="app_shutdown", emit_signal=False)
+    assert not keep_file.exists()
+    assert not meta_file.exists()
+    assert signals == []
+
+    pm.clear_kv_slot_cache(reason="slot_cache_cleared")
+    assert signals == ["slot_cache_cleared"]
+
+
+def test_shutdown_all_preserves_saved_slot_with_short_save_timeout(monkeypatch):
+    pm = ProcessManager()
+    pm._llama_process = MagicMock()
+    pm._llama_process.poll.return_value = None
+    pm._server_state = ServerState.READY
+    save_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(pm, "_save_kv_slot_for_eviction", save_mock)
+    monkeypatch.setattr(pm, "_kill_llama_server_instance", MagicMock())
+    monkeypatch.setattr(pm, "unload_all_lms_models", MagicMock())
+    monkeypatch.setattr("services.process_manager.psutil.process_iter", lambda *a, **k: [])
+
+    pm.shutdown_all(session_id="sess-shutdown", preserve_kv_slot=True)
+
+    save_mock.assert_called_once_with(
+        session_id="sess-shutdown",
+        http_timeout=4.0,
+        max_attempts=1,
+        idle_timeout_s=1.0,
+    )
+    pm._kill_llama_server_instance.assert_called_once_with(
+        for_forge_eviction=False,
+        preserve_kv_slot=True,
+    )
+    pm.unload_all_lms_models.assert_called_once_with()
+
+
+def test_failed_slot_save_leaves_existing_metadata_and_removes_partial_dump(mock_kv_dir):
+    pm = ProcessManager()
+    pm._llama_process = MagicMock()
+    pm._llama_process.poll.return_value = None
+    pm._current_running_port = 1234
+    pm._current_running_model_path = "C:/models/new-model.gguf"
+    pm._current_running_ctx = 8192
+    pm._current_running_ngl = 32
+    pm._current_total_layers = 32
+    pm._current_running_ctk = "q8_0"
+    pm._current_running_ctv = "q8_0"
+    pm._current_running_fa = "on"
+
+    old_bin = mock_kv_dir / "evicted_slot_0_old.bin"
+    old_bin.write_bytes(b"old")
+    meta_file = mock_kv_dir / "slot_metadata.json"
+    old_meta = '{"filename": "evicted_slot_0_old.bin", "session_id": "sess-old"}'
+    meta_file.write_text(old_meta, encoding="utf-8")
+
+    idle_resp = MagicMock(status_code=200)
+    idle_resp.json.return_value = [{"id": 0, "is_processing": False}]
+    failed_resp = MagicMock(status_code=500, text="save failed")
+
+    with patch("requests.get", return_value=idle_resp), \
+         patch("requests.post", return_value=failed_resp) as mock_post, \
+         patch("services.server_config.ServerConfigResolver.resolve_model_path", return_value=Path("C:/models/new-model.gguf")):
+        assert pm._save_kv_slot_for_eviction(
+            session_id="sess-new",
+            http_timeout=4.0,
+            max_attempts=1,
+            idle_timeout_s=1.0,
+        ) is False
+        assert mock_post.call_args.kwargs["timeout"] == 4.0
+
+    assert meta_file.read_text(encoding="utf-8") == old_meta
+    assert list(mock_kv_dir.glob("evicted_slot_0_*.bin")) == [old_bin]
+
+
+@pytest.mark.parametrize(
+    "mismatch_field,mismatch_value",
+    [
+        ("model_path", "other-directory/model.gguf"),
+        ("session_id", "sess-other"),
+    ],
+)
+def test_kv_restore_rejects_full_path_or_session_mismatch(
+    mock_kv_dir,
+    tmp_path,
+    mismatch_field,
+    mismatch_value,
+):
+    pm = ProcessManager()
+    saved_model = (tmp_path / "models-a" / "model.gguf").resolve()
+    other_model = (tmp_path / "models-b" / "model.gguf").resolve()
+    slot_file = mock_kv_dir / "evicted_slot_0_test.bin"
+    slot_file.write_bytes(b"slotdata")
+    meta_file = mock_kv_dir / "slot_metadata.json"
+    saved_meta = {
+        "filename": slot_file.name,
+        "model_path": str(saved_model),
+        "model_mtime": 100.0,
+        "context_length": 8192,
+        "gpu_layers": 32,
+        "kv_cache_type_k": "q8_0",
+        "kv_cache_type_v": "q8_0",
+        "flash_attn": "on",
+        "mtp_enabled": False,
+        "mtp_draft_max": 0,
+        "session_id": "sess-current",
+    }
+    meta_file.write_text(json.dumps(saved_meta), encoding="utf-8")
+
+    expected_meta = dict(saved_meta)
+    if mismatch_field == "model_path":
+        expected_meta["model_path"] = str(other_model)
+    else:
+        expected_meta["session_id"] = mismatch_value
+
+    with patch("requests.post") as mock_post:
+        assert pm._restore_kv_slot_after_start(expected_meta) is False
+        mock_post.assert_not_called()
+
+    assert not meta_file.exists()
+    assert not slot_file.exists()
+
+
+def test_saved_kv_slot_survives_new_process_manager_and_full_restore(
+    mock_kv_dir,
+    tmp_path,
+    monkeypatch,
+):
+    model_file = tmp_path / "model.gguf"
+    model_file.write_bytes(b"gguf-model")
+    server_exe = tmp_path / "llama-server.exe"
+    server_exe.write_bytes(b"exe")
+
+    def fake_get(url, timeout=0.35, **kwargs):
+        resp = MagicMock(status_code=200)
+        if url.endswith("/slots"):
+            resp.json.return_value = [{"id": 0, "is_processing": False}]
+        else:
+            resp.json.return_value = {"data": [{"id": "model.gguf"}]}
+        return resp
+
+    def fake_post(url, json=None, timeout=5.0, **kwargs):
+        resp = MagicMock(status_code=200)
+        if "action=save" in url:
+            (mock_kv_dir / json["filename"]).write_bytes(b"slot-bytes")
+        return resp
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr(
+        "services.process_manager.ServerConfigResolver.resolve_model_path",
+        lambda *_a, **_k: model_file,
+    )
+
+    pm1 = ProcessManager()
+    pm1._llama_process = MagicMock()
+    pm1._llama_process.poll.return_value = None
+    pm1._current_running_port = 1234
+    pm1._current_running_model_path = str(model_file)
+    pm1._current_running_ctx = 8192
+    pm1._current_running_ngl = 48
+    pm1._current_total_layers = 48
+    pm1._current_running_ctk = "q8_0"
+    pm1._current_running_ctv = "q8_0"
+    pm1._current_running_fa = "on"
+    assert pm1._save_kv_slot_for_eviction(session_id="sess-persist") is True
+
+    meta_file = mock_kv_dir / "slot_metadata.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    slot_file = mock_kv_dir / meta["filename"]
+    assert meta["model_path"] == str(model_file.resolve())
+    assert meta["session_id"] == "sess-persist"
+    assert slot_file.exists()
+
+    pm2 = ProcessManager()
+    assert meta_file.exists()
+    assert slot_file.exists()
+    pm2.set_active_session_id("sess-persist")
+
+    monkeypatch.setattr(
+        "services.process_manager.ServerConfigResolver.resolve_server_exe",
+        lambda *_a, **_k: server_exe,
+    )
+    monkeypatch.setattr(
+        "services.process_manager.ServerConfigResolver.resolve_server_profile_for_model",
+        lambda *_a, **_k: "standard",
+    )
+    monkeypatch.setattr(
+        "services.process_manager.ServerConfigResolver.resolve_mmproj_for_model",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "services.process_manager.ServerConfigResolver.resolve_cuda_dir",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "services.process_manager.ServerConfigResolver.resolve_mmap_disable_args",
+        lambda *_a, **_k: [],
+    )
+    monkeypatch.setattr(
+        "services.process_manager.ServerConfigResolver.resolve_mtp_draft_for_model",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "services.process_manager.ServerConfigResolver.load_ini",
+        lambda: {
+            "host": "127.0.0.1",
+            "port": 1234,
+            "default_context": 8192,
+        },
+    )
+    monkeypatch.setattr(
+        "services.layer_budgeter.LayerBudgeter.parse_gguf_metadata",
+        lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        "utils.config_manager.ConfigManager.load_config",
+        staticmethod(
+            lambda: {
+                "kv_cache_type": "q8_0_q8_0",
+                "flash_attention_enabled": True,
+                "mtp_enabled": False,
+            }
+        ),
+    )
+    monkeypatch.setattr("services.process_manager.psutil.process_iter", lambda *a, **k: [])
+    pm2.inspect_port_occupant = lambda *_a, **_k: (False, None, None)
+    pm2.is_port_open = lambda *_a, **_k: False
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 9999
+    fake_proc.poll.return_value = None
+    fake_proc.stdout.readline.side_effect = ["", ""]
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: fake_proc)
+
+    try:
+        ok = pm2.start_llama_server_sync(
+            model_identifier=str(model_file),
+            context_length=8192,
+            gpu_layers=48,
+        )
+    finally:
+        try:
+            if pm2._llama_log_file and not pm2._llama_log_file.closed:
+                pm2._llama_log_file.close()
+        except Exception:
+            pass
+
+    assert ok is True
+    assert pm2.server_state == ServerState.READY
+    assert not meta_file.exists()
+    assert not slot_file.exists()

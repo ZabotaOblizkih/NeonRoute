@@ -256,7 +256,8 @@ class SessionControllerMixin:
         t_switch = time.perf_counter()
         if sessions:
             # Switch to most recent session
-            self._switch_to_session(sessions[0]["id"])
+            # Startup rebinding must not discard a KV-slot restored for this chat.
+            self._switch_to_session(sessions[0]["id"], preserve_kv_slot=True)
         else:
             # Fresh initial session
             self._create_new_session("assistant", is_initial=True)
@@ -663,7 +664,12 @@ class SessionControllerMixin:
         self._active_assistant_skill = sess_meta.get("active_assistant_skill", "auto")
         self._active_engineer_skill = sess_meta.get("active_engineer_skill", "auto")
 
-    def _switch_to_session(self, session_id: str, sync: Optional[bool] = None):
+    def _switch_to_session(
+        self,
+        session_id: str,
+        sync: Optional[bool] = None,
+        preserve_kv_slot: bool = False,
+    ):
         """Loads and activates a saved session by ID with background I/O and generation guard."""
         self._remove_greeting_cycler_chip()
 
@@ -693,7 +699,7 @@ class SessionControllerMixin:
             sync = bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
         if sync or not hasattr(self, "_sig_session_switch_loaded"):
-            if hasattr(self, "process_manager") and self.process_manager:
+            if not preserve_kv_slot and hasattr(self, "process_manager") and self.process_manager:
                 try:
                     self.process_manager.clear_kv_slot_cache(reason="session_switch")
                 except Exception:
@@ -703,7 +709,7 @@ class SessionControllerMixin:
             return
 
         def _worker():
-            if hasattr(self, "process_manager") and self.process_manager:
+            if not preserve_kv_slot and hasattr(self, "process_manager") and self.process_manager:
                 try:
                     self.process_manager.clear_kv_slot_cache(reason="session_switch")
                 except Exception:
