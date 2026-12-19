@@ -13,6 +13,7 @@ import difflib
 import inspect
 import shutil
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, List, Dict, Any, Union, Callable
 
@@ -35,6 +36,13 @@ ASSETS_DIR = getattr(config, "ASSETS_DIR", getattr(config, "BASE_DIR", Path(".")
 from services.session_manager import SessionManager
 from utils.config_manager import ConfigManager
 from services.regex_filter import TextRegexFilter
+from services.tool_presentation import (
+    SEMANTIC_PRESENT,
+    ToolStepView,
+    get_tool_presentation,
+    resolve_legacy_step_view,
+    resolve_tool_view,
+)
 
 # Импорты компонентов интерфейса
 from ui.components.search_bar import SearchBarWidget
@@ -317,61 +325,15 @@ class ChatBubbleBuilderMixin:
             for _st in steps_payload:
                 if not isinstance(_st, dict):
                     continue
-                _act_raw = _st.get("action_text")
-                if _act_raw is None:
-                    _act_raw = _st.get("display_label")
-                if _act_raw is None:
-                    _act_raw = _st.get("text")
-                _act = str(_act_raw or "").strip()
-                if not _act:
+                view, _step_key, _file_path = self._restore_tool_step_view(_st)
+                if view is None:
                     continue
-                _fp_raw = _st.get("file_path")
-                _fp = None
-                if _fp_raw:
-                    try:
-                        _fp = Path(str(_fp_raw))
-                    except (TypeError, ValueError, OSError):
-                        _fp = None
-                _status_raw = _st.get("status")
-                _status = (
-                    _status_raw.strip()
-                    if isinstance(_status_raw, str) and _status_raw.strip()
-                    else "completed"
-                )
-                _step_key_raw = _st.get("step_key")
-                if _step_key_raw is None or not str(_step_key_raw).strip():
-                    _step_key_raw = _st.get("call_id")
-                if _step_key_raw is None or not str(_step_key_raw).strip():
-                    _step_key_raw = _act
-                _step_key = str(_step_key_raw)
-                _add_kwargs: Dict[str, Any] = {}
-                _step_method = widget.add_step
-                if _accepts_kwarg(_step_method, "tool_name") and isinstance(_st.get("tool_name"), str):
-                    _add_kwargs["tool_name"] = _st.get("tool_name")
-                _affected_raw = _st.get("affected_paths")
-                if _accepts_kwarg(_step_method, "affected_paths") and isinstance(_affected_raw, list):
-                    _affected_paths: List[Path] = []
-                    for _path in _affected_raw:
-                        if not isinstance(_path, (str, Path)):
-                            continue
-                        try:
-                            _affected_paths.append(Path(_path))
-                        except (TypeError, ValueError, OSError):
-                            continue
-                    _add_kwargs["affected_paths"] = _affected_paths
-                if _accepts_kwarg(_step_method, "line_number"):
-                    _line_number = _safe_int(_st.get("line_number"), 0)
-                    if _line_number > 0:
-                        _add_kwargs["line_number"] = _line_number
                 widget.add_step(
-                    _act,
-                    status=_status,
-                    file_path=_fp,
-                    on_run=getattr(self, "_execute_workspace_script", None) if _fp else None,
+                    view,
+                    on_run=getattr(self, "_execute_workspace_script", None) if _file_path else None,
                     step_key=_step_key,
-                    **_add_kwargs,
                 )
-                self._restore_step_output_blocks(widget, _st, _step_key)
+                self._restore_step_output_blocks(widget, _st, _step_key, view)
                 self._restore_deliverable_block(
                     widget,
                     _st.get("deliverable_paths"),
@@ -475,7 +437,123 @@ class ChatBubbleBuilderMixin:
                 exc,
             )
 
-    def _restore_step_output_blocks(self, widget: Any, step: Dict[str, Any], step_key: str) -> None:
+    @staticmethod
+    def _restore_tool_step_view(
+        step: Dict[str, Any],
+    ) -> tuple[Optional[ToolStepView], str, Optional[Path]]:
+        """Rebuild a ToolStepView, including v1 action_text migration."""
+
+        if not isinstance(step, dict):
+            return None, "", None
+
+        action_raw = step.get("action_text")
+        if action_raw is None:
+            action_raw = step.get("display_label")
+        if action_raw is None:
+            action_raw = step.get("text")
+        action_text = str(action_raw or "").strip()
+        tool_name = str(step.get("tool_name") or "").strip()
+
+        paths: List[Path] = []
+        file_path: Optional[Path] = None
+        raw_file_path = step.get("file_path")
+        if isinstance(raw_file_path, (str, Path)) and str(raw_file_path).strip():
+            try:
+                file_path = Path(str(raw_file_path))
+                paths.append(file_path)
+            except (TypeError, ValueError, OSError):
+                file_path = None
+        affected_raw = step.get("affected_paths")
+        if isinstance(affected_raw, list):
+            for raw_path in affected_raw:
+                if not isinstance(raw_path, (str, Path)):
+                    continue
+                try:
+                    path = Path(str(raw_path))
+                except (TypeError, ValueError, OSError):
+                    continue
+                if path not in paths:
+                    paths.append(path)
+        presentation = get_tool_presentation(tool_name)
+        if presentation is not None and presentation.semantic_kind == SEMANTIC_PRESENT:
+            deliverable_raw = step.get("deliverable_paths")
+            if isinstance(deliverable_raw, list):
+                for raw_path in deliverable_raw:
+                    if not isinstance(raw_path, (str, Path)):
+                        continue
+                    try:
+                        path = Path(str(raw_path))
+                    except (TypeError, ValueError, OSError):
+                        continue
+                    if path not in paths:
+                        paths.append(path)
+
+        status_raw = step.get("status")
+        status = (
+            status_raw.strip()
+            if isinstance(status_raw, str) and status_raw.strip()
+            else "completed"
+        )
+        line_number = _safe_int(step.get("line_number"), 0)
+        is_test_run = bool(step.get("is_test_run"))
+        schema_version = _safe_int(step.get("schema_version"), 0)
+        path_strings = [str(path) for path in paths]
+
+        if (
+            schema_version >= 2
+            and tool_name
+        ):
+            view = resolve_tool_view(
+                tool_name,
+                {},
+                path_strings,
+                status,
+                "",
+                is_test_run,
+                result_meta={"offset": line_number} if line_number > 0 else None,
+            )
+            stored_detail = step.get("detail")
+            if isinstance(stored_detail, str) and stored_detail.strip():
+                stored_full = step.get("detail_full")
+                full = (
+                    str(stored_full).strip()
+                    if isinstance(stored_full, str) and stored_full.strip()
+                    else stored_detail
+                )
+                tooltip = view.title + (f"\n{full}" if full else "")
+                view = replace(
+                    view,
+                    detail=stored_detail,
+                    detail_full=full,
+                    tooltip=tooltip,
+                )
+        else:
+            view = resolve_legacy_step_view(
+                action_text,
+                tool_name=tool_name,
+                paths=path_strings,
+                status=status,
+                line_number=line_number if line_number > 0 else None,
+                is_test_run=is_test_run,
+            )
+
+        if not action_text and not tool_name and not paths:
+            return None, "", None
+
+        step_key_raw = step.get("step_key")
+        if not isinstance(step_key_raw, str) or not step_key_raw.strip():
+            step_key_raw = step.get("call_id")
+        if not isinstance(step_key_raw, str) or not step_key_raw.strip():
+            step_key_raw = tool_name or action_text or view.tool_name or view.label
+        return view, str(step_key_raw), file_path
+
+    def _restore_step_output_blocks(
+        self,
+        widget: Any,
+        step: Dict[str, Any],
+        step_key: str,
+        view: Optional[ToolStepView] = None,
+    ) -> None:
         """Восстанавливает консольный/diff-блоки шага с валидацией старых данных."""
         if not isinstance(step, dict):
             return
@@ -523,14 +601,14 @@ class ChatBubbleBuilderMixin:
             if not isinstance(console_is_error, bool):
                 console_is_error = bool(step.get("is_error"))
             console_title = step.get("console_title")
-            if not isinstance(console_title, str) or not console_title.strip():
-                tool_name = step.get("tool_name")
-                if not isinstance(tool_name, str) or not tool_name.strip():
-                    tool_name = "Инструмент"
+            if view is not None:
+                title = view.title
                 console_title = (
                     ("Ошибка: " if console_is_error else "")
-                    + tool_name
+                    + title
                 )
+            elif not isinstance(console_title, str) or not console_title.strip():
+                console_title = "Ошибка: Инструмент" if console_is_error else "Инструмент"
             return_code = _safe_int(step.get("console_return_code"), -1)
             if return_code < 0:
                 exit_code = step.get("exit_code")

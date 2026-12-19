@@ -181,7 +181,7 @@ def test_thought_spoiler_widget_ui(qapp):
         widget.append_thought_chunk("Первая мысль... ")
         assert widget.is_collapsed is False
         assert widget.content_area.isHidden() is False
-        assert "Анализ данных..." in widget.metrics_label.text()
+        assert "Анализ данных..." in widget.metrics_label.full_text()
 
         widget.append_thought_chunk("Вторая мысль.")
         assert "Первая мысль... Вторая мысль." in widget.get_thought_text()
@@ -189,7 +189,7 @@ def test_thought_spoiler_widget_ui(qapp):
         widget.finalize_thought(duration_sec=3.5, token_count=45)
         assert widget.is_collapsed is True
         assert widget.content_area.isHidden() is True
-        assert "45 токенов • 3.5 сек" in widget.metrics_label.text()
+        assert "45 токенов • 3.5 сек" in widget.metrics_label.full_text()
 
         widget.toggle_collapsed()
         assert widget.is_collapsed is False
@@ -198,7 +198,7 @@ def test_thought_spoiler_widget_ui(qapp):
 
         widget.set_thought_data("Мысли загруженные из session.json", duration=1.8, token_count=32)
         assert widget.is_collapsed is True
-        assert "32 токенов • 1.8 сек" in widget.metrics_label.text()
+        assert "32 токенов • 1.8 сек" in widget.metrics_label.full_text()
         assert "Мысли загруженные" in widget.get_thought_text()
     finally:
         widget.deleteLater()

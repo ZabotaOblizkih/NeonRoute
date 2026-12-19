@@ -13,6 +13,21 @@ from services.dsh_tool_event_normalizer import (
     DshToolEventNormalizer,
     NormalizedToolEvent,
 )
+from services.tool_presentation import (
+    SEMANTIC_FILE,
+    SEMANTIC_GENERIC,
+    SEMANTIC_IMAGE,
+    SEMANTIC_PATCH,
+    SEMANTIC_PRESENT,
+    SEMANTIC_SEARCH,
+    SEMANTIC_SHELL,
+    ToolStepView,
+    get_status_label,
+    get_tool_presentation,
+    normalize_tool_status,
+    resolve_legacy_step_view,
+    resolve_tool_view,
+)
 from services.thought_stream_parser import ThoughtStreamParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -26,7 +41,7 @@ logger = logging.getLogger("NeonRoute.DshEngineerController")
 DSH_DIFF_MAX_FILES = 20
 DSH_DIFF_MAX_LINES = 800
 DSH_DIFF_MAX_CHARS = 48_000
-DSH_MESSAGE_SCHEMA_VERSION = 1
+DSH_MESSAGE_SCHEMA_VERSION = 2
 DSH_PERSIST_MAX_CONSOLE_LINES = 200
 DSH_PERSIST_MAX_CONSOLE_CHARS = 16_000
 DSH_PERSIST_MAX_DIFF_FILES = 10
@@ -299,7 +314,7 @@ class DshEngineerControllerMixin:
             if hasattr(self, "_append_message") and callable(self._append_message):
                 self._append_message(
                     "Элария",
-                    f"⚠️ DSH: {message}",
+                    f"DSH: {message}",
                     is_user=False,
                 )
         except Exception:
@@ -338,7 +353,7 @@ class DshEngineerControllerMixin:
                     avatar = None
             bubble = self._append_message(
                 "Элария",
-                "⚡ **DSH**: выполнение задачи...",
+                "**DSH**: выполнение задачи...",
                 is_user=False,
                 avatar_path=avatar,
             )
@@ -413,9 +428,12 @@ class DshEngineerControllerMixin:
     def _dsh_show_approval_dialog(self, params: Dict[str, Any]) -> str:
         from ui.common.isolated_frameless_dialog import ConfirmDialog
 
-        tool_name = str(params.get("toolName") or "инструмент DSH")
+        tool_name = str(params.get("toolName") or "")
         reason = str(params.get("reason") or "").strip()
-        content = f"Инструмент: {tool_name}"
+        view = resolve_tool_view(tool_name, {}, [], "running", "", False)
+        content = f"Действие: {view.title}"
+        if view.detail:
+            content += f" — {view.detail}"
         if reason:
             content += f"\n\n{reason}"
         dialog = ConfirmDialog(
@@ -1044,7 +1062,36 @@ class DshEngineerControllerMixin:
             resolved.append(candidate)
         return resolved
 
-    def _dsh_configure_step_context(self, bubble: Any, normalized: NormalizedToolEvent) -> None:
+    @staticmethod
+    def _dsh_view_paths(
+        tool_name: str,
+        file_path: Optional[Path],
+        affected_paths: List[Path],
+    ) -> List[str]:
+        presentation = get_tool_presentation(tool_name)
+        semantic_kind = (
+            presentation.semantic_kind
+            if presentation is not None
+            else SEMANTIC_GENERIC
+        )
+        if semantic_kind in (SEMANTIC_PATCH, SEMANTIC_PRESENT):
+            return [str(path) for path in affected_paths]
+        if semantic_kind in (SEMANTIC_FILE, SEMANTIC_IMAGE):
+            return [str(file_path)] if file_path is not None else []
+        if semantic_kind in (SEMANTIC_SEARCH, SEMANTIC_SHELL):
+            return []
+        if file_path is not None:
+            return [str(file_path)]
+        return []
+
+    def _dsh_step_view(
+        self,
+        normalized: NormalizedToolEvent,
+        *,
+        status: Optional[str] = None,
+        paths: Optional[List[str]] = None,
+        result_meta: Optional[Dict[str, Any]] = None,
+    ) -> ToolStepView:
         file_path = Path(normalized.file_path) if normalized.file_path else None
         raw_affected = list(normalized.affected_paths or [])
         if not raw_affected:
@@ -1055,38 +1102,43 @@ class DshEngineerControllerMixin:
         affected_paths = self._dsh_resolve_step_paths(raw_affected)
         if file_path is None and len(affected_paths) == 1:
             file_path = affected_paths[0]
-        self._dsh_bind_step_context(
-            bubble,
-            normalized.call_id,
-            tool_name=normalized.tool_name,
-            file_path=file_path,
-            affected_paths=affected_paths,
-            line_number=normalized.line_number,
+        view_paths = (
+            list(paths)
+            if paths is not None
+            else self._dsh_view_paths(normalized.tool_name, file_path, affected_paths)
+        )
+        meta = dict(result_meta or {})
+        if normalized.line_number and "offset" not in meta:
+            meta["offset"] = normalized.line_number
+        return resolve_tool_view(
+            normalized.tool_name,
+            normalized.arguments,
+            view_paths,
+            status if status is not None else normalized.status,
+            normalized.raw_arguments,
+            normalized.is_test_run,
+            result_meta=meta or None,
         )
 
-    def _dsh_bind_step_context(
+    def _dsh_update_step_view(
         self,
         bubble: Any,
         step_key: str,
-        *,
-        tool_name: str,
-        file_path: Optional[Path],
-        affected_paths: List[Path],
-        line_number: Optional[int],
+        view: ToolStepView,
     ) -> None:
-        configure = getattr(bubble, "set_step_context", None)
-        if not callable(configure):
+        update = getattr(bubble, "update_step", None)
+        if callable(update):
+            try:
+                update(step_key, view)
+            except Exception as exc:
+                logger.debug(f"[DSH-Controller] Не удалось обновить шаг: {exc}")
             return
-        try:
-            configure(
-                step_key,
-                tool_name=tool_name,
-                file_path=file_path,
-                affected_paths=affected_paths,
-                line_number=line_number,
-            )
-        except Exception as exc:
-            logger.debug(f"[DSH-Controller] Не удалось обновить контекст шага: {exc}")
+        add_step = getattr(bubble, "add_step", None)
+        if callable(add_step):
+            try:
+                add_step(view, step_key=step_key)
+            except Exception as exc:
+                logger.debug(f"[DSH-Controller] Не удалось добавить обновлённый шаг: {exc}")
 
     @staticmethod
     def _dsh_callable_accepts_keyword(func: Any, name: str) -> bool:
@@ -1290,20 +1342,34 @@ class DshEngineerControllerMixin:
         return kept, truncated, note
 
     @staticmethod
-    def _dsh_step_storage_fields(normalized: NormalizedToolEvent) -> Dict[str, Any]:
-        return {
+    def _dsh_step_storage_fields(
+        normalized: NormalizedToolEvent,
+        view: Optional[ToolStepView] = None,
+    ) -> Dict[str, Any]:
+        fields: Dict[str, Any] = {
             "call_id": normalized.call_id,
             "tool_name": normalized.tool_name,
+            "status": view.status if view is not None else normalized.status,
+            "is_test_run": bool(normalized.is_test_run),
             "is_error": bool(normalized.is_error),
             "error_code": normalized.error_code,
             "exit_code": normalized.exit_code,
             "signal": normalized.signal,
             "duration_ms": normalized.duration_ms,
             "stopped": bool(normalized.stopped),
+            "file_path": normalized.file_path,
             "affected_paths": list(normalized.affected_paths or []),
             "line_number": normalized.line_number,
             "schema_version": DSH_MESSAGE_SCHEMA_VERSION,
         }
+        if view is not None:
+            fields.update({
+                "title": view.title,
+                "detail": view.detail,
+                "detail_full": view.detail_full,
+                "action_text": view.label,
+            })
+        return fields
 
     def _dsh_build_diff_block_spec(
         self,
@@ -1324,17 +1390,22 @@ class DshEngineerControllerMixin:
     def _dsh_build_console_block_spec(
         self,
         normalized: NormalizedToolEvent,
+        view: Optional[ToolStepView] = None,
     ) -> Optional[Dict[str, Any]]:
-        shell_tools = ("pwsh", "powershell", "bash", "shell", "terminal")
-        tool_name_lower = normalized.tool_name.strip().lower()
+        presentation = get_tool_presentation(normalized.tool_name)
+        semantic_kind = (
+            presentation.semantic_kind
+            if presentation is not None
+            else SEMANTIC_GENERIC
+        )
         if not normalized.output_text:
             return None
-        if not (normalized.is_error or tool_name_lower in shell_tools):
+        if not (normalized.is_error or semantic_kind == SEMANTIC_SHELL):
             return None
         if (
             normalized.stopped
             and normalized.diffs
-            and tool_name_lower == "apply_patch"
+            and semantic_kind == SEMANTIC_PATCH
         ):
             return None
 
@@ -1343,11 +1414,10 @@ class DshEngineerControllerMixin:
             if normalized.exit_code is not None
             else (1 if normalized.is_error else 0)
         )
-        title = (
-            ("Ошибка: " if normalized.is_error else "")
-            + (normalized.tool_name or "Инструмент")
+        title = ("Ошибка: " if normalized.is_error else "") + (
+            view.title if view is not None else "Инструмент"
         )
-        if normalized.stopped and tool_name_lower == "apply_patch":
+        if normalized.stopped and semantic_kind == SEMANTIC_PATCH:
             names = self._dsh_short_path_names(normalized.affected_paths)
             if names:
                 title += f" ({names})"
@@ -1363,12 +1433,17 @@ class DshEngineerControllerMixin:
         normalized: NormalizedToolEvent,
         diff_spec: Optional[Dict[str, Any]],
         console_spec: Optional[Dict[str, Any]],
+        view: Optional[ToolStepView] = None,
     ) -> None:
         recorded = self._dsh_recorded_steps.get(normalized.call_id)
         if recorded is None:
             return
-        recorded["status"] = normalized.status
-        storage_fields = self._dsh_step_storage_fields(normalized)
+        recorded["status"] = view.status if view is not None else normalized.status
+        storage_fields = self._dsh_step_storage_fields(normalized, view)
+        if not storage_fields.get("file_path"):
+            existing_file_path = recorded.get("file_path")
+            if isinstance(existing_file_path, (str, Path)) and str(existing_file_path).strip():
+                storage_fields["file_path"] = str(existing_file_path)
         if not storage_fields.get("affected_paths"):
             deliverable_paths = recorded.get("deliverable_paths")
             existing_paths = recorded.get("affected_paths")
@@ -1540,11 +1615,7 @@ class DshEngineerControllerMixin:
         recorded = self._dsh_recorded_steps.get(call_id) if call_id else None
 
         if recorded is not None:
-            recorded["file_path"] = (
-                path_strings[0]
-                if len(path_strings) == 1
-                else recorded.get("file_path")
-            )
+            recorded["file_path"] = path_strings[0] if len(path_strings) == 1 else None
             existing_affected = recorded.get("affected_paths")
             if not isinstance(existing_affected, list):
                 existing_affected = []
@@ -1572,24 +1643,32 @@ class DshEngineerControllerMixin:
         if bubble is None:
             return
         if recorded is not None:
-            recorded_file_path = recorded.get("file_path")
-            file_path = Path(recorded_file_path) if recorded_file_path else None
-            affected_paths = self._dsh_resolve_step_paths(
-                recorded.get("affected_paths") or path_strings
-            )
-            line_number = recorded.get("line_number")
-            self._dsh_bind_step_context(
-                bubble,
-                call_id,
-                tool_name=str(recorded.get("tool_name") or "present"),
-                file_path=file_path,
-                affected_paths=affected_paths,
-                line_number=(
-                    line_number
-                    if isinstance(line_number, int) and not isinstance(line_number, bool)
-                    else None
-                ),
-            )
+            normalized = self._dsh_normalized_steps.get(call_id)
+            if normalized is not None:
+                view = self._dsh_step_view(
+                    normalized,
+                    paths=path_strings,
+                    status="completed",
+                )
+            else:
+                view = resolve_tool_view(
+                    str(recorded.get("tool_name") or "present"),
+                    {"files": [{"path": path} for path in path_strings]},
+                    path_strings,
+                    "completed",
+                    "",
+                    bool(recorded.get("is_test_run")),
+                )
+            recorded.update({
+                "tool_name": view.tool_name or "present",
+                "title": view.title,
+                "detail": view.detail,
+                "detail_full": view.detail_full,
+                "action_text": view.label,
+                "status": view.status,
+                "is_test_run": bool(view.is_test_run),
+            })
+            self._dsh_update_step_view(bubble, call_id, view)
             self._dsh_add_deliverable_block(
                 bubble,
                 paths,
@@ -1617,29 +1696,24 @@ class DshEngineerControllerMixin:
             workspace_dir=self._dsh_tool_workspace_dir(),
         )
         self._dsh_normalized_steps[normalized.call_id] = normalized
-        file_path = Path(normalized.file_path) if normalized.file_path else None
         bubble = self._dsh_ensure_bubble()
         if bubble is None:
             return
         try:
+            view = self._dsh_step_view(normalized)
             recorded_step = {
-                "action_text": normalized.display_label,
-                "status": normalized.status,
-                "file_path": normalized.file_path,
                 "step_key": normalized.call_id,
             }
-            recorded_step.update(self._dsh_step_storage_fields(normalized))
+            recorded_step.update(self._dsh_step_storage_fields(normalized, view))
             self._dsh_recorded_steps[normalized.call_id] = recorded_step
+            file_path = Path(normalized.file_path) if normalized.file_path else None
             step = bubble.add_step(
-                normalized.display_label,
-                status=normalized.status,
-                file_path=file_path,
+                view,
                 on_run=getattr(self, "_execute_workspace_script", None) if file_path else None,
                 step_key=normalized.call_id,
             )
             if step is not None:
                 self._dsh_tool_steps[normalized.call_id] = step
-            self._dsh_configure_step_context(bubble, normalized)
         except Exception as exc:
             logger.debug(f"[DSH-Controller] Не удалось добавить tool-step: {exc}")
 
@@ -1654,19 +1728,19 @@ class DshEngineerControllerMixin:
         )
         self._dsh_normalized_steps[normalized.call_id] = normalized
 
+        view = self._dsh_step_view(normalized)
         diff_spec = self._dsh_build_diff_block_spec(normalized)
-        console_spec = self._dsh_build_console_block_spec(normalized)
-        self._dsh_update_recorded_step_blocks(normalized, diff_spec, console_spec)
+        console_spec = self._dsh_build_console_block_spec(normalized, view)
+        self._dsh_update_recorded_step_blocks(
+            normalized,
+            diff_spec,
+            console_spec,
+            view,
+        )
 
-        step = self._dsh_tool_steps.get(normalized.call_id)
-        if step is not None:
-            try:
-                step.set_status(normalized.status)
-            except Exception:
-                pass
         bubble = getattr(self, "_dsh_bubble", None)
         if bubble is not None:
-            self._dsh_configure_step_context(bubble, normalized)
+            self._dsh_update_step_view(bubble, normalized.call_id, view)
 
         if diff_spec is None and console_spec is None:
             return
@@ -1718,13 +1792,13 @@ class DshEngineerControllerMixin:
             out_tok = usage.get("outputTokens") or usage.get("completion_tokens") or usage.get("output_tokens")
             tok_hint = f" ({out_tok} токенов)" if out_tok else ""
             header = (
-                f"⚠️ Генерация прервана по лимиту выходных токенов (`max-tokens`{tok_hint}) "
+                f"Генерация прервана по лимиту выходных токенов (`max-tokens`{tok_hint}) "
                 f"до формирования итогового ответа."
             )
         elif self._dsh_recorded_steps or (getattr(self, "_dsh_reasoning_text", "") or "").strip():
-            header = "ℹ️ Модель завершила ход без отдельного текстового резюме."
+            header = "Модель завершила ход без отдельного текстового резюме."
         else:
-            header = "ℹ️ Выполнение завершено без текстового ответа."
+            header = "Выполнение завершено без текстового ответа."
 
         return self._dsh_format_steps_summary(
             list(self._dsh_recorded_steps.values()),
@@ -1735,20 +1809,32 @@ class DshEngineerControllerMixin:
     def _dsh_format_steps_summary(steps: List[Dict[str, Any]], header: str) -> str:
         if not steps:
             return header
-        status_icons = {
-            "completed": "✓",
-            "error": "⚠️",
-            "cancelled": "⏹",
-            "running": "⏳ (прерван)",
-        }
         lines = [header, "", "Шаги выполнения:"]
         for st in steps:
             if not isinstance(st, dict):
                 continue
-            st_status = str(st.get("status") or "completed")
-            icon = status_icons.get(st_status, "•")
-            act = str(st.get("action_text") or "шаг").strip()
-            lines.append(f"- {icon} {act}")
+            st_status = normalize_tool_status(st.get("status") or "completed")
+            title = str(st.get("title") or "").strip()
+            detail = str(st.get("detail") or "").strip()
+            if not title:
+                legacy = resolve_legacy_step_view(
+                    st.get("action_text") or "",
+                    tool_name=st.get("tool_name") or "",
+                    paths=st.get("affected_paths") or [],
+                    status=st_status,
+                    line_number=st.get("line_number"),
+                    is_test_run=bool(st.get("is_test_run")),
+                )
+                title = legacy.title
+                detail = legacy.detail
+            if not title:
+                title = "Шаг"
+            line = f"- {title}"
+            if detail:
+                line += f": {detail}"
+            if st_status != "completed":
+                line += f" — {get_status_label(st_status)}"
+            lines.append(line)
         return "\n".join(lines)
 
     @staticmethod
@@ -1837,12 +1923,12 @@ class DshEngineerControllerMixin:
             or bool(getattr(self, "_dsh_cancel_requested", False))
         )
         if cancelled:
-            header = "⚠️ Выполнение остановлено пользователем."
+            header = "Выполнение остановлено пользователем."
         elif error_text:
-            header = f"⚠️ DSH: {error_text}"
+            header = f"DSH: {error_text}"
         else:
             header = (
-                "⚠️ DSH: ошибка выполнения "
+                "DSH: ошибка выполнения "
                 f"({stop_reason or reason_kind or 'error'})."
             )
         summary = self._dsh_format_steps_summary(

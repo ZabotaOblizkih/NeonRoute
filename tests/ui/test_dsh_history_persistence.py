@@ -182,12 +182,13 @@ def test_render_stored_failed_message_restores_steps_and_blocks(qapp):
     assert widget is not None
     assert widget.is_error is True
     assert widget.schema_version == 1
-    assert widget.phase_indicator.text() == "✕ FAILED"
+    assert widget.phase_indicator.full_text() == "Ошибка"
     assert widget._file_badges["call-console"].status == "error"
 
     console_blocks = widget._step_output_widgets.get("call-console", [])
     assert console_blocks
     assert "усечён" in console_blocks[0].output
+    assert console_blocks[0].title == "Ошибка: Команда PowerShell"
     assert widget.steps_body_layout.indexOf(console_blocks[0]) > widget.steps_body_layout.indexOf(
         widget._file_badges["call-console"]
     )
@@ -261,7 +262,7 @@ def test_render_stored_message_restores_presented_deliverables(qapp, tmp_path):
     assert step_outputs
     artifact = step_outputs[0]
     assert [path.name for path in artifact.paths] == ["game.py"]
-    assert artifact.title_lbl.text() == "Файлы результата"
+    assert artifact.title_lbl.full_text() == "Файлы результата"
     assert artifact.file_buttons
     assert not artifact.file_buttons[0].icon().isNull()
     assert widget.steps_body_layout.indexOf(artifact) > widget.steps_body_layout.indexOf(
@@ -275,6 +276,58 @@ def test_render_stored_message_restores_presented_deliverables(qapp, tmp_path):
     assert widget.card_layout.indexOf(widget.result_files_container) < widget.card_layout.indexOf(
         widget.summary_browser
     )
+
+
+def test_render_v1_steps_migrates_registry_labels_and_v2_structured_fields(qapp, tmp_path):
+    host = _BuilderHost()
+    read_path = tmp_path / "a.py"
+    read_path.write_text("print(1)\n", encoding="utf-8")
+    message = {
+        "role": "assistant",
+        "sender": "Элария",
+        "text": "Готово",
+        "is_user": False,
+        "schema_version": 1,
+        "steps": [
+            {
+                "action_text": "read · a.py",
+                "status": "completed",
+                "step_key": "legacy-read",
+                "file_path": str(read_path),
+            },
+            {
+                "action_text": "custom · шаг",
+                "status": "completed",
+                "step_key": "legacy-unknown",
+            },
+            {
+                "tool_name": "pwsh",
+                "title": "Старый заголовок",
+                "detail": "Run tests",
+                "detail_full": "Run tests\npytest -q",
+                "status": "completed",
+                "is_test_run": True,
+                "schema_version": 2,
+                "step_key": "v2-shell",
+            },
+        ],
+    }
+    widget = host._render_stored_message(message)
+    assert widget is not None
+    legacy_read = widget._file_badges["legacy-read"]
+    assert legacy_read.view.title == "Чтение файла"
+    assert legacy_read.view.detail == "a.py"
+    assert legacy_read.view.show_inspector is True
+
+    legacy_unknown = widget._file_badges["legacy-unknown"]
+    assert legacy_unknown.view.title == "Инструмент"
+    assert legacy_unknown.view.detail == "custom · шаг"
+
+    v2_shell = widget._file_badges["v2-shell"]
+    assert v2_shell.view.title == "Запуск тестов"
+    assert v2_shell.view.detail == "Run tests"
+    assert v2_shell.view.detail_full == "Run tests\npytest -q"
+    assert v2_shell.view.status == "completed"
 
 
 def test_mobile_normalize_messages_ignores_optional_dsh_step_fields():

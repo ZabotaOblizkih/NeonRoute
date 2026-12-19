@@ -303,7 +303,7 @@ def test_read_and_glob_use_arguments_and_meta(tmp_path):
     )
     assert read_call.file_path == str((tmp_path / "src/a.py").resolve())
     assert read_call.line_number == 1
-    assert read_call.display_label == "read · a.py"
+    assert not hasattr(read_call, "display_label")
 
     read_result = normalizer.normalize_tool_result(
         _result_event(

@@ -1,10 +1,16 @@
 import logging
 import threading
+from pathlib import Path
 
 import pytest
 from PyQt6.QtWidgets import QDialog
 
 from services.sandbox_manager import SandboxManager
+from services.tool_presentation import (
+    ToolStepView,
+    get_status_label,
+    normalize_tool_status,
+)
 from ui.controllers.dsh_engineer_controller import DshEngineerControllerMixin
 
 
@@ -12,14 +18,28 @@ pytestmark = pytest.mark.usefixtures("qapp")
 
 
 class _FakeStep:
-    def __init__(self, action_text, status, file_path, step_key):
-        self.action_text = action_text
-        self.status = status
-        self.file_path = file_path
+    def __init__(self, view: ToolStepView, step_key):
+        self.view = view
+        self.action_text = view.label
+        self.status = view.status
+        current_path = view.inspect_path or view.file_path
+        self.file_path = Path(current_path) if current_path else None
+        self.line_number = view.line_number
         self.step_key = step_key
 
     def set_status(self, status):
-        self.status = status
+        canonical = normalize_tool_status(status)
+        from dataclasses import replace
+        self.view = replace(
+            self.view,
+            status=canonical,
+            status_label=get_status_label(canonical),
+            show_inspector=(
+                self.view.show_inspector if canonical == "completed" else False
+            ),
+        )
+        self.status = canonical
+        self.action_text = self.view.label
 
 
 class _FakeBubble:
@@ -28,6 +48,7 @@ class _FakeBubble:
         self.reasoning_chunks = []
         self.thought_finalized = False
         self.step_calls = []
+        self.step_updates = []
         self.steps = {}
         self.console = []
         self.summary = ""
@@ -46,17 +67,45 @@ class _FakeBubble:
     def finalize_thought(self, duration_sec=0.0, token_count=0, phase="architect"):
         self.thought_finalized = True
 
-    def add_step(self, action_text, status="completed", file_path=None, on_run=None, step_key=None):
+    def add_step(self, view, status="completed", file_path=None, on_run=None, step_key=None):
+        if not isinstance(view, ToolStepView):
+            view = ToolStepView(
+                tool_name=str(view or ""),
+                title="Инструмент",
+                detail=str(view or ""),
+                status=normalize_tool_status(status),
+                status_label=get_status_label(status),
+            )
+        key = step_key or view.tool_name or view.label
         self.step_calls.append({
-            "action_text": action_text,
-            "status": status,
-            "file_path": file_path,
-            "step_key": step_key,
+            "action_text": view.label,
+            "view": view,
+            "status": view.status,
+            "file_path": (
+                Path(view.inspect_path or view.file_path)
+                if (view.inspect_path or view.file_path)
+                else file_path
+            ),
+            "step_key": key,
             "on_run": on_run,
         })
-        step = _FakeStep(action_text, status, file_path, step_key)
-        self.steps[step_key] = step
+        step = _FakeStep(view, key)
+        self.steps[key] = step
         return step
+
+    def update_step(self, step_key, view):
+        self.step_updates.append({
+            "step_key": step_key,
+            "view": view,
+        })
+        step = self.steps.get(step_key)
+        if step is not None:
+            step.view = view
+            step.action_text = view.label
+            step.status = view.status
+            current_path = view.inspect_path or view.file_path
+            step.file_path = Path(current_path) if current_path else None
+            step.line_number = view.line_number
 
     def add_console_spoiler(self, title="", output="", is_error=False, return_code=0):
         self.console.append({
@@ -79,25 +128,7 @@ class _FakeBubble:
 class _DeliverableFakeBubble(_FakeBubble):
     def __init__(self):
         super().__init__()
-        self.step_contexts = []
         self.deliverable_blocks = []
-
-    def set_step_context(
-        self,
-        step_key,
-        *,
-        tool_name=None,
-        file_path=None,
-        affected_paths=None,
-        line_number=None,
-    ):
-        self.step_contexts.append({
-            "step_key": step_key,
-            "tool_name": tool_name,
-            "file_path": file_path,
-            "affected_paths": list(affected_paths or []),
-            "line_number": line_number,
-        })
 
     def add_deliverable_block(
         self,
@@ -249,7 +280,7 @@ def test_dsh_events_render_through_existing_widget_api():
         SandboxManager.get_workspace_dir() / "victim.txt"
     ).resolve()
     assert bubble.steps["call-1"].status == "completed"
-    assert bubble.step_calls[0]["action_text"].startswith("read")
+    assert bubble.step_calls[0]["view"].title == "Чтение файла"
     assert bubble.completed
     assert window.synced
     # В итоговый ответ попадает только финальный текст после инструментов.
@@ -393,7 +424,8 @@ def test_dsh_approval_dialog_mapping(monkeypatch):
     })
     assert outcome == "allowed-once"
     assert calls["title"] == "DSH запрашивает разрешение"
-    assert "pwsh" in calls["content"]
+    assert "Команда PowerShell" in calls["content"]
+    assert "pwsh" not in calls["content"]
     assert "более широкий доступ" in calls["content"]
 
 
@@ -555,9 +587,12 @@ def test_dsh_pytest_exit_code_marks_step_error_and_test_run():
         },
     )
     assert bubble.steps["call-tests"].status == "error"
+    assert bubble.steps["call-tests"].view.title == "Запуск тестов"
+    assert window._dsh_recorded_steps["call-tests"]["is_test_run"] is True
     assert bubble.console[-1]["is_error"] is True
     assert bubble.console[-1]["output"] == "1 failed"
     assert bubble.console[-1]["return_code"] == 1
+    assert bubble.console[-1]["title"] == "Ошибка: Запуск тестов"
     normalized = window._dsh_normalized_steps["call-tests"]
     assert normalized.is_error is True
     assert normalized.exit_code == 1
@@ -983,7 +1018,7 @@ def test_dsh_failed_turn_persists_step_metadata_and_compact_console_output():
     sync = window.synced[-1]
     assert sync["is_error"] is True
     assert sync["error"] == "loop failed"
-    assert sync["schema_version"] == 1
+    assert sync["schema_version"] == 2
     assert "loop failed" in sync["content"]
     steps = {step["call_id"]: step for step in sync["steps"]}
     big_step = steps["call-big"]
@@ -1053,6 +1088,13 @@ def test_dsh_success_turn_persists_completed_step_status():
     sync = window.synced[-1]
     assert sync["is_error"] is False
     assert sync["steps"][0]["status"] == "completed"
+    step = sync["steps"][0]
+    assert step["schema_version"] == 2
+    assert step["tool_name"] == "read"
+    assert step["title"] == "Чтение файла"
+    assert step["detail"] == "a.py"
+    assert step["action_text"] == "Чтение файла · a.py"
+    assert step["is_test_run"] is False
 
 
 def test_dsh_aborted_turn_end_persists_cancelled_step():
@@ -1222,6 +1264,7 @@ def test_dsh_deliverables_presented_enriches_existing_present_step(tmp_path):
     bubble = _DeliverableFakeBubble()
     window._dsh_bubble = bubble
     game_path = tmp_path / "game.py"
+    game_path.write_text("print('ok')\n", encoding="utf-8")
     expected_path = str(game_path.resolve())
 
     window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
@@ -1260,10 +1303,12 @@ def test_dsh_deliverables_presented_enriches_existing_present_step(tmp_path):
     assert recorded["deliverable_label"] == "game.py"
     assert bubble.step_calls[-1]["step_key"] == "present-1"
 
-    context = bubble.step_contexts[-1]
-    assert context["step_key"] == "present-1"
-    assert context["file_path"] == game_path.resolve()
-    assert context["affected_paths"] == [game_path.resolve()]
+    updated = bubble.step_updates[-1]
+    assert updated["step_key"] == "present-1"
+    assert updated["view"].title == "Файлы результата"
+    assert updated["view"].detail == "1 файл: game.py"
+    assert updated["view"].show_inspector is True
+    assert updated["view"].inspect_path == expected_path
 
     block = bubble.deliverable_blocks[-1]
     assert block["step_key"] == "present-1"
@@ -1289,7 +1334,7 @@ def test_dsh_deliverables_presented_enriches_existing_present_step(tmp_path):
     recorded = window._dsh_recorded_steps["present-1"]
     assert recorded["affected_paths"] == [expected_path]
     assert recorded["deliverable_paths"] == [expected_path]
-    assert bubble.step_contexts[-1]["affected_paths"] == [game_path.resolve()]
+    assert bubble.step_updates[-1]["view"].show_inspector is True
 
 
 def test_dsh_deliverables_presented_without_step_uses_fallback_and_persists(tmp_path):
@@ -1319,7 +1364,7 @@ def test_dsh_deliverables_presented_without_step_uses_fallback_and_persists(tmp_
     assert window._dsh_result_files_label == "file0.txt, file1.txt, file2.txt +5"
     assert len(window._dsh_result_files_label) <= 120
     assert bubble.step_calls == []
-    assert bubble.step_contexts == []
+    assert bubble.step_updates == []
     assert len(bubble.deliverable_blocks) == 1
     block = bubble.deliverable_blocks[-1]
     assert block["step_key"] is None

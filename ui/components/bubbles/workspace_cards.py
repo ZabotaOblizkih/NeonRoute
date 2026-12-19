@@ -9,14 +9,23 @@ from pathlib import Path
 from typing import Optional, Callable, Dict, Any
 
 from config import WORKSPACE_DIR
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer
-from PyQt6.QtGui import QCursor
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QSize
+from PyQt6.QtGui import QColor, QCursor
 from PyQt6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QApplication, QSizePolicy
 )
-from qfluentwidgets import SmoothScrollDelegate
+from qfluentwidgets import (
+    FluentIcon as FIF,
+    IconWidget,
+    SimpleCardWidget,
+    SmoothScrollDelegate,
+    TransparentPushButton,
+    isDarkTheme,
+)
 from ui.components.code_block_widget import CodeBlockWidget
+from ui.common.elided_label import ElidedCaptionLabel
+from ui.common.tool_icons import get_tool_qicon
 
 def _get_selectable_text_browser():
     from ui.components.chat_bubble import SelectableTextBrowser
@@ -165,7 +174,7 @@ class WorkspaceFileCardWidget(QFrame):
             logger.error(f"Failed to open explorer for {self.file_path}: {e}")
 
 
-class ConsoleOutputSpoilerWidget(QFrame):
+class ConsoleOutputSpoilerWidget(SimpleCardWidget):
     def __init__(
         self,
         title: str = "Консоль вывода",
@@ -184,52 +193,51 @@ class ConsoleOutputSpoilerWidget(QFrame):
         self._showing_full = False
         self.preview_output, self.is_truncated = self._build_display_text(self.output)
         self._displayed_text = self.preview_output
+        self.setBorderRadius(6)
         self._init_ui()
 
     def _init_ui(self):
         self.setObjectName("ConsoleSpoilerFrame")
-        self.setStyleSheet("""
-            QFrame#ConsoleSpoilerFrame {
-                background-color: rgba(10, 14, 23, 0.9);
-                border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 6px;
-                margin-top: 4px;
-                margin-bottom: 4px;
-            }
-        """)
-
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
 
-        self.toggle_btn = QPushButton(self)
+        header_layout = QHBoxLayout()
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(6)
+
+        self.toggle_btn = TransparentPushButton(self)
+        self.toggle_btn.setText(self.title)
         self.toggle_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self._update_header_text()
         self.toggle_btn.clicked.connect(self._toggle_collapse)
-        layout.addWidget(self.toggle_btn)
+        header_layout.addWidget(self.toggle_btn)
+
+        self.status_icon = IconWidget(FIF.INFO, self)
+        self.status_icon.setFixedSize(14, 14)
+        header_layout.addWidget(self.status_icon)
+
+        self.status_lbl = ElidedCaptionLabel("", self)
+        self.status_lbl.setTextColor(QColor(95, 95, 95), QColor(165, 165, 165))
+        header_layout.addWidget(self.status_lbl)
+        header_layout.addStretch(1)
+        layout.addLayout(header_layout)
+        self._update_header_text()
 
         self.controls_widget = QWidget(self)
         controls_layout = QHBoxLayout(self.controls_widget)
         controls_layout.setContentsMargins(0, 0, 0, 0)
         controls_layout.setSpacing(6)
-        self.full_output_btn = QPushButton("Показать полностью", self.controls_widget)
-        self.copy_full_btn = QPushButton("Копировать полный вывод", self.controls_widget)
+        self.full_output_btn = TransparentPushButton(self.controls_widget)
+        self.full_output_btn.setText("Показать полностью")
+        self.full_output_btn.setIcon(get_tool_qicon("VIEW", alpha=160))
+        self.full_output_btn.setIconSize(QSize(14, 14))
+        self.copy_full_btn = TransparentPushButton(self.controls_widget)
+        self.copy_full_btn.setText("Копировать полный вывод")
+        self.copy_full_btn.setIcon(get_tool_qicon("COPY", alpha=160))
+        self.copy_full_btn.setIconSize(QSize(14, 14))
         for button in (self.full_output_btn, self.copy_full_btn):
             button.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            button.setStyleSheet("""
-                QPushButton {
-                    background-color: rgba(18, 24, 38, 0.72);
-                    color: #CBD5E1;
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                    border-radius: 8px;
-                    padding: 3px 8px;
-                    font-size: 10px;
-                }
-                QPushButton:hover {
-                    color: #00F0FF;
-                    border-color: rgba(0, 240, 255, 0.35);
-                }
-            """)
         self.full_output_btn.clicked.connect(self._toggle_full_output)
         self.copy_full_btn.clicked.connect(self._copy_full_output)
         controls_layout.addWidget(self.full_output_btn)
@@ -243,29 +251,30 @@ class ConsoleOutputSpoilerWidget(QFrame):
         self.console_browser.setReadOnly(True)
         self.console_browser.setOpenExternalLinks(False)
         self.console_browser.setPlainText(self._displayed_text)
+        dark = isDarkTheme()
+        console_bg = "#111111" if dark else "#FAFAFA"
+        console_fg = (
+            "#FFD0D0" if self.is_error else "#E6E6E6"
+        ) if dark else (
+            "#7A1F1F" if self.is_error else "#202020"
+        )
+        console_border = (
+            "#573333" if self.is_error else "#333333"
+        ) if dark else (
+            "#D6B4B4" if self.is_error else "#D2D2D2"
+        )
         self.console_browser.setStyleSheet("""
             QTextBrowser {
-                background-color: #07090E;
-                color: #A7F3D0;
+                background-color: %s;
+                color: %s;
                 font-family: Consolas, 'Courier New', monospace;
                 font-size: 11px;
                 line-height: 1.4;
-                border: 1px solid rgba(0, 240, 255, 0.2);
+                border: 1px solid %s;
                 border-radius: 4px;
                 padding: 6px;
             }
-        """ if not self.is_error else """
-            QTextBrowser {
-                background-color: #0E0709;
-                color: #FCA5A5;
-                font-family: Consolas, 'Courier New', monospace;
-                font-size: 11px;
-                line-height: 1.4;
-                border: 1px solid rgba(239, 68, 68, 0.3);
-                border-radius: 4px;
-                padding: 6px;
-            }
-        """)
+        """ % (console_bg, console_fg, console_border))
 
         line_count = max(len(self._displayed_text.splitlines()), 1)
         target_height = min(max(line_count * 18 + 16, 40), 220)
@@ -275,24 +284,27 @@ class ConsoleOutputSpoilerWidget(QFrame):
         self.console_browser.setVisible(self.is_expanded)
 
     def _update_header_text(self):
-        arrow = "▼" if self.is_expanded else "▶"
-        status_text = f"✔ Код: {self.return_code}" if not self.is_error else f"✖ Ошибка (код {self.return_code})"
-        status_color = "#34D399" if not self.is_error else "#F87171"
-        self.toggle_btn.setText(f"{arrow} [{self.title}]  •  {status_text}")
-        self.toggle_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: transparent;
-                color: {status_color};
-                text-align: left;
-                font-size: 11px;
-                font-weight: bold;
-                border: none;
-                padding: 3px 6px;
-            }}
-            QPushButton:hover {{
-                color: #00F0FF;
-            }}
-        """)
+        self.toggle_btn.setIcon(
+            get_tool_qicon(
+                "CHEVRON_DOWN_MED" if self.is_expanded else "CHEVRON_RIGHT",
+                alpha=170,
+            )
+        )
+        self.toggle_btn.setText(self.title)
+        status_text = (
+            f"Ошибка (код {self.return_code})"
+            if self.is_error
+            else f"Код: {self.return_code}"
+        )
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.setText(status_text)
+        if hasattr(self, "status_icon"):
+            self.status_icon.setIcon(
+                get_tool_qicon(
+                    "CANCEL" if self.is_error else "ACCEPT",
+                    alpha=170,
+                )
+            )
 
     def _toggle_collapse(self):
         self.is_expanded = not self.is_expanded

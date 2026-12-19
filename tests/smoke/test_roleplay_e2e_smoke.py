@@ -597,10 +597,10 @@ def test_scenario_6_card_archetypes_and_rpg_markup_preservation():
     assert_diag("группы спутников" in anchor_grp, scen, "Group archetype anchor", "Contains группы спутников", anchor_grp)
 
     # 3. Стили мыслей по архетипам и кастомный оверрайд
-    assert_diag(resolve_thought_style(card_sys).icon == "⚙️", scen, "System thought icon", "⚙️", resolve_thought_style(card_sys).icon)
-    assert_diag(resolve_thought_style(card_dating).icon == "✨", scen, "Dating thought icon", "✨", resolve_thought_style(card_dating).icon)
-    assert_diag(resolve_thought_style(card_cyoa).icon == "🧭", scen, "CYOA thought icon", "🧭", resolve_thought_style(card_cyoa).icon)
-    assert_diag(resolve_thought_style(card_det).icon == "🔍", scen, "Detective thought icon", "🔍", resolve_thought_style(card_det).icon)
+    assert_diag(resolve_thought_style(card_sys).icon_key == "SETTING", scen, "System thought icon", "SETTING", resolve_thought_style(card_sys).icon_key)
+    assert_diag(resolve_thought_style(card_dating).icon_key == "HEART", scen, "Dating thought icon", "HEART", resolve_thought_style(card_dating).icon_key)
+    assert_diag(resolve_thought_style(card_cyoa).icon_key == "SHARE", scen, "CYOA thought icon", "SHARE", resolve_thought_style(card_cyoa).icon_key)
+    assert_diag(resolve_thought_style(card_det).icon_key == "SEARCH", scen, "Detective thought icon", "SEARCH", resolve_thought_style(card_det).icon_key)
 
     custom_raw = {
         "data": {
@@ -608,7 +608,7 @@ def test_scenario_6_card_archetypes_and_rpg_markup_preservation():
             "extensions": {
                 "neonroute": {
                     "thought_style": {
-                        "icon": "🔮",
+                        "icon_key": "VIEW",
                         "active_label": "Моргана читает ауру...",
                         "collapsed_label": "Астральное эхо",
                         "accent_color": "#D946EF"
@@ -619,7 +619,7 @@ def test_scenario_6_card_archetypes_and_rpg_markup_preservation():
     }
     card_custom = CharacterCard(name="Моргана", raw_data=custom_raw)
     style_custom = resolve_thought_style(card_custom)
-    assert_diag(style_custom.icon == "🔮", scen, "Custom override icon", "🔮", style_custom.icon)
+    assert_diag(style_custom.icon_key == "VIEW", scen, "Custom override icon", "VIEW", style_custom.icon_key)
     assert_diag(style_custom.collapsed_label == "Астральное эхо", scen, "Custom override label", "Астральное эхо", style_custom.collapsed_label)
 
     # 4. RPGContentParser: парсинг игровых виджетов

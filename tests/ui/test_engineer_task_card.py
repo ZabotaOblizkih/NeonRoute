@@ -2,7 +2,9 @@ import os
 import pytest
 from pathlib import Path
 from unittest.mock import MagicMock
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QWidget
+from services.tool_presentation import resolve_legacy_step_view, resolve_tool_view
 from ui.widgets.engineer_task_card import CompactWorkspaceFileBadge, EngineerTaskCardWidget
 from ui.components.thought_spoiler_widget import ThoughtSpoilerWidget
 from ui.components.bubbles.workspace_cards import ConsoleOutputSpoilerWidget
@@ -16,30 +18,38 @@ def qapp():
         app = QApplication(["-platform", "offscreen"])
     return app
 
-def test_badge_inspector_nav_does_not_execute_script(qapp):
+def test_badge_inspector_nav_does_not_execute_script(qapp, tmp_path):
     """Регрессионный тест: клик 'В инспектор' открывает файл без побочного запуска процесса."""
     mock_inspector = MagicMock()
     mock_window = QWidget()
     mock_window.workspace_inspector = mock_inspector
 
     run_mock = MagicMock()
-    test_file = Path("C:/NeonRoute/workspace/game.py")
+    test_file = tmp_path / "game.py"
+    test_file.write_text("print('ok')\n", encoding="utf-8")
 
+    view = resolve_tool_view(
+        "read",
+        {"file_path": str(test_file)},
+        [str(test_file)],
+        "completed",
+        "",
+        False,
+    )
     badge = CompactWorkspaceFileBadge(
-        file_path=test_file,
+        view,
         on_run=run_mock,
-        action_text="workspace / game.py",
         parent=mock_window
     )
     badge.window = MagicMock(return_value=mock_window)
 
-    # Имитируем клик по кнопке «📄 В инспектор»
+    # Имитируем клик по кнопке «В инспектор»
     badge._on_inspect_clicked()
 
     # 1. Проверяем, что инспектор отобразился и принял файл
     assert mock_inspector.setVisible.called, "Инспектор должен стать видимым (setVisible(True))"
     assert mock_inspector.open_file.called, "Метод open_file должен быть вызван"
-    assert mock_inspector.open_file.call_args[0][0] == test_file, "open_file должен получить целевой файл"
+    assert mock_inspector.open_file.call_args[0][0] == test_file.resolve(), "open_file должен получить целевой файл"
 
     # 2. Ключевая проверка отсутствия сайд-эффекта запуска
     assert not run_mock.called, "on_run НЕ должен вызываться при навигации в инспектор!"
@@ -72,16 +82,16 @@ def test_engineer_task_card_dual_thought_spoilers(qapp):
     assert isinstance(worker_spoiler, ThoughtSpoilerWidget)
 
     # Проверяем заголовки
-    assert arch_spoiler.title_lbl.text() == "Ход мыслей · Архитектор"
-    assert worker_spoiler.title_lbl.text() == "Ход мыслей · Инженер"
+    assert arch_spoiler.title_lbl.full_text() == "Ход мыслей · Архитектор"
+    assert worker_spoiler.title_lbl.full_text() == "Ход мыслей · Инженер"
 
     # Проверяем содержимое
     assert "Проектирую структуру" in arch_spoiler.get_thought_text()
     assert "Пишу игровой цикл" in worker_spoiler.get_thought_text()
 
     # Проверяем метрики завершения
-    assert "45 токенов" in arch_spoiler.metrics_label.text()
-    assert "130 токенов" in worker_spoiler.metrics_label.text()
+    assert "45 токенов" in arch_spoiler.metrics_label.full_text()
+    assert "130 токенов" in worker_spoiler.metrics_label.full_text()
 
     widget.deleteLater()
 
@@ -90,10 +100,12 @@ def test_console_block_is_attached_under_its_step_and_hidden_with_steps(qapp):
     widget = EngineerTaskCardWidget(sender="Элария", text="Запуск задачи", is_active=True)
     try:
         badge = widget.add_step(
-            "apply_patch · a.py",
-            status="running",
+            resolve_legacy_step_view(
+                "apply_patch · a.py",
+                tool_name="apply_patch",
+                status="running",
+            ),
             step_key="call-1",
-            tool_name="apply_patch",
         )
         spoiler = widget.add_console_spoiler(
             title="Diff: a.py",
@@ -107,10 +119,12 @@ def test_console_block_is_attached_under_its_step_and_hidden_with_steps(qapp):
         assert widget.card_layout.indexOf(spoiler) == -1
 
         second_badge = widget.add_step(
-            "read · b.py",
-            status="completed",
+            resolve_legacy_step_view(
+                "read · b.py",
+                tool_name="read",
+                status="completed",
+            ),
             step_key="call-2",
-            tool_name="read",
         )
         assert widget.steps_body_layout.indexOf(spoiler) < widget.steps_body_layout.indexOf(second_badge)
 
@@ -124,7 +138,14 @@ def test_console_block_is_attached_under_its_step_and_hidden_with_steps(qapp):
 def test_thought_spoiler_is_independent_of_steps_collapse(qapp):
     widget = EngineerTaskCardWidget(sender="Элария", text="Запуск задачи", is_active=True)
     try:
-        widget.add_step("read · a.py", status="running", step_key="call-1", tool_name="read")
+        widget.add_step(
+            resolve_legacy_step_view(
+                "read · a.py",
+                tool_name="read",
+                status="running",
+            ),
+            step_key="call-1",
+        )
         spoiler = widget.get_or_create_thought_spoiler(phase="worker")
         assert spoiler is not None
         assert widget.thoughts_layout.indexOf(spoiler) >= 0
@@ -139,11 +160,27 @@ def test_thought_spoiler_is_independent_of_steps_collapse(qapp):
 
 
 def test_badge_inspector_hidden_without_valid_file(qapp, tmp_path):
-    empty_badge = CompactWorkspaceFileBadge(file_path=None, action_text="pwsh · pytest")
+    empty_view = resolve_tool_view(
+        "pwsh",
+        {"description": "Запуск тестов", "command": "pytest"},
+        [],
+        "completed",
+        "",
+        True,
+    )
+    empty_badge = CompactWorkspaceFileBadge(empty_view)
     assert empty_badge.btn_inspect.isHidden()
     assert not empty_badge.btn_inspect.isEnabled()
 
-    directory_badge = CompactWorkspaceFileBadge(file_path=tmp_path, action_text="glob · src")
+    directory_view = resolve_tool_view(
+        "glob",
+        {"pattern": "**/*.py", "path": str(tmp_path)},
+        [str(tmp_path)],
+        "completed",
+        "",
+        False,
+    )
+    directory_badge = CompactWorkspaceFileBadge(directory_view)
     assert directory_badge.btn_inspect.isHidden()
     mock_inspector = MagicMock()
     host = QWidget()
@@ -156,8 +193,15 @@ def test_badge_inspector_hidden_without_valid_file(qapp, tmp_path):
 def test_badge_read_line_is_passed_to_inspector(qapp, tmp_path):
     read_path = tmp_path / "r.py"
     read_path.write_text("print(1)\n", encoding="utf-8")
-    badge = CompactWorkspaceFileBadge(file_path=read_path, action_text="read · r.py")
-    badge.configure_inspector(tool_name="read", line_number=7)
+    view = resolve_tool_view(
+        "read",
+        {"file_path": str(read_path), "offset": 7},
+        [str(read_path)],
+        "completed",
+        "",
+        False,
+    )
+    badge = CompactWorkspaceFileBadge(view)
     mock_inspector = MagicMock()
     host = QWidget()
     host.workspace_inspector = mock_inspector
@@ -167,27 +211,37 @@ def test_badge_read_line_is_passed_to_inspector(qapp, tmp_path):
     assert mock_inspector.open_file.call_args.kwargs.get("line") == 7
 
 
-def test_card_apply_patch_multiple_paths_open_first_file(qapp, tmp_path):
+def test_card_apply_patch_multiple_paths_hides_inspector(qapp, tmp_path):
     first = tmp_path / "a.py"
     second = tmp_path / "b.py"
     first.write_text("a = 1\n", encoding="utf-8")
     second.write_text("b = 2\n", encoding="utf-8")
     widget = EngineerTaskCardWidget(sender="Элария", text="", is_active=True)
     try:
-        widget.add_step("apply_patch · 2 files", status="completed", step_key="patch")
-        badge = widget.set_step_context(
-            "patch",
-            tool_name="apply_patch",
-            affected_paths=[first, second],
+        patch = tmp_path / "multi.patch"
+        patch.write_text(
+            "*** Begin Patch\n*** Update File: a.py\n@@\n-a\n+b\n"
+            "*** Update File: b.py\n@@\n-a\n+b\n*** End Patch",
+            encoding="utf-8",
         )
+        view = resolve_tool_view(
+            "apply_patch",
+            {"input": patch.read_text(encoding="utf-8")},
+            [str(first), str(second)],
+            "completed",
+            "",
+            False,
+        )
+        badge = widget.add_step(view, step_key="patch")
         assert badge is not None
-        assert badge.btn_inspect.isEnabled()
+        assert badge.btn_inspect.isHidden()
+        assert not badge.btn_inspect.isEnabled()
         mock_inspector = MagicMock()
         host = QWidget()
         host.workspace_inspector = mock_inspector
         badge.window = MagicMock(return_value=host)
         badge._on_inspect_clicked()
-        assert mock_inspector.open_file.call_args[0][0] == first
+        assert not mock_inspector.open_file.called
     finally:
         widget.deleteLater()
 
@@ -195,20 +249,88 @@ def test_card_apply_patch_multiple_paths_open_first_file(qapp, tmp_path):
 def test_card_glob_and_pwsh_hide_inspector(qapp, tmp_path):
     widget = EngineerTaskCardWidget(sender="Элария", text="", is_active=True)
     try:
-        widget.add_step("glob · **/*.py", step_key="glob", tool_name="glob")
-        glob_badge = widget.set_step_context(
-            "glob",
-            tool_name="glob",
-            file_path=tmp_path,
-            affected_paths=[tmp_path / "a.py"],
+        glob_badge = widget.add_step(
+            resolve_tool_view(
+                "glob",
+                {"pattern": "**/*.py", "path": str(tmp_path)},
+                [str(tmp_path)],
+                "completed",
+                "",
+                False,
+            ),
+            step_key="glob",
         )
-        assert glob_badge is not None
         assert glob_badge.btn_inspect.isHidden()
 
-        widget.add_step("pwsh · pytest -q", step_key="tests", tool_name="pwsh")
-        pwsh_badge = widget.set_step_context("tests", tool_name="pwsh")
-        assert pwsh_badge is not None
+        pwsh_badge = widget.add_step(
+            resolve_tool_view(
+                "pwsh",
+                {"description": "Запуск тестов", "command": "pytest -q"},
+                [],
+                "completed",
+                "",
+                True,
+            ),
+            step_key="tests",
+        )
         assert pwsh_badge.btn_inspect.isHidden()
+    finally:
+        widget.deleteLater()
+
+
+def test_update_step_refreshes_detail_and_inspector_button(qapp, tmp_path):
+    game_path = tmp_path / "game.py"
+    game_path.write_text("print('ok')\n", encoding="utf-8")
+    widget = EngineerTaskCardWidget(sender="Элария", text="", is_active=True)
+    try:
+        initial = resolve_tool_view(
+            "present",
+            {"files": []},
+            [],
+            "running",
+            "",
+            False,
+        )
+        badge = widget.add_step(initial, step_key="present-step")
+        assert badge.btn_inspect.isHidden()
+
+        updated = resolve_tool_view(
+            "present",
+            {"files": []},
+            [str(game_path)],
+            "completed",
+            "",
+            False,
+        )
+        assert widget.update_step("present-step", updated) is badge
+        assert badge.name_lbl.full_text() == "Файлы результата · 1 файл: game.py"
+        assert not badge.btn_inspect.isHidden()
+        assert badge.btn_inspect.isEnabled()
+    finally:
+        widget.deleteLater()
+
+
+def test_phase_and_step_labels_are_russian_plain_text(qapp):
+    widget = EngineerTaskCardWidget(sender="Элария", text="", is_active=True)
+    try:
+        view = resolve_tool_view(
+            "pwsh",
+            {"description": "Проверить проект", "command": "pytest -q"},
+            [],
+            "completed",
+            "",
+            True,
+        )
+        badge = widget.add_step(view, step_key="tests")
+        assert badge.name_lbl.textFormat() == Qt.TextFormat.PlainText
+        assert badge.view.title == "Запуск тестов"
+        assert "✓" not in badge.name_lbl.full_text()
+
+        widget.mark_completed()
+        assert widget.phase_indicator.full_text() == "Готово"
+        widget.mark_failed("сбой")
+        assert widget.phase_indicator.full_text() == "Ошибка"
+        assert "⚠" not in widget.phase_indicator.full_text()
     finally:
         widget.deleteLater()
 
@@ -225,6 +347,9 @@ def test_console_widget_truncates_display_but_keeps_full_text(qapp):
         assert widget.output == full_output
         assert widget.full_output == full_output
         assert widget.is_truncated is True
+        assert widget.toggle_btn.text() == "Большой вывод"
+        assert widget.status_lbl.full_text() == "Код: 0"
+        assert "✔" not in widget.status_lbl.full_text()
         assert not widget.controls_widget.isHidden()
 
         preview = widget.console_browser.toPlainText()

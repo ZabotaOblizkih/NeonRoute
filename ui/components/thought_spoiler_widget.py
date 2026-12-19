@@ -1,28 +1,29 @@
 """
 Thought Spoiler Widget for NeonRoute Assistant (Elaria).
-Cyberpunk Glassmorphism styling:
-- Translucent dark slate background (rgba(15, 23, 42, 0.65))
-- Delicate neon Cyan/SkyBlue border (rgba(56, 189, 248, 0.25))
-- Collapsible content area with monospaced muted text (#94A3B8)
-- Real-time token streaming and status/duration metrics
+
+Theme-aware, neutral Fluent surface with an IconWidget, plain-text elided
+labels and real-time token/status metrics.
 """
 
 import re
 from typing import Optional, Union
 from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
-    QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
-    QTextBrowser, QSizePolicy, QLayout
+    QWidget, QFrame, QVBoxLayout, QHBoxLayout,
+    QTextBrowser, QSizePolicy
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
     TransparentToolButton,
-    StrongBodyLabel,
-    CaptionLabel,
+    IconWidget,
     ToolTipFilter,
-    ToolTipPosition
+    ToolTipPosition,
+    isDarkTheme,
 )
 from services.thought_styles import ThoughtStyleConfig, resolve_thought_style
+from ui.common.elided_label import ElidedCaptionLabel, ElidedStrongBodyLabel
+from ui.common.tool_icons import get_tool_qicon
 
 
 def _color_to_border_rgba(color_str: str, alpha: float = 0.25) -> str:
@@ -42,7 +43,7 @@ def _color_to_border_rgba(color_str: str, alpha: float = 0.25) -> str:
         nums = re.findall(r'\d+', s)
         if len(nums) >= 3:
             return f"rgba({nums[0]}, {nums[1]}, {nums[2]}, {alpha})"
-    return f"rgba(56, 189, 248, {alpha})"
+    return f"rgba(128, 128, 128, {alpha})"
 
 
 def clean_thought_chunk(chunk: str) -> str:
@@ -108,24 +109,26 @@ class ThoughtSpoilerWidget(QFrame):
         self.header_layout.setSpacing(8)
 
         # Иконка
-        self.icon_lbl = QLabel(self._style.icon, self.header_widget)
-        self.icon_lbl.setStyleSheet("font-size: 13px; background: transparent;")
-        self.header_layout.addWidget(self.icon_lbl)
+        self.icon_widget = IconWidget(FIF.ROBOT, self.header_widget)
+        self.icon_widget.setFixedSize(16, 16)
+        self.icon_lbl = self.icon_widget
+        self.header_layout.addWidget(self.icon_widget)
 
         # Заголовок
-        self.title_lbl = StrongBodyLabel(self._style.collapsed_label, self.header_widget)
-        self.title_lbl.setStyleSheet("color: #E2E8F0; font-size: 12px; font-weight: 600; background: transparent;")
+        self.title_lbl = ElidedStrongBodyLabel(self._style.collapsed_label, self.header_widget)
+        self.title_lbl.setTextColor(QColor(36, 36, 36), QColor(242, 242, 242))
         self.header_layout.addWidget(self.title_lbl)
 
         # Метрики генерации / бейдж статуса
-        self.metrics_label = CaptionLabel(self._style.active_label, self.header_widget)
-        self.metrics_label.setStyleSheet(f"color: {self._style.accent_color}; font-size: 11px; background: transparent;")
+        self.metrics_label = ElidedCaptionLabel(self._style.active_label, self.header_widget)
+        self.metrics_label.setTextColor(QColor(95, 95, 95), QColor(165, 165, 165))
         self.header_layout.addWidget(self.metrics_label)
 
         self.header_layout.addStretch()
 
         # Кнопка сворачивания/разворачивания
-        self.chevron_btn = TransparentToolButton(FIF.CHEVRON_RIGHT, self.header_widget)
+        self.chevron_btn = TransparentToolButton(self.header_widget)
+        self.chevron_btn.setIcon(get_tool_qicon("CHEVRON_RIGHT", alpha=170))
         self.chevron_btn.setFixedSize(24, 24)
         self.chevron_btn.setToolTip("Развернуть ход мыслей")
         self.chevron_btn.installEventFilter(ToolTipFilter(self.chevron_btn, showDelay=150, position=ToolTipPosition.TOP))
@@ -158,15 +161,14 @@ class ThoughtSpoilerWidget(QFrame):
     def apply_style(self, style: ThoughtStyleConfig) -> None:
         """Применяет визуальный стиль блока рассуждений (Ассистент vs РП-архетипы)."""
         self._style = style
-        if hasattr(self, "icon_lbl"):
-            self.icon_lbl.setText(style.icon)
+        if hasattr(self, "icon_widget"):
+            self.icon_widget.setIcon(get_tool_qicon(style.icon_key, alpha=165))
         if hasattr(self, "title_lbl"):
             self.title_lbl.setText(style.collapsed_label)
 
         if hasattr(self, "metrics_label"):
             if self._is_streaming:
                 self.metrics_label.setText(style.active_label)
-                self.metrics_label.setStyleSheet(f"color: {style.accent_color}; font-size: 11px; background: transparent;")
                 self.metrics_label.setVisible(True)
             else:
                 if style.is_rp:
@@ -177,7 +179,6 @@ class ThoughtSpoilerWidget(QFrame):
                 else:
                     dur_text = f"{self._duration:.1f}".replace(",", ".")
                     self.metrics_label.setText(f"{self._token_count} токенов • {dur_text} сек")
-                    self.metrics_label.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;")
                     self.metrics_label.setVisible(True)
                     self.setToolTip("")
 
@@ -186,44 +187,46 @@ class ThoughtSpoilerWidget(QFrame):
     def _apply_styles(self):
         style = getattr(self, "_style", None)
         if style is None:
-            accent_color = "#38BDF8"
-            border_rgba = "rgba(56, 189, 248, 0.25)"
+            border_rgba = "rgba(128, 128, 128, 0.30)"
             is_rp = False
         else:
-            accent_color = style.accent_color
             border_rgba = _color_to_border_rgba(style.accent_color, 0.25)
             is_rp = style.is_rp
+        dark = isDarkTheme()
+        panel_bg = "rgba(255, 255, 255, 0.06)" if dark else "rgba(0, 0, 0, 0.035)"
+        body_text = "#D0D0D0" if dark else "#404040"
+        rp_text = "#D8D8D8" if dark else "#404040"
 
         if is_rp:
-            text_browser_style = """
-                #ThoughtTextBrowser {
+            text_browser_style = f"""
+                #ThoughtTextBrowser {{
                     background: transparent;
                     border: none;
-                    color: #CBD5E1;
+                    color: {rp_text};
                     font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
                     font-style: italic;
                     font-size: 11px;
                     line-height: 1.45;
                     padding: 4px;
-                }
+                }}
             """
         else:
-            text_browser_style = """
-                #ThoughtTextBrowser {
+            text_browser_style = f"""
+                #ThoughtTextBrowser {{
                     background: transparent;
                     border: none;
-                    color: #94A3B8;
+                    color: {body_text};
                     font-family: 'Consolas', 'Fira Code', 'Cascadia Code', 'Segoe UI', monospace;
                     font-style: normal;
                     font-size: 11px;
                     line-height: 1.45;
                     padding: 4px;
-                }
+                }}
             """
 
         self.setStyleSheet(f"""
             #ThoughtSpoilerWidget {{
-                background-color: rgba(15, 23, 42, 0.65);
+                background-color: {panel_bg};
                 border: 1px solid {border_rgba};
                 border-radius: 8px;
             }}
@@ -265,7 +268,6 @@ class ThoughtSpoilerWidget(QFrame):
 
         if self._is_streaming:
             self.metrics_label.setText(self._style.active_label)
-            self.metrics_label.setStyleSheet(f"color: {self._style.accent_color}; font-size: 11px; background: transparent;")
             self.metrics_label.setVisible(True)
             if not self._style.is_rp:
                 if self._is_collapsed:
@@ -292,14 +294,13 @@ class ThoughtSpoilerWidget(QFrame):
         if self._style.is_rp:
             self.metrics_label.setText("")
             self.metrics_label.setVisible(False)
-            if "·" not in self.title_lbl.text():
+            if "·" not in self.title_lbl.full_text():
                 self.title_lbl.setText(self._style.collapsed_label)
             self.setToolTip(f"{self._token_count} токенов • {dur_text} сек")
         else:
             self.metrics_label.setText(f"{self._token_count} токенов • {dur_text} сек")
-            self.metrics_label.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;")
             self.metrics_label.setVisible(True)
-            if "·" not in self.title_lbl.text():
+            if "·" not in self.title_lbl.full_text():
                 self.title_lbl.setText(self._style.collapsed_label)
 
         # Автоматическое сворачивание после завершения
@@ -326,14 +327,13 @@ class ThoughtSpoilerWidget(QFrame):
         if self._style.is_rp:
             self.metrics_label.setText("")
             self.metrics_label.setVisible(False)
-            if "·" not in self.title_lbl.text():
+            if "·" not in self.title_lbl.full_text():
                 self.title_lbl.setText(self._style.collapsed_label)
             self.setToolTip(f"{self._token_count} токенов • {dur_text} сек")
         else:
             self.metrics_label.setText(f"{self._token_count} токенов • {dur_text} сек")
-            self.metrics_label.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;")
             self.metrics_label.setVisible(True)
-            if "·" not in self.title_lbl.text():
+            if "·" not in self.title_lbl.full_text():
                 self.title_lbl.setText(self._style.collapsed_label)
 
         self.set_collapsed(True)
@@ -349,10 +349,10 @@ class ThoughtSpoilerWidget(QFrame):
         self._is_collapsed = collapsed
         self.content_area.setVisible(not collapsed)
         if collapsed:
-            self.chevron_btn.setIcon(FIF.CHEVRON_RIGHT)
+            self.chevron_btn.setIcon(get_tool_qicon("CHEVRON_RIGHT", alpha=170))
             self.chevron_btn.setToolTip("Развернуть ход мыслей")
         else:
-            self.chevron_btn.setIcon(FIF.CHEVRON_DOWN_MED)
+            self.chevron_btn.setIcon(get_tool_qicon("CHEVRON_DOWN_MED", alpha=170))
             self.chevron_btn.setToolTip("Свернуть ход мыслей")
 
         self.toggled.emit(self._is_collapsed)

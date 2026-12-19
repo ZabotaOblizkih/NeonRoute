@@ -16,22 +16,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Tuple
 
+from services.tool_presentation import (
+    SEMANTIC_GENERIC,
+    SEMANTIC_PATCH,
+    SEMANTIC_PRESENT,
+    SEMANTIC_SEARCH,
+    SEMANTIC_SHELL,
+    extract_apply_patch_paths,
+    extract_tool_paths,
+    get_tool_presentation,
+)
+
 
 ToolStepStatus = Literal["running", "completed", "error", "cancelled"]
 
-_SHELL_TOOL_NAMES = frozenset({"pwsh", "powershell", "bash", "shell", "terminal"})
-
 _EXIT_MARKER_RE = re.compile(r"(?:^|\n)\[exit code: (\d+)\]\s*$")
 _SIGNAL_MARKER_RE = re.compile(r"(?:^|\n)\[killed by signal: ([^\]\n]+)\]\s*$")
-
-_PATCH_FILE_RE = re.compile(
-    r"\*\*\*\s*(?:Add|Update|Delete)\s+File:\s*([^\r\n]+)",
-    flags=re.IGNORECASE,
-)
-_PATCH_MOVE_RE = re.compile(
-    r"\*\*\*\s*Move\s+to:\s*([^\r\n]+)",
-    flags=re.IGNORECASE,
-)
 
 _TEST_RUN_PATTERNS = (
     re.compile(r"(?<![\w-])pytest(?![\w-])", flags=re.IGNORECASE),
@@ -63,7 +63,6 @@ class NormalizedToolEvent:
 
     call_id: str
     tool_name: str
-    display_label: str
     status: ToolStepStatus = "running"
     is_error: bool = False
     error_code: Optional[str] = None
@@ -134,13 +133,6 @@ def _first_string(mapping: Mapping[str, Any], keys: Iterable[str]) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
-
-
-def _basename(path: str) -> str:
-    normalized = str(path).replace("\\", "/").rstrip("/")
-    if not normalized:
-        return ""
-    return normalized.rsplit("/", 1)[-1]
 
 
 def _merge_paths(*groups: Iterable[str]) -> List[str]:
@@ -217,37 +209,6 @@ def parse_tool_arguments(raw_arguments: Any) -> Tuple[Dict[str, Any], str]:
     return {}, str(raw_arguments)
 
 
-def extract_apply_patch_paths(text: str) -> List[str]:
-    """Извлечь пути из заголовков Codex-совместимого apply_patch."""
-    if not isinstance(text, str) or not text:
-        return []
-    paths: List[str] = []
-    for match in _PATCH_FILE_RE.finditer(text):
-        path = _as_optional_str(match.group(1))
-        if path:
-            paths.append(path)
-    for match in _PATCH_MOVE_RE.finditer(text):
-        path = _as_optional_str(match.group(1))
-        if path:
-            paths.append(path)
-    return _merge_paths(paths)
-
-
-def _patch_text(arguments: Mapping[str, Any], raw_arguments: str) -> str:
-    raw_input = arguments.get("input")
-    if isinstance(raw_input, str) and raw_input:
-        return raw_input
-    if raw_arguments and "***" in raw_arguments:
-        # Битый JSON может содержать экранированные переводы строк.
-        return (
-            raw_arguments
-            .replace("\\r\\n", "\n")
-            .replace("\\n", "\n")
-            .replace('\\"', '"')
-        )
-    return ""
-
-
 def detect_test_run_command(command: str) -> bool:
     """Определить команду тестового прогона по тексту команды."""
     if not isinstance(command, str) or not command.strip():
@@ -256,7 +217,8 @@ def detect_test_run_command(command: str) -> bool:
 
 
 def _is_shell_tool(tool_name: str) -> bool:
-    return (tool_name or "").strip().lower() in _SHELL_TOOL_NAMES
+    presentation = get_tool_presentation(tool_name)
+    return bool(presentation and presentation.semantic_kind == SEMANTIC_SHELL)
 
 
 def _detect_test_run(tool_name: str, arguments: Mapping[str, Any]) -> bool:
@@ -373,47 +335,37 @@ def _primary_path(
     raw_arguments: str,
 ) -> Tuple[str, List[str]]:
     """Вернуть (кандидат первичного пути, affected_paths) для tool/call."""
-    if tool_name_lower == "apply_patch":
-        paths = extract_apply_patch_paths(_patch_text(arguments, raw_arguments))
+    presentation = get_tool_presentation(tool_name_lower)
+    semantic_kind = (
+        presentation.semantic_kind if presentation is not None else SEMANTIC_GENERIC
+    )
+    paths = extract_tool_paths(
+        tool_name_lower,
+        arguments,
+        raw_arguments,
+    )
+    if semantic_kind in (SEMANTIC_PATCH, SEMANTIC_PRESENT):
         return (paths[0] if len(paths) == 1 else ""), paths
-
-    if tool_name_lower == "glob":
-        raw_path = _first_string(arguments, ("path",))
-        return raw_path, []
-
-    raw_path = _first_string(arguments, ("file_path", "path", "filename", "file"))
-    return raw_path, []
+    if paths:
+        return paths[0], []
+    return "", []
 
 
-def _read_line_number(arguments: Mapping[str, Any]) -> Optional[int]:
-    offset = _as_int(arguments.get("offset"))
-    return offset if offset is not None and offset > 0 else None
-
-
-def _display_label(
+def _line_number_for(
     tool_name: str,
-    arguments: Mapping[str, Any],
-    file_path: Optional[str],
-    affected_paths: Iterable[str],
-) -> str:
-    label = (tool_name or "tool").strip() or "tool"
-    if file_path:
-        return f"{label} · {_basename(file_path)}"
-
-    affected = list(affected_paths)
-    if label.lower() == "apply_patch" and affected:
-        if len(affected) == 1:
-            return f"{label} · {_basename(affected[0])}"
-        return f"{label} · {len(affected)} files"
-
-    command = _first_string(arguments, ("command", "cmd"))
-    if command:
-        first_line = command.splitlines()[0].strip()
-        if len(first_line) > 60:
-            first_line = first_line[:57] + "..."
-        return f"{label} · {first_line}"
-
-    return label
+    *mappings: Optional[Mapping[str, Any]],
+) -> Optional[int]:
+    presentation = get_tool_presentation(tool_name)
+    if presentation is None or not presentation.line_keys:
+        return None
+    for mapping in mappings:
+        if not isinstance(mapping, Mapping):
+            continue
+        for key in presentation.line_keys:
+            value = _as_int(mapping.get(key))
+            if value is not None and value > 0:
+                return value
+    return None
 
 
 class DshToolEventNormalizer:
@@ -458,22 +410,11 @@ class DshToolEventNormalizer:
             raw_arguments_text,
         )
         file_path = _resolve_path(primary_raw, workspace_dir)
-        display_label = _display_label(
-            tool_name,
-            arguments,
-            file_path,
-            affected_paths,
-        )
-        line_number = (
-            _read_line_number(arguments)
-            if tool_name_lower == "read"
-            else None
-        )
+        line_number = _line_number_for(tool_name, arguments)
 
         normalized = NormalizedToolEvent(
             call_id=call_id,
             tool_name=tool_name,
-            display_label=display_label,
             status="running",
             file_path=file_path,
             line_number=line_number,
@@ -548,17 +489,22 @@ class DshToolEventNormalizer:
             if pending_event is not None
             else _as_str(data.get("name") or "")
         )
-        tool_name_lower = tool_name.strip().lower()
         arguments = dict(pending_event.arguments) if pending_event is not None else {}
         raw_arguments = pending_event.raw_arguments if pending_event is not None else ""
+        presentation = get_tool_presentation(tool_name)
+        semantic_kind = (
+            presentation.semantic_kind
+            if presentation is not None
+            else SEMANTIC_GENERIC
+        )
 
         diffs = _normalize_diffs(meta)
         diff_paths = [item["path"] for item in diffs]
 
         affected_paths: List[str] = []
-        if tool_name_lower == "glob" or meta.get("shape") == "paths":
+        if semantic_kind == SEMANTIC_SEARCH or meta.get("shape") == "paths":
             affected_paths = _meta_search_paths(meta)
-        elif tool_name_lower == "apply_patch":
+        elif semantic_kind == SEMANTIC_PATCH:
             prior_paths = (
                 pending_event.affected_paths
                 if pending_event is not None
@@ -571,7 +517,7 @@ class DshToolEventNormalizer:
         result_file_path: Optional[str] = (
             pending_event.file_path if pending_event is not None else None
         )
-        if tool_name_lower == "apply_patch":
+        if semantic_kind == SEMANTIC_PATCH:
             result_file_path = (
                 _resolve_path(affected_paths[0], workspace_dir)
                 if len(affected_paths) == 1
@@ -641,21 +587,13 @@ class DshToolEventNormalizer:
         line_number = (
             pending_event.line_number if pending_event is not None else None
         )
-        if tool_name_lower == "read":
-            meta_offset = _as_int(meta.get("offset"))
-            if meta_offset is not None and meta_offset > 0:
-                line_number = meta_offset
-
-        display_label = (
-            pending_event.display_label
-            if pending_event is not None
-            else _display_label(tool_name, arguments, result_file_path, affected_paths)
-        )
+        meta_line_number = _line_number_for(tool_name, meta)
+        if meta_line_number is not None:
+            line_number = meta_line_number
 
         return NormalizedToolEvent(
             call_id=call_id,
             tool_name=tool_name,
-            display_label=display_label,
             status="error" if is_error else "completed",
             is_error=is_error,
             error_code=_as_optional_str(error_info.get("code")),

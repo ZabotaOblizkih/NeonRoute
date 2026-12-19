@@ -2,13 +2,10 @@
 Engineer Task Card Widget for NeonRoute.
 Monolithic Agent Activity Stream (Cursor Composer / Devin style canvas) for autonomous Engineering Mode.
 Features:
-- Pure PyQt-Fluent-Widgets & PyQt6 component foundation
-- Monolithic translucent task canvas occupying 100% feed width (rgba(15, 23, 42, 0.65), 10px radius, 1px solid rgba(255, 255, 255, 0.08))
-- Fully removed avatar column and speech bubble asymmetry (no left indent, no speech tail)
-- Activity Header: real-time phase indicator (⚡ RUNNING · 2.4s / ✓ COMPLETED / ✕ FAILED), active skill badge [🎮 Игры и GUI], stop/action buttons
-- Smooth collapsible architecture spoiler (SmoothSpoiler) with QPropertyAnimation & QEasingCurve
-- Execution Stepper: compact vertical action log (glyphs ✓, ⟳, ●, target paths, [📄 В инспектор] buttons)
-- Clean summary box without raw unformatted code dumps
+- Fluent UI task canvas with a theme-aware card surface
+- Russian, emoji-free phase labels and tool-step badges
+- FluentIcon-based step/status/action icons with plain-text elided labels
+- Collapsible architecture spoiler with QPropertyAnimation & QEasingCurve
 - Strict Qt Use-After-Free guard (sip.isdeleted checks) and cross-session race condition safety
 """
 
@@ -18,7 +15,8 @@ import time
 import uuid
 import logging
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Callable, Union
+from dataclasses import replace
+from typing import Optional, List, Dict, Any, Callable
 
 try:
     from PyQt6 import sip
@@ -26,236 +24,158 @@ except ImportError:
     import sip
 
 from PyQt6.QtCore import (
-    Qt, pyqtSignal, QRect, QSize, QTimer,
+    Qt, pyqtSignal, QSize, QTimer,
     QPropertyAnimation, QEasingCurve
 )
 from PyQt6.QtGui import (
-    QPainter, QColor, QPen, QBrush, QFont, QCursor, QClipboard
+    QColor, QCursor
 )
 from PyQt6.QtWidgets import (
-    QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
-    QTextBrowser, QSizePolicy, QApplication, QLayout
+    QWidget, QFrame, QVBoxLayout, QHBoxLayout,
+    QSizePolicy, QApplication
 )
 from qfluentwidgets import (
     SimpleCardWidget,
-    BodyLabel,
-    CaptionLabel,
-    SubtitleLabel,
-    StrongBodyLabel,
     TransparentToolButton,
+    TransparentPushButton,
     PillPushButton,
     IconWidget,
     FluentIcon as FIF,
+    isDarkTheme,
     ToolTipFilter,
     ToolTipPosition
 )
 
+from services.tool_presentation import (
+    ToolStepView,
+    get_status_icon_key,
+    get_status_label,
+    normalize_tool_status,
+    resolve_legacy_step_view,
+    resolve_tool_view,
+)
 from ui.components.chat_bubble import (
     SelectableTextBrowser,
     ConsoleOutputSpoilerWidget
 )
 from ui.components.thought_spoiler_widget import ThoughtSpoilerWidget
+from ui.common.elided_label import ElidedCaptionLabel, ElidedStrongBodyLabel
+from ui.common.tool_icons import get_tool_qicon
 
 logger = logging.getLogger("NeonRoute.EngineerTaskCard")
 
 
 class EngineerGlassCard(SimpleCardWidget):
     """
-    Монолитная полупрозрачная консоль задачи в стиле Cursor / Devin Task Canvas.
-    Деликатная полупрозрачность rgba(15, 23, 42, 0.65) со скруглением 10px
-    и тонкой рамкой 1px solid rgba(255, 255, 255, 0.08).
+    Theme-aware Fluent card hosting the monolithic task canvas.
+
+    Background, border and hover behavior are delegated to SimpleCardWidget so
+    the Engineer surface follows the active light/dark theme without a local
+    cyan stylesheet.
     """
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("EngineerGlassCard")
         self.setBorderRadius(10)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setStyleSheet("""
-            #EngineerGlassCard {
-                background-color: rgba(15, 23, 42, 0.65);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 10px;
-            }
-            #EngineerGlassCard:hover {
-                border-color: rgba(0, 240, 255, 0.35);
-            }
-        """)
-
-    def _normalBackgroundColor(self):
-        return QColor(15, 23, 42, 166)  # rgba(15, 23, 42, 0.65)
-
-    def _hoverBackgroundColor(self):
-        return QColor(15, 23, 42, 180)
-
-    def _pressedBackgroundColor(self):
-        return QColor(15, 23, 42, 190)
-
-    def paintEvent(self, e):
-        painter = QPainter(self)
-        painter.setRenderHints(QPainter.RenderHint.Antialiasing)
-        painter.setBrush(self.backgroundColor)
-        painter.setPen(QPen(QColor(255, 255, 255, 20), 1.0))
-        r = self.borderRadius
-        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), r, r)
 
 
-class CompactWorkspaceFileBadge(QFrame):
-    """
-    Компактная строка/бейдж шага выполнения в степпере задачи.
-    Содержит глиф статуса (✓, ⟳, ●), имя файла и кнопку перехода в инспектор [📄 В инспектор].
-    """
+class CompactWorkspaceFileBadge(SimpleCardWidget):
+    """Fluent step row driven exclusively by a ToolStepView."""
+
     def __init__(
         self,
-        file_path: Path | str,
+        view: ToolStepView,
         on_run: Optional[Callable] = None,
-        action_text: str = "",
-        status: str = "completed",
-        parent: Optional[QWidget] = None
+        parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
-        self.file_path = Path(file_path) if file_path else None
         self.on_run = on_run
-        self.action_text = action_text
-        self.status = status
-        self.tool_name: str = ""
-        self.line_number: Optional[int] = None
-        self.affected_paths: List[Path] = []
+        self.view = view
+        self.status = normalize_tool_status(view.status)
+        self.tool_name = view.tool_name
+        self.line_number = view.line_number
+        initial_path = view.inspect_path or view.file_path
+        self.file_path = Path(initial_path) if initial_path else None
+        self.affected_paths = [self.file_path] if self.file_path else []
+        self.action_text = view.label
         self.setObjectName("CompactWorkspaceFileBadge")
+        self.setBorderRadius(6)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._init_ui()
+        self.set_view(view)
 
     def _init_ui(self):
-        self.setStyleSheet("""
-            QFrame#CompactWorkspaceFileBadge {
-                background-color: rgba(30, 41, 59, 0.40);
-                border: 1px solid rgba(255, 255, 255, 0.05);
-                border-radius: 6px;
-            }
-            QFrame#CompactWorkspaceFileBadge:hover {
-                background-color: rgba(30, 41, 59, 0.70);
-                border-color: rgba(0, 240, 255, 0.30);
-            }
-        """)
-
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 5, 10, 5)
         layout.setSpacing(8)
 
-        # 1. Глиф статуса
-        self.glyph_lbl = QLabel(self)
-        self.set_status(self.status)
-        layout.addWidget(self.glyph_lbl)
+        self.status_icon = IconWidget(FIF.INFO, self)
+        self.status_icon.setFixedSize(QSize(14, 14))
+        layout.addWidget(self.status_icon)
 
-        # 2. Иконка типа
-        is_py = self.file_path and self.file_path.suffix.lower() == ".py"
-        icon_lbl = QLabel(self)
-        icon_lbl.setText("🐍" if is_py else "📄")
-        icon_lbl.setStyleSheet("font-size: 12px; background: transparent; border: none;")
-        layout.addWidget(icon_lbl)
+        self.tool_icon = IconWidget(FIF.DEVELOPER_TOOLS, self)
+        self.tool_icon.setFixedSize(QSize(16, 16))
+        layout.addWidget(self.tool_icon)
 
-        # 3. Название шага / файла
-        display_name = self.action_text
-        if not display_name and self.file_path:
-            display_name = f"workspace / {self.file_path.name}"
-        self.name_lbl = StrongBodyLabel(display_name, self)
-        self.name_lbl.setStyleSheet("color: #E2E8F0; font-size: 12px; font-weight: 500; background: transparent; border: none;")
-        if self.file_path:
-            self.name_lbl.setToolTip(str(self.file_path))
+        self.name_lbl = ElidedStrongBodyLabel("", self)
+        self.name_lbl.pixelFontSize = 13
+        self.name_lbl.setTextColor(QColor(36, 36, 36), QColor(242, 242, 242))
+        self.title_lbl = self.name_lbl
         layout.addWidget(self.name_lbl, stretch=1)
 
-        # 4. Кнопка «📄 В инспектор»
-        self.btn_inspect = PillPushButton("📄 В инспектор", self)
+        self.btn_inspect = TransparentPushButton(self)
+        self.btn_inspect.setText("В инспектор")
+        self.btn_inspect.setIcon(get_tool_qicon("VIEW", alpha=170))
+        self.btn_inspect.setIconSize(QSize(14, 14))
+        self.btn_inspect.setFixedHeight(24)
         self.btn_inspect.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_inspect.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(0, 240, 255, 0.10);
-                color: #00F0FF;
-                border: 1px solid rgba(0, 240, 255, 0.25);
-                border-radius: 6px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: rgba(0, 240, 255, 0.22);
-                border-color: #00F0FF;
-                color: #FFFFFF;
-            }
-        """)
         self.btn_inspect.clicked.connect(self._on_inspect_clicked)
         layout.addWidget(self.btn_inspect)
         self._refresh_inspect_button()
 
-    def set_status(self, status: str):
-        self.status = status
-        if status in ("completed", "done", "success"):
-            self.glyph_lbl.setText("✓")
-            self.glyph_lbl.setStyleSheet("color: #10B981; font-size: 12px; font-weight: bold; background: transparent;")
-        elif status in ("error", "failed", "failure"):
-            self.glyph_lbl.setText("✕")
-            self.glyph_lbl.setStyleSheet("color: #F87171; font-size: 12px; font-weight: bold; background: transparent;")
-        elif status in ("running", "progress", "active"):
-            self.glyph_lbl.setText("●")
-            self.glyph_lbl.setStyleSheet("color: #00F0FF; font-size: 12px; font-weight: bold; background: transparent;")
-        elif status in ("cancelled", "canceled", "aborted"):
-            self.glyph_lbl.setText("⏹")
-            self.glyph_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; font-weight: bold; background: transparent;")
-        else:
-            self.glyph_lbl.setText("⟳")
-            self.glyph_lbl.setStyleSheet("color: #F59E0B; font-size: 12px; font-weight: bold; background: transparent;")
+    def _apply_status(self) -> None:
+        canonical = normalize_tool_status(self.view.status)
+        self.status = canonical
+        self.status_icon.setIcon(
+            get_tool_qicon(get_status_icon_key(canonical), alpha=175)
+        )
+        self.status_icon.setToolTip(get_status_label(canonical))
 
-    def configure_inspector(
-        self,
-        *,
-        tool_name: Optional[str] = None,
-        file_path: Optional[Path | str] = None,
-        affected_paths: Optional[List[Path | str]] = None,
-        line_number: Optional[int] = None,
-    ) -> None:
-        """Обновить цель кнопки «В инспектор» по данным шага."""
-        if tool_name is not None:
-            self.tool_name = str(tool_name or "")
-        if file_path is not None:
-            self.file_path = Path(file_path) if file_path else None
-        if affected_paths is not None:
-            paths: List[Path] = []
-            for item in affected_paths:
-                if item is None:
-                    continue
-                try:
-                    paths.append(Path(item))
-                except Exception:
-                    continue
-            self.affected_paths = paths
-        if line_number is not None:
-            try:
-                self.line_number = int(line_number) if int(line_number) > 0 else None
-            except (TypeError, ValueError):
-                self.line_number = None
+    def set_view(self, view: ToolStepView) -> None:
+        self.view = view
+        self.tool_name = view.tool_name
+        self.line_number = view.line_number
+        current_path = view.inspect_path or view.file_path
+        self.file_path = Path(current_path) if current_path else None
+        self.affected_paths = [self.file_path] if self.file_path else []
+        self.action_text = view.label
+        self.name_lbl.setText(view.label)
+        self.name_lbl.setToolTip(view.tooltip)
+        self.tool_icon.setIcon(get_tool_qicon(view.icon_key, alpha=160))
+        self.tool_icon.setToolTip(view.title)
+        self.setToolTip(view.tooltip)
+        self._apply_status()
         self._refresh_inspect_button()
 
-    def _resolve_inspect_target(self) -> Optional[Path]:
-        if self.tool_name.strip().lower() in ("glob", "pwsh", "powershell", "bash", "shell", "terminal"):
-            return None
-        candidates: List[Path] = list(self.affected_paths)
-        if self.file_path is not None:
-            candidates.append(self.file_path)
-        for candidate in candidates:
-            try:
-                path = Path(candidate)
-                if path.exists() and path.is_dir():
-                    continue
-            except Exception:
-                continue
-            return path
-        return None
+    def set_status(self, status: str):
+        canonical = normalize_tool_status(status)
+        view = replace(
+            self.view,
+            status=canonical,
+            status_label=get_status_label(canonical),
+            show_inspector=(
+                self.view.show_inspector if canonical == "completed" else False
+            ),
+        )
+        self.set_view(view)
 
     def _refresh_inspect_button(self) -> None:
-        target = self._resolve_inspect_target()
-        available = target is not None
+        available = bool(self.view.show_inspector and self.view.inspect_path)
         self.btn_inspect.setEnabled(available)
         self.btn_inspect.setVisible(available)
         if available:
-            tooltip = str(target)
+            tooltip = str(self.view.inspect_path)
             if self.line_number:
                 tooltip += f" · строка {self.line_number}"
             self.btn_inspect.setToolTip(tooltip)
@@ -265,10 +185,9 @@ class CompactWorkspaceFileBadge(QFrame):
     def _on_inspect_clicked(self):
         if sip.isdeleted(self):
             return
-
-        target = self._resolve_inspect_target()
-        if target is None:
+        if not (self.view.show_inspector and self.view.inspect_path):
             return
+        target = Path(self.view.inspect_path)
         win = self.window()
         inspector = getattr(win, "workspace_inspector", None)
         if not inspector:
@@ -276,9 +195,9 @@ class CompactWorkspaceFileBadge(QFrame):
         inspector.setVisible(True)
         if hasattr(inspector, "open_file"):
             try:
-                if self.line_number and self.line_number > 0:
+                if self.view.line_number and self.view.line_number > 0:
                     try:
-                        inspector.open_file(target, line=self.line_number)
+                        inspector.open_file(target, line=self.view.line_number)
                     except TypeError:
                         inspector.open_file(target)
                 else:
@@ -291,7 +210,7 @@ class CompactWorkspaceFileBadge(QFrame):
 
 
 
-class DeliverableFilesWidget(QFrame):
+class DeliverableFilesWidget(SimpleCardWidget):
     """Компактная строка файлов результата с Fluent-иконками и переходом в инспектор."""
 
     MAX_VISIBLE_BUTTONS = 4
@@ -326,18 +245,12 @@ class DeliverableFilesWidget(QFrame):
             for item in (descriptions or [])
         ]
         self.title = str(title or "Файлы результата")
-        self.file_buttons: List[PillPushButton] = []
+        self.file_buttons: List[TransparentPushButton] = []
         self.setObjectName("DeliverableFilesWidget")
+        self.setBorderRadius(6)
         self._init_ui()
 
     def _init_ui(self):
-        self.setStyleSheet("""
-            QFrame#DeliverableFilesWidget {
-                background-color: rgba(30, 41, 59, 0.32);
-                border: 1px solid rgba(148, 163, 184, 0.16);
-                border-radius: 6px;
-            }
-        """)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(6)
@@ -346,37 +259,18 @@ class DeliverableFilesWidget(QFrame):
         self.icon_widget.setFixedSize(QSize(16, 16))
         layout.addWidget(self.icon_widget)
 
-        self.title_lbl = CaptionLabel(self.title, self)
-        self.title_lbl.setStyleSheet(
-            "color: #94A3B8; font-size: 11px; font-weight: 600; "
-            "background: transparent; border: none;"
-        )
+        self.title_lbl = ElidedCaptionLabel(self.title, self)
+        self.title_lbl.setTextColor(QColor(95, 95, 95), QColor(165, 165, 165))
         if self.label:
             self.title_lbl.setToolTip(self.label)
         layout.addWidget(self.title_lbl)
 
-        button_style = """
-            QPushButton {
-                background-color: transparent;
-                color: #CBD5E1;
-                border: 1px solid rgba(148, 163, 184, 0.18);
-                border-radius: 6px;
-                padding: 2px 8px;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: rgba(148, 163, 184, 0.12);
-                color: #E2E8F0;
-                border-color: rgba(148, 163, 184, 0.30);
-            }
-        """
         for index, path in enumerate(self.paths[: self.MAX_VISIBLE_BUTTONS]):
-            button = PillPushButton(self)
+            button = TransparentPushButton(self)
             button.setText(path.name or str(path))
-            button.setIcon(FIF.DOCUMENT)
+            button.setIcon(get_tool_qicon("DOCUMENT", alpha=160))
             button.setIconSize(QSize(14, 14))
             button.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            button.setStyleSheet(button_style)
             description = (
                 self.descriptions[index]
                 if index < len(self.descriptions)
@@ -394,8 +288,8 @@ class DeliverableFilesWidget(QFrame):
 
         hidden_count = len(self.paths) - len(self.file_buttons)
         if hidden_count > 0:
-            more_lbl = CaptionLabel(f"+{hidden_count}", self)
-            more_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;")
+            more_lbl = ElidedCaptionLabel(f"+{hidden_count}", self)
+            more_lbl.setTextColor(QColor(95, 95, 95), QColor(165, 165, 165))
             more_lbl.setToolTip(
                 "\n".join(str(path) for path in self.paths[self.MAX_VISIBLE_BUTTONS :])
             )
@@ -418,7 +312,7 @@ class DeliverableFilesWidget(QFrame):
             pass
 
 
-class EngineerSpoilerWidget(QFrame):
+class EngineerSpoilerWidget(SimpleCardWidget):
     """
     Компактный спойлер архитектуры и анализа в стиле Cursor / Devin.
     Выполнен в виде тонкой горизонтальной плашки-разделителя с плавной анимацией.
@@ -428,6 +322,7 @@ class EngineerSpoilerWidget(QFrame):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setObjectName("EngineerSpoilerFrame")
+        self.setBorderRadius(6)
         self._is_collapsed: bool = True
         self._is_animating: bool = False
         self._plan_text: str = ""
@@ -436,70 +331,41 @@ class EngineerSpoilerWidget(QFrame):
         self._init_ui()
 
     def _init_ui(self):
-        self.setStyleSheet("""
-            QFrame#EngineerSpoilerFrame {
-                background-color: rgba(30, 41, 59, 0.35);
-                border: 1px solid rgba(255, 255, 255, 0.06);
-                border-radius: 6px;
-            }
-        """)
-
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(4, 2, 4, 2)
         main_layout.setSpacing(2)
 
         # 1. Тонкая плашка заголовка спойлера
-        self.header_widget = QFrame(self)
+        self.header_widget = QWidget(self)
         self.header_widget.setObjectName("EngineerSpoilerHeader")
         self.header_widget.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.header_widget.setStyleSheet("""
-            QFrame#EngineerSpoilerHeader {
-                background: transparent;
-                border: none;
-                border-radius: 4px;
-            }
-            QFrame#EngineerSpoilerHeader:hover {
-                background-color: rgba(255, 255, 255, 0.04);
-            }
-        """)
 
         header_layout = QHBoxLayout(self.header_widget)
         header_layout.setContentsMargins(6, 4, 6, 4)
         header_layout.setSpacing(6)
 
-        self.chevron_btn = TransparentToolButton(FIF.CHEVRON_RIGHT, self.header_widget)
+        self.chevron_btn = TransparentToolButton(self.header_widget)
+        self.chevron_btn.setIcon(get_tool_qicon("CHEVRON_RIGHT", alpha=170))
         self.chevron_btn.setFixedSize(20, 20)
         self.chevron_btn.clicked.connect(self.toggle)
         header_layout.addWidget(self.chevron_btn)
 
-        self.title_lbl = StrongBodyLabel("Архитектура и анализ", self.header_widget)
-        self.title_lbl.setStyleSheet("color: #CBD5E1; font-size: 12px; font-weight: 600; background: transparent;")
+        self.title_lbl = ElidedStrongBodyLabel("Архитектура и анализ", self.header_widget)
+        self.title_lbl.setTextColor(QColor(36, 36, 36), QColor(242, 242, 242))
         header_layout.addWidget(self.title_lbl)
 
-        self.status_lbl = CaptionLabel("· Формирование плана...", self.header_widget)
-        self.status_lbl.setStyleSheet("color: #38BDF8; font-size: 11px; background: transparent;")
+        self.status_lbl = ElidedCaptionLabel("Формирование плана...", self.header_widget)
+        self.status_lbl.setTextColor(QColor(95, 95, 95), QColor(165, 165, 165))
         header_layout.addWidget(self.status_lbl)
 
         header_layout.addStretch()
 
-        self.toggle_chip = PillPushButton("Развернуть", self.header_widget)
-        self.toggle_chip.setFixedSize(76, 20)
+        self.toggle_chip = TransparentPushButton(self.header_widget)
+        self.toggle_chip.setText("Развернуть")
+        self.toggle_chip.setIcon(get_tool_qicon("CHEVRON_RIGHT", alpha=170))
+        self.toggle_chip.setIconSize(QSize(14, 14))
+        self.toggle_chip.setFixedHeight(24)
         self.toggle_chip.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.toggle_chip.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(56, 189, 248, 0.10);
-                color: #38BDF8;
-                border: 1px solid rgba(56, 189, 248, 0.20);
-                border-radius: 10px;
-                font-size: 10px;
-                font-weight: 600;
-                padding: 1px 6px;
-            }
-            QPushButton:hover {
-                background-color: rgba(56, 189, 248, 0.22);
-                color: #FFFFFF;
-            }
-        """)
         self.toggle_chip.clicked.connect(self.toggle)
         header_layout.addWidget(self.toggle_chip)
 
@@ -525,13 +391,13 @@ class EngineerSpoilerWidget(QFrame):
             QTextBrowser {
                 background: transparent;
                 border: none;
-                color: #94A3B8;
+                color: %s;
                 font-family: 'Consolas', 'Fira Code', 'Cascadia Code', monospace;
                 font-size: 11px;
                 line-height: 1.45;
                 padding: 2px;
             }
-        """)
+        """ % ("#D6D6D6" if isDarkTheme() else "#3D3D3D"))
         content_layout.addWidget(self.text_browser)
         main_layout.addWidget(self.content_area)
 
@@ -548,10 +414,12 @@ class EngineerSpoilerWidget(QFrame):
 
     def _update_header_visuals(self, is_collapsed: bool):
         if is_collapsed:
-            self.chevron_btn.setIcon(FIF.CHEVRON_RIGHT)
+            self.chevron_btn.setIcon(get_tool_qicon("CHEVRON_RIGHT", alpha=170))
+            self.toggle_chip.setIcon(get_tool_qicon("CHEVRON_RIGHT", alpha=170))
             self.toggle_chip.setText("Развернуть")
         else:
-            self.chevron_btn.setIcon(FIF.CHEVRON_DOWN_MED)
+            self.chevron_btn.setIcon(get_tool_qicon("CHEVRON_DOWN_MED", alpha=170))
+            self.toggle_chip.setIcon(get_tool_qicon("CHEVRON_DOWN_MED", alpha=170))
             self.toggle_chip.setText("Свернуть")
 
     @property
@@ -565,11 +433,11 @@ class EngineerSpoilerWidget(QFrame):
         self.title_lbl.setText(title)
 
     def set_status_text(self, status: str, is_active: bool = False):
-        self.status_lbl.setText(f"· {status}" if status and not status.startswith("·") else status)
+        self.status_lbl.setText(status)
         if is_active:
-            self.status_lbl.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 600; background: transparent;")
+            self.status_lbl.setTextColor(QColor(70, 70, 70), QColor(195, 195, 195))
         else:
-            self.status_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;")
+            self.status_lbl.setTextColor(QColor(105, 105, 105), QColor(150, 150, 150))
 
     def set_plan_text(self, text: str, title: Optional[str] = None):
         self._plan_text = text or ""
@@ -709,7 +577,6 @@ class EngineerTaskCardWidget(QWidget):
         self._file_badges: Dict[str, CompactWorkspaceFileBadge] = {}
         self._step_output_widgets: Dict[str, List[QWidget]] = {}
 
-        self._has_detected_tools: bool = False
         self._captured_plan: str = ""
         self._start_time: float = time.time()
         self._is_active_task: bool = is_active
@@ -763,17 +630,21 @@ class EngineerTaskCardWidget(QWidget):
         header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(8)
 
-        # Индикатор фазы задачи (⚡ RUNNING · 2.4s)
-        self.phase_indicator = QLabel("⚡ RUNNING", self.card)
-        self.phase_indicator.setStyleSheet("color: #00F0FF; font-size: 11px; font-weight: 700; background: transparent;")
+        # Индикатор фазы задачи
+        self.phase_icon = IconWidget(FIF.SYNC, self.card)
+        self.phase_icon.setFixedSize(QSize(14, 14))
+        header_row.addWidget(self.phase_icon)
+
+        self.phase_indicator = ElidedCaptionLabel("Выполняется", self.card)
+        self.phase_indicator.setTextColor(QColor(45, 45, 45), QColor(235, 235, 235))
         header_row.addWidget(self.phase_indicator)
 
-        self.dot_separator = QLabel("·", self.card)
-        self.dot_separator.setStyleSheet("color: rgba(148, 163, 184, 0.40); font-size: 11px; font-weight: bold; background: transparent;")
+        self.dot_separator = ElidedCaptionLabel("·", self.card)
+        self.dot_separator.setTextColor(QColor(145, 145, 145), QColor(145, 145, 145))
         header_row.addWidget(self.dot_separator)
 
-        self.timer_lbl = QLabel("0.0s", self.card)
-        self.timer_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 500; font-family: 'Consolas', monospace; background: transparent;")
+        self.timer_lbl = ElidedCaptionLabel("0.0s", self.card)
+        self.timer_lbl.setTextColor(QColor(95, 95, 95), QColor(165, 165, 165))
         header_row.addWidget(self.timer_lbl)
 
         # Таймер реального времени выполнения
@@ -785,21 +656,12 @@ class EngineerTaskCardWidget(QWidget):
 
         header_row.addStretch()
 
-        # Бейдж активного скилла ([🎮 Игры и GUI])
-        self.skill_badge = PillPushButton("⚡ Инженерная разработка", self.card)
+        # Бейдж активного скилла
+        self.skill_badge = PillPushButton("Инженер", self.card)
+        self.skill_badge.setIcon(get_tool_qicon("DEVELOPER_TOOLS", alpha=155))
+        self.skill_badge.setIconSize(QSize(13, 13))
         self.skill_badge.setFixedHeight(22)
         self.skill_badge.setEnabled(False)
-        self.skill_badge.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(56, 189, 248, 0.10);
-                color: #38BDF8;
-                border: 1px solid rgba(56, 189, 248, 0.25);
-                border-radius: 11px;
-                font-size: 11px;
-                font-weight: 600;
-                padding: 1px 10px;
-            }
-        """)
         header_row.addWidget(self.skill_badge)
 
         # Кнопка копирования
@@ -823,6 +685,7 @@ class EngineerTaskCardWidget(QWidget):
         header_row.addWidget(self.del_btn)
 
         self.card_layout.addLayout(header_row)
+        self._set_phase("running")
 
         # ---------------------------------------------------------------------
         # 2. Спойлер мыслей/плана (SmoothSpoiler)
@@ -857,25 +720,22 @@ class EngineerTaskCardWidget(QWidget):
         stepper_header.setContentsMargins(0, 0, 0, 0)
         stepper_header.setSpacing(6)
 
-        self.stepper_title = CaptionLabel("Выполнение шагов:", self.files_container)
-        self.stepper_title.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600; background: transparent;")
+        self.stepper_title = ElidedCaptionLabel("Выполнение шагов:", self.files_container)
+        self.stepper_title.setTextColor(QColor(95, 95, 95), QColor(165, 165, 165))
         stepper_header.addWidget(self.stepper_title)
 
-        self.steps_count_label = CaptionLabel("", self.files_container)
-        self.steps_count_label.setStyleSheet("color: #64748B; font-size: 11px; background: transparent;")
+        self.steps_count_label = ElidedCaptionLabel("", self.files_container)
+        self.steps_count_label.setTextColor(QColor(125, 125, 125), QColor(140, 140, 140))
         stepper_header.addWidget(self.steps_count_label)
 
         stepper_header.addStretch()
 
-        self.steps_toggle_btn = PillPushButton("Свернуть", self.files_container)
-        self.steps_toggle_btn.setFixedSize(76, 20)
+        self.steps_toggle_btn = TransparentPushButton(self.files_container)
+        self.steps_toggle_btn.setText("Свернуть")
+        self.steps_toggle_btn.setIcon(get_tool_qicon("CHEVRON_DOWN_MED", alpha=170))
+        self.steps_toggle_btn.setIconSize(QSize(14, 14))
+        self.steps_toggle_btn.setFixedHeight(24)
         self.steps_toggle_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.steps_toggle_btn.setStyleSheet(
-            "QPushButton { background-color: rgba(56, 189, 248, 0.10); color: #38BDF8; "
-            "border: 1px solid rgba(56, 189, 248, 0.20); border-radius: 10px; "
-            "font-size: 10px; font-weight: 600; padding: 1px 6px; } "
-            "QPushButton:hover { background-color: rgba(56, 189, 248, 0.22); color: #FFFFFF; }"
-        )
         self.steps_toggle_btn.clicked.connect(self.toggle_steps_spoiler)
         stepper_header.addWidget(self.steps_toggle_btn)
 
@@ -913,16 +773,19 @@ class EngineerTaskCardWidget(QWidget):
         self.summary_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.summary_browser.setOpenExternalLinks(False)
         self.summary_browser.setOpenLinks(False)
+        summary_text_color = "#F0F0F0" if isDarkTheme() else "#222222"
+        summary_selection_bg = "#4A4A4A" if isDarkTheme() else "#C8C8C8"
+        summary_selection_fg = "#FFFFFF" if isDarkTheme() else "#000000"
         self.summary_browser.setStyleSheet(f"""
             QTextBrowser {{
                 background-color: transparent;
-                color: #F1F5F9;
+                color: {summary_text_color};
                 border: none;
                 font-family: 'Inter', 'Segoe UI', sans-serif;
                 font-size: {self.font_size}px;
                 line-height: 1.30;
-                selection-background-color: #00F0FF;
-                selection-color: #000000;
+                selection-background-color: {summary_selection_bg};
+                selection-color: {summary_selection_fg};
             }}
         """)
         self.text_browser = self.summary_browser
@@ -945,29 +808,42 @@ class EngineerTaskCardWidget(QWidget):
         elapsed = time.time() - self._start_time
         self.timer_lbl.setText(f"{elapsed:.1f}s")
 
+    def _set_phase(self, status: str) -> None:
+        canonical = normalize_tool_status(status)
+        self.phase_indicator.setText(get_status_label(canonical))
+        self.phase_icon.setIcon(
+            get_tool_qicon(get_status_icon_key(canonical), alpha=180)
+        )
+        if canonical == "completed":
+            self.phase_indicator.setTextColor(QColor(35, 95, 55), QColor(145, 205, 160))
+        elif canonical == "error":
+            self.phase_indicator.setTextColor(QColor(135, 40, 40), QColor(230, 145, 145))
+        else:
+            self.phase_indicator.setTextColor(QColor(45, 45, 45), QColor(235, 235, 235))
+
     def set_skill(self, skill_name: str):
         """Устанавливает отображение активного скилла в бейдже заголовка."""
         if sip.isdeleted(self):
             return
         if not skill_name:
             return
-        clean_name = skill_name.strip("[]")
-        self.skill_badge.setText(f"[{clean_name}]" if not clean_name.startswith("[") else clean_name)
+        clean_name = skill_name.strip().strip("[]").strip()
+        self.skill_badge.setText(clean_name or "Инженер")
 
     def _detect_skill_from_text(self, text: str):
         low = text.lower()
         if any(k in low for k in ("pygame", "gui", "игра", "интерфейс", "окно", "тетрис", "змейка")):
-            self.set_skill("🎮 Игры и GUI")
+            self.set_skill("Игры и GUI")
         elif any(k in low for k in ("test", "pytest", "тест", "tdd", "assert")):
-            self.set_skill("🧪 TDD и Тесты")
+            self.set_skill("TDD и тесты")
         elif any(k in low for k in ("excel", "xlsx", "docx", "word", "таблиц", "отчет")):
-            self.set_skill("📊 Документы и Анализ")
+            self.set_skill("Документы и анализ")
         elif any(k in low for k in ("fastapi", "flask", "web", "веб", "api", "сервер")):
-            self.set_skill("🌐 Web и API")
+            self.set_skill("Web и API")
         elif any(k in low for k in ("refactor", "рефакторинг", "архитектур")):
-            self.set_skill("📐 Архитектура")
+            self.set_skill("Архитектура")
         else:
-            self.set_skill("⚡ Инженер")
+            self.set_skill("Инженер")
 
     # -------------------------------------------------------------------------
     # Публичные методы со строгой защитой от Use-After-Free (sip.isdeleted)
@@ -975,10 +851,7 @@ class EngineerTaskCardWidget(QWidget):
 
     def set_text(self, text: str):
         """
-        Универсальный парсинг плана, мыслей и резюме.
-        Сценарий 1: есть <think>...</think>
-        Сценарий 2: тегов <think> нет, но есть вызовы инструментов (план до вызова -> в спойлер)
-        Сценарий 3: чистый текст без тулов и без <think> -> спойлер скрывается
+        Разбор плана, мыслей и итогового текста без legacy-протокола инструментов.
         """
         if sip.isdeleted(self):
             return
@@ -990,10 +863,20 @@ class EngineerTaskCardWidget(QWidget):
         self._detect_skill_from_text(raw_in)
 
         # Сценарий 0: Архитектурный план инженера
-        if "### 📐 Архитектурный план" in raw_in or "### 🔍 Инспекция проекта" in raw_in:
-            m_body = re.search(r'> \*\*Техническое задание:\*\*\s*\n(.*?)(?=\n\n⏳|\n\n###|$)', raw_in, flags=re.DOTALL)
+        if re.search(r"###\s*\W*Архитектурный план", raw_in) or re.search(
+            r"###\s*\W*Инспекция проекта", raw_in
+        ):
+            m_body = re.search(
+                r"> \*\*Техническое задание:\*\*\s*\n(.*?)(?=\n\n[\u2300-\u27BF]|\n\n###|$)",
+                raw_in,
+                flags=re.DOTALL,
+            )
             if not m_body:
-                m_body = re.search(r'> \*\*Цель запроса:\*\*\s*\n(.*?)(?=\n\n⏳|\n\n###|$)', raw_in, flags=re.DOTALL)
+                m_body = re.search(
+                    r"> \*\*Цель запроса:\*\*\s*\n(.*?)(?=\n\n[\u2300-\u27BF]|\n\n###|$)",
+                    raw_in,
+                    flags=re.DOTALL,
+                )
             plan_body = m_body.group(1).strip() if m_body else ""
             if plan_body:
                 clean_plan = "\n".join(re.sub(r'^\s*>\s?', '', line) for line in plan_body.splitlines())
@@ -1003,10 +886,11 @@ class EngineerTaskCardWidget(QWidget):
             self._captured_plan = clean_plan
             self.spoiler.setVisible(True)
             self.spoiler.set_plan_text(clean_plan, title="Архитектура и анализ")
-            self.spoiler.set_collapsed(True, status="✅ Архитектурный план утверждён")
+            self.spoiler.set_collapsed(True, status="Архитектурный план утверждён")
 
-            m_status = re.search(r'(⏳\s*\*.*?\*)', raw_in)
-            status_text = m_status.group(1) if m_status else "⏳ Приступаю к автономной реализации кода..."
+            m_status = re.search(r"([\u2300-\u27BF]\s*\*.*?\*)", raw_in)
+            status_text = m_status.group(1) if m_status else "Приступаю к автономной реализации кода..."
+            status_text = re.sub(r"^\s*[\u2300-\u27BF]\s*", "", status_text)
             self._set_summary_text(status_text)
             if not self._is_active_task:
                 self.mark_completed()
@@ -1019,13 +903,12 @@ class EngineerTaskCardWidget(QWidget):
             m_think = re.search(r'<think>(.*?)(?:</think>|$)', raw_in, flags=re.DOTALL)
             think_body = m_think.group(1).strip() if m_think else ""
             summary_body = re.sub(r'<think>.*?</think>', '', raw_in, flags=re.DOTALL).strip()
-            summary_body = self._clean_tool_tags(summary_body)
 
             if think_body:
                 self.spoiler.setVisible(True)
                 self.spoiler.set_plan_text(think_body, title="Архитектура и анализ")
                 if "</think>" in raw_in:
-                    self.spoiler.set_collapsed(True, status="✅ Анализ завершён")
+                    self.spoiler.set_collapsed(True, status="Анализ завершён")
                     self.mark_completed()
                 else:
                     self.spoiler.set_collapsed(False, status="Формирование плана...")
@@ -1036,40 +919,7 @@ class EngineerTaskCardWidget(QWidget):
             self._update_bubble_geometry()
             return
 
-        # Сценарий 2: Тегов <think> нет, но есть вызовы инструментов
-        tool_pos = self._find_first_tool_pos(raw_in)
-        if tool_pos is not None:
-            self._has_detected_tools = True
-            plan_body = raw_in[:tool_pos].strip()
-            if plan_body:
-                self._captured_plan = plan_body
-
-            effective_plan = plan_body or self._captured_plan
-            if effective_plan:
-                self.spoiler.setVisible(True)
-                self.spoiler.set_plan_text(effective_plan, title="Архитектура решения")
-                self.spoiler.set_collapsed(True, status="▶ Архитектура решения · [Развернуть]")
-            else:
-                self.spoiler.setVisible(False)
-
-            after_tool_text = self._extract_after_tools_text(raw_in, tool_pos)
-            self._set_summary_text(after_tool_text)
-            self._update_bubble_geometry()
-            return
-
-        # Сценарий 2b: Тулы уже выполнялись в этой задаче или есть файлы, а пришёл финальный отчёт
-        if self._has_detected_tools or self._captured_plan or self.file_paths:
-            if self._captured_plan:
-                self.spoiler.setVisible(True)
-                self.spoiler.set_plan_text(self._captured_plan, title="Архитектура решения")
-                self.spoiler.set_collapsed(True, status="▶ Архитектура решения · [Развернуть]")
-            clean_summary = self._clean_tool_tags(raw_in).strip()
-            self._set_summary_text(clean_summary)
-            self.mark_completed()
-            self._update_bubble_geometry()
-            return
-
-        # Сценарий 3: Чистый текст без тулов и без <think>
+        # Сценарий 2: Чистый текст без <think>
         if not self._captured_plan:
             self.spoiler.setVisible(False)
         self._set_summary_text(raw_in.strip())
@@ -1095,29 +945,14 @@ class EngineerTaskCardWidget(QWidget):
                 self.spoiler.setVisible(True)
                 self.spoiler.set_plan_text(think_body, title="Архитектура и анализ")
                 if "</think>" in self.raw_text:
-                    self.spoiler.set_collapsed(True, status="✅ Анализ завершён")
+                    self.spoiler.set_collapsed(True, status="Анализ завершён")
                     after_think = self.raw_text.split("</think>", 1)[1].strip()
                     self._set_summary_text(after_think)
                 else:
                     self.spoiler.set_collapsed(False, status="Формирование плана...")
             return
 
-        # Если <think> нет, проверяем маркеры тулов
-        tool_pos = self._find_first_tool_pos(self.raw_text)
-        if tool_pos is not None:
-            self._has_detected_tools = True
-            plan_body = self.raw_text[:tool_pos].strip()
-            if plan_body:
-                self._captured_plan = plan_body
-                self.spoiler.setVisible(True)
-                self.spoiler.set_plan_text(plan_body, title="Архитектура решения")
-                if not self.spoiler.is_collapsed:
-                    self.spoiler.set_collapsed(True, status="▶ Архитектура решения · [Развернуть]")
-            after_text = self._extract_after_tools_text(self.raw_text, tool_pos)
-            self._set_summary_text(after_text)
-            return
-
-        # До появления первого тула весь стриминг плана держится в открытом спойлере
+        # До финализации потоковый текст остаётся в спойлере плана.
         self.spoiler.setVisible(True)
         self.spoiler.set_plan_title("Архитектура и анализ")
         self.spoiler.set_status_text("Формирование плана...", is_active=True)
@@ -1175,7 +1010,7 @@ class EngineerTaskCardWidget(QWidget):
             spoiler._is_streaming = True
             if hasattr(spoiler, "metrics_label"):
                 spoiler.metrics_label.setText("Анализ данных...")
-                spoiler.metrics_label.setStyleSheet("color: #38BDF8; font-size: 11px; background: transparent;")
+                spoiler.metrics_label.setTextColor(QColor(70, 70, 70), QColor(195, 195, 195))
             if spoiler.is_collapsed:
                 spoiler.set_collapsed(False)
 
@@ -1230,10 +1065,7 @@ class EngineerTaskCardWidget(QWidget):
         self._update_bubble_geometry()
 
     def add_workspace_file_card(self, file_path: Path | str, on_run: Optional[Callable] = None) -> CompactWorkspaceFileBadge:
-        """
-        Добавляет строку в вертикальный степпер действий:
-        глиф статуса, имя файла и кнопку [📄 В инспектор].
-        """
+        """Add a completed file result to the legacy file-card area."""
         if sip.isdeleted(self):
             return None
 
@@ -1245,11 +1077,17 @@ class EngineerTaskCardWidget(QWidget):
             badge.set_status("completed")
             return badge
 
+        view = resolve_tool_view(
+            "present",
+            {"files": [{"path": str(p)}]},
+            [str(p)],
+            "completed",
+            "",
+            False,
+        )
         badge = CompactWorkspaceFileBadge(
-            file_path=p,
+            view,
             on_run=on_run,
-            action_text=f"workspace / {p.name}",
-            status="completed",
             parent=self.files_container
         )
         self._file_badges[key] = badge
@@ -1264,8 +1102,8 @@ class EngineerTaskCardWidget(QWidget):
 
     def add_step(
         self,
-        action_text: str,
-        status: str = "completed",
+        view: ToolStepView | str,
+        status: Optional[str] = None,
         file_path: Optional[Path] = None,
         on_run: Optional[Callable] = None,
         step_key: Optional[str] = None,
@@ -1273,36 +1111,40 @@ class EngineerTaskCardWidget(QWidget):
         tool_name: Optional[str] = None,
         affected_paths: Optional[List[Path | str]] = None,
         line_number: Optional[int] = None,
+        is_test_run: bool = False,
     ) -> CompactWorkspaceFileBadge:
         """Добавляет произвольный шаг выполнения в степпер (чтение, патч, запуск тестов)."""
         if sip.isdeleted(self):
             return None
 
-        key = str(step_key or action_text).lower()
+        if not isinstance(view, ToolStepView):
+            action_text = str(view or "")
+            legacy_paths: List[str] = []
+            if file_path is not None:
+                legacy_paths.append(str(file_path))
+            for item in affected_paths or []:
+                if item is not None:
+                    legacy_paths.append(str(item))
+            view = resolve_legacy_step_view(
+                action_text,
+                tool_name=tool_name or "",
+                paths=legacy_paths,
+                status=status or "completed",
+                line_number=line_number,
+                is_test_run=is_test_run,
+            )
+
+        key = str(step_key or view.tool_name or view.label).lower()
         if key in self._file_badges:
             badge = self._file_badges[key]
-            badge.set_status(status)
-            if tool_name is not None or affected_paths is not None or line_number is not None:
-                badge.configure_inspector(
-                    tool_name=tool_name,
-                    affected_paths=affected_paths,
-                    line_number=line_number,
-                )
+            badge.set_view(view)
             return badge
 
         badge = CompactWorkspaceFileBadge(
-            file_path=file_path,
+            view,
             on_run=on_run,
-            action_text=action_text,
-            status=status,
             parent=self.steps_body_widget
         )
-        if tool_name is not None or affected_paths is not None or line_number is not None:
-            badge.configure_inspector(
-                tool_name=tool_name,
-                affected_paths=affected_paths,
-                line_number=line_number,
-            )
         self._file_badges[key] = badge
         self.steps_body_layout.addWidget(badge)
         self.steps_body_widget.setVisible(not getattr(self, "_steps_collapsed", False))
@@ -1311,28 +1153,19 @@ class EngineerTaskCardWidget(QWidget):
         self._update_bubble_geometry()
         return badge
 
-    def set_step_context(
+    def update_step(
         self,
         step_key: str,
-        *,
-        tool_name: Optional[str] = None,
-        file_path: Optional[Path | str] = None,
-        affected_paths: Optional[List[Path | str]] = None,
-        line_number: Optional[int] = None,
+        view: ToolStepView,
     ) -> Optional[CompactWorkspaceFileBadge]:
-        """Обновляет контекст «В инспектор» у уже созданной строки шага."""
+        """Replace the view of an existing step without replacing its widget."""
         if sip.isdeleted(self):
             return None
         key = str(step_key).lower()
         badge = self._file_badges.get(key)
         if badge is None:
             return None
-        badge.configure_inspector(
-            tool_name=tool_name,
-            file_path=file_path,
-            affected_paths=affected_paths,
-            line_number=line_number,
-        )
+        badge.set_view(view)
         return badge
 
     def add_deliverable_block(
@@ -1414,10 +1247,13 @@ class EngineerTaskCardWidget(QWidget):
         if hasattr(self, "steps_count_label") and self.steps_count_label is not None:
             self.steps_count_label.setText(f"({total})" if total > 0 else "")
         if hasattr(self, "steps_toggle_btn") and self.steps_toggle_btn is not None:
-            self.steps_toggle_btn.setText(
-                "Развернуть"
-                if getattr(self, "_steps_collapsed", True)
-                else "Свернуть"
+            collapsed = bool(getattr(self, "_steps_collapsed", True))
+            self.steps_toggle_btn.setText("Развернуть" if collapsed else "Свернуть")
+            self.steps_toggle_btn.setIcon(
+                get_tool_qicon(
+                    "CHEVRON_RIGHT" if collapsed else "CHEVRON_DOWN_MED",
+                    alpha=170,
+                )
             )
 
     def toggle_steps_spoiler(self):
@@ -1469,7 +1305,7 @@ class EngineerTaskCardWidget(QWidget):
         if hasattr(self, "spoiler") and self.spoiler is not None:
             try:
                 if hasattr(self.spoiler, "is_collapsed") and not self.spoiler.is_collapsed:
-                    self.spoiler.set_collapsed(True, status="✅ Готово")
+                    self.spoiler.set_collapsed(True, status="Готово")
             except Exception:
                 pass
         self._set_summary_text(clean_t)
@@ -1482,8 +1318,7 @@ class EngineerTaskCardWidget(QWidget):
         self._is_active_task = False
         if self._timer.isActive():
             self._timer.stop()
-        self.phase_indicator.setText("✓ COMPLETED")
-        self.phase_indicator.setStyleSheet("color: #10B981; font-size: 11px; font-weight: 700; background: transparent;")
+        self._set_phase("completed")
         if hasattr(self, "spoiler") and self.spoiler and hasattr(self.spoiler, "get_plan_text") and self.spoiler.get_plan_text():
             self.spoiler.setVisible(True)
 
@@ -1494,10 +1329,9 @@ class EngineerTaskCardWidget(QWidget):
         self._is_active_task = False
         if self._timer.isActive():
             self._timer.stop()
-        self.phase_indicator.setText("✕ FAILED")
-        self.phase_indicator.setStyleSheet("color: #EF4444; font-size: 11px; font-weight: 700; background: transparent;")
+        self._set_phase("error")
         if error_text:
-            self._set_summary_text(f"⚠️ {error_text}")
+            self._set_summary_text(error_text)
 
     def set_knowledge_sources(self, sources: list):
         """Заглушка совместимости с базой знаний."""
@@ -1554,16 +1388,19 @@ class EngineerTaskCardWidget(QWidget):
         browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         browser.setOpenExternalLinks(False)
         browser.setOpenLinks(False)
+        text_color = "#F0F0F0" if isDarkTheme() else "#222222"
+        selection_bg = "#4A4A4A" if isDarkTheme() else "#C8C8C8"
+        selection_fg = "#FFFFFF" if isDarkTheme() else "#000000"
         browser.setStyleSheet(f"""
             QTextBrowser {{
                 background-color: transparent;
-                color: #F1F5F9;
+                color: {text_color};
                 border: none;
                 font-family: 'Inter', 'Segoe UI', sans-serif;
                 font-size: {self.font_size}px;
                 line-height: 1.30;
-                selection-background-color: #00F0FF;
-                selection-color: #000000;
+                selection-background-color: {selection_bg};
+                selection-color: {selection_fg};
             }}
         """)
         return browser
@@ -1694,63 +1531,12 @@ class EngineerTaskCardWidget(QWidget):
             p.layout().activate()
 
     @staticmethod
-    def _find_first_tool_pos(text: str) -> Optional[int]:
-        if not text:
-            return None
-
-        try:
-            from services.tool_engine import ToolEngine
-            calls = ToolEngine.parse_tool_calls(text)
-            if calls and calls[0].raw_tag:
-                pos = text.find(calls[0].raw_tag)
-                if pos != -1:
-                    return pos
-        except Exception:
-            pass
-
-        patterns = [
-            r'(?:`+|<+)TOOL:\w+',
-            r'<tool_call>',
-            r'\{\s*"name"\s*:\s*"[^"]+"',
-            r'\[TOOL_CALL\]',
-            r'write_file\s*\(',
-            r'```(?:python|py)?\s*filename=',
-            r'<<TOOL:write_file',
-            r'<<TOOL:patch_file',
-            r'<<TOOL:run_script',
-        ]
-        min_pos = None
-        for pat in patterns:
-            m = re.search(pat, text, flags=re.IGNORECASE)
-            if m:
-                if min_pos is None or m.start() < min_pos:
-                    min_pos = m.start()
-        return min_pos
-
-    @staticmethod
-    def _extract_after_tools_text(text: str, tool_pos: int) -> str:
-        tail = text[tool_pos:]
-        cleaned_tail = EngineerTaskCardWidget._clean_tool_tags(tail).strip()
-        return cleaned_tail
-
-    @staticmethod
-    def _clean_tool_tags(text: str) -> str:
-        if not text:
-            return ""
-        cleaned = re.sub(r'<<TOOL:write_file\s+(?:filename|path|file)=["\'][^"\']+["\']\s*>>?[\r\n]*.*?(?:<<?/+TOOL(?::write_file)?>>?|`+/+TOOL(?::write_file)?`+)', '', text, flags=re.DOTALL | re.IGNORECASE)
-        cleaned = re.sub(r'<<TOOL:patch_file\s+(?:filename|path|file)=["\'][^"\']+["\']\s*>>?[\r\n]*.*?(?:<<?/+TOOL(?::patch_file)?>>?|`+/+TOOL(?::patch_file)?`+)', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
-        cleaned = re.sub(r'<<TOOL:\w+.*?>>', '', cleaned, flags=re.IGNORECASE)
-        cleaned = re.sub(r'<tool_call>.*?</tool_call>', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
-        cleaned = re.sub(r'(`+|<+)TOOL:.*?(?:>>|>\'?|>`*|`+|$)', '', cleaned, flags=re.IGNORECASE)
-        return cleaned.strip()
-
-    @staticmethod
-    @staticmethod
     def _format_http_link(url: str) -> str:
         clean_url = url.strip()
+        color = "#8AB4F8" if isDarkTheme() else "#2F5FBF"
         return (
-            '<a href="' + clean_url + '" style="color:#60A5FA; text-decoration:underline;" '
-            'title="??????? ??????">' + clean_url + '</a>'
+            '<a href="' + clean_url + '" style="color:' + color + '; text-decoration:underline;" '
+            'title="Открыть ссылку">' + clean_url + '</a>'
         )
 
     @classmethod
@@ -1763,12 +1549,19 @@ class EngineerTaskCardWidget(QWidget):
             .replace("\r\n", "\n")
         )
         escaped = html.escape(normalized_text)
+        dark = isDarkTheme()
+        code_bg = "#1E1E1E" if dark else "#F3F3F3"
+        code_border = "#3A3A3A" if dark else "#D2D2D2"
+        code_fg = "#E6E6E6" if dark else "#1F1F1F"
+        inline_bg = "#2A2A2A" if dark else "#ECECEC"
+        heading_color = "#F0F0F0" if dark else "#1F1F1F"
+        link_color = "#8AB4F8" if dark else "#2F5FBF"
 
         def code_block_sub(match):
             code = match.group(1)
             return (
-                "<pre style='background-color:#080B11; border:1px solid #1E273A; "
-                "border-radius:6px; padding:8px; color:#00F0FF; "
+                f"<pre style='background-color:{code_bg}; border:1px solid {code_border}; "
+                f"border-radius:6px; padding:8px; color:{code_fg}; "
                 "font-family:Consolas, monospace; white-space:pre-wrap; "
                 "word-break:break-word;'>" + code + "</pre>"
             )
@@ -1788,7 +1581,7 @@ class EngineerTaskCardWidget(QWidget):
             if re.fullmatch(r"https?://[^\s<>\[\]\"\'\)]+", inner.strip()):
                 return cls._format_http_link(inner.strip())
             return (
-                "<code style='background-color:#141D2F; color:#7DD3FC; font-size:0.92em; "
+                f"<code style='background-color:{inline_bg}; color:{code_fg}; font-size:0.92em; "
                 "font-family:\"Cascadia Code\",\"JetBrains Mono\",Consolas,monospace;\'>"
                 "&#8239;" + inner + "&#8239;</code>"
             )
@@ -1800,8 +1593,8 @@ class EngineerTaskCardWidget(QWidget):
             raw_path = re.sub(r"(&(?:#x27|#39|quot|amp|lt|gt);|[,.;:!?\"\'])*$", "", raw_path)
             norm_path = raw_path.replace("\\", "/")
             return (
-                '<a href="file:///' + norm_path + '" style="color:#60A5FA; text-decoration:none;" '
-                'title="??????? ? ??????????">' + raw_path + '</a>'
+                '<a href="file:///' + norm_path + '" style="color:' + link_color + '; text-decoration:none;" '
+                'title="Открыть файл в инспекторе">' + raw_path + '</a>'
             )
 
         escaped = re.sub(
@@ -1816,23 +1609,23 @@ class EngineerTaskCardWidget(QWidget):
         )
 
         escaped = re.sub(r"\*\*(.*?)\*\*", lambda m: "<strong>" + m.group(1) + "</strong>", escaped)
-        escaped = re.sub(r"\*([^*]+)\*", lambda m: "<em style='color:#A78BFA;'>*" + m.group(1) + "*</em>", escaped)
+        escaped = re.sub(r"\*([^*]+)\*", lambda m: "<em>*" + m.group(1) + "*</em>", escaped)
 
         escaped = re.sub(
             r"^### (.*)$",
-            lambda m: "<h3 style='color:#93C5FD; font-size:1.03em; font-weight:600; margin-top:4px; margin-bottom:2px;'>" + m.group(1) + "</h3>",
+            lambda m: f"<h3 style='color:{heading_color}; font-size:1.03em; font-weight:600; margin-top:4px; margin-bottom:2px;'>" + m.group(1) + "</h3>",
             escaped,
             flags=re.MULTILINE,
         )
         escaped = re.sub(
             r"^## (.*)$",
-            lambda m: "<h2 style='color:#F1F5F9; font-size:1.1em; font-weight:600; margin-top:6px; margin-bottom:2px;'>" + m.group(1) + "</h2>",
+            lambda m: f"<h2 style='color:{heading_color}; font-size:1.1em; font-weight:600; margin-top:6px; margin-bottom:2px;'>" + m.group(1) + "</h2>",
             escaped,
             flags=re.MULTILINE,
         )
         escaped = re.sub(
             r"^# (.*)$",
-            lambda m: "<h1 style='color:#F8FAFC; font-size:1.2em; font-weight:700; margin-top:6px; margin-bottom:3px;'>" + m.group(1) + "</h1>",
+            lambda m: f"<h1 style='color:{heading_color}; font-size:1.2em; font-weight:700; margin-top:6px; margin-bottom:3px;'>" + m.group(1) + "</h1>",
             escaped,
             flags=re.MULTILINE,
         )
@@ -1844,4 +1637,3 @@ class EngineerTaskCardWidget(QWidget):
             'line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: break-word; '
             'word-break: break-word; margin: 0; padding: 0;">' + escaped + "</div>"
         )
-        return escaped
