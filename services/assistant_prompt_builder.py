@@ -958,7 +958,6 @@ class AssistantPromptBuilder:
         prompt_parts = [
             persona_block,
             user_info_block,
-            format_modifiers,
             tail_section
         ]
 
@@ -1058,6 +1057,8 @@ class AssistantPromptBuilder:
         attached_document: Optional[Any] = None,
         attached_document_name: Optional[str] = None,
         user_query: Optional[str] = None,
+        is_excel: bool = False,
+        is_word: bool = False,
         **kwargs
     ) -> str:
         """
@@ -1075,6 +1076,19 @@ class AssistantPromptBuilder:
         # 1. Дата и время
         current_dt_str = AssistantPromptBuilder.get_current_datetime_str(kwargs.get("dt"))
         dt_line = f"- Текущая дата и время: {current_dt_str}.\n\n"
+
+        # 1.1. Формат ответа текущего хода (не входит в статическое ядро)
+        format_section = ""
+        if is_excel:
+            format_section = (
+                "<OutputFormat>User requested an Excel spreadsheet. "
+                "Present data as a clean Markdown table.</OutputFormat>\n\n"
+            )
+        elif is_word:
+            format_section = (
+                "<OutputFormat>User requested a Word document. "
+                "Format response with clean headers and bullet lists.</OutputFormat>\n\n"
+            )
 
         # 2. <UserDossier> + <PassiveMemory> (бюджет <= 400 токенов, приоритет у <UserDossier>)
         dossier_block = ""
@@ -1193,6 +1207,7 @@ class AssistantPromptBuilder:
 
         turn_parts = [
             dt_line,
+            format_section,
             dossier_block,
             passive_memory_block,
             knowledge_section,

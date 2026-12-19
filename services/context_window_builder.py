@@ -324,8 +324,6 @@ class ContextWindowBuilder:
             active_persona=active_persona,
             include_memory=include_memory,
             relevant_facts=relevant_facts,
-            is_excel=is_excel,
-            is_word=is_word,
             knowledge_block=kwargs.get("knowledge_block") or kwargs.get("knowledge_context"),
             matched_knowledge_docs=kwargs.get("matched_knowledge_docs"),
             enable_reasoning=enable_reasoning or kwargs.get("enable_reasoning", False),
@@ -477,10 +475,18 @@ class ContextWindowBuilder:
 
         if pending_sys:
             extra_sys = "\n\n".join(pending_sys)
-            if head_sys is not None:
-                head_sys["content"] = ContextWindowBuilder._merge_message_content(head_sys.get("content"), extra_sys)
+            target_user = None
+            for m in reversed(conv_no_sys):
+                if m.get("role") == "user":
+                    target_user = m
+                    break
+            if target_user is not None:
+                target_user["content"] = ContextWindowBuilder._merge_message_content(
+                    target_user.get("content"),
+                    extra_sys,
+                )
             else:
-                head_sys = {"role": "system", "content": extra_sys}
+                conv_no_sys.append({"role": "user", "content": extra_sys})
 
         conv_clean = ContextWindowBuilder.normalize_role_alternation(
             conv_no_sys,
@@ -1039,8 +1045,6 @@ class ContextWindowBuilder:
             system_prompt = ContextWindowBuilder.build_system_prompt(
                 is_roleplay=False,
                 character_card=character_card,
-                is_excel=is_excel,
-                is_word=is_word,
                 user_name=user_name,
                 include_memory=include_memory,
                 session_persona_id=session_persona_id,
@@ -1193,6 +1197,8 @@ class ContextWindowBuilder:
                 session_metadata=kwargs.get("session_metadata"),
                 session_id=session_id,
                 selected_forge_checkpoint=kwargs.get("selected_forge_checkpoint"),
+                is_excel=is_excel,
+                is_word=is_word,
                 **clean_kw
             )
             if turn_ctx:
@@ -1272,11 +1278,11 @@ class ContextWindowBuilder:
         try:
             m0 = str(messages[0].get("content", "")) if len(messages) > 0 else ""
             m1 = str(messages[1].get("content", "")) if len(messages) > 1 else ""
-            prefix_blob = (m0[:300] + "|||" + m1[:300]).encode("utf-8", errors="replace")
+            prefix_blob = (m0 + "|||" + m1[:300]).encode("utf-8", errors="replace")
             prefix_hash = hashlib.md5(prefix_blob).hexdigest()[:8]
             logger.info(
                 f"[KV-DIAG] Prompt prefix hash={prefix_hash}, messages_count={len(messages)}, "
-                f"m0_prefix_len={len(m0)}, m1_prefix_len={len(m1)}"
+                f"m0_len={len(m0)}, m1_len={len(m1)}"
             )
         except Exception as _e_diag:
             logger.debug(f"[KV-DIAG] Prefix hash log error: {_e_diag}")

@@ -9,6 +9,7 @@ Unit tests for Static Prefix Anchoring and KV-Cache Telemetry:
 """
 
 import json
+import re
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -73,6 +74,88 @@ def test_system_prompt_prefix_bit_exact_stability_across_time_rag_and_skills():
     assert "23:15" not in sys_2
     assert "Любит киберпанк" not in sys_1  # Волатильные факты удалены из системного промпта
     assert "[SYSTEM DIRECTIVE:" not in sys_1  # Директива скилла удалена из системного промпта
+
+
+@pytest.mark.parametrize(
+    "flag,expected_text",
+    [
+        ("is_excel", "User requested an Excel spreadsheet"),
+        ("is_word", "User requested a Word document"),
+    ],
+)
+def test_document_format_flags_stay_out_of_static_system_prompt(flag, expected_text):
+    """is_excel/is_word меняют только TurnContext последнего user, не messages[0]."""
+    history = [
+        {"role": "user", "content": "Привет"},
+        {"role": "assistant", "content": "Привет!"},
+        {"role": "user", "content": "Сделай таблицу или документ"},
+    ]
+    common = {
+        "history": history,
+        "mode": "assistant",
+        "user_name": "Виктор",
+        "include_memory": False,
+    }
+    baseline = ContextWindowBuilder.get_lm_studio_messages(
+        is_excel=False,
+        is_word=False,
+        **common,
+    )
+    with_flag = ContextWindowBuilder.get_lm_studio_messages(
+        **{flag: True},
+        **common,
+    )
+
+    assert baseline[0]["content"] == with_flag[0]["content"]
+    assert expected_text not in with_flag[0]["content"]
+    assert "<OutputFormat>" in with_flag[-1]["content"]
+    assert expected_text in with_flag[-1]["content"]
+
+
+def test_strict_template_tail_system_does_not_mutate_head_system():
+    """Хвостовой system вливается в последний user, а не в messages[0]."""
+    messages = [
+        {"role": "system", "content": "STATIC HEAD"},
+        {"role": "user", "content": "Вопрос"},
+        {"role": "system", "content": "DYNAMIC TAIL"},
+    ]
+
+    result = ContextWindowBuilder.sanitize_messages_for_strict_template(
+        messages,
+        prepend_scene_start_for_assistant=False,
+    )
+
+    assert result[0]["content"] == "STATIC HEAD"
+    user_messages = [m for m in result if m.get("role") == "user"]
+    assert user_messages
+    assert "DYNAMIC TAIL" in str(user_messages[-1]["content"])
+    assert all(
+        "DYNAMIC TAIL" not in str(m.get("content", ""))
+        for m in result
+        if m.get("role") == "system"
+    )
+
+
+def test_prompt_prefix_hash_reacts_to_tail_change_in_head_system(caplog):
+    """Хэш должен меняться при изменении messages[0] за пределами первых 300 символов."""
+    history = [{"role": "user", "content": "Привет"}]
+    with caplog.at_level("INFO", logger="NeonRoute.ContextWindowBuilder"):
+        ContextWindowBuilder.get_lm_studio_messages(
+            history=history,
+            mode="assistant",
+            user_name="Виктор",
+            include_memory=False,
+        )
+        ContextWindowBuilder.get_lm_studio_messages(
+            history=history,
+            mode="assistant",
+            user_name="Алексей",
+            include_memory=False,
+        )
+
+    hashes = re.findall(r"Prompt prefix hash=([0-9a-f]{8})", caplog.text)
+    assert len(hashes) >= 2
+    assert hashes[-2] != hashes[-1]
 
 
 # =========================================================================
