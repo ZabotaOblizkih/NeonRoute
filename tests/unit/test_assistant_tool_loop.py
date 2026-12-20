@@ -6,6 +6,7 @@ import threading
 import pytest
 
 from services.assistant_flow import (
+    _build_tool_degradation_source,
     run_assistant_inference_deferred,
 )
 from services.lm_studio import ChatCompletionResult, ToolCallDTO
@@ -33,6 +34,7 @@ class _FakeClient:
 
 class _Controller:
     _pending_assistant_tool_trace = None
+    _pending_assistant_tool_degradation = None
 
 
 def _tool_call(tool_id="call_1", name="set_reminder", arguments='{"text":"tea","time":"+5m"}'):
@@ -106,6 +108,73 @@ def test_tools_disabled_keeps_single_call_path():
     assert len(fake.calls) == 1
     assert "tools" not in fake.calls[0]
     assert "return_tool_dto" not in fake.calls[0]
+
+
+def test_structured_output_bypasses_tool_loop_and_never_sends_tools():
+    fake = _FakeClient(['{"reply_ru":"Рисую кадр."}'])
+    controller = _Controller()
+
+    answer = run_assistant_inference_deferred(
+        messages=[{"role": "user", "content": "Нарисуй кинокадр"}],
+        lm_client=fake,
+        controller=controller,
+        assistant_tools_enabled=True,
+        max_tool_steps=2,
+        stream=False,
+        response_format={"type": "json_object"},
+    )
+
+    assert answer == '{"reply_ru":"Рисую кадр."}'
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["response_format"] == {"type": "json_object"}
+    assert "tools" not in fake.calls[0]
+    assert "tool_choice" not in fake.calls[0]
+    assert "return_tool_dto" not in fake.calls[0]
+    assert controller._pending_assistant_tool_trace is None
+    assert controller._pending_assistant_tool_degradation is None
+
+
+def test_tool_fallback_publishes_degraded_marker_for_controller():
+    fake = _FakeClient(
+        [
+            ChatCompletionResult(
+                content="Ответ без поиска.",
+                degraded_no_tools=True,
+                fallback_reason="HTTP 400: tools/parameters are not supported by server",
+            )
+        ]
+    )
+    controller = _Controller()
+
+    answer = run_assistant_inference_deferred(
+        messages=[{"role": "user", "content": "Найди факт"}],
+        lm_client=fake,
+        controller=controller,
+        assistant_tools_enabled=True,
+        stream=False,
+    )
+
+    assert answer == "Ответ без поиска."
+    assert controller._pending_assistant_tool_degradation == {
+        "degraded_no_tools": True,
+        "reason": "HTTP 400: tools/parameters are not supported by server",
+    }
+
+
+def test_degraded_source_is_safe_and_uses_no_emoji():
+    source = _build_tool_degradation_source(
+        {
+            "degraded_no_tools": True,
+            "reason": r"HTTP 400: invalid tools; C:\Users\Alice\secret hf_abcdefghijklmnop",
+        }
+    )
+
+    assert source is not None
+    assert source["kind"] == "tool_status"
+    assert source["label"] == "Ответ без инструментов"
+    assert "Alice" not in source["snippet"]
+    assert "hf_abcdefghijklmnop" not in source["snippet"]
+    assert not any(ch in source["label"] for ch in ("🛠", "⚠", "🧠", "🎨"))
 
 
 def test_loop_executes_set_reminder_and_returns_final_answer(monkeypatch):
@@ -801,3 +870,48 @@ def test_sync_turn_keeps_tool_trace_before_final_assistant(monkeypatch):
     ]
     assert owner.chat_history[-1]["content"] == "Готово"
     assert owner.current_session["chat_history"] == owner.chat_history
+
+
+def test_sync_turn_persists_degraded_no_tools_metadata(monkeypatch):
+    from services.session_manager import SessionManager
+    from ui.controllers.chat_flow_controller import ChatFlowControllerMixin
+
+    class _HistoryOwner:
+        def __init__(self):
+            self.chat_history = [{"role": "user", "content": "Найди факт"}]
+            self.current_session = {
+                "id": "s1",
+                "messages": [{"role": "user", "text": "Найди факт", "is_user": True}],
+                "chat_history": [],
+            }
+            self.current_mode = "assistant"
+
+        def get_effective_mode(self):
+            return "assistant"
+
+    monkeypatch.setattr(SessionManager, "save_session", staticmethod(lambda *a, **k: None))
+    owner = _HistoryOwner()
+
+    ChatFlowControllerMixin._sync_turn(
+        owner,
+        role="assistant",
+        content="Ответ без поиска",
+        replace_last=True,
+        knowledge_sources=[
+            {
+                "kind": "tool_status",
+                "filename": "tool_status:degraded_no_tools",
+                "label": "Ответ без инструментов",
+                "chunk_id": "degraded_no_tools",
+                "snippet": "Сервер отклонил вызов инструментов.",
+                "score": 0.0,
+            }
+        ],
+        degraded_no_tools=True,
+        degraded_reason="HTTP 400: tools/parameters are not supported by server",
+    )
+
+    saved = owner.current_session["messages"][-1]
+    assert saved["degraded_no_tools"] is True
+    assert saved["degraded_reason"].startswith("HTTP 400")
+    assert saved["knowledge_sources"][0]["label"] == "Ответ без инструментов"

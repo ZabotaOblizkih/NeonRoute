@@ -30,7 +30,7 @@ from services.tool_specs import (
     parse_set_reminder_arguments,
     parse_web_search_arguments,
 )
-from services.tool_audit import log_tool_event
+from services.tool_audit import log_tool_event, redact_tool_text
 from services.art_director import (
     ArtDirector,
     VisualIntent,
@@ -597,6 +597,26 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
     return sources
 
 
+def _build_tool_degradation_source(
+    degradation: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Builds a safe HUD source chip for a tools-disabled fallback turn."""
+    if not isinstance(degradation, dict) or not degradation.get("degraded_no_tools"):
+        return None
+    reason = redact_tool_text(degradation.get("reason") or "", 200)
+    detail = "Вызов инструментов отклонён сервером; ответ получен без tools."
+    if reason:
+        detail = f"{detail} Причина: {reason}"[:300]
+    return {
+        "kind": "tool_status",
+        "filename": "tool_status:degraded_no_tools",
+        "label": "Ответ без инструментов",
+        "chunk_id": "degraded_no_tools",
+        "snippet": detail,
+        "score": 0.0,
+    }
+
+
 def assemble_assistant_context(
     actual_prompt: str,
     session_id: Optional[str] = None,
@@ -870,6 +890,28 @@ def _publish_assistant_tool_trace(controller: Optional[Any], trace: List[Dict[st
         logger.debug("[AssistantTools] Не удалось сохранить tool-trace в контроллере", exc_info=True)
 
 
+def _publish_assistant_tool_degradation(
+    controller: Optional[Any],
+    *,
+    degraded: bool = False,
+    reason: str = "",
+) -> None:
+    if controller is None:
+        return
+    payload = (
+        {"degraded_no_tools": True, "reason": str(reason or "")[:240]}
+        if degraded
+        else None
+    )
+    try:
+        setattr(controller, "_pending_assistant_tool_degradation", payload)
+    except Exception:
+        logger.debug(
+            "[AssistantTools] Не удалось сохранить degradation-маркер в контроллере",
+            exc_info=True,
+        )
+
+
 _SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
@@ -1121,9 +1163,18 @@ def run_assistant_tool_loop(
         base_call_kwargs.pop(key, None)
     if abort_event is not None:
         base_call_kwargs["abort_event"] = abort_event
-    if not tool_schemas:
+    _publish_assistant_tool_degradation(controller, degraded=False)
+    structured_output_active = base_call_kwargs.get("response_format") is not None
+    if not tool_schemas or structured_output_active:
         trace: List[Dict[str, Any]] = []
         _publish_assistant_tool_trace(controller, trace)
+        if structured_output_active and tool_schemas:
+            logger.info(
+                "[AssistantTools] response_format active; using structured-output path "
+                "without tools (tools_bypassed=%d, caller=%s).",
+                len(tool_schemas),
+                caller,
+            )
         return client.chat_completion(messages=initial_messages, **base_call_kwargs)
 
     try:
@@ -1233,6 +1284,11 @@ def run_assistant_tool_loop(
             _publish_assistant_tool_trace(controller, trace)
             return str(result or "")
         if not result.tool_calls:
+            _publish_assistant_tool_degradation(
+                controller,
+                degraded=bool(getattr(result, "degraded_no_tools", False)),
+                reason=str(getattr(result, "fallback_reason", "") or ""),
+            )
             _publish_assistant_tool_trace(controller, trace)
             return str(result.content or "")
 

@@ -63,7 +63,16 @@ class KnowledgeSourceChip(QFrame):
         self.title = str(title or "").strip()
         self.url = self._validate_http_url(url)
         normalized_kind = str(kind or "").strip().lower()
-        if normalized_kind in ("memory", "knowledge", "web", "web_status", "pc", "weather", "reminder"):
+        if normalized_kind in (
+            "memory",
+            "knowledge",
+            "web",
+            "web_status",
+            "pc",
+            "weather",
+            "reminder",
+            "tool_status",
+        ):
             self.kind = normalized_kind
         else:
             self.kind = "memory" if self.is_memory else "knowledge"
@@ -154,6 +163,18 @@ class KnowledgeSourceChip(QFrame):
                     border-radius: 10px;
                 }
             """
+        elif self.kind == "tool_status":
+            self._base_rgb = (148, 163, 184)
+            icon = safe_fif("INFO", FIF.INFO)
+            badge_text = str(label or "Ответ без инструментов").strip()
+            text_color = "#CBD5E1"
+            chip_style = """
+                #KnowledgeSourceChip {
+                    background-color: rgba(148, 163, 184, 0.0);
+                    border: none;
+                    border-radius: 10px;
+                }
+            """
         else:
             self._base_rgb = (0, 240, 255)
             compact_name = Path(self.filename).name
@@ -230,6 +251,8 @@ class KnowledgeSourceChip(QFrame):
         elif self.kind == "weather":
             self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
         elif self.kind == "reminder":
+            self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
+        elif self.kind == "tool_status":
             self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
         else:
             frag_str = f"Фрагмент #{c_num}" if c_num not in ("", "None") else "Фрагмент #0"

@@ -121,6 +121,8 @@ class ChatCompletionResult:
     content: str
     tool_calls: List[ToolCallDTO] = field(default_factory=list)
     finish_reason: str = "unknown"
+    degraded_no_tools: bool = False
+    fallback_reason: str = ""
 
 
 def _merge_tool_name(existing: str, incoming: str) -> str:
@@ -235,6 +237,27 @@ def _tools_fallback_reason(status_code: int, body_text: str) -> str:
     ):
         return f"HTTP {status_code}: chat template rejected tool messages"
     return ""
+
+
+def _fallback_body_tail(body_text: str, limit: int = 300) -> str:
+    """Returns a short sanitized tail of the server error body for diagnostics."""
+    try:
+        from services.tool_audit import redact_tool_text
+
+        safe = redact_tool_text(str(body_text or ""), limit=8192)
+    except Exception:
+        try:
+            from services.bug_report_service import sanitize_text
+
+            safe = sanitize_text(str(body_text or ""))
+        except Exception:
+            safe = str(body_text or "")
+    safe = " ".join(safe.split())
+    try:
+        max_chars = max(0, int(limit))
+    except (TypeError, ValueError):
+        max_chars = 300
+    return safe[-max_chars:] if max_chars else ""
 
 
 class ModelNotFoundError(RuntimeError):
@@ -1135,7 +1158,24 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             assistant_tools_enabled = bool(
                 app_cfg.get("assistant_tools_enabled", ASSISTANT_TOOLS_ENABLED)
             )
+        structured_output_requested = kwargs.get("response_format") is not None
         tools_requested = bool(tools) and bool(assistant_tools_enabled)
+        tools_suppressed_for_structured_output = (
+            tools_requested and structured_output_requested
+        )
+        if tools_suppressed_for_structured_output:
+            logger.warning(
+                "[LMStudio] Both tools and response_format were requested; "
+                "tools will not be sent because structured output and tool calling "
+                "cannot be combined in one request."
+            )
+            tools_requested = False
+        degraded_no_tools = tools_suppressed_for_structured_output
+        degraded_reason = (
+            "tools suppressed: response_format active"
+            if tools_suppressed_for_structured_output
+            else ""
+        )
         request_started_mono = time.perf_counter()
 
         if is_cloud:
@@ -1406,12 +1446,26 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             if tools_sent and resp.status_code != 200:
                 fallback_reason = _tools_fallback_reason(resp.status_code, getattr(resp, "text", ""))
                 if fallback_reason:
+                    payload_tools = payload.get("tools")
+                    tools_count = len(payload_tools) if isinstance(payload_tools, list) else 0
+                    response_format_present = payload.get("response_format") is not None
+                    tool_choice_present = payload.get("tool_choice") is not None
+                    body_tail = _fallback_body_tail(getattr(resp, "text", ""))
                     logger.warning(
                         "[LMStudio] Tools request failed (%s) for model '%s'; "
+                        "status=%s, tools_count=%s, response_format=%s, "
+                        "tool_choice=%s, body_tail=%r; "
                         "retrying once without tools on the same endpoint.",
                         fallback_reason,
                         active_model_id,
+                        resp.status_code,
+                        tools_count,
+                        response_format_present,
+                        tool_choice_present,
+                        body_tail,
                     )
+                    degraded_no_tools = True
+                    degraded_reason = fallback_reason
                     try:
                         resp.close()
                     except Exception:
@@ -1874,6 +1928,8 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     content=content,
                     tool_calls=tool_call_dtos,
                     finish_reason=finish_reason,
+                    degraded_no_tools=degraded_no_tools,
+                    fallback_reason=degraded_reason,
                 )
             return content
 

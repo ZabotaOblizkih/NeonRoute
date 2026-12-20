@@ -16,6 +16,111 @@ logger = logging.getLogger("NeonRoute.SkillRouter")
 from config import DATA_DIR
 CUSTOM_ASSISTANT_SKILLS_FILE = DATA_DIR / "custom_assistant_skills.json"
 
+# Explicit visual actions/artifacts required before automatic gallery/cinematic
+# activation. This keeps factual questions about films, anime and voice actors
+# from being routed into the image-generation pipeline.
+_VISUAL_ACTION_VERBS = (
+    "нарисуй",
+    "нарисовать",
+    "сгенерируй",
+    "сгенерировать",
+    "визуализируй",
+    "визуализировать",
+    "изобрази",
+    "изобразить",
+    "draw",
+    "render",
+    "illustrate",
+)
+_GENERIC_CREATE_VERBS = (
+    "generate",
+    "create",
+    "сделай",
+    "создай",
+    "сделать",
+    "создать",
+)
+_VISUAL_NOUNS = (
+    "арт",
+    "кадр",
+    "картинк",
+    "изображени",
+    "иллюстрац",
+    "постер",
+    "кинокадр",
+)
+_VISUAL_SHOW_MARKERS = (
+    "покажи как выглядит",
+    "покажи как выглядят",
+    "покажи арт",
+    "покажи картинку",
+    "покажи рисунок",
+    "просьба показать",
+)
+_VISUAL_SPEC_MARKERS = (
+    "кинокадр",
+    "кинематографич",
+    "широкоформат",
+    "анаморф",
+    "cinematic",
+    "movie still",
+    "film still",
+    "anamorphic",
+    "35mm",
+    "16:9",
+    "21:9",
+    "сцена из фильма",
+    "кадр из фильма",
+) + _VISUAL_SHOW_MARKERS
+_FILM_REFERENCE_MARKERS = (
+    "фильм",
+    "аниме",
+    "кино",
+    "сериал",
+    "мультфильм",
+    "сюжет",
+    "озвуч",
+    "сэйю",
+    "seiyuu",
+    "дубляж",
+    "в ролях",
+    "актёр",
+    "актер",
+    "режисс",
+    "эпизод",
+)
+_INFORMATIONAL_MARKERS = (
+    "кто",
+    "какие",
+    "какой",
+    "какая",
+    "каков",
+    "сколько",
+    "где",
+    "когда",
+    "почему",
+    "зачем",
+    "чем",
+    "что",
+    "расскажи",
+    "объясни",
+    "опиши",
+    "список",
+    "персонаж",
+    "сюжет",
+    "озвуч",
+    "сэйю",
+    "seiyuu",
+    "дубляж",
+    "в ролях",
+    "режисс",
+    "критик",
+    "отзыв",
+    "рейтинг",
+    "смысл",
+    "контекст",
+)
+
 # Метаданные встроенных скиллов. Боевые инструкции (`system_prompt`) синхронизируются
 # динамически из `services.assistant_prompt_builder` (единый источник истины — SSOT).
 ASSISTANT_SKILLS: Dict[str, Dict[str, Any]] = {
@@ -347,11 +452,44 @@ class SkillRouter:
             self.anchor_matrices[name] = np.array(normed, dtype=np.float32)
         logger.info(f"[SkillRouter] Инициализировано скиллов в RAM: {len(self.anchor_matrices)}")
 
+    @staticmethod
+    def _has_visual_action(query_lower: str) -> bool:
+        if any(marker in query_lower for marker in _VISUAL_ACTION_VERBS):
+            return True
+        if any(
+            verb in query_lower for verb in _GENERIC_CREATE_VERBS
+        ) and any(noun in query_lower for noun in _VISUAL_NOUNS):
+            return True
+        return any(marker in query_lower for marker in _VISUAL_SHOW_MARKERS)
+
+    @classmethod
+    def _has_visual_intent(cls, query_lower: str) -> bool:
+        return cls._has_visual_action(query_lower) or any(
+            marker in query_lower for marker in _VISUAL_SPEC_MARKERS
+        )
+
+    @staticmethod
+    def _is_film_information_query(query_lower: str) -> bool:
+        return (
+            any(marker in query_lower for marker in _FILM_REFERENCE_MARKERS)
+            and any(marker in query_lower for marker in _INFORMATIONAL_MARKERS)
+        )
+
     def route(self, query: str) -> Tuple[Optional[str], float, str]:
         if not query or len(query.strip()) < 4:
             return None, 0.0, "Запрос слишком короткий"
 
         q_lower = query.lower().strip()
+        visual_action = self._has_visual_action(q_lower)
+        visual_intent = self._has_visual_intent(q_lower)
+
+        # A factual question about a film/anime/voice actor must not enter the
+        # image pipeline merely because the embedding is close to cinematic anchors.
+        if (
+            not visual_action
+            and self._is_film_information_query(q_lower)
+        ):
+            return None, 0.0, "Справочный запрос о фильме/аниме без визуального интента"
 
         # ── 1. Быстрые эвристики интента (0 мс) ──
         
@@ -362,6 +500,8 @@ class SkillRouter:
             "anamorphic", "35mm", "16:9", "21:9"
         )
         if any(trig in q_lower for trig in cinematic_triggers):
+            if not visual_intent:
+                return None, 0.0, "Триггер кинокадра отклонён: нет явного визуального интента"
             return "cinematic", 1.0, "Эвристический триггер широкоформатного кинокадра"
 
         # 1.2. Арт, генерация и показ изображений
@@ -371,6 +511,8 @@ class SkillRouter:
             "покажи рисунок", "просьба показать"
         )
         if any(trig in q_lower for trig in gallery_triggers):
+            if not visual_intent:
+                return None, 0.0, "Триггер изображения отклонён: нет явного визуального интента"
             return "gallery", 1.0, "Эвристический триггер запроса изображения"
 
         # 1.2. Сравнительный анализ и выбор
@@ -419,6 +561,13 @@ class SkillRouter:
             if score > best_score:
                 best_score = score
                 best_skill = name
+
+        if best_skill in ("gallery", "cinematic") and not visual_intent:
+            return (
+                None,
+                best_score,
+                f"Кандидат '{best_skill}' отклонён: нет явного визуального интента",
+            )
 
         # Скорректированный порог уверенности
         CONFIDENCE_THRESHOLD = 0.50

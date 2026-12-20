@@ -296,6 +296,8 @@ class ChatFlowControllerMixin:
         schema_version: Optional[int] = None,
         deliverable_paths: Optional[List[Union[str, Path]]] = None,
         deliverable_label: Optional[str] = None,
+        degraded_no_tools: Optional[bool] = None,
+        degraded_reason: Optional[str] = None,
     ) -> None:
         """
         Единый адаптер синхронизации состояния диалога (Single Source of Truth).
@@ -345,6 +347,12 @@ class ChatFlowControllerMixin:
             deliverable_label_payload = str(deliverable_label or "").strip()[
                 :_SYNC_MAX_DELIVERABLE_LABEL
             ]
+        degraded_payload: Optional[bool] = None
+        if degraded_no_tools is not None:
+            degraded_payload = bool(degraded_no_tools)
+        degraded_reason_payload: Optional[str] = None
+        if degraded_reason is not None:
+            degraded_reason_payload = str(degraded_reason or "").strip()[:240]
 
         if mode:
             effective_mode = mode.strip().lower()
@@ -411,6 +419,16 @@ class ChatFlowControllerMixin:
                                 m["deliverable_label"] = deliverable_label_payload
                             else:
                                 m.pop("deliverable_label", None)
+                        if not is_user and degraded_payload is not None:
+                            if degraded_payload:
+                                m["degraded_no_tools"] = True
+                                if degraded_reason_payload:
+                                    m["degraded_reason"] = degraded_reason_payload
+                                else:
+                                    m.pop("degraded_reason", None)
+                            else:
+                                m.pop("degraded_no_tools", None)
+                                m.pop("degraded_reason", None)
                         updated = True
                         break
 
@@ -438,6 +456,10 @@ class ChatFlowControllerMixin:
                         msg_entry["thought"] = dict(t_data)
                     if steps_payload is not None:
                         msg_entry["steps"] = list(steps_payload)
+                    if degraded_payload:
+                        msg_entry["degraded_no_tools"] = True
+                        if degraded_reason_payload:
+                            msg_entry["degraded_reason"] = degraded_reason_payload
                 if is_error:
                     msg_entry["is_error"] = True
                 if error_text:

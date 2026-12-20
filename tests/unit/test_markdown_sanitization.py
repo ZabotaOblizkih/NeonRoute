@@ -359,3 +359,45 @@ def test_stream_art_tag_filter_ignores_midstream_braces():
     assert flt_json.is_json_stream is True
     assert rendered_json == "Рисую"
 
+
+def test_handle_assistant_llm_response_marks_degraded_no_tools_hud_source():
+    class DummyFlow(AssistantFlowControllerMixin):
+        def __init__(self):
+            self._thought_stream_parser = None
+            self._turn_bubble = None
+            self._current_streaming_widget = None
+            self._current_user_request = "Найди факт"
+            self._is_running_gallery_art_pass = False
+            self.is_busy = True
+            self.synced = []
+            self.appended = []
+            self._pending_assistant_tool_degradation = {
+                "degraded_no_tools": True,
+                "reason": "HTTP 400: tools/parameters are not supported by server",
+            }
+
+        def _get_current_avatar_path(self):
+            return None
+
+        def _append_message(self, sender, text, is_user=False, avatar_path=None):
+            w = MagicMock()
+            w.raw_text = text
+            self.appended.append((sender, text))
+            return w
+
+        def _sync_turn(self, **kwargs):
+            self.synced.append(kwargs)
+
+        def _trigger_assistant_memory_extraction(self):
+            pass
+
+    flow = DummyFlow()
+    flow._handle_assistant_llm_response("Ответ без поиска.")
+
+    saved = flow.synced[0]
+    assert saved["degraded_no_tools"] is True
+    assert saved["degraded_reason"].startswith("HTTP 400")
+    sources = saved["knowledge_sources"]
+    assert sources
+    assert sources[0]["kind"] == "tool_status"
+    assert sources[0]["label"] == "Ответ без инструментов"

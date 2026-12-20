@@ -142,6 +142,33 @@ def test_knowledge_hud_widget_set_sources_repeated_updates(qapp):
         hud.deleteLater()
 
 
+def test_degraded_no_tools_chip_rendering(qapp):
+    from ui.components.chat_message_widget import KnowledgeHUDWidget
+
+    hud = KnowledgeHUDWidget()
+    try:
+        hud.set_sources(
+            [
+                {
+                    "kind": "tool_status",
+                    "filename": "tool_status:degraded_no_tools",
+                    "label": "Ответ без инструментов",
+                    "chunk_id": "degraded_no_tools",
+                    "snippet": "Сервер отклонил вызов инструментов; ответ получен без tools.",
+                    "score": 0.0,
+                }
+            ]
+        )
+
+        assert len(hud.chips) == 1
+        chip = hud.chips[0]
+        assert chip.kind == "tool_status"
+        assert "Ответ без инструментов" in chip.tooltip_text
+        assert "без tools" in chip.tooltip_text
+    finally:
+        hud.deleteLater()
+
+
 def test_build_tool_trace_sources_web_dedup_overflow_and_safety():
     import json
     from services.assistant_flow import _build_tool_trace_sources
@@ -319,4 +346,3 @@ def test_web_pc_reminder_chips_rendering_and_safe_click(qapp, monkeypatch):
         assert opened_urls == ["https://gismeteo.ru/weather-moscow/"]
     finally:
         hud.deleteLater()
-

@@ -33,6 +33,7 @@ from services.assistant_flow import (
     sanitize_messages_for_memory,
     should_trigger_assistant_art,
     _build_pending_knowledge_sources,
+    _build_tool_degradation_source,
     _build_tool_trace_sources,
     run_assistant_inference_deferred,
 )
@@ -334,6 +335,7 @@ class AssistantFlowControllerMixin:
             app_config=_app_cfg,
         )
         temp = float(eff_sampling.get("temperature", 0.70))
+        base_temp = temp
         min_p = float(eff_sampling.get("min_p", 0.05))
         top_p = float(eff_sampling.get("top_p", 0.95))
         rep_pen = float(eff_sampling.get("repeat_penalty", 1.05))
@@ -345,6 +347,8 @@ class AssistantFlowControllerMixin:
             source_tag = f"Кастомный чат (PKM) [ID: {curr_sess_id}]"
         else:
             source_tag = "Каскадный профиль (model_sampling_overrides / config.json / MODE_PROFILES)"
+        effective_source_tag = source_tag
+        art_skill_override: Optional[float] = None
 
         trim_threshold_tokens = int(
             getattr(context_limit, "trim_threshold_tokens", 0)
@@ -408,7 +412,9 @@ class AssistantFlowControllerMixin:
         # Точечный override строго на время генерации SDXL (gallery / cinematic) в Фазе 1
         art_response_format = None
         if active_skill in IMAGE_GENERATION_SKILLS:
+            art_skill_override = 0.4
             temp = 0.4
+            effective_source_tag = "per-turn art_skill_override"
             enable_thinking = False
             from services.assistant_prompt_builder import ART_DIRECTOR_ASSISTANT_JSON_SCHEMA
             art_response_format = ART_DIRECTOR_ASSISTANT_JSON_SCHEMA
@@ -429,7 +435,12 @@ class AssistantFlowControllerMixin:
             target_max_tokens = effective_max_tokens
         logger.info(
             f"[SamplingResolve] Режим 'assistant' | Сессия: {curr_sess_id} | "
-            f"Источник: {source_tag} -> temp={temp}, min_p={min_p}, top_p={top_p}, dry_multiplier={dry_mult}, xtc_prob={xtc_prob}, xtc_thresh={xtc_thresh}, ctx={target_ctx_len}, max_tokens={target_max_tokens}"
+            f"Базовый источник: {source_tag} -> base_temp={base_temp}; "
+            f"Эффективный источник: {effective_source_tag} -> temp={temp}; "
+            f"per-turn art_skill_override={art_skill_override if art_skill_override is not None else 'none'} "
+            f"(skill={active_skill or 'default'}), min_p={min_p}, top_p={top_p}, "
+            f"dry_multiplier={dry_mult}, xtc_prob={xtc_prob}, xtc_thresh={xtc_thresh}, "
+            f"ctx={target_ctx_len}, max_tokens={target_max_tokens}"
         )
 
         llm_kwargs = {
@@ -507,6 +518,7 @@ class AssistantFlowControllerMixin:
             task.kwargs["abort_event"] = task.is_aborted
             task.kwargs["task_id"] = task.id
         self._pending_assistant_tool_trace = None
+        self._pending_assistant_tool_degradation = None
         self._active_tasks[task.id] = task
         # Инициализация потокового парсера мыслей <think>...</think>
         self._thought_stream_parser = ThoughtStreamParser()
@@ -1153,9 +1165,15 @@ class AssistantFlowControllerMixin:
 
         # Объединяем источники знаний/памяти с источниками из assistant tool trace
         pending_tool_trace = getattr(self, "_pending_assistant_tool_trace", None)
+        pending_tool_degradation = getattr(
+            self, "_pending_assistant_tool_degradation", None
+        )
         base_sources = list(getattr(self, "_pending_knowledge_sources", None) or [])
         tool_sources = _build_tool_trace_sources(pending_tool_trace)
         sources = base_sources + tool_sources
+        degraded_source = _build_tool_degradation_source(pending_tool_degradation)
+        if degraded_source:
+            sources.append(degraded_source)
         if sources:
             if msg_widget and hasattr(msg_widget, "set_knowledge_sources"):
                 msg_widget.set_knowledge_sources(sources)
@@ -1230,6 +1248,12 @@ class AssistantFlowControllerMixin:
             replace_last=True,
             thought=thought_data,
             knowledge_sources=sources or None,
+            degraded_no_tools=bool(pending_tool_degradation),
+            degraded_reason=(
+                str((pending_tool_degradation or {}).get("reason") or "")
+                if pending_tool_degradation
+                else ""
+            ),
         )
         if hasattr(self, "_check_mode_lock"):
             self._check_mode_lock()
@@ -1255,6 +1279,7 @@ class AssistantFlowControllerMixin:
 
         self._turn_bubble = None
         self._pending_knowledge_sources = None
+        self._pending_assistant_tool_degradation = None
         if not extracted_image_prompt and not has_gallery:
             self._trigger_assistant_memory_extraction()
         self._current_user_request = ""

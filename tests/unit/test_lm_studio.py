@@ -1165,6 +1165,103 @@ class TestAssistantToolTransport:
         assert "tool_choice" not in payloads[1]
         assert "retrying once without tools" in caplog.text
 
+    def test_response_format_suppresses_tools_before_request(
+        self, lms_client, monkeypatch, caplog
+    ):
+        payloads = []
+        response_bytes = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {"content": '{"reply_ru":"ok"}'},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        def fake_post(url, *, json=None, **kwargs):
+            payloads.append(json)
+            resp = MagicMock(status_code=200, text="")
+            resp.content = response_bytes
+            return resp
+
+        self._patch_client(lms_client, monkeypatch, fake_post)
+
+        with caplog.at_level("WARNING", logger="NeonRoute.LMStudio"):
+            result = lms_client.chat_completion(
+                messages=[{"role": "user", "content": "draw a frame"}],
+                model="test-model",
+                context_length=8192,
+                stream=False,
+                emit_signal=False,
+                tools=self._tools(),
+                tool_choice="auto",
+                response_format={"type": "json_object"},
+                assistant_tools_enabled=True,
+                return_tool_dto=True,
+            )
+
+        assert len(payloads) == 1
+        assert payloads[0]["response_format"] == {"type": "json_object"}
+        assert "tools" not in payloads[0]
+        assert "tool_choice" not in payloads[0]
+        assert result.degraded_no_tools is True
+        assert "suppressed" in result.fallback_reason
+        assert "Both tools and response_format were requested" in caplog.text
+
+    def test_http_400_tools_fallback_marks_degraded_and_logs_sanitized_tail(
+        self, lms_client, monkeypatch, caplog
+    ):
+        payloads = []
+        sensitive_body = (
+            '{"error":{"message":"tools are not supported: invalid parameter '
+            r'C:\\Users\\Alice\\secret hf_abcdefghijklmnop"}}'
+        )
+        responses = [
+            MagicMock(status_code=400, text=sensitive_body),
+            MagicMock(
+                status_code=200,
+                text="",
+                content=b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}',
+            ),
+        ]
+
+        def fake_post(url, **kwargs):
+            payloads.append(json.loads(json.dumps(kwargs["json"])))
+            return responses[len(payloads) - 1]
+
+        self._patch_client(lms_client, monkeypatch, fake_post)
+
+        with caplog.at_level("WARNING", logger="NeonRoute.LMStudio"):
+            result = lms_client.chat_completion(
+                messages=[{"role": "user", "content": "remind me"}],
+                model="test-model",
+                context_length=8192,
+                stream=False,
+                emit_signal=False,
+                tools=self._tools(),
+                tool_choice="auto",
+                assistant_tools_enabled=True,
+                return_tool_dto=True,
+            )
+
+        assert result.content == "ok"
+        assert result.degraded_no_tools is True
+        assert result.fallback_reason.startswith(
+            "HTTP 400: tools/parameters are not supported by server"
+        )
+        assert len(payloads) == 2
+        assert "tools" in payloads[0]
+        assert "tools" not in payloads[1]
+        assert "status=400" in caplog.text
+        assert "tools_count=1" in caplog.text
+        assert "response_format=False" in caplog.text
+        assert "tool_choice=True" in caplog.text
+        assert "body_tail=" in caplog.text
+        assert "Alice" not in caplog.text
+        assert "hf_abcdefghijklmnop" not in caplog.text
+
     def test_http_400_unrelated_error_does_not_retry_without_tools(
         self, lms_client, monkeypatch
     ):

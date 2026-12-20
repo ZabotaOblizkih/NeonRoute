@@ -520,3 +520,66 @@ def test_model_completion_logs_without_generic_toast_but_background_keeps_toast(
     assert len(dispatched) == 1
     assert dispatched[0] == ("toast", "success", "Задача успешно завершена.")
     assert len(toasts) == 1
+
+
+def test_sampling_resolve_logs_base_temp_and_art_override_separately(
+    tmp_path, monkeypatch, caplog
+):
+    _patch_isolated_sessions(monkeypatch, tmp_path)
+    cfg = {
+        "assistant_model_name": "Global-Assistant-Model.gguf",
+        "thinking_mode": "auto",
+        "default_sampling_assistant": {
+            "temperature": 0.7,
+            "max_tokens": 1024,
+        },
+    }
+    monkeypatch.setattr(ConfigManager, "load_config", staticmethod(lambda: dict(cfg)))
+    monkeypatch.setattr(
+        "services.session_manager.UserProfileManager.get_active_profile",
+        staticmethod(lambda: None),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "services.session_manager.SessionManager.get_active_user_persona",
+        staticmethod(lambda is_roleplay=False, session_persona_id=None: {"name": "User"}),
+    )
+    monkeypatch.setattr(
+        "services.session_manager.get_effective_sampling_params",
+        lambda **kwargs: {
+            "temperature": 1.0,
+            "min_p": 0.05,
+            "top_p": 0.95,
+            "repeat_penalty": 1.05,
+            "dry_multiplier": 0.8,
+            "xtc_probability": 0.0,
+            "xtc_threshold": 0.0,
+            "max_tokens": 4096,
+        },
+    )
+    monkeypatch.setattr(
+        "services.token_budget_manager.TokenBudgetManager.calculate_context_budget",
+        staticmethod(lambda **kw: SimpleNamespace(history_limit=20, max_tokens=1024)),
+    )
+
+    ctrl = _HarnessController(cfg)
+    ctrl.current_session = {
+        "id": "sess_art_override",
+        "mode": "assistant",
+        "is_custom_sampling": False,
+        "metadata": {"active_assistant_skill": "cinematic"},
+    }
+    ctrl.chat_history = [{"role": "user", "content": "Нарисуй кинокадр"}]
+    ctrl._current_user_request = "Нарисуй кинокадр"
+
+    with caplog.at_level(logging.INFO, logger="NeonRoute.AssistantFlow"):
+        ctrl._enqueue_assistant_llm_task()
+
+    task = ctrl.task_queue.enqueue.call_args[0][0]
+    assert task.kwargs["temperature"] == 0.4
+    assert task.kwargs["enable_thinking"] is False
+    assert "response_format" in task.kwargs
+    assert "base_temp=1.0" in caplog.text
+    assert "art_skill_override=0.4" in caplog.text
+    assert "Эффективный источник: per-turn art_skill_override -> temp=0.4" in caplog.text
+    assert "skill=cinematic" in caplog.text
