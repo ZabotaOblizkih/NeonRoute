@@ -59,7 +59,7 @@ from services.telemetry import (
     context_usage_segments,
 )
 from services.telemetry_store import TelemetryStore
-from ui.common.tool_icons import get_tool_qicon
+from ui.common.tool_icons import get_tool_icon, get_tool_qicon
 
 logger = logging.getLogger("NeonRoute.BottomStatusBar")
 
@@ -72,11 +72,13 @@ _TOGGLE_REOPEN_GUARD_SECONDS = 0.25
 _ACTION_EMOJI_RE = re.compile(
     r"^[\s\u2190-\u2BFF\u2600-\u27BF\uFE0F\u200D\U0001F000-\U0001FAFF]+"
 )
-# QFluent paints the leading icon from x=12; 31px left padding reserves
-# 12px origin + 13px icon + 6px icon/text gap.
+_CSS_COLOR_RE = re.compile(r"(?<![a-zA-Z-])color\s*:\s*(#[0-9a-fA-F]{3,8})")
+_ACTION_ICON_SIZE = QSize(10, 10)
+# QFluent paints the leading icon from x=12; 28px left padding reserves
+# 12px origin + 10px icon + 6px icon/text gap.
 _ICON_PADDING_QSS = """
 QPushButton[hasIcon=true], PillPushButton[hasIcon=true] {
-    padding: 4px 10px 4px 31px;
+    padding: 4px 10px 4px 28px;
 }
 QPushButton[hasIcon=false], PillPushButton[hasIcon=false] {
     padding: 4px 10px;
@@ -435,6 +437,7 @@ class AdaptiveActionButton(PillPushButton):
         super().__init__(parent=parent)
         self._full_text = ""
         self._compact = False
+        self._icon_color = ""
         self.setCheckable(False)
         self.setFixedHeight(24)
         self.setText(text)
@@ -452,7 +455,11 @@ class AdaptiveActionButton(PillPushButton):
 
     def setStyleSheet(self, styleSheet: str):  # noqa: N802 (Qt API)
         base = str(styleSheet or "")
+        match = _CSS_COLOR_RE.search(base)
+        if match and hasattr(self, "_icon_color"):
+            self._icon_color = match.group(1)
         if hasattr(self, "_full_text"):
+            self._apply_action_icon(self._full_text)
             base = f"{base}\n{_ICON_PADDING_QSS}"
         super().setStyleSheet(base)
         if hasattr(self, "_full_text"):
@@ -474,7 +481,7 @@ class AdaptiveActionButton(PillPushButton):
 
     def sizeHint(self):  # noqa: N802 (Qt API)
         if self._uses_icon_only_compact():
-            return QSize(max(13, self.iconSize().width()) + 24, 24)
+            return QSize(max(_ACTION_ICON_SIZE.width(), self.iconSize().width()) + 24, 24)
         return super().sizeHint()
 
     def minimumSizeHint(self):  # noqa: N802 (Qt API)
@@ -503,8 +510,12 @@ class AdaptiveActionButton(PillPushButton):
     def _apply_action_icon(self, text: str) -> None:
         icon_key = self._action_icon_key(text)
         if icon_key:
-            self.setIcon(get_tool_qicon(icon_key, alpha=175))
-            self.setIconSize(QSize(13, 13))
+            color = QColor(self._icon_color) if getattr(self, "_icon_color", "") else QColor()
+            if color.isValid():
+                self.setIcon(get_tool_icon(icon_key).icon(color=color))
+            else:
+                self.setIcon(get_tool_qicon(icon_key, alpha=175))
+            self.setIconSize(_ACTION_ICON_SIZE)
         else:
             self.setIcon(QIcon())
 
@@ -1446,6 +1457,15 @@ class BottomStatusBar(QWidget):
 
     @staticmethod
     def _action_button_style(color: str) -> str:
+        qc = QColor(color)
+        if qc.isValid():
+            hover_bg = f"rgba({qc.red()}, {qc.green()}, {qc.blue()}, 0.14)"
+            pressed_bg = f"rgba({qc.red()}, {qc.green()}, {qc.blue()}, 0.24)"
+            checked_bg = f"rgba({qc.red()}, {qc.green()}, {qc.blue()}, 0.18)"
+        else:
+            hover_bg = "rgba(56, 189, 248, 0.14)"
+            pressed_bg = "rgba(14, 116, 144, 0.30)"
+            checked_bg = "rgba(0, 240, 255, 0.16)"
         return f"""
             QPushButton, PillPushButton {{
                 background-color: transparent;
@@ -1457,15 +1477,15 @@ class BottomStatusBar(QWidget):
                 font-weight: 600;
             }}
             QPushButton:hover, PillPushButton:hover {{
-                background-color: rgba(56, 189, 248, 0.14);
+                background-color: {hover_bg};
                 border: none;
             }}
             QPushButton:pressed, PillPushButton:pressed {{
-                background-color: rgba(14, 116, 144, 0.30);
+                background-color: {pressed_bg};
                 border: none;
             }}
             QPushButton:checked, PillPushButton:checked {{
-                background-color: rgba(0, 240, 255, 0.16);
+                background-color: {checked_bg};
                 border: none;
             }}
         """

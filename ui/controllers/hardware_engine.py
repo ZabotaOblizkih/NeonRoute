@@ -162,61 +162,20 @@ class HardwareEngineMixin:
         lm_ok = health.get("lm_ok", False)
         pm_state = getattr(self.process_manager, "server_state", None) if hasattr(self, "process_manager") else None
         is_lms_up = lm_ok or (pm_state is not None and getattr(pm_state, "name", "") in ("READY", "STARTING"))
+        from ui.components.bottom_status_bar import BottomStatusBar
         if is_lms_up:
             self.btn_lms_toggle.setText("⚡ Стоп LLM")
-            self.btn_lms_toggle.setStyleSheet("""
-                QPushButton {
-                    background-color: #2D1A15;
-                    color: #FB923C;
-                    border: 1px solid #F97316;
-                    border-radius: 4px;
-                    padding: 2px 7px;
-                    font-size: 11px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #F97316;
-                    color: #FFFFFF;
-                }
-            """)
+            self.btn_lms_toggle.setStyleSheet(BottomStatusBar._action_button_style("#FB923C"))
         else:
             self.btn_lms_toggle.setText("⚡ Старт LLM")
-            self.btn_lms_toggle.setStyleSheet("""
-                QPushButton {
-                    background-color: #111A28;
-                    color: #38BDF8;
-                    border: 1px solid #1E3A5F;
-                    border-radius: 4px;
-                    padding: 2px 7px;
-                    font-size: 11px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    border-color: #38BDF8;
-                    background-color: #17253B;
-                }
-            """)
+            self.btn_lms_toggle.setStyleSheet(BottomStatusBar._action_button_style("#38BDF8"))
 
         # 2. Forge
         sb = self.statusBar() if hasattr(self, "statusBar") and callable(self.statusBar) else None
         if sb and hasattr(sb, "refresh_forge_cloud_status") and sb.refresh_forge_cloud_status():
             self._forge_launching = False
             self.btn_forge_toggle.setText("☁️ Cloud Art API")
-            self.btn_forge_toggle.setStyleSheet("""
-                QPushButton {
-                    background-color: #0D1B2A;
-                    color: #38BDF8;
-                    border: 1px solid #38BDF8;
-                    border-radius: 4px;
-                    padding: 2px 9px;
-                    font-size: 11px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #17253B;
-                    border-color: #00F0FF;
-                }
-            """)
+            self.btn_forge_toggle.setStyleSheet(BottomStatusBar._action_button_style("#38BDF8"))
         else:
             forge_ok = health.get("forge_ok", False)
             forge_msg = health.get("forge_msg", "SD Forge Offline")
@@ -225,55 +184,13 @@ class HardwareEngineMixin:
             if forge_ok:
                 self._forge_launching = False
                 self.btn_forge_toggle.setText("⏹ Остановить Forge")
-                self.btn_forge_toggle.setStyleSheet("""
-                    QPushButton {
-                        background-color: #2D1120;
-                        color: #FF007F;
-                        border: 1px solid #FF007F;
-                        border-radius: 4px;
-                        padding: 2px 9px;
-                        font-size: 11px;
-                        font-weight: bold;
-                    }
-                    QPushButton:hover {
-                        background-color: #FF007F;
-                        color: #FFFFFF;
-                    }
-                """)
+                self.btn_forge_toggle.setStyleSheet(BottomStatusBar._action_button_style("#FF007F"))
             elif getattr(self, "_forge_launching", False):
                 self.btn_forge_toggle.setText("⏳ Запуск Forge... (ожидание 7860)")
-                self.btn_forge_toggle.setStyleSheet("""
-                    QPushButton {
-                        background-color: #2D2311;
-                        color: #FBBF24;
-                        border: 1px solid #F59E0B;
-                        border-radius: 4px;
-                        padding: 2px 9px;
-                        font-size: 11px;
-                        font-weight: bold;
-                    }
-                    QPushButton:hover {
-                        background-color: #F59E0B;
-                        color: #050B14;
-                    }
-                """)
+                self.btn_forge_toggle.setStyleSheet(BottomStatusBar._action_button_style("#FBBF24"))
             else:
                 self.btn_forge_toggle.setText("▶ Запустить Forge")
-                self.btn_forge_toggle.setStyleSheet("""
-                    QPushButton {
-                        background-color: #111A28;
-                        color: #00F0FF;
-                        border: 1px solid #00F0FF;
-                        border-radius: 4px;
-                        padding: 2px 9px;
-                        font-size: 11px;
-                        font-weight: bold;
-                    }
-                    QPushButton:hover {
-                        background-color: #00F0FF;
-                        color: #050B14;
-                    }
-                """)
+                self.btn_forge_toggle.setStyleSheet(BottomStatusBar._action_button_style("#00F0FF"))
 
         # 3. F5-TTS
         tts_ok = health.get("tts_ok", False)
@@ -433,22 +350,9 @@ class HardwareEngineMixin:
             self._check_and_prompt_forge_patch()
             self._forge_launching = True
             self.statusBar().showMessage(f"Запуск SD WebUI Forge ({config.FORGE_LAUNCHER_PATH})...")
+            from ui.components.bottom_status_bar import BottomStatusBar
             self.btn_forge_toggle.setText("⏳ Запуск Forge... (ожидание 7860)")
-            self.btn_forge_toggle.setStyleSheet("""
-                QPushButton {
-                    background-color: #2D2311;
-                    color: #FBBF24;
-                    border: 1px solid #F59E0B;
-                    border-radius: 4px;
-                    padding: 2px 9px;
-                    font-size: 11px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #F59E0B;
-                    color: #050B14;
-                }
-            """)
+            self.btn_forge_toggle.setStyleSheet(BottomStatusBar._action_button_style("#FBBF24"))
             self.process_manager.start_forge_async()
 
     def _can_start_llm_engine(self) -> bool:
@@ -556,22 +460,9 @@ class HardwareEngineMixin:
         elif action_name == "lms_stop":
             self.statusBar().showMessage(message, 5000)
             self._apply_service_state("llm_server", False, "LM Studio Offline")
+            from ui.components.bottom_status_bar import BottomStatusBar
             self.btn_lms_toggle.setText("⚡ Старт LLM")
-            self.btn_lms_toggle.setStyleSheet("""
-                QPushButton {
-                    background-color: #111A28;
-                    color: #00F0FF;
-                    border: 1px solid #00F0FF;
-                    border-radius: 4px;
-                    padding: 2px 7px;
-                    font-size: 11px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #00F0FF;
-                    color: #050B14;
-                }
-            """)
+            self.btn_lms_toggle.setStyleSheet(BottomStatusBar._action_button_style("#00F0FF"))
         elif action_name == "lms_start" and success:
             self.statusBar().showMessage(message, 5000)
             QTimer.singleShot(1500, self._refresh_models)
@@ -582,22 +473,9 @@ class HardwareEngineMixin:
             if not success:
                 self._forge_launching = False
                 if hasattr(self, "btn_forge_toggle") and self.btn_forge_toggle:
+                    from ui.components.bottom_status_bar import BottomStatusBar
                     self.btn_forge_toggle.setText("▶ Запустить Forge")
-                    self.btn_forge_toggle.setStyleSheet("""
-                        QPushButton {
-                            background-color: #111A28;
-                            color: #00F0FF;
-                            border: 1px solid #00F0FF;
-                            border-radius: 4px;
-                            padding: 2px 9px;
-                            font-size: 11px;
-                            font-weight: bold;
-                        }
-                        QPushButton:hover {
-                            background-color: #00F0FF;
-                            color: #050B14;
-                        }
-                    """)
+                    self.btn_forge_toggle.setStyleSheet(BottomStatusBar._action_button_style("#00F0FF"))
             else:
                 QTimer.singleShot(3000, self._refresh_forge_models)
         else:

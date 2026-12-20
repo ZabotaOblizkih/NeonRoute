@@ -1070,9 +1070,10 @@ def test_adaptive_action_button_icon_layout_uses_size_hint_and_padding(qapp):
     button = AdaptiveActionButton("Остановить Forge")
     try:
         button.setStyleSheet(qss)
-        assert button.iconSize() == QSize(13, 13)
+        assert button.iconSize() == QSize(10, 10)
         assert "#FB923C" in button.styleSheet()
-        assert "4px 10px 4px 31px" in button.styleSheet()
+        assert button._icon_color == "#FB923C"
+        assert "4px 10px 4px 28px" in button.styleSheet()
         full_hint = button.sizeHint().width()
         assert button.minimumWidth() == full_hint
 
@@ -1092,7 +1093,8 @@ def test_adaptive_action_button_icon_layout_uses_size_hint_and_padding(qapp):
 
         button.setStyleSheet(qss.replace("#FB923C", "#00F0FF"))
         assert "#00F0FF" in button.styleSheet()
-        assert "4px 10px 4px 31px" in button.styleSheet()
+        assert button._icon_color == "#00F0FF"
+        assert "4px 10px 4px 28px" in button.styleSheet()
     finally:
         button.deleteLater()
 
