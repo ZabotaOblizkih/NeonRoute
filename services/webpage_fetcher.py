@@ -46,6 +46,42 @@ def _error_payload(error_code: str, message: str) -> Dict[str, Any]:
     }
 
 
+_CAPTCHA_SSO_HOSTS = frozenset(
+    {
+        "sso.passport.yandex.ru",
+        "passport.yandex.ru",
+        "smartcaptcha.yandexcloud.net",
+        "captcha.yandex.ru",
+    }
+)
+_CAPTCHA_SSO_PATH_MARKERS = (
+    "/showcaptcha",
+    "/checkcaptcha",
+    "/captcha",
+    "/smartcaptcha",
+)
+
+
+def is_captcha_or_sso_url(raw_url: str) -> bool:
+    """Returns True if URL points to a known CAPTCHA or SSO login gate."""
+    text = str(raw_url or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = urlparse(text)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    if host in _CAPTCHA_SSO_HOSTS or host.endswith(".passport.yandex.ru"):
+        return True
+    if any(marker in path for marker in _CAPTCHA_SSO_PATH_MARKERS):
+        return True
+    if "passport." in host and path.startswith("/push"):
+        return True
+    return False
+
+
 def _is_ip_blocked(addr: Any) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
@@ -257,6 +293,8 @@ def fetch_webpage(
             if redirects_seen > max_redirects:
                 return _error_payload("TOO_MANY_REDIRECTS", "Too many redirects.")
             next_url = urljoin(current_url, location)
+            if is_captcha_or_sso_url(next_url):
+                return _error_payload("BLOCKED_CAPTCHA_SSO", "Redirect target is a captcha or SSO page.")
             current_url, err = _validate_target_url(next_url)
             if err or not current_url:
                 return _error_payload(err or "BLOCKED_HOST", "Redirect target is invalid or blocked.")
@@ -320,5 +358,6 @@ __all__ = [
     "FETCH_MIN_CHARS",
     "FETCH_MAX_CHARS_LIMIT",
     "FETCH_MAX_URL_LENGTH",
+    "is_captcha_or_sso_url",
     "fetch_webpage",
 ]

@@ -330,7 +330,7 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
             if not isinstance(payload, dict):
                 continue
             status = str(payload.get("status") or "").strip().lower()
-            if status == "ok":
+            if status in ("ok", "fallback_used"):
                 results = payload.get("results")
                 if not isinstance(results, list):
                     continue
@@ -356,11 +356,11 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
                             "score": 1.0,
                         }
                     )
-            elif status in ("offline", "timeout", "error"):
+            elif status in ("offline", "timeout", "error", "provider_blocked"):
                 error_code = str(payload.get("error") or "").strip().upper()
                 if status in ("offline", "timeout"):
                     label = "Интернет недоступен"
-                elif error_code in ("HTTP_202", "HTTP_429"):
+                elif status == "provider_blocked" or error_code in ("HTTP_202", "HTTP_429"):
                     label = "Поиск ограничен"
                 else:
                     label = "Ошибка поиска"
@@ -1251,6 +1251,27 @@ def run_assistant_tool_loop(
             response_reserve_tokens=reserve,
         )
 
+    def _format_roles(msgs: List[Dict[str, Any]]) -> str:
+        labels: List[str] = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            r = str(m.get("role") or "unknown")
+            if r == "assistant" and m.get("tool_calls"):
+                labels.append("assistant(tc)")
+            elif r == "tool":
+                tname = str(m.get("name") or "unknown")
+                labels.append(f"tool:{tname}")
+            else:
+                labels.append(r)
+        return "->".join(labels)
+
+    tool_names = [
+        str((schema.get("function") or {}).get("name") or "unknown")
+        for schema in tool_schemas
+        if isinstance(schema, dict)
+    ]
+
     while True:
         ensure_not_aborted()
         if steps >= step_limit:
@@ -1264,6 +1285,11 @@ def run_assistant_tool_loop(
             final_kwargs.pop("tool_choice", None)
             final_kwargs["return_tool_dto"] = False
             working = fit_messages([])
+            logger.info(
+                "[ToolLoop.Diag] Messages roles=%s (step=%d, final=true)",
+                _format_roles(working),
+                steps + 1,
+            )
             result = client.chat_completion(messages=working, **final_kwargs)
             _publish_assistant_tool_trace(controller, trace)
             if isinstance(result, ChatCompletionResult):
@@ -1272,6 +1298,17 @@ def run_assistant_tool_loop(
 
         steps += 1
         working = fit_messages(tool_schemas)
+        if steps == 1:
+            logger.info(
+                "[ToolLoop.Diag] Sent tools=%s",
+                tool_names,
+            )
+        else:
+            logger.info(
+                "[ToolLoop.Diag] Messages roles=%s (step=%d)",
+                _format_roles(working),
+                steps,
+            )
         result = client.chat_completion(
             messages=working,
             tools=tool_schemas,
@@ -1283,6 +1320,18 @@ def run_assistant_tool_loop(
         if not isinstance(result, ChatCompletionResult):
             _publish_assistant_tool_trace(controller, trace)
             return str(result or "")
+        tc_summary = [
+            f"{getattr(tc, 'name', 'unknown')}(args_len={len(str(getattr(tc, 'arguments', '') or ''))})"
+            for tc in (result.tool_calls or [])
+        ]
+        content_preview = " ".join(str(result.content or "").split())[:160]
+        logger.info(
+            "[ToolLoop.Diag] finish_reason=%s tool_calls=%s (count=%d) content_preview=%r",
+            str(getattr(result, "finish_reason", "") or "-"),
+            tc_summary,
+            len(tc_summary),
+            content_preview,
+        )
         if not result.tool_calls:
             _publish_assistant_tool_degradation(
                 controller,

@@ -1406,6 +1406,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "max_results": 5,
         "provider": "auto",
         "searxng_url": "",
+        "cooldown_seconds": 300.0,
+        "cache_ttl_seconds": 300.0,
     },
 
     # 2. LM Studio Context & Architecture (Честные контексты по режимам)

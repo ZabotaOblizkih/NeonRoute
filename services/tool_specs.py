@@ -299,7 +299,13 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         allowed_modes={"assistant"},
         prompt_signature="",
         exposed_in_prompt_modes=set(),
-        description="Read-only web search returning a small title/url/snippet list.",
+        description=(
+            "Read-only web search returning a small title/url/snippet list. "
+            "If status is 'provider_blocked' and results are empty, honestly state that "
+            "search is unavailable and never invent facts, prices, or reviews. "
+            "If a result has fallback=true, explicitly name the reference source and "
+            "do not present it as live search results."
+        ),
         parameters_schema=WEB_SEARCH_PARAMETERS_SCHEMA,
     ),
     "get_weather": ToolSpec(
