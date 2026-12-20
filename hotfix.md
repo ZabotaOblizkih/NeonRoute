@@ -1,5 +1,24 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: учёт SWA context checkpoint'ов в проверке размера KV-дампа (2026-12-21)
+
+> **Ключевое обновление:** устранён ложный отказ восстановления KV-слота для SWA-моделей (Gemma 4): защитный порог размера дампа теперь учитывает цепочку context checkpoint'ов llama-server, а не только один KV-кэш на полный контекст.
+
+### Что изменилось
+
+- **Причина ложного предупреждения:** для SWA/hybrid-моделей `llama-server` сохраняет слот как базовое состояние плюс несколько context checkpoint'ов; каждый checkpoint является снимком KV-кэша SWA-слоёв на окне `sliding_window`. Для Gemma-4 12B один checkpoint занимает ~170 MiB, поэтому суммарный дамп на длинной сессии (например, 1413.7 МБ при 7 checkpoint'ах) закономерно превышал прежний порог `1.5 × 567 МБ`.
+- **Оценка SWA-checkpoint'ов (`services/layer_budgeter.py`):** добавлен `estimate_swa_checkpoint_max_mb(...)` — расчёт максимального суммарного объёма checkpoint'ов по метаданным GGUF (`sliding_window`, `sliding_window_pattern`, `head_count_kv`, размерности K/V и типы квантования) с числом `ceil(ctx / checkpoint_min_step) + 1`; для не-SWA моделей возвращает `0.0`.
+- **Единый расчёт шага (`services/server_config.py`):** вычисление `--checkpoint-min-step` вынесено в `ServerConfigResolver.compute_swa_checkpoint_min_step(active_ctx)` (`max(512, min(2048, active_ctx // 16))`) и переиспользуется при запуске `llama-server` и при оценке размера дампа.
+- **Проверка восстановления (`services/process_manager.py`):** допустимый максимум дампа теперь равен `1.5 × estimate_kv_cache_mb(...) + estimate_swa_checkpoint_max_mb(...)`; для не-SWA моделей второе слагаемое равно нулю, поэтому прежний порог `1.5x` сохранён. Порог `40% доступной RAM` и штатное поведение при превышении (пропуск restore, `action=erase` слота, удаление `.bin` и `slot_metadata.json`) не изменены. Текст предупреждения уточнён и показывает рассчитанный предел и вклад SWA-checkpoint'ов.
+
+### Тесты
+
+- `tests/unit/test_kv_slots.py`: проверены восстановление checkpointed SWA-дампа объёмом 1413.7 МБ в пределах нового лимита (без `erase`) и отклонение SWA-дампа, превышающего рассчитанный максимум.
+- `tests/unit/test_layer_budgeter.py`: проверен расчёт для Gemma-4 (170 MiB на checkpoint, 2890 MiB максимум при `ctx=28672`) и возврат `0.0` для моделей без SWA-слоёв или скользящего окна.
+- Целевой прогон `test_kv_slots.py`, `test_layer_budgeter.py`, `test_server_config_fallback_logging.py`: **75 passed**.
+
+---
+
 ## Патчлог: штатное сжатие контекста DSH в режиме «Инженер» (2026-12-20)
 
 > **Ключевое обновление:** в профиль DSH для режима «Инженер» добавлена политика штатного `compaction-basic`, рассчитываемая под уже выбранное контекстное окно; ручное окно не изменяется и остаётся приоритетным.
