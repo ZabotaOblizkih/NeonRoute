@@ -1493,6 +1493,17 @@ class ChatFlowControllerMixin:
         task_type = getattr(task, "task_type", None)
         return task_type in ("llm", "image", "scene_art", "scene_background") or bool(metadata.get("is_ephemeral_doc"))
 
+    @staticmethod
+    def _should_suppress_completion_toast(task: Any, is_background: bool) -> bool:
+        """True for tasks that should finish silently without a generic toast."""
+        if task is None or is_background:
+            return True
+        metadata = getattr(task, "metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        task_type = getattr(task, "task_type", None)
+        return task_type in ("knowledge_sync", "memory_consolidation") or bool(metadata.get("silent", False))
+
     def _on_task_finished(self, task_id: str, result: any):
         self._remove_typing_loader()
         if hasattr(self, "_stream_flush_timer") and self._stream_flush_timer is not None:
@@ -1515,6 +1526,13 @@ class ChatFlowControllerMixin:
         if self._is_normal_model_completion(task, is_background):
             logger.info(
                 "[TaskLifecycle] Штатное завершение ответа модели: task_id=%s type=%s session=%s",
+                task_id,
+                getattr(task, "task_type", None),
+                task_sess_id,
+            )
+        elif self._should_suppress_completion_toast(task, is_background):
+            logger.debug(
+                "[TaskLifecycle] Тихое завершение фоновой/служебной задачи: task_id=%s type=%s session=%s",
                 task_id,
                 getattr(task, "task_type", None),
                 task_sess_id,

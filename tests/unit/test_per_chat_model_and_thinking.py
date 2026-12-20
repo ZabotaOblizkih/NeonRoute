@@ -472,7 +472,7 @@ def test_busy_guard_and_streaming_isolation_across_chat_switches(tmp_path, monke
     container.deleteLater()
 
 
-def test_model_completion_logs_without_generic_toast_but_background_keeps_toast(caplog):
+def test_model_and_silent_background_completions_suppress_generic_toast(caplog):
     cfg = {"assistant_model_name": "Qwen3-8B-Instruct-Q4_K_M.gguf"}
     ctrl = _HarnessController(cfg)
     toasts = []
@@ -508,14 +508,29 @@ def test_model_completion_logs_without_generic_toast_but_background_keeps_toast(
     assert dispatched == []
     assert toasts == []
 
-    # Long/silent background work still uses the generic success toast exactly once.
-    task_bg = SimpleNamespace(
-        id="task_bg",
-        task_type="llm",
-        metadata={"session_id": "other-session", "silent": True},
+    # Silent, memory, service, and unknown tasks must NOT show the generic toast.
+    for silent_task in (
+        SimpleNamespace(id="task_silent", task_type="llm", metadata={"session_id": "other-session", "silent": True}),
+        SimpleNamespace(id="task_memory", task_type="memory", metadata={"session_id": "other-session"}),
+        SimpleNamespace(id="task_ksync", task_type="knowledge_sync", metadata={"session_id": "other-session"}),
+        SimpleNamespace(id="task_consol", task_type="memory_consolidation", metadata={"session_id": "other-session"}),
+    ):
+        ctrl._active_tasks[silent_task.id] = silent_task
+        ctrl._on_task_finished(silent_task.id, None)
+    # Unknown task_id (task is None)
+    ctrl._on_task_finished("unknown_task_id", None)
+
+    assert dispatched == []
+    assert toasts == []
+
+    # Explicit non-silent, non-model foreground task still shows the toast once.
+    task_fg = SimpleNamespace(
+        id="task_translation",
+        task_type="translation",
+        metadata={"session_id": "other-session"},
     )
-    ctrl._active_tasks[task_bg.id] = task_bg
-    ctrl._on_task_finished(task_bg.id, None)
+    ctrl._active_tasks[task_fg.id] = task_fg
+    ctrl._on_task_finished(task_fg.id, None)
 
     assert len(dispatched) == 1
     assert dispatched[0] == ("toast", "success", "Задача успешно завершена.")
