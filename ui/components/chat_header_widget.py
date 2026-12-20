@@ -22,13 +22,16 @@ from qfluentwidgets import (
     ToolTipPosition,
 )
 
-from ui.components.web_search_panel import WebSearchPanel, WebSearchPlanetButton
+from ui.components.web_search_panel import (
+    WEB_SEARCH_POPUP_MARGIN_RIGHT,
+    WebSearchRoundMenu,
+    WebSearchPanel,
+    WebSearchPlanetButton,
+    position_web_search_popup,
+)
 
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
-
-
-WEB_SEARCH_POPUP_MARGIN_RIGHT = 14
 
 
 class HeaderAvatarWidget(QLabel):
@@ -196,7 +199,7 @@ class ChatHeaderWidget(QFrame):
         )
         header_layout.addWidget(self.btn_web_search)
 
-        self.web_search_menu = RoundMenu(parent=self.btn_web_search)
+        self.web_search_menu = WebSearchRoundMenu(parent=self.btn_web_search)
         self.web_search_panel = WebSearchPanel(compact=True)
         self.web_search_panel.setFixedWidth(380)
         self.web_search_panel.adjustSize()
@@ -312,41 +315,12 @@ class ChatHeaderWidget(QFrame):
             pass
 
     def _web_search_popup_position(self) -> QPoint:
-        """Places the flyout below the globe while keeping a window-edge margin."""
-        pos = self.btn_web_search.mapToGlobal(
-            QPoint(0, self.btn_web_search.height() + 6)
+        """Places the flyout below the globe using screen/window/shadow-aware bounds."""
+        return position_web_search_popup(
+            self.btn_web_search,
+            self.web_search_menu,
+            self.window,
         )
-        try:
-            parent_window = self.window
-            if parent_window is not None and hasattr(parent_window, "geometry"):
-                window_rect = parent_window.geometry()
-                popup_width = self.web_search_menu.width()
-                if popup_width <= 0:
-                    popup_width = self.web_search_menu.sizeHint().width()
-                # RoundMenu/DropDownMenuAnimationManager offsets the shown menu
-                # left by its layout content margin; clamp the *visible* popup.
-                try:
-                    popup_left_inset = int(
-                        self.web_search_menu.layout().contentsMargins().left()
-                    )
-                except Exception:
-                    popup_left_inset = 0
-                raw_left = pos.x() - popup_left_inset
-                max_left = (
-                    window_rect.right()
-                    - popup_width
-                    - WEB_SEARCH_POPUP_MARGIN_RIGHT
-                    + 1
-                )
-                min_left = window_rect.left() + WEB_SEARCH_POPUP_MARGIN_RIGHT
-                if max_left >= min_left:
-                    seated_left = max(min(raw_left, max_left), min_left)
-                else:
-                    seated_left = min_left
-                pos.setX(seated_left + popup_left_inset)
-        except Exception:
-            pass
-        return pos
 
     def shutdown(self):
         """Closes the flyout and waits for any in-flight BYOK key check."""

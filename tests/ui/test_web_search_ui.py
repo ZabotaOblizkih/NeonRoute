@@ -139,6 +139,7 @@ def test_header_places_globe_left_of_role_selector(qapp, monkeypatch):
 
 def test_web_search_popup_stays_inside_window_with_right_margin(qapp, monkeypatch):
     from ui.components.chat_header_widget import ChatHeaderWidget
+    from ui.components.web_search_panel import position_web_search_popup
 
     monkeypatch.setattr(
         "services.art_director_config.load_art_director_models",
@@ -154,6 +155,14 @@ def test_web_search_popup_stays_inside_window_with_right_margin(qapp, monkeypatc
         window.show()
         header.show()
         qapp.processEvents()
+        # Press the window against the screen's right edge so the popup tests
+        # screen.availableGeometry(), not just the window rectangle.
+        screen_rect = window.screen().availableGeometry()
+        window.move(
+            screen_rect.right() + 1 - window.width(),
+            screen_rect.top(),
+        )
+        qapp.processEvents()
 
         header._on_web_search_clicked()
         deadline = time.monotonic() + 2.0
@@ -163,13 +172,30 @@ def test_web_search_popup_stays_inside_window_with_right_margin(qapp, monkeypatc
         qapp.processEvents()
         assert header.web_search_menu.isVisible() is True
 
-        window_rect = window.geometry()
-        popup_rect = header.web_search_menu.geometry()
-        right_gap = window_rect.right() - popup_rect.right()
-        assert 12 <= right_gap <= 16
-        assert popup_rect.left() >= window_rect.left() + 12
-        assert popup_rect.right() <= window_rect.right() - 12
-        assert popup_rect.bottom() <= window_rect.bottom()
+        menu = header.web_search_menu
+        available_rect = window.frameGeometry().intersected(
+            window.screen().availableGeometry()
+        )
+        assert not available_rect.isEmpty()
+        popup_margins = menu.layout().contentsMargins()
+        # Verify the actual final x produced by the real open/exec path, not
+        # merely the precomputed request or the panel's inner margins.
+        expected_pos = position_web_search_popup(
+            header.btn_web_search,
+            menu,
+            window,
+        )
+        assert menu.geometry().x() == expected_pos.x() - popup_margins.left()
+        assert menu.frameGeometry().x() == menu.geometry().x()
+
+        # The visible edge is inset from the popup frame by RoundMenu's
+        # right shadow/content margin; use it to verify the real screen gap.
+        visible_right = menu.frameGeometry().right() - popup_margins.right()
+        visible_gap = available_rect.right() - visible_right
+        assert 12 <= visible_gap <= 16
+        assert menu.frameGeometry().right() <= available_rect.right()
+        assert menu.frameGeometry().left() >= available_rect.left()
+        assert menu.frameGeometry().bottom() <= available_rect.bottom()
 
         margins = header.web_search_panel.layout().contentsMargins()
         assert 12 <= margins.left() <= 16

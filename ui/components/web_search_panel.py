@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional, Set
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QPoint, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -17,8 +18,11 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon as FIF,
     IconWidget,
+    MenuAnimationManager,
+    MenuAnimationType,
     PasswordLineEdit,
     PushButton,
+    RoundMenu,
     SwitchButton,
     TransparentToolButton,
 )
@@ -36,6 +40,167 @@ from services.web_search import (
 
 
 _ACTIVE_TEST_THREADS: Set[Any] = set()
+
+WEB_SEARCH_POPUP_MARGIN_RIGHT = 14
+
+
+def _popup_shadow_insets(menu: Any) -> tuple[int, int]:
+    """Left/right shadow insets reserved by qfluentwidgets.RoundMenu's layout."""
+    try:
+        layout = menu.layout()
+        if layout is None:
+            return 0, 0
+        margins = layout.contentsMargins()
+        return max(0, int(margins.left())), max(0, int(margins.right()))
+    except Exception:
+        return 0, 0
+
+
+def _popup_available_rect(anchor_button: Any, parent_window: Any) -> Any:
+    """Intersection of the parent window frame and the active screen's available area."""
+    window_rect = None
+    for getter_name in ("frameGeometry", "geometry"):
+        if parent_window is None or not hasattr(parent_window, getter_name):
+            continue
+        try:
+            candidate = getattr(parent_window, getter_name)()
+        except Exception:
+            continue
+        if candidate is not None and candidate.isValid() and not candidate.isEmpty():
+            window_rect = candidate
+            break
+
+    screen = None
+    try:
+        if anchor_button is not None and hasattr(anchor_button, "screen"):
+            screen = anchor_button.screen()
+    except Exception:
+        screen = None
+    if screen is None and parent_window is not None:
+        try:
+            screen = parent_window.screen()
+        except Exception:
+            screen = None
+    if screen is None:
+        screen = QApplication.primaryScreen()
+    try:
+        screen_rect = screen.availableGeometry() if screen is not None else None
+    except Exception:
+        screen_rect = None
+
+    if window_rect is not None and screen_rect is not None and screen_rect.isValid():
+        intersected = window_rect.intersected(screen_rect)
+        if intersected.isValid() and not intersected.isEmpty():
+            return intersected
+    if screen_rect is not None and screen_rect.isValid():
+        return screen_rect
+    return window_rect
+
+
+def position_web_search_popup(
+    anchor_button: Any,
+    menu: Any,
+    parent_window: Any = None,
+) -> QPoint:
+    """Returns the ``RoundMenu.exec`` point that keeps the visible flyout inside bounds.
+
+    Real x placement happens in ``RoundMenu.exec`` via
+    ``DropDownMenuAnimationManager._endPosition``: it subtracts the layout left
+    shadow/content margin and clamps to the current screen.  We therefore clamp
+    the requested visible-left x against the intersection of the main window's
+    ``frameGeometry()`` and the active screen's ``availableGeometry()``, using
+    the menu width minus both layout insets (shadow margins).  Qt coordinates
+    are device-independent, so this also behaves correctly under DPI scaling.
+    """
+    if anchor_button is None or menu is None:
+        return QPoint(0, 0)
+    if parent_window is None:
+        try:
+            parent_window = anchor_button.window()
+        except Exception:
+            parent_window = None
+    try:
+        pos = anchor_button.mapToGlobal(
+            QPoint(0, anchor_button.height() + 6)
+        )
+    except Exception:
+        return QPoint(0, 0)
+
+    try:
+        available_rect = _popup_available_rect(anchor_button, parent_window)
+        if available_rect is None:
+            return pos
+        left_inset, right_inset = _popup_shadow_insets(menu)
+        menu_width = int(menu.width())
+        if menu_width <= 0:
+            menu_width = int(menu.sizeHint().width())
+        menu_width = max(1, menu_width)
+        visible_width = max(1, menu_width - left_inset - right_inset)
+        min_visible_left = available_rect.left() + WEB_SEARCH_POPUP_MARGIN_RIGHT
+        max_visible_left = (
+            available_rect.right()
+            - WEB_SEARCH_POPUP_MARGIN_RIGHT
+            - visible_width
+            + 1
+        )
+        if max_visible_left >= min_visible_left:
+            seated_left = max(min(int(pos.x()), max_visible_left), min_visible_left)
+        else:
+            # The flyout is wider than the available area: keep the right edge
+            # inside the margin rather than letting it run off-screen.
+            seated_left = max_visible_left
+        pos.setX(int(seated_left))
+    except Exception:
+        pass
+    return pos
+
+
+class WebSearchRoundMenu(RoundMenu):
+    """RoundMenu whose final drop-down x is constrained by the visible-edge helper."""
+
+    def exec(
+        self,
+        pos: QPoint,
+        ani: bool = True,
+        aniType: Any = MenuAnimationType.DROP_DOWN,
+    ) -> None:
+        try:
+            # Recompute x at the real show entry point. This also protects
+            # callers that pass an unclamped point or open the menu on another
+            # monitor. Vertical placement keeps the caller-provided anchor.
+            parent_button = self.parent()
+            if parent_button is not None and hasattr(parent_button, "mapToGlobal"):
+                parent_window = None
+                try:
+                    parent_window = parent_button.window()
+                except Exception:
+                    parent_window = None
+                clamped = position_web_search_popup(
+                    parent_button,
+                    self,
+                    parent_window,
+                )
+                pos = QPoint(clamped.x(), pos.y())
+
+            self.aniManager = MenuAnimationManager.make(self, aniType)
+            left_inset, _right_inset = _popup_shadow_insets(self)
+            desired_frame_x = int(pos.x()) - left_inset
+            original_end_position = self.aniManager._endPosition
+
+            def _end_position(requested: QPoint) -> QPoint:
+                end = original_end_position(requested)
+                end.setX(desired_frame_x)
+                return end
+
+            # qfluentwidgets adds an extra "width + 5" screen clamp that would
+            # otherwise re-push the flyout closer to the right screen edge.
+            self.aniManager._endPosition = _end_position
+            self.aniManager.exec(pos)
+            self.show()
+            if self.isSubMenu and self.menuItem is not None:
+                self.menuItem.setSelected(True)
+        except Exception:
+            RoundMenu.exec(self, pos, ani=ani, aniType=aniType)
 
 
 class TavilyKeyTestThread(QThread):
@@ -581,7 +746,10 @@ class WebSearchPanel(QWidget):
 
 
 __all__ = [
+    "WEB_SEARCH_POPUP_MARGIN_RIGHT",
     "TavilyKeyTestThread",
+    "WebSearchRoundMenu",
     "WebSearchPanel",
     "WebSearchPlanetButton",
+    "position_web_search_popup",
 ]
