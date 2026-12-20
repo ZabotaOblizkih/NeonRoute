@@ -303,8 +303,10 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
             "Read-only web search returning a small title/url/snippet list. "
             "If status is 'provider_blocked' and results are empty, honestly state that "
             "search is unavailable and never invent facts, prices, or reviews. "
-            "If a result has fallback=true, explicitly name the reference source and "
-            "do not present it as live search results."
+            "If a result has fallback=true, explicitly name the fallback provider and "
+            "do not present it as live search results. "
+            "Use needs_fetch/fetch_candidates to decide whether fetch_webpage is warranted; "
+            "never invent names or facts not present in the returned results."
         ),
         parameters_schema=WEB_SEARCH_PARAMETERS_SCHEMA,
     ),

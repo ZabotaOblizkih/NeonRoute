@@ -6,7 +6,7 @@ Modernized with QFluentWidgets components under Agentrules.md.
 """
 
 from typing import TYPE_CHECKING
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QPoint
 from PyQt6.QtGui import QCursor, QColor
 from PyQt6.QtWidgets import (
     QFrame, QHBoxLayout, QVBoxLayout, QLabel, QGraphicsDropShadowEffect
@@ -22,8 +22,13 @@ from qfluentwidgets import (
     ToolTipPosition,
 )
 
+from ui.components.web_search_panel import WebSearchPanel, WebSearchPlanetButton
+
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
+
+
+WEB_SEARCH_POPUP_MARGIN_RIGHT = 14
 
 
 class HeaderAvatarWidget(QLabel):
@@ -183,6 +188,24 @@ class ChatHeaderWidget(QFrame):
         self.btn_scene_bg.setVisible(False)
         header_layout.addWidget(self.btn_scene_bg)
 
+        # 3.5. Web Search Fluent globe button + flyout menu (left of role/model selector)
+        self.btn_web_search = WebSearchPlanetButton(self)
+        self.btn_web_search.setToolTip("Управление веб-поиском и Tavily API Key")
+        self.btn_web_search.installEventFilter(
+            ToolTipFilter(self.btn_web_search, showDelay=300, position=ToolTipPosition.TOP)
+        )
+        header_layout.addWidget(self.btn_web_search)
+
+        self.web_search_menu = RoundMenu(parent=self.btn_web_search)
+        self.web_search_panel = WebSearchPanel(compact=True)
+        self.web_search_panel.setFixedWidth(380)
+        self.web_search_panel.adjustSize()
+        self.web_search_panel.web_search_changed.connect(self.refresh_web_search_state)
+        self.web_search_menu.addWidget(self.web_search_panel, selectable=False)
+        self.web_search_menu.aboutToShow.connect(self._refresh_web_search_menu)
+        self.btn_web_search.clicked.connect(self._on_web_search_clicked)
+        self.refresh_web_search_state()
+
         # 4. Forge Model Selector Combo
         self.forge_combo = ComboBox(self)
         self.forge_combo.setToolTip("Выбор активной модели для генерации арта (Forge)")
@@ -260,3 +283,82 @@ class ChatHeaderWidget(QFrame):
         )
         self.btn_toggle_inspector.clicked.connect(self.window.toggle_workspace_inspector)
         header_layout.addWidget(self.btn_toggle_inspector)
+
+    def refresh_web_search_state(self):
+        """Refreshes globe state/tooltip from persisted web-search settings."""
+        try:
+            return self.btn_web_search.refresh_from_service()
+        except Exception:
+            return None
+
+    def _refresh_web_search_menu(self):
+        try:
+            self.btn_web_search.refresh_from_service()
+            self.web_search_panel.refresh()
+        except Exception:
+            pass
+
+    def _on_web_search_clicked(self):
+        try:
+            if self.web_search_menu.isVisible():
+                self.web_search_menu.close()
+                return
+            self.web_search_panel.refresh()
+            self.web_search_panel.adjustSize()
+            self.web_search_menu.adjustSize()
+            pos = self._web_search_popup_position()
+            self.web_search_menu.exec(pos, ani=True)
+        except Exception:
+            pass
+
+    def _web_search_popup_position(self) -> QPoint:
+        """Places the flyout below the globe while keeping a window-edge margin."""
+        pos = self.btn_web_search.mapToGlobal(
+            QPoint(0, self.btn_web_search.height() + 6)
+        )
+        try:
+            parent_window = self.window
+            if parent_window is not None and hasattr(parent_window, "geometry"):
+                window_rect = parent_window.geometry()
+                popup_width = self.web_search_menu.width()
+                if popup_width <= 0:
+                    popup_width = self.web_search_menu.sizeHint().width()
+                # RoundMenu/DropDownMenuAnimationManager offsets the shown menu
+                # left by its layout content margin; clamp the *visible* popup.
+                try:
+                    popup_left_inset = int(
+                        self.web_search_menu.layout().contentsMargins().left()
+                    )
+                except Exception:
+                    popup_left_inset = 0
+                raw_left = pos.x() - popup_left_inset
+                max_left = (
+                    window_rect.right()
+                    - popup_width
+                    - WEB_SEARCH_POPUP_MARGIN_RIGHT
+                    + 1
+                )
+                min_left = window_rect.left() + WEB_SEARCH_POPUP_MARGIN_RIGHT
+                if max_left >= min_left:
+                    seated_left = max(min(raw_left, max_left), min_left)
+                else:
+                    seated_left = min_left
+                pos.setX(seated_left + popup_left_inset)
+        except Exception:
+            pass
+        return pos
+
+    def shutdown(self):
+        """Closes the flyout and waits for any in-flight BYOK key check."""
+        try:
+            self.web_search_menu.close()
+        except Exception:
+            pass
+        try:
+            self.web_search_panel.shutdown()
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self.shutdown()
+        super().closeEvent(event)

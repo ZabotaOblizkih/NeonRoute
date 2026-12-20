@@ -1836,6 +1836,12 @@ class SettingsDialog(FramelessDialog):
                 except RuntimeError:
                     pass
                 setattr(self, attr, None)
+        web_search_panel = getattr(self, "_web_search_panel", None)
+        if web_search_panel is not None:
+            try:
+                web_search_panel.shutdown()
+            except Exception:
+                pass
 
     def reject(self):
         self._stop_cloud_worker()
@@ -1866,6 +1872,8 @@ class SettingsDialog(FramelessDialog):
     # Страница 1: Система (Модели, ядро и базы знаний)
     # =========================================================================
     def _build_system_page(self):
+        from ui.components.web_search_panel import WebSearchPanel
+
         page = SingleDirectionScrollArea(self)
         page.setWidgetResizable(True)
         container = QWidget()
@@ -2024,6 +2032,15 @@ class SettingsDialog(FramelessDialog):
         group_knowledge.addSettingCard(self.card_clean_cache)
 
         layout.addWidget(group_knowledge)
+
+        web_section = QLabel("Сеть и веб-поиск", container)
+        web_section.setStyleSheet(
+            "color: #94A3B8; font-size: 14px; font-weight: 600; margin-top: 6px;"
+        )
+        layout.addWidget(web_section)
+        self._web_search_panel = WebSearchPanel(container)
+        self._web_search_panel.web_search_changed.connect(self._on_web_search_settings_changed)
+        layout.addWidget(self._web_search_panel)
         layout.addStretch(1)
 
         page.setWidget(container)
@@ -5207,3 +5224,11 @@ class SettingsDialog(FramelessDialog):
         self.close()
         if hasattr(self.window, "close"):
             self.window.close()
+
+    def _on_web_search_settings_changed(self):
+        header = getattr(self.window, "chat_header_bar", None)
+        if header is not None and hasattr(header, "refresh_web_search_state"):
+            try:
+                header.refresh_web_search_state()
+            except Exception:
+                pass

@@ -622,7 +622,14 @@ class DialogControllerMixin:
             dialog = SettingsDialog(self)
             self._active_settings_dialog = dialog
             if initial_route:
-                route_map = {"system": 0, "appearance": 1, "dialogs": 2, "help": 3, "cloud": 4, "cloud_image": 5}
+                route_map = {
+                    "system": 0,
+                    "appearance": 1,
+                    "dialogs": 2,
+                    "help": 3,
+                    "cloud": 4,
+                    "cloud_image": 5,
+                }
                 idx = route_map.get(initial_route, 0)
                 dialog.switch_to_page(idx)
             dialog.exec()
@@ -634,6 +641,12 @@ class DialogControllerMixin:
             self._active_settings_dialog = None
             if dialog:
                 dialog.deleteLater()
+            header = getattr(self, "chat_header_bar", None)
+            if header is not None and hasattr(header, "refresh_web_search_state"):
+                try:
+                    header.refresh_web_search_state()
+                except Exception:
+                    pass
             from PyQt6.QtWidgets import QApplication
             while QApplication.overrideCursor() is not None:
                 QApplication.restoreOverrideCursor()

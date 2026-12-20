@@ -38,6 +38,13 @@ data/cache/
 data/vector_memory/
 data/vector_memory.bak/
 
+# BYOK secrets vault (DPAPI-encrypted local secret store, never commit)
+data/secrets/
+*.vault
+
+# Local scratch notes that may contain credentials
+/Текстовый документ.txt
+
 # User Sessions & Generated Content
 history/*
 !history/.gitkeep

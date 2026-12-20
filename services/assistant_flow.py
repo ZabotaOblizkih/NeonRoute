@@ -356,10 +356,12 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
                             "score": 1.0,
                         }
                     )
-            elif status in ("offline", "timeout", "error", "provider_blocked"):
+            elif status in ("offline", "timeout", "error", "provider_blocked", "disabled"):
                 error_code = str(payload.get("error") or "").strip().upper()
                 if status in ("offline", "timeout"):
                     label = "Интернет недоступен"
+                elif status == "disabled" or error_code == "WEB_SEARCH_DISABLED":
+                    label = "Веб-поиск выключен"
                 elif status == "provider_blocked" or error_code in ("HTTP_202", "HTTP_429"):
                     label = "Поиск ограничен"
                 else:
@@ -1008,6 +1010,36 @@ def _execute_assistant_tool_call(
     started = time.perf_counter()
     name = str(name or "").strip().lower()
 
+    # Hard execution gate: even if a stale/manual tool call reaches this layer,
+    # web_search must not touch the network while the user switch is off.
+    if name == "web_search":
+        try:
+            from services.web_search import is_web_search_enabled
+
+            if not is_web_search_enabled():
+                log_tool_event(
+                    name,
+                    status="disabled",
+                    error="WEB_SEARCH_DISABLED",
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                )
+                return json.dumps(
+                    {
+                        "status": "disabled",
+                        "provider": "none",
+                        "trace_id": "",
+                        "results": [],
+                        "blocked": False,
+                        "needs_fetch": False,
+                        "fetch_candidates": [],
+                        "error": "WEB_SEARCH_DISABLED",
+                        "message": "web_search is disabled by user settings",
+                    },
+                    ensure_ascii=False,
+                )
+        except Exception:
+            logger.debug("[AssistantTools] web_search gate check failed", exc_info=True)
+
     if name == "set_reminder":
         parsed, error = parse_set_reminder_arguments(arguments)
         if error:
@@ -1152,6 +1184,20 @@ def run_assistant_tool_loop(
     from services.lm_studio import ChatCompletionResult
 
     tool_schemas = tools if tools is not None else build_tool_schemas(mode="assistant")
+    # Global web-search hard switch: remove the tool from the schema sent to the
+    # model entirely, so it cannot initiate network searches while switched off.
+    try:
+        from services.web_search import is_web_search_enabled
+
+        if not is_web_search_enabled():
+            tool_schemas = [
+                schema
+                for schema in tool_schemas
+                if str(((schema or {}).get("function") or {}).get("name") or "").strip().lower()
+                != "web_search"
+            ]
+    except Exception:
+        logger.debug("[AssistantTools] web_search schema gate check failed", exc_info=True)
     base_call_kwargs = dict(call_kwargs)
     for key in (
         "messages",

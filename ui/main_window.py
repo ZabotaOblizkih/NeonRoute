@@ -554,6 +554,9 @@ class MainWindow(
         self.header_name_lbl = self.chat_header_bar.name_lbl
         self.header_status_lbl = self.chat_header_bar.status_lbl
         self.btn_scene_bg = self.chat_header_bar.btn_scene_bg
+        self.btn_web_search = self.chat_header_bar.btn_web_search
+        self.web_search_menu = self.chat_header_bar.web_search_menu
+        self.web_search_panel = self.chat_header_bar.web_search_panel
         self.forge_combo = self.chat_header_bar.forge_combo
         self.btn_export = self.chat_header_bar.btn_export
         self.btn_audio = self.chat_header_bar.btn_audio
@@ -1407,6 +1410,12 @@ class MainWindow(
     def closeEvent(self, event):
         self._is_closing = True
         self._shutdown_started = True
+        header = getattr(self, "chat_header_bar", None)
+        if header is not None and hasattr(header, "shutdown"):
+            try:
+                header.shutdown()
+            except Exception:
+                pass
         if getattr(self, "floating_status", None) is not None:
             try:
                 self.floating_status.cleanup()

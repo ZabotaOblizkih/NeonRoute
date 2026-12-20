@@ -1152,7 +1152,7 @@ class ToolEngine:
             )
             return ToolResult(
                 tool_name="web_search",
-                success=result.get("status") in ("ok", "fallback_used"),
+                success=result.get("status") == "ok",
                 output=json.dumps(result, ensure_ascii=False),
             )
         elif name == "get_weather":

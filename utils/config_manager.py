@@ -1402,6 +1402,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "assistant_custom_prompt_template": "",
     "assistant_tools_enabled": False,
     "web_search": {
+        "enabled": True,
+        "provider_mode": "auto",
+        "tavily_search_depth": "basic",
         "timeout_seconds": 6.0,
         "max_results": 5,
         "provider": "auto",
@@ -1581,6 +1584,18 @@ class ConfigManager:
             cfg = cls.load_config()
             for k, v in (updates or {}).items():
                 cfg[k] = v
+            cls.save_config(cfg)
+            return cfg
+
+    @classmethod
+    def update_web_search_settings(cls, **updates: Any) -> Dict[str, Any]:
+        """Атомарно обновляет вложенный раздел ``web_search`` без потери других ключей."""
+        with cls._lock:
+            cfg = cls.load_config()
+            current = cfg.get("web_search")
+            settings = dict(current) if isinstance(current, dict) else {}
+            settings.update(updates or {})
+            cfg["web_search"] = settings
             cls.save_config(cfg)
             return cfg
 
