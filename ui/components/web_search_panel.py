@@ -158,6 +158,21 @@ def position_web_search_popup(
 class WebSearchRoundMenu(RoundMenu):
     """RoundMenu whose final drop-down x is constrained by the visible-edge helper."""
 
+    def __init__(self, title: str = "", parent: Optional[QWidget] = None):
+        super().__init__(title=title, parent=parent)
+        # qfluentwidgets' MENU QSS gives MenuActionListWidget::item 6px margin +
+        # 10px padding on each side, shifting setItemWidget() 16px right and
+        # clipping the embedded panel's right edge. Zero those offsets on this
+        # popup only via an object-scoped rule while keeping the base MENU style.
+        self.view.setObjectName("WebSearchMenuView")
+        self.setStyleSheet(
+            self.styleSheet()
+            + "\nQListWidget#WebSearchMenuView::item, "
+            "QListWidget#WebSearchMenuView::item:disabled {"
+            " margin-left: 0px; margin-right: 0px;"
+            " padding-left: 0px; padding-right: 0px; }"
+        )
+
     def exec(
         self,
         pos: QPoint,

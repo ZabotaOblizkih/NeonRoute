@@ -20,14 +20,27 @@ class _ElidedLabelMixin:
 
     def setText(self, text):  # noqa: N802 (Qt API)
         full = str(text or "")
+        changed = full != getattr(self, "_elided_full_text", None)
         self._elided_full_text = full
         if not getattr(self, "_elision_ready", False):
             super().setText(full)
             return
+        if changed:
+            self.updateGeometry()
         self._apply_elision()
 
     def full_text(self) -> str:
         return self._elided_full_text
+
+    def sizeHint(self):  # noqa: N802 (Qt API)
+        hint = super().sizeHint()
+        full = getattr(self, "_elided_full_text", "")
+        if full:
+            fm = self.fontMetrics()
+            m = self.contentsMargins()
+            w = fm.horizontalAdvance(full) + m.left() + m.right() + 2
+            hint.setWidth(max(hint.width(), w))
+        return hint
 
     def _apply_elision(self) -> None:
         if not getattr(self, "_elision_ready", False):

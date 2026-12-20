@@ -1361,7 +1361,9 @@ class ChatFlowControllerMixin:
                 try:
                     if ev_type == "start_think":
                         if self._turn_bubble and hasattr(self._turn_bubble, "get_or_create_thought_spoiler"):
-                            self._turn_bubble.get_or_create_thought_spoiler()
+                            spoiler = self._turn_bubble.get_or_create_thought_spoiler()
+                            if spoiler is not None and hasattr(spoiler, "start_thinking"):
+                                spoiler.start_thinking()
                     elif ev_type == "thought_chunk":
                         if self._turn_bubble and hasattr(self._turn_bubble, "append_thought_chunk"):
                             self._turn_bubble.append_thought_chunk(ev_data)

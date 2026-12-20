@@ -173,34 +173,59 @@ def test_thought_spoiler_widget_ui(qapp):
     from ui.components.thought_spoiler_widget import ThoughtSpoilerWidget
 
     widget = ThoughtSpoilerWidget()
+    widget.resize(480, 120)
     widget.show()
+    qapp.processEvents()
     try:
         assert widget.is_collapsed is True
         assert widget.content_area.isHidden() is True
+        assert widget.icon_widget.is_spinning is False
+        assert widget.icon_widget.is_animating is False
+        assert widget._elapsed_timer.isActive() is False
 
         widget.append_thought_chunk("Первая мысль... ")
+        qapp.processEvents()
         assert widget.is_collapsed is False
         assert widget.content_area.isHidden() is False
-        assert "Анализ данных..." in widget.metrics_label.full_text()
+        assert widget.icon_widget.is_spinning is True
+        assert widget.icon_widget.is_animating is True
+        assert widget._elapsed_timer.isActive() is True
+        assert "токенов •" in widget.metrics_label.full_text()
+        assert "сек" in widget.metrics_label.full_text()
+
+        # Header labels must not be collapsed/elided to "..2..." at normal width
+        assert widget.title_lbl.text() == "Ход мыслей"
+        assert "токенов •" in widget.metrics_label.text()
 
         widget.append_thought_chunk("Вторая мысль.")
         assert "Первая мысль... Вторая мысль." in widget.get_thought_text()
 
         widget.finalize_thought(duration_sec=3.5, token_count=45)
+        qapp.processEvents()
         assert widget.is_collapsed is True
         assert widget.content_area.isHidden() is True
+        assert widget.icon_widget.is_spinning is False
+        assert widget._elapsed_timer.isActive() is False
         assert "45 токенов • 3.5 сек" in widget.metrics_label.full_text()
+        assert widget.metrics_label.text() == "45 токенов • 3.5 сек"
 
         widget.toggle_collapsed()
         assert widget.is_collapsed is False
         widget.toggle_collapsed()
         assert widget.is_collapsed is True
 
+        # Restoring from history must preserve values and never start spinning
         widget.set_thought_data("Мысли загруженные из session.json", duration=1.8, token_count=32)
+        qapp.processEvents()
         assert widget.is_collapsed is True
+        assert widget.icon_widget.is_spinning is False
+        assert widget.icon_widget.is_animating is False
+        assert widget._elapsed_timer.isActive() is False
         assert "32 токенов • 1.8 сек" in widget.metrics_label.full_text()
+        assert widget.metrics_label.text() == "32 токенов • 1.8 сек"
         assert "Мысли загруженные" in widget.get_thought_text()
     finally:
+        widget._stop_timers()
         widget.deleteLater()
 
 

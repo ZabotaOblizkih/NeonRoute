@@ -202,6 +202,13 @@ def test_web_search_popup_stays_inside_window_with_right_margin(qapp, monkeypatc
         assert 12 <= margins.right() <= 16
         assert 12 <= margins.top() <= 16
         assert 12 <= margins.bottom() <= 16
+
+        # Embedded panel must sit flush at x=0 inside the menu viewport (not
+        # shifted right by MenuActionListWidget::item margin/padding).
+        panel_geo = header.web_search_panel.geometry()
+        vp_geo = menu.view.viewport().geometry()
+        assert panel_geo.x() == 0
+        assert panel_geo.width() == vp_geo.width()
     finally:
         try:
             header.web_search_menu.close()
