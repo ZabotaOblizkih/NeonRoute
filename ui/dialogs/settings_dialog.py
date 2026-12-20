@@ -1723,12 +1723,6 @@ class SettingsDialog(FramelessDialog):
             onClick=lambda: self.switch_to_page(2)
         )
         self.nav_panel.addItem(
-            routeKey=self.ROUTE_HELP,
-            icon=FIF.HELP,
-            text="Справка",
-            onClick=lambda: self.switch_to_page(3)
-        )
-        self.nav_panel.addItem(
             routeKey=self.ROUTE_CLOUD,
             icon=FIF.CLOUD if hasattr(FIF, "CLOUD") else FIF.GLOBE,
             text="Настройка облачных моделей",
@@ -1737,8 +1731,14 @@ class SettingsDialog(FramelessDialog):
         self.nav_panel.addItem(
             routeKey=self.ROUTE_CLOUD_IMAGE,
             icon=FIF.PHOTO,
-            text="Облачные модели генерации",
+            text="Облачные модели изображения",
             onClick=lambda: self.switch_to_page(5)
+        )
+        self.nav_panel.addItem(
+            routeKey=self.ROUTE_HELP,
+            icon=FIF.HELP,
+            text="Справка",
+            onClick=lambda: self.switch_to_page(3)
         )
         nav_cloud_img_item = self.nav_panel.panel.items.get(self.ROUTE_CLOUD_IMAGE)
         if nav_cloud_img_item is not None and hasattr(nav_cloud_img_item, "widget"):
@@ -2041,6 +2041,9 @@ class SettingsDialog(FramelessDialog):
         self._web_search_panel = WebSearchPanel(container)
         self._web_search_panel.web_search_changed.connect(self._on_web_search_settings_changed)
         layout.addWidget(self._web_search_panel)
+        # Секция скрыта из UI, но оставлена созданной для сохранения логики и shutdown.
+        web_section.hide()
+        self._web_search_panel.hide()
         layout.addStretch(1)
 
         page.setWidget(container)

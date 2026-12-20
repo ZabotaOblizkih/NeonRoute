@@ -15,8 +15,8 @@ class _ElidedLabelMixin:
         self._elision_ready = True
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setWordWrap(False)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.setMinimumWidth(20)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
 
     def setText(self, text):  # noqa: N802 (Qt API)
         full = str(text or "")

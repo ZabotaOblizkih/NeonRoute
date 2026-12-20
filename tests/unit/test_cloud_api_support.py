@@ -2730,7 +2730,7 @@ def test_settings_dialog_cloud_cards_expand_without_vertical_clipping(isolated_c
     dlg.show()
     try:
         nav_item = dlg.nav_panel.panel.items[SettingsDialog.ROUTE_CLOUD_IMAGE].widget
-        assert nav_item.text() == "Облачные модели генерации"
+        assert nav_item.text() == "Облачные модели изображения"
         assert "изображения" in (nav_item.toolTip() or "").lower()
         assert dlg.nav_panel.panel.expandWidth >= 265
 

@@ -85,6 +85,29 @@ def test_engineer_task_card_dual_thought_spoilers(qapp):
     assert arch_spoiler.title_lbl.full_text() == "Ход мыслей · Архитектор"
     assert worker_spoiler.title_lbl.full_text() == "Ход мыслей · Инженер"
 
+    # Проверяем, что лейблы шапки и степпера не сжимаются в "Г..0..." и "В(..."
+    widget.resize(640, 260)
+    widget.show()
+    qapp.processEvents()
+    assert widget.phase_indicator.text() == widget.phase_indicator.full_text()
+    assert widget.timer_lbl.text() == widget.timer_lbl.full_text()
+    assert widget.stepper_title.text() == widget.stepper_title.full_text()
+
+    # Проверяем, что при расширении окна высота summary_browser сжимается автоматически
+    widget.resize(260, 260)
+    qapp.processEvents()
+    widget.set_final_summary(
+        "Отлично! Вижу, что drawPlayer() вызывается в инициализации (строка 686), "
+        "а затем выводятся логи. Давайте добавим отладочный вывод в restartGame() для проверки."
+    )
+    qapp.processEvents()
+    narrow_h = widget.summary_browser.height()
+
+    widget.resize(1200, 260)
+    qapp.processEvents()
+    wide_h = widget.summary_browser.height()
+    assert wide_h < narrow_h
+
     # Проверяем содержимое
     assert "Проектирую структуру" in arch_spoiler.get_thought_text()
     assert "Пишу игровой цикл" in worker_spoiler.get_thought_text()
@@ -128,6 +151,16 @@ def test_console_block_is_attached_under_its_step_and_hidden_with_steps(qapp):
         )
         assert widget.steps_body_layout.indexOf(spoiler) < widget.steps_body_layout.indexOf(second_badge)
 
+        # По умолчанию шаги свёрнуты, кнопка показывает «Развернуть»
+        assert widget._steps_collapsed is True
+        assert widget.steps_body_widget.isHidden()
+        assert widget.steps_toggle_btn.text() == "Развернуть"
+
+        # Разворачиваем и затем снова сворачиваем
+        widget.toggle_steps_spoiler()
+        assert not widget.steps_body_widget.isHidden()
+        assert widget.steps_toggle_btn.text() == "Свернуть"
+
         widget.toggle_steps_spoiler()
         assert widget.steps_body_widget.isHidden()
         assert not spoiler.isHidden()
@@ -151,8 +184,13 @@ def test_thought_spoiler_is_independent_of_steps_collapse(qapp):
         assert widget.thoughts_layout.indexOf(spoiler) >= 0
         assert widget.steps_body_layout.indexOf(spoiler) == -1
 
-        widget.toggle_steps_spoiler()
+        # По умолчанию шаги свёрнуты, но блок мыслей независим и видим
         assert widget.steps_body_widget.isHidden()
+        assert not spoiler.isHidden()
+        assert not widget.thoughts_container.isHidden()
+
+        widget.toggle_steps_spoiler()
+        assert not widget.steps_body_widget.isHidden()
         assert not spoiler.isHidden()
         assert not widget.thoughts_container.isHidden()
     finally:

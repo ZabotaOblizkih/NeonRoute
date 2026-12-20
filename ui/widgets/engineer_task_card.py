@@ -714,8 +714,8 @@ class EngineerTaskCardWidget(QWidget):
         self.thoughts_container.setVisible(False)
         self.files_layout.addWidget(self.thoughts_container)
 
-        # Спойлер для свертывания списка шагов/команд
-        self._steps_collapsed = False
+        # Спойлер для свертывания списка шагов/команд (по умолчанию свёрнут)
+        self._steps_collapsed = True
         stepper_header = QHBoxLayout()
         stepper_header.setContentsMargins(0, 0, 0, 0)
         stepper_header.setSpacing(6)
@@ -731,8 +731,8 @@ class EngineerTaskCardWidget(QWidget):
         stepper_header.addStretch()
 
         self.steps_toggle_btn = TransparentPushButton(self.files_container)
-        self.steps_toggle_btn.setText("Свернуть")
-        self.steps_toggle_btn.setIcon(get_tool_qicon("CHEVRON_DOWN_MED", alpha=170))
+        self.steps_toggle_btn.setText("Развернуть")
+        self.steps_toggle_btn.setIcon(get_tool_qicon("CHEVRON_RIGHT", alpha=170))
         self.steps_toggle_btn.setIconSize(QSize(14, 14))
         self.steps_toggle_btn.setFixedHeight(24)
         self.steps_toggle_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -747,7 +747,7 @@ class EngineerTaskCardWidget(QWidget):
         self.steps_body_layout = QVBoxLayout(self.steps_body_widget)
         self.steps_body_layout.setContentsMargins(0, 0, 0, 0)
         self.steps_body_layout.setSpacing(4)
-        self.steps_body_widget.setVisible(True)
+        self.steps_body_widget.setVisible(False)
         self.files_layout.addWidget(self.steps_body_widget)
 
         self.card_layout.addWidget(self.files_container)
@@ -1481,7 +1481,9 @@ class EngineerTaskCardWidget(QWidget):
         self._adjust_summary_height()
 
     def _adjust_summary_height(self):
-        target_w = max(180, self.card.width() - 32)
+        card_w = self.card.width() if hasattr(self, "card") and self.card is not None and not sip.isdeleted(self.card) else 0
+        target_w = max(180, card_w - 32)
+        self._last_summary_card_w = card_w
         if getattr(self, "_summary_segments_container", None) and self._summary_segments_container.isVisible():
             total_h = 0
             spacing = self._summary_segments_layout.spacing()
@@ -1529,6 +1531,33 @@ class EngineerTaskCardWidget(QWidget):
         p = self.parentWidget()
         if p and hasattr(p, "layout") and p.layout():
             p.layout().activate()
+
+    def resizeEvent(self, event):  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        if sip.isdeleted(self):
+            return
+        card = getattr(self, "card", None)
+        if card is None or sip.isdeleted(card):
+            return
+        card_w = card.width()
+        if card_w > 0 and card_w != getattr(self, "_last_summary_card_w", -1):
+            self._adjust_summary_height()
+            if hasattr(self, "card_layout") and self.card_layout is not None:
+                self.card_layout.activate()
+            self.updateGeometry()
+
+    def showEvent(self, event):  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if sip.isdeleted(self):
+            return
+        if not getattr(self, "_initial_geometry_synced", False):
+            self._initial_geometry_synced = True
+            QTimer.singleShot(0, self._safe_update_geometry_after_show)
+
+    def _safe_update_geometry_after_show(self):
+        if sip.isdeleted(self):
+            return
+        self._update_bubble_geometry()
 
     @staticmethod
     def _format_http_link(url: str) -> str:
