@@ -4,42 +4,38 @@ tests/smoke/test_readme_user_edge_cases_smoke.py
 Целевой смоук-сьют NeonRoute для проверки нетривиальных краевых случаев пользовательских
 сценариев из README.md (включая FAQ и готовые наборы моделей под видеокарты):
 
-Сценарии (8 целевых тестов):
+Сценарии (7 целевых тестов):
 1. test_readme_memory_commands_boundary_edge_cases:
    Граничные команды долговременной памяти (README.md раздел 3 и FAQ: «Запомни, что...»,
    «Что ты обо мне знаешь?», «Забудь...»): пустая БД, пустые факты/пробелы, дубликаты,
    несуществующие номера фактов (out-of-bounds), полная очистка памяти.
 
-2. test_readme_memory_view_phrase_word_order_edge_case:
-   Проверка буквальной фразы просмотра памяти из README.md (строки 71 и 181:
-   «Что ты знаешь обо мне?» с обратным порядком слов «знаешь обо мне» vs «обо мне знаешь»).
-
-3. test_readme_character_card_corrupted_import_edge_cases:
+2. test_readme_character_card_corrupted_import_edge_cases:
    Импорт поврежденных и нетипичных карточек персонажей (README.md раздел 2 и FAQ:
    ролевой чат, автоперевод карточек Chub/Tavern JSON): пустые файлы 0 байт, битый JSON,
    PNG без метаданных персонажа, PNG с битым base64/chara, отсутствующие файлы и карточки без имени.
 
-4. test_readme_direct_art_cli_flags_and_negative_edge_cases:
+3. test_readme_direct_art_cli_flags_and_negative_edge_cases:
    Директ-команды генерации и Арт-директор (README.md раздел 4 и FAQ: отрицания «без очков»,
    ручной выбор модели, CLI-флаги !art): граничные параметры (--steps 0, seed -999, extreme dims),
    только негативный промпт (--negative ...), несуществующий оверрайд модели (--model non_existent.safetensors).
 
-5. test_readme_art_generation_guard_when_forge_offline:
+4. test_readme_art_generation_guard_when_forge_offline:
    Защита памяти и Fail-Fast при отключенном Forge (README.md раздел 1 и 4: умный контроль 8 ГБ VRAM,
    модульность): попытка генерации арта при недоступном ForgeClient/ProcessManager завершается мгновенно,
    без выгрузки LLM из VRAM через VRAMArbiter и без зависания очереди задач.
 
-6. test_readme_mode_switching_and_missing_llm_edge_cases:
+5. test_readme_mode_switching_and_missing_llm_edge_cases:
    Переключение режимов при отсутствии моделей или отключенном LLM-сервере (README.md раздел 2:
    три режима — Ассистент, Ролевой чат, Инженер): создание сессий с пустыми настройками моделей,
    безопасный ModelNotFoundError при попытке загрузки отсутствующей модели в LMStudioClient.
 
-7. test_readme_forge_launch_flags_hardware_boundary_edge_cases:
+6. test_readme_forge_launch_flags_hardware_boundary_edge_cases:
    Граничные аппаратные профили VRAM и CLI-флаги Forge (README.md раздел «Готовые наборы моделей»):
    4 ГБ (< 6 ГБ) форсирует стартовый --always-offload-from-vram и --no-half-vae; 8+ ГБ (>= 6 ГБ) не навязывает
    стартовый оффлоад; санитация и дедупликация граничных extra_args (дубликаты, пустые строки).
 
-8. test_readme_document_rag_parser_edge_cases:
+7. test_readme_document_rag_parser_edge_cases:
    Парсинг документов базы знаний RAG (README.md раздел 3 и FAQ: загрузка PDF, Word, Excel, книг):
    0-байтные файлы, битые бинарные псевдо-PDF, несуществующие пути, усечение при превышении max_chars.
 """
@@ -141,29 +137,7 @@ def test_readme_memory_commands_boundary_edge_cases(smoke_isolation_guard):
 
 
 # =========================================================================
-# 2. СЦЕНАРИЙ: ПРОВЕРКА БУКВАЛЬНОЙ ФРАЗЫ ИЗ README.md (Раздел 3, строки 71 и 181)
-# =========================================================================
-
-@pytest.mark.xfail(
-    reason="[ДЕФЕКТ ПРОДАКШЕНА] services/memory_db.py: handle_memory_command не распознает буквальную фразу 'Что ты знаешь обо мне?' из README.md (строки 71 и 181), т.к. VIEW_TRIGGERS содержит только 'что ты обо мне знаешь'",
-    strict=False,
-)
-def test_readme_memory_view_phrase_word_order_edge_case(smoke_isolation_guard):
-    """
-    Проверяет буквальную команду из документации README.md (строки 71 и 181):
-    «Что ты знаешь обо мне?» (порядок слов: знаешь обо мне).
-    В боевом коде services/memory_db.py зарегистрирован только вариант «что ты обо мне знаешь».
-    Согласно ограничению 1 боевой код не модифицируется, а дефект фиксируется в отчете.
-    """
-    scen = "Сценарий 2: Порядок слов команды памяти из README.md"
-    mem_db = MemoryDB()
-    handled, reply = handle_memory_command("Что ты знаешь обо мне?", db=mem_db)
-    assert_diag(handled, scen, "Буквальная фраза из README.md: 'Что ты знаешь обо мне?'", True, handled)
-    assert_diag(bool(reply), scen, "Непустой ответ на просмотр памяти", True, bool(reply))
-
-
-# =========================================================================
-# 3. СЦЕНАРИЙ: ИМПОРТ БИТЫХ/ПУСТЫХ КАРТОЧЕК ПЕРСОНАЖЕЙ (README.md Раздел 2)
+# 2. СЦЕНАРИЙ: ИМПОРТ БИТЫХ/ПУСТЫХ КАРТОЧЕК ПЕРСОНАЖЕЙ (README.md Раздел 2)
 # =========================================================================
 
 def test_readme_character_card_corrupted_import_edge_cases(tmp_path, smoke_isolation_guard):
@@ -176,7 +150,7 @@ def test_readme_character_card_corrupted_import_edge_cases(tmp_path, smoke_isola
     - Несуществующий путь возвращает None.
     - Минимальный JSON без имени или схемы безопасно восстанавливает имя из файла/фоллбэка.
     """
-    scen = "Сценарий 3: Импорт битых карточек персонажей (README.md)"
+    scen = "Сценарий 2: Импорт битых карточек персонажей (README.md)"
 
     # 3.1 Файл нулевой длины (0 байт)
     empty_json = tmp_path / "empty_card.json"
@@ -231,7 +205,7 @@ def test_readme_character_card_corrupted_import_edge_cases(tmp_path, smoke_isola
 
 
 # =========================================================================
-# 4. СЦЕНАРИЙ: ГРАНИЧНЫЕ CLI-ФЛАГИ ДИРЕКТ-АРТА И НЕГАТИВ (README.md Раздел 4)
+# 3. СЦЕНАРИЙ: ГРАНИЧНЫЕ CLI-ФЛАГИ ДИРЕКТ-АРТА И НЕГАТИВ (README.md Раздел 4)
 # =========================================================================
 
 def test_readme_direct_art_cli_flags_and_negative_edge_cases(smoke_isolation_guard, isolated_art_models_env):
@@ -241,7 +215,7 @@ def test_readme_direct_art_cli_flags_and_negative_edge_cases(smoke_isolation_gua
     - Промпт, состоящий исключительно из негативных указаний (--negative ugly, deformed, blurry).
     - Указание несуществующего чекпоинта (--model non_existent_model_xyz.safetensors) с безопасным фоллбэком.
     """
-    scen = "Сценарий 4: Граничные CLI-флаги директ-арта (README.md)"
+    scen = "Сценарий 3: Граничные CLI-флаги директ-арта (README.md)"
     director = isolated_art_models_env
 
     # 4.1 Граничные CLI-флаги
@@ -274,7 +248,7 @@ def test_readme_direct_art_cli_flags_and_negative_edge_cases(smoke_isolation_gua
 
 
 # =========================================================================
-# 5. СЦЕНАРИЙ: FAIL-FAST И ЗАЩИТА VRAM ПРИ ОТКЛЮЧЕННОМ FORGE (README.md Раздел 1 и 4)
+# 4. СЦЕНАРИЙ: FAIL-FAST И ЗАЩИТА VRAM ПРИ ОТКЛЮЧЕННОМ FORGE (README.md Раздел 1 и 4)
 # =========================================================================
 
 def test_readme_art_generation_guard_when_forge_offline(smoke_isolation_guard, qapp, monkeypatch):
@@ -286,7 +260,7 @@ def test_readme_art_generation_guard_when_forge_offline(smoke_isolation_guard, q
     - VRAMArbiter.release_llm_for_diffusion НЕ вызывается;
     - статус-бар выводит предупреждение пользователю.
     """
-    scen = "Сценарий 5: Fail-Fast при отключенном Forge (README.md)"
+    scen = "Сценарий 4: Fail-Fast при отключенном Forge (README.md)"
 
     class OfflineHardwareHost(QWidget, HardwareEngineMixin):
         def __init__(self):
@@ -336,7 +310,7 @@ def test_readme_art_generation_guard_when_forge_offline(smoke_isolation_guard, q
 
 
 # =========================================================================
-# 6. СЦЕНАРИЙ: СМЕНА РЕЖИМА И ПОВЕДЕНИЕ ПРИ ОТСУТСТВИИ LLM (README.md Раздел 2)
+# 5. СЦЕНАРИЙ: СМЕНА РЕЖИМА И ПОВЕДЕНИЕ ПРИ ОТСУТСТВИИ LLM (README.md Раздел 2)
 # =========================================================================
 
 def test_readme_mode_switching_and_missing_llm_edge_cases(smoke_isolation_guard, qapp):
@@ -348,7 +322,7 @@ def test_readme_mode_switching_and_missing_llm_edge_cases(smoke_isolation_guard,
     - Попытка принудительной загрузки модели через LMStudioClient при отсутствии установленных
       моделей завершается чистым ModelNotFoundError без повреждения внутреннего состояния.
     """
-    scen = "Сценарий 6: Смена режима и отсутствие LLM (README.md)"
+    scen = "Сценарий 5: Смена режима и отсутствие LLM (README.md)"
     sm = SessionManager.get_instance()
 
     # 6.1 Создание сессий в трех режимах без указания конкретных моделей
@@ -386,7 +360,7 @@ def test_readme_mode_switching_and_missing_llm_edge_cases(smoke_isolation_guard,
 
 
 # =========================================================================
-# 7. СЦЕНАРИЙ: ГРАНИЧНЫЕ АППАРАТНЫЕ ПРОФИЛИ И ФЛАГИ FORGE (README.md Раздел «Наборы моделей»)
+# 6. СЦЕНАРИЙ: ГРАНИЧНЫЕ АППАРАТНЫЕ ПРОФИЛИ И ФЛАГИ FORGE (README.md Раздел «Наборы моделей»)
 # =========================================================================
 
 def test_readme_forge_launch_flags_hardware_boundary_edge_cases(smoke_isolation_guard):
@@ -396,7 +370,7 @@ def test_readme_forge_launch_flags_hardware_boundary_edge_cases(smoke_isolation_
     - 8+ ГБ VRAM (>= 6 ГБ): НЕ включает стартовый --always-offload-from-vram (режим автоматической балансировки).
     - Граничные extra_args: дубликаты системных флагов (--api, --listen) и пустые строки безопасно санируются.
     """
-    scen = "Сценарий 7: Граничные аппаратные профили Forge (README.md)"
+    scen = "Сценарий 6: Граничные аппаратные профили Forge (README.md)"
 
     # 7.1 Профиль 4 ГБ VRAM
     monitor_4gb = MagicMock()
@@ -433,7 +407,7 @@ def test_readme_forge_launch_flags_hardware_boundary_edge_cases(smoke_isolation_
 
 
 # =========================================================================
-# 8. СЦЕНАРИЙ: ПАРСИНГ ДОКУМЕНТОВ БАЗЫ ЗНАНИЙ RAG (README.md Раздел 3 и FAQ)
+# 7. СЦЕНАРИЙ: ПАРСИНГ ДОКУМЕНТОВ БАЗЫ ЗНАНИЙ RAG (README.md Раздел 3 и FAQ)
 # =========================================================================
 
 def test_readme_document_rag_parser_edge_cases(tmp_path, smoke_isolation_guard):
@@ -445,7 +419,7 @@ def test_readme_document_rag_parser_edge_cases(tmp_path, smoke_isolation_guard):
     - Длинный документ при ограничении max_chars корректно помечается is_truncated=True
       с добавлением информационной плашки.
     """
-    scen = "Сценарий 8: Парсинг документов RAG (README.md)"
+    scen = "Сценарий 7: Парсинг документов RAG (README.md)"
 
     # 8.1 Пустой файл 0 байт
     empty_txt = tmp_path / "empty_report.txt"

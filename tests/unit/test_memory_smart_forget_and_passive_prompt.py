@@ -166,8 +166,9 @@ def test_passive_memory_softened_prompt_contract():
     """
     # 1. Проверяем SYSTEM_PERSONA_TEMPLATE
     assert "только при прямом вопросе о них" not in SYSTEM_PERSONA_TEMPLATE
-    assert "органично помогают дать более точный" in SYSTEM_PERSONA_TEMPLATE
-    assert "не навязывай и не перечисляй их без повода" in SYSTEM_PERSONA_TEMPLATE
+    assert "опирайся на <UserInfo> и <PassiveMemory>" in SYSTEM_PERSONA_TEMPLATE
+    assert "когда это помогает дать точный ответ" in SYSTEM_PERSONA_TEMPLATE
+    assert "не перечисляй факты без повода" in SYSTEM_PERSONA_TEMPLATE
 
     # 2. Проверяем build_passive_memory
     facts = ["Пользователь интересуется танком Т-34"]

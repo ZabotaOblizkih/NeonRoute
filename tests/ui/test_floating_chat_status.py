@@ -89,15 +89,21 @@ def test_main_window_floating_status_no_chat_bubble_and_viewport_positioning(qap
         win.show()
         qapp.processEvents()
 
+        bar = win.bottom_status_bar
         assert win.floating_status is not None
         assert win.floating_status.parent() is win.scroll_area.viewport()
         assert win.floating_status.isVisible() is False
+        assert bar is not None
+        assert bar.center_status.isVisible() is False
 
-        # 1. Server state STARTING (ProcessManager format) shows floating "Загрузка модели..."
+        # 1. Server state STARTING (ProcessManager format) shows centered
+        # "Загрузка модели..." in the bottom status bar; the legacy floating
+        # overlay stays hidden.
         win._on_server_state_changed("STARTING", "Загрузка модели 'test.gguf'...")
         qapp.processEvents()
-        assert win.floating_status.isVisible() is True
-        assert win.floating_status.lbl_status.text() == "Загрузка модели..."
+        assert bar.center_status.isVisible() is True
+        assert bar.center_status_label.text() == "Загрузка модели..."
+        assert win.floating_status.isVisible() is False
 
         # 2. Task started while model is still loading keeps priority on model loading,
         # and does NOT insert TypingLoaderWidget bubble into chat_layout
@@ -112,30 +118,32 @@ def test_main_window_floating_status_no_chat_bubble_and_viewport_positioning(qap
         qapp.processEvents()
         assert win.typing_loader is None
         assert win.chat_layout.count() == initial_layout_count
-        assert win.floating_status.lbl_status.text() == "Загрузка модели..."
+        assert bar.center_status_label.text() == "Загрузка модели..."
+        assert bar.is_center_typing_active() is True
+        assert win.floating_status.isVisible() is False
 
         # 3. Server becomes READY -> transitions smoothly to "Элария думает..."
         win._on_server_state_changed("READY", "Модель test.gguf готова к работе.")
         qapp.processEvents()
-        assert win.floating_status.isVisible() is True
-        assert win.floating_status.lbl_status.text() == "Элария думает..."
+        assert bar.center_status.isVisible() is True
+        assert bar.center_status_label.text() == "Элария думает..."
+        assert win.floating_status.isVisible() is False
 
-        # Positioned inside bottom-left of viewport without overlapping centered scroll button
-        vp = win.scroll_area.viewport()
-        assert 0 <= win.floating_status.x() <= 30
-        assert win.floating_status.y() + win.floating_status.height() <= vp.height()
+        # Center indicator is mounted inside the bottom status bar.
+        assert bar.center_status.parent() is bar
 
         # 4. First streamed token immediately hides "Элария думает..." during streaming
         win._on_token_streamed("<think>Начинаю ответ")
         qapp.processEvents()
+        assert bar.center_status.isVisible() is False
+        assert bar.center_ring.aniGroup.state() == QAbstractAnimation.State.Stopped
         assert win.floating_status.isVisible() is False
-        assert win.floating_status.ring.aniGroup.state() == QAbstractAnimation.State.Stopped
 
         # 5. Removing typing loader remains idempotent
         win._remove_typing_loader()
         qapp.processEvents()
-        assert win.floating_status.isVisible() is False
-        assert win.floating_status.ring.aniGroup.state() == QAbstractAnimation.State.Stopped
+        assert bar.center_status.isVisible() is False
+        assert bar.center_ring.aniGroup.state() == QAbstractAnimation.State.Stopped
     finally:
         from services.sandbox_manager import SandboxManager
         from services.tool_engine import ToolEngine
