@@ -29,6 +29,12 @@ class WindowStateMixin:
             )
         else:
             self._bg_render_cache = None
+        panel = getattr(self, "input_panel", None)
+        if panel is not None and hasattr(panel, "apply_adaptive_palette"):
+            try:
+                panel.apply_adaptive_palette(active_pix)
+            except Exception:
+                logger.debug("Failed to apply adaptive palette to input_panel", exc_info=True)
 
     def paintEvent(self, event):
         if hasattr(super(), "paintEvent"):

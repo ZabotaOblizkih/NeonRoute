@@ -63,7 +63,19 @@ class HardwareEngineMixin:
     # 1. Мониторинг здоровья серверов и телеметрия VRAM/RAM
     # -------------------------------------------------------------------------
     def _set_floating_model_loading(self, active: bool, text: str = "Загрузка модели..."):
+        bar = getattr(self, "bottom_status_bar", None)
         floating = getattr(self, "floating_status", None)
+        if bar is not None and hasattr(bar, "set_center_status"):
+            try:
+                bar.set_center_status(active, text)
+            except RuntimeError:
+                pass
+            if floating is not None and hasattr(floating, "set_model_loading"):
+                try:
+                    floating.set_model_loading(False)
+                except RuntimeError:
+                    pass
+            return
         if floating is not None and hasattr(floating, "set_model_loading"):
             try:
                 floating.set_model_loading(active, text)

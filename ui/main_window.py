@@ -1319,7 +1319,12 @@ class MainWindow(
 
     def _show_emoji_picker(self):
         picker = EmojiPickerMenu(target_input=self.input_box, parent=self)
-        picker.show_above_widget(self.btn_emoji)
+        anchor = self.btn_emoji
+        if anchor is None or not anchor.isVisible():
+            panel = getattr(self, "input_panel", None)
+            if panel is not None and hasattr(panel, "btn_plus"):
+                anchor = panel.btn_plus
+        picker.show_above_widget(anchor)
 
     def _select_attachment(self):
         files, _ = QFileDialog.getOpenFileNames(

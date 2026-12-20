@@ -52,9 +52,9 @@ class FloatingChatStatusWidget(QWidget):
         self.capsule.setObjectName("FloatingChatStatusCapsule")
         self.capsule.setStyleSheet("""
             QFrame#FloatingChatStatusCapsule {
-                background-color: rgba(14, 19, 31, 0.56);
-                border: 1px solid rgba(148, 163, 184, 0.16);
-                border-radius: 15px;
+                background-color: rgba(14, 19, 31, 0.36);
+                border: none;
+                border-radius: 14px;
             }
         """)
 

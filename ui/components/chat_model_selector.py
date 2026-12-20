@@ -257,6 +257,9 @@ class ChatModelPillButton(QFrame):
         self._base_tooltip: str = ""
         self._full_model_name: str = "Модель режима"
         self._state: ChatModelViewState = ChatModelViewState()
+        self._accent_color: str = "#6366F1"
+        self._text_primary: str = "#F8FAFC"
+        self._text_secondary: str = "#94A3B8"
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(9, 0, 7, 0)
@@ -274,7 +277,7 @@ class ChatModelPillButton(QFrame):
         self._thinking_badge.setVisible(False)
         self._layout.addWidget(self._thinking_badge, stretch=0)
 
-        self._chevron_lbl = QLabel("⌃", self)
+        self._chevron_lbl = QLabel("⌄", self)
         self._chevron_lbl.setObjectName("ChatModelPillChevron")
         self._chevron_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._layout.addWidget(self._chevron_lbl, stretch=0)
@@ -283,9 +286,15 @@ class ChatModelPillButton(QFrame):
         self._apply_style()
         self.set_state(self._state)
 
+    def apply_palette(self, palette: dict) -> None:
+        self._accent_color = str(palette.get("accent", "#6366F1"))
+        self._text_primary = str(palette.get("text_primary", "#F8FAFC"))
+        self._text_secondary = str(palette.get("text_secondary", "#94A3B8"))
+        self._apply_style()
+
     def set_open(self, is_open: bool) -> None:
         self._is_open = bool(is_open)
-        self._chevron_lbl.setText("⌄" if self._is_open else "⌃")
+        self._chevron_lbl.setText("⌃" if self._is_open else "⌄")
         self._apply_style()
 
     def set_busy(self, is_busy: bool) -> None:
@@ -382,15 +391,20 @@ class ChatModelPillButton(QFrame):
 
     def _apply_style(self) -> None:
         if self._is_busy:
-            bg = "rgba(255, 255, 255, 0.03)"
-            bg_hover = "rgba(255, 255, 255, 0.03)"
-            text_color = "#64748B"
-            chevron_color = "#64748B"
+            bg = "transparent"
+            bg_hover = "transparent"
+            text_color = _hex_to_rgba(self._text_secondary, 0.55)
+            chevron_color = _hex_to_rgba(self._text_secondary, 0.50)
+        elif self._is_open:
+            bg = _hex_to_rgba(self._accent_color, 0.16)
+            bg_hover = _hex_to_rgba(self._accent_color, 0.22)
+            text_color = self._text_primary
+            chevron_color = self._accent_color
         else:
-            bg = "rgba(0, 240, 255, 0.14)" if self._is_open else "rgba(255, 255, 255, 0.05)"
-            bg_hover = "rgba(0, 240, 255, 0.20)" if self._is_open else "rgba(255, 255, 255, 0.10)"
-            text_color = "#F8FAFC" if self._is_open else "#CBD5E1"
-            chevron_color = "#00F0FF" if self._is_open else "#94A3B8"
+            bg = "transparent"
+            bg_hover = _hex_to_rgba(self._text_primary, 0.08)
+            text_color = self._text_secondary
+            chevron_color = _hex_to_rgba(self._text_secondary, 0.85)
 
         self.setStyleSheet(f"""
             QFrame#ChatModelPillButton {{

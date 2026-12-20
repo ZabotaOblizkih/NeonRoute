@@ -18,7 +18,7 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QAbstractAnimation, QEvent, QPoint, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QApplication,
@@ -39,6 +39,7 @@ from qfluentwidgets import (
     Flyout,
     FlyoutAnimationType,
     FlyoutViewBase,
+    IndeterminateProgressRing,
     InfoLevel,
     PillPushButton,
     ProgressBar,
@@ -1419,6 +1420,37 @@ class BottomStatusBar(QWidget):
 
         layout.addStretch(1)
 
+        # Center Fluent inline activity indicator (e.g. "Загрузка модели...")
+        self.center_status = QWidget(self)
+        self.center_status.setObjectName("BottomBarCenterStatus")
+        self.center_status.setStyleSheet("background: transparent; border: none;")
+        center_layout = QHBoxLayout(self.center_status)
+        center_layout.setContentsMargins(6, 0, 6, 0)
+        center_layout.setSpacing(6)
+        center_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        self.center_ring = IndeterminateProgressRing(self.center_status, start=False)
+        self.center_ring.setFixedSize(13, 13)
+        self.center_ring.setStrokeWidth(2)
+        self.center_ring.setCustomBarColor(QColor("#38BDF8"), QColor("#00F0FF"))
+        center_layout.addWidget(self.center_ring, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.center_status_label = QLabel("", self.center_status)
+        self.center_status_label.setObjectName("BottomBarCenterStatusLabel")
+        self.center_status_label.setStyleSheet(
+            "color: #CBD5E1; "
+            "font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; "
+            "font-size: 11px; "
+            "font-weight: 500; "
+            "background: transparent; "
+            "border: none;"
+        )
+        center_layout.addWidget(self.center_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.center_status.setVisible(False)
+        layout.addWidget(self.center_status, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        layout.addStretch(1)
+
         self.service_cluster = QWidget(self)
         svc_layout = QHBoxLayout(self.service_cluster)
         svc_layout.setContentsMargins(0, 0, 0, 0)
@@ -1498,11 +1530,33 @@ class BottomStatusBar(QWidget):
         super().resizeEvent(event)
         self._apply_responsive_mode()
 
+    def set_center_status(self, active: bool, text: str = "Загрузка модели...") -> None:
+        """Show or hide the centered Fluent spinner indicator inside the bottom status bar."""
+        if not hasattr(self, "center_status") or self.center_status is None:
+            return
+        if active:
+            clean = re.sub(r"[\.\s]+$", "", str(text or "").strip())
+            display = f"{clean}..." if clean else "Загрузка модели..."
+            self.center_status_label.setText(display)
+            self.center_status.setVisible(True)
+            if self.isVisible() and self.center_ring.aniGroup.state() != QAbstractAnimation.State.Running:
+                self.center_ring.start()
+        else:
+            if self.center_ring.aniGroup.state() == QAbstractAnimation.State.Running:
+                self.center_ring.stop()
+            self.center_status_label.setText("")
+            self.center_status.setVisible(False)
+
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
+        if hasattr(self, "center_status") and self.center_status.isVisible():
+            if self.center_ring.aniGroup.state() != QAbstractAnimation.State.Running:
+                self.center_ring.start()
         self._apply_responsive_mode()
 
     def hideEvent(self, event):  # noqa: N802
+        if hasattr(self, "center_ring") and self.center_ring.aniGroup.state() == QAbstractAnimation.State.Running:
+            self.center_ring.stop()
         self._popovers.close()
         self._popovers.clear_toggle_guard()
         super().hideEvent(event)

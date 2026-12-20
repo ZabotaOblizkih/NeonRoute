@@ -7,22 +7,25 @@ Modernized with QFluentWidgets components under Agentrules.md.
 
 from pathlib import Path
 from typing import List, Optional, TYPE_CHECKING
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QCursor, QColor
+from PyQt6.QtCore import Qt, pyqtSignal, QSize, QPoint
+from PyQt6.QtGui import QCursor, QColor, QAction
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QWidget, QGraphicsDropShadowEffect
+    QPushButton, QWidget
 )
 from qfluentwidgets import (
     TransparentToolButton,
     FluentIcon as FIF,
+    RoundMenu,
     ToolTipFilter,
     ToolTipPosition,
 )
+from ui.common.palette_utils import extract_adaptive_palette
 from ui.components.input_box import ChatInputBox
 from ui.components.chat_model_selector import (
     ChatModelPopover,
     ChatModelViewState,
+    _hex_to_rgba,
 )
 
 if TYPE_CHECKING:
@@ -39,42 +42,73 @@ class ChatInputPanel(QFrame):
         self.attached_files: List[Path] = []
         self._model_popover: Optional[ChatModelPopover] = None
         self._chat_model_state: ChatModelViewState = ChatModelViewState.build_preview_state(window)
+        self._is_recording: bool = False
+        self._palette: dict = extract_adaptive_palette(self._resolve_window_bg_pixmap())
         self.setObjectName("InputAreaContainer")
-        self._setup_style()
         self._setup_ui()
+        self._setup_style()
+
+    def _resolve_window_bg_pixmap(self):
+        win = self.window
+        if win is None:
+            return None
+        pix = getattr(win, "_session_bg_pixmap", None)
+        if pix is not None and not pix.isNull():
+            return pix
+        pix = getattr(win, "background_pixmap", None)
+        if pix is not None and not pix.isNull():
+            return pix
+        return None
+
+    def apply_adaptive_palette(self, pixmap=None) -> None:
+        """Update composer card and controls to harmonize with the current background."""
+        self._palette = extract_adaptive_palette(pixmap)
+        self._setup_style()
+        if hasattr(self, "input_box") and self.input_box is not None:
+            self.input_box.apply_palette(self._palette)
+        if hasattr(self, "model_selector_btn") and self.model_selector_btn is not None:
+            self.model_selector_btn.apply_palette(self._palette)
 
     def _setup_style(self):
-        self.setStyleSheet("""
-            QFrame#InputAreaContainer {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(16, 22, 36, 0.72), stop:1 rgba(10, 14, 22, 0.82));
-                border: 1px solid rgba(255, 255, 255, 0.10);
-                border-bottom: 2px solid rgba(0, 0, 0, 0.55);
-                border-radius: 14px;
+        pal = self._palette or extract_adaptive_palette(None)
+        card_bg = _hex_to_rgba(pal.get("bg", "#161B26"), 0.80)
+        card_border = _hex_to_rgba(pal.get("card_border", "#334155"), 0.55)
+        plus_bg = _hex_to_rgba(pal.get("card", "#21293B"), 0.85)
+        plus_hover = _hex_to_rgba(pal.get("card_hover", "#273144"), 0.96)
+        plus_press = _hex_to_rgba(pal.get("accent", "#6366F1"), 0.25)
+        text_primary = pal.get("text_primary", "#F8FAFC")
+
+        self.setStyleSheet(f"""
+            QFrame#InputAreaContainer {{
+                background-color: {card_bg};
+                border: 1px solid {card_border};
+                border-radius: 18px;
                 margin: 0px 14px 12px 14px;
-            }
-            TransparentToolButton#AttachButton,
-            TransparentToolButton#MicButton,
-            TransparentToolButton#EmojiButton {
-                border-radius: 9px;
-                border: 1px solid transparent;
-            }
-            TransparentToolButton#AttachButton:hover,
-            TransparentToolButton#MicButton:hover,
-            TransparentToolButton#EmojiButton:hover {
-                background-color: rgba(0, 240, 255, 0.12);
-                border: 1px solid rgba(0, 240, 255, 0.35);
-            }
-            TransparentToolButton#AttachButton:pressed,
-            TransparentToolButton#MicButton:pressed,
-            TransparentToolButton#EmojiButton:pressed {
-                background-color: rgba(0, 240, 255, 0.22);
-                border: 1px solid #00F0FF;
-            }
+            }}
         """)
+
+        if hasattr(self, "btn_plus") and self.btn_plus is not None:
+            self.btn_plus.setIcon(FIF.ADD.colored(QColor(text_primary), QColor(text_primary)))
+            self.btn_plus.setToolTip("Вложения и эмодзи")
+            self.btn_plus.setStyleSheet(f"""
+                TransparentToolButton#PlusMenuButton {{
+                    background-color: {plus_bg};
+                    border: none;
+                    border-radius: 15px;
+                }}
+                TransparentToolButton#PlusMenuButton:hover {{
+                    background-color: {plus_hover};
+                    border: none;
+                }}
+                TransparentToolButton#PlusMenuButton:pressed {{
+                    background-color: {plus_press};
+                    border: none;
+                }}
+            """)
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(6)
 
         # 1. Attachments Chips Container
@@ -85,82 +119,103 @@ class ChatInputPanel(QFrame):
         self.attachments_container.setVisible(False)
         layout.addWidget(self.attachments_container)
 
-        # 2. Main Input Row
-        edit_row = QHBoxLayout()
-        edit_row.setSpacing(6)
-        edit_row.setContentsMargins(0, 0, 0, 0)
-
-        # Attach button
+        # 2. Hidden proxy buttons kept alive for external bindings & recording signals
         attach_icon = getattr(FIF, "ATTACH", getattr(FIF, "DOCUMENT", FIF.PIN))
         self.btn_attach = TransparentToolButton(attach_icon, self)
         self.btn_attach.setObjectName("AttachButton")
         self.btn_attach.setToolTip("Прикрепить файл или изображение")
         self.btn_attach.setFixedSize(34, 34)
-        self.btn_attach.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_attach.installEventFilter(
-            ToolTipFilter(self.btn_attach, showDelay=300, position=ToolTipPosition.TOP)
-        )
         self.btn_attach.clicked.connect(self.window._select_attachment)
-        edit_row.addWidget(self.btn_attach, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.btn_attach.hide()
 
-        # Mic (voice input) button
         self.btn_mic = TransparentToolButton(FIF.MICROPHONE, self)
         self.btn_mic.setObjectName("MicButton")
         self.btn_mic.setToolTip("Голосовой ввод (Faster-Whisper)")
         self.btn_mic.setFixedSize(34, 34)
-        self.btn_mic.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_mic.installEventFilter(
-            ToolTipFilter(self.btn_mic, showDelay=300, position=ToolTipPosition.TOP)
-        )
         self.btn_mic.clicked.connect(self.window._toggle_voice_input)
+        self.btn_mic.hide()
 
         # Intercept setText to support STT recording indicator ("🔴" / "🎙️") seamlessly
         orig_mic_setText = self.btn_mic.setText
 
         def _mic_setText(text: str):
-            if text == "🔴":
-                self.btn_mic.setStyleSheet("""
-                    TransparentToolButton#MicButton {
-                        background-color: rgba(255, 0, 127, 0.28);
-                        border: 1px solid #FF007F;
-                        border-radius: 9px;
-                    }
-                """)
-            else:
-                self.btn_mic.setStyleSheet("")
-                self.btn_mic.setIcon(FIF.MICROPHONE)
+            self._is_recording = (text == "🔴")
+            if hasattr(self, "input_box") and self.input_box is not None:
+                self.input_box.set_recording(self._is_recording)
             orig_mic_setText(text)
 
         self.btn_mic.setText = _mic_setText
-        edit_row.addWidget(self.btn_mic, alignment=Qt.AlignmentFlag.AlignBottom)
 
-        # Emoji button
         emoji_icon = getattr(FIF, "EMOJI_TAB_SYM", getattr(FIF, "EMOJI_TAB_SYMBOLS", FIF.CHAT))
         self.btn_emoji = TransparentToolButton(emoji_icon, self)
         self.btn_emoji.setObjectName("EmojiButton")
         self.btn_emoji.setToolTip("Вставить эмодзи")
         self.btn_emoji.setFixedSize(34, 34)
-        self.btn_emoji.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_emoji.installEventFilter(
-            ToolTipFilter(self.btn_emoji, showDelay=300, position=ToolTipPosition.TOP)
-        )
         self.btn_emoji.clicked.connect(self.window._show_emoji_picker)
-        edit_row.addWidget(self.btn_emoji, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.btn_emoji.hide()
 
-        # Chat input text box
+        # 3. Top Row: Full-width seamless input field
         self.input_box = ChatInputBox(self)
+        self.input_box.set_toolbar_mode(True)
+        self.input_box.apply_palette(self._palette)
         self.input_box.send_requested.connect(self.window._on_send_clicked)
         self.input_box.stop_requested.connect(self.window._on_stop_clicked)
+        self.input_box.voice_requested.connect(self.btn_mic.click)
         self.input_box.image_pasted.connect(self.window._on_image_pasted)
         self.input_box.files_dropped.connect(self.window._on_files_dropped)
-        edit_row.addWidget(self.input_box, stretch=1)
+        layout.addWidget(self.input_box)
 
-        # Per-chat model & thinking selector pill inside input box left of send button
+        # 4. Bottom Toolbar Row: [+]   ...   [Model v] [↑]
+        toolbar_row = QHBoxLayout()
+        toolbar_row.setContentsMargins(2, 0, 0, 0)
+        toolbar_row.setSpacing(6)
+        self._toolbar_row = toolbar_row
+
+        self.btn_plus = TransparentToolButton(FIF.ADD, self)
+        self.btn_plus.setObjectName("PlusMenuButton")
+        self.btn_plus.setFixedSize(30, 30)
+        self.btn_plus.setIconSize(QSize(14, 14))
+        self.btn_plus.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_plus.installEventFilter(
+            ToolTipFilter(self.btn_plus, showDelay=300, position=ToolTipPosition.TOP)
+        )
+        self.btn_plus.clicked.connect(self._show_plus_menu)
+        toolbar_row.addWidget(self.btn_plus, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        toolbar_row.addStretch(1)
+
+        # Per-chat model & thinking selector pill moved to bottom toolbar left of send button
         self.model_selector_btn = self.input_box.model_pill
+        self.model_selector_btn.setParent(self)
         self.model_selector_btn.set_state(self._chat_model_state)
+        self.model_selector_btn.apply_palette(self._palette)
         self.model_selector_btn.clicked.connect(self._toggle_model_popover)
+        toolbar_row.addWidget(self.model_selector_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        layout.addLayout(edit_row)
+        # Circular send/stop action button moved to far right of bottom toolbar
+        action_btn = self.input_box.action_btn
+        action_btn.setParent(self)
+        action_btn.show()
+        toolbar_row.addWidget(action_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        layout.addLayout(toolbar_row)
+
+    def _show_plus_menu(self) -> None:
+        menu = RoundMenu(parent=self)
+        attach_icon = getattr(FIF, "ATTACH", getattr(FIF, "DOCUMENT", FIF.PIN))
+        emoji_icon = getattr(FIF, "EMOJI_TAB_SYM", getattr(FIF, "EMOJI_TAB_SYMBOLS", FIF.CHAT))
+
+        act_attach = QAction(attach_icon.icon(), "Прикрепить файл", menu)
+        act_attach.triggered.connect(self.btn_attach.click)
+        menu.addAction(act_attach)
+
+        act_emoji = QAction(emoji_icon.icon(), "Эмодзи", menu)
+        act_emoji.triggered.connect(self.btn_emoji.click)
+        menu.addAction(act_emoji)
+
+        anchor = self.btn_plus.mapToGlobal(QPoint(0, 0))
+        menu_h = menu.sizeHint().height()
+        menu.exec(QPoint(anchor.x(), max(0, anchor.y() - menu_h - 6)))
 
     # --- Per-Chat Model & Thinking Selector Scaffold ---
     def set_busy(self, is_busy: bool) -> None:

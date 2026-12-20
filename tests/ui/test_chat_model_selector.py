@@ -188,14 +188,17 @@ def test_chat_input_panel_scaffold_preserves_input_box_and_does_not_mutate_confi
     qapp.processEvents()
 
     try:
-        # Pill sits inside ChatInputBox to the left of action_btn, and viewportMargins guard both
+        # Pill and action_btn sit in the bottom toolbar row of ChatInputPanel below full-width ChatInputBox
         pill = panel.model_selector_btn
         box = panel.input_box
-        assert pill.parentWidget() is box
+        assert pill.parentWidget() is panel
+        assert box.action_btn.parentWidget() is panel
+        assert panel.btn_plus.isVisible()
+        assert panel.btn_plus.x() + panel.btn_plus.width() <= pill.x()
         assert pill.x() + pill.width() <= box.action_btn.x()
-        margins = box.viewportMargins()
-        assert margins.left() == 12
-        assert margins.right() >= (box.width() - pill.x())
+        assert not panel.btn_attach.isVisible()
+        assert not panel.btn_mic.isVisible()
+        assert not panel.btn_emoji.isVisible()
         assert box.min_height == 42
         assert box.max_height == 250
 
