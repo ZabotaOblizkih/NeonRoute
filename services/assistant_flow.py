@@ -357,10 +357,20 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
                         }
                     )
             elif status in ("offline", "timeout", "error"):
-                label = "Интернет недоступен" if status in ("offline", "timeout") else "Ошибка поиска"
+                error_code = str(payload.get("error") or "").strip().upper()
+                if status in ("offline", "timeout"):
+                    label = "Интернет недоступен"
+                elif error_code in ("HTTP_202", "HTTP_429"):
+                    label = "Поиск ограничен"
+                else:
+                    label = "Ошибка поиска"
                 if label not in web_status_seen:
                     web_status_seen.add(label)
                     detail = str(payload.get("message") or payload.get("error") or status).strip()[:200]
+                    if error_code == "HTTP_202" and "огранич" not in detail.lower() and "заблок" not in detail.lower():
+                        detail = "Поисковый провайдер ограничил или заблокировал запрос (HTTP 202)."
+                    elif error_code == "HTTP_429" and "лимит" not in detail.lower():
+                        detail = "Превышен лимит запросов к поисковому провайдеру (HTTP 429)."
                     sources.append(
                         {
                             "kind": "web_status",

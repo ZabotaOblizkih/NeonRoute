@@ -1447,6 +1447,10 @@ class BottomStatusBar(QWidget):
         )
         center_layout.addWidget(self.center_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
         self.center_status.setVisible(False)
+        self._center_model_loading = False
+        self._center_model_text = ""
+        self._center_typing = False
+        self._center_typing_text = ""
         layout.addWidget(self.center_status, 0, Qt.AlignmentFlag.AlignVCenter)
 
         layout.addStretch(1)
@@ -1531,12 +1535,42 @@ class BottomStatusBar(QWidget):
         self._apply_responsive_mode()
 
     def set_center_status(self, active: bool, text: str = "Загрузка модели...") -> None:
-        """Show or hide the centered Fluent spinner indicator inside the bottom status bar."""
-        if not hasattr(self, "center_status") or self.center_status is None:
-            return
+        """Show or hide the centered Fluent model-loading indicator inside the bottom status bar."""
+        self._center_model_loading = bool(active)
         if active:
             clean = re.sub(r"[\.\s]+$", "", str(text or "").strip())
-            display = f"{clean}..." if clean else "Загрузка модели..."
+            self._center_model_text = f"{clean}..." if clean else "Загрузка модели..."
+        else:
+            self._center_model_text = ""
+        self._sync_center_status()
+
+    def set_center_typing(self, active: bool, text: str = "Элария думает...") -> None:
+        """Show or hide the centered Fluent thinking/typing indicator inside the bottom status bar."""
+        self._center_typing = bool(active)
+        if active:
+            clean = re.sub(r"[\.\s]+$", "", str(text or "").strip())
+            self._center_typing_text = f"{clean}..." if clean else "Элария думает..."
+        else:
+            self._center_typing_text = ""
+        self._sync_center_status()
+
+    def is_center_typing_active(self) -> bool:
+        return bool(getattr(self, "_center_typing", False))
+
+    def _sync_center_status(self) -> None:
+        if not hasattr(self, "center_status") or self.center_status is None:
+            return
+        if getattr(self, "_center_model_loading", False):
+            display = self._center_model_text or "Загрузка модели..."
+            should_show = True
+        elif getattr(self, "_center_typing", False):
+            display = self._center_typing_text or "Элария думает..."
+            should_show = True
+        else:
+            display = ""
+            should_show = False
+
+        if should_show:
             self.center_status_label.setText(display)
             self.center_status.setVisible(True)
             if self.isVisible() and self.center_ring.aniGroup.state() != QAbstractAnimation.State.Running:

@@ -104,3 +104,86 @@ def test_abort_event_stops_search(monkeypatch):
         WebSearchClient().search("hello", abort_event=abort_event)
 
     assert called == []
+
+
+def test_http_202_falls_back_to_ddg_lite(monkeypatch, caplog):
+    lite_html = (
+        '<table><tr><td><a class="result-link" href="https://example.org/lite">Lite Result</a></td></tr>'
+        '<tr><td class="result-snippet">Lite snippet</td></tr></table>'
+    )
+    calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        calls.append(url)
+        if "html.duckduckgo.com" in url:
+            return _Response(202, "bot challenge")
+        return _Response(200, lite_html)
+
+    monkeypatch.setattr("services.web_search.requests.get", fake_get)
+
+    with caplog.at_level("INFO", logger="NeonRoute.WebSearch"):
+        result = WebSearchClient(provider="auto", searxng_url="").search("neonroute")
+
+    assert result["status"] == "ok"
+    assert result["provider"] == "duckduckgo_lite"
+    assert result["results"] == [
+        {
+            "title": "Lite Result",
+            "url": "https://example.org/lite",
+            "snippet": "Lite snippet",
+        }
+    ]
+    assert len(calls) == 2
+    assert any("HTTP_202" in rec.message for rec in caplog.records)
+    assert any("fallback duckduckgo -> duckduckgo_lite" in rec.message for rec in caplog.records)
+
+
+def test_http_202_falls_back_to_searxng_when_configured(monkeypatch):
+    class _JsonResponse(_Response):
+        def json(self):
+            return {
+                "results": [
+                    {
+                        "title": "SearXNG Hit",
+                        "url": "https://searx.example/hit",
+                        "content": "From SearXNG",
+                    }
+                ]
+            }
+
+    calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        calls.append((url, params))
+        if "html.duckduckgo.com" in url:
+            return _Response(202, "rate limited")
+        return _JsonResponse(200, "")
+
+    monkeypatch.setattr("services.web_search.requests.get", fake_get)
+
+    result = WebSearchClient(
+        provider="auto",
+        searxng_url="https://searx.local/search",
+    ).search("neonroute")
+
+    assert result["status"] == "ok"
+    assert result["provider"] == "searxng"
+    assert result["results"][0]["title"] == "SearXNG Hit"
+    assert calls[1][0] == "https://searx.local/search"
+    assert calls[1][1]["format"] == "json"
+
+
+def test_http_202_all_providers_returns_clear_message(monkeypatch, caplog):
+    monkeypatch.setattr(
+        "services.web_search.requests.get",
+        lambda *a, **k: _Response(202, "challenge"),
+    )
+
+    with caplog.at_level("WARNING", logger="NeonRoute.WebSearch"):
+        result = WebSearchClient(provider="auto", searxng_url="").search("neonroute")
+
+    assert result["status"] == "error"
+    assert result["error"] == "HTTP_202"
+    assert "HTTP 202" in result["message"]
+    assert "ограничил" in result["message"]
+    assert any("HTTP_202" in rec.message for rec in caplog.records)

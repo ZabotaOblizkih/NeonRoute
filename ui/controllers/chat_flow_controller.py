@@ -1467,7 +1467,7 @@ class ChatFlowControllerMixin:
         if not isinstance(metadata, dict):
             metadata = {}
         task_type = getattr(task, "task_type", None)
-        return task_type == "llm" or bool(metadata.get("is_ephemeral_doc"))
+        return task_type in ("llm", "image", "scene_art", "scene_background") or bool(metadata.get("is_ephemeral_doc"))
 
     def _on_task_finished(self, task_id: str, result: any):
         self._remove_typing_loader()

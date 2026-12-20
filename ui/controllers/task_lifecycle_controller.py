@@ -510,17 +510,32 @@ class TaskLifecycleMixin:
             # Не показываем индикатор внизу вьюпорта, так как статус отображается прямо на кнопке-чипе сообщения!
             return
 
+        bar = getattr(self, "bottom_status_bar", None)
         floating_status = getattr(self, "floating_status", None)
+        if bar is not None and hasattr(bar, "set_center_typing"):
+            bar.set_center_typing(True, action_text)
+            if floating_status is not None and hasattr(floating_status, "clear_typing"):
+                floating_status.clear_typing()
+            return
         if floating_status is not None and hasattr(floating_status, "set_typing"):
             floating_status.set_typing(True, action_text)
 
     def _has_active_typing_loader(self) -> bool:
         if getattr(self, "typing_loader", None) is not None:
             return True
+        bar = getattr(self, "bottom_status_bar", None)
+        if bar is not None and hasattr(bar, "is_center_typing_active") and bar.is_center_typing_active():
+            return True
         floating = getattr(self, "floating_status", None)
         return bool(floating is not None and getattr(floating, "is_typing_active", False))
 
     def _remove_typing_loader(self):
+        bar = getattr(self, "bottom_status_bar", None)
+        if bar is not None and hasattr(bar, "set_center_typing"):
+            try:
+                bar.set_center_typing(False)
+            except RuntimeError:
+                pass
         floating_status = getattr(self, "floating_status", None)
         if floating_status is not None and hasattr(floating_status, "clear_typing"):
             try:

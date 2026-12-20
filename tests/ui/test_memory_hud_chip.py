@@ -193,6 +193,32 @@ def test_build_tool_trace_sources_web_dedup_overflow_and_safety():
     assert status_chips[0]["label"] == "Интернет недоступен"
 
 
+def test_build_tool_trace_sources_http_202_label_and_tooltip():
+    import json
+    from services.assistant_flow import _build_tool_trace_sources
+
+    trace = [
+        {
+            "role": "tool",
+            "name": "web_search",
+            "content": json.dumps(
+                {
+                    "status": "error",
+                    "error": "HTTP_202",
+                    "message": "provider returned HTTP 202",
+                }
+            ),
+        }
+    ]
+
+    sources = _build_tool_trace_sources(trace)
+    assert len(sources) == 1
+    assert sources[0]["kind"] == "web_status"
+    assert sources[0]["label"] == "Поиск ограничен"
+    assert "HTTP 202" in sources[0]["snippet"]
+    assert "ограничил" in sources[0]["snippet"]
+
+
 def test_build_tool_trace_sources_pc_reminder_and_invalid_inputs():
     import json
     from services.assistant_flow import _build_tool_trace_sources

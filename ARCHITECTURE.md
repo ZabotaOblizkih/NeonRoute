@@ -1,10 +1,10 @@
 # Техническая спецификация архитектуры NeonRoute
 
-> **Версия системы**: NeonRoute v0.9.8-beta  
-> **Целевая платформа**: Windows 10/11 x64, Python 3.10+, PyQt6, QFramelessWindow, QFluentWidgets, FastAPI (Mobile Gateway)  
+> **Версия системы**: NeonRoute v1.0.1.3-beta  
+> **Целевая платформа**: Windows 10/11 x64, Python 3.10+, PyQt6, QFramelessWindow, QFluentWidgets, FastAPI (Mobile Gateway), Node.js 24+ и автономный CLI `@deepseek-ai/dsh 0.3.0-rc.3` (DSH)  
 > **Аппаратный профиль**: 8 ГБ VRAM (NVIDIA GeForce RTX 4060 / RTX 5050 Laptop GPU / 16 ГБ RAM)  
-> **Метрики кодовой базы**: 358 файлов Python (включая 112 тестовых модулей в `tests/`), ~135 000 строк кода  
-> **Статус верификации**: 1131 passed, 1 xfailed (документированный краевой кейс `README.md` в `test_readme_user_edge_cases_smoke.py`), ~128 с на полном прогоне `pytest -q` (100% Pass Rate)
+> **Метрики кодовой базы**: 451 файл Python (включая 169 тестовых модулей в `tests/`), ~193 000 строк кода  
+> **Статус верификации**: результаты последнего полного прогона `pytest -q` и регрессий по DSH/инструментам Ассистента фиксируются в `hotfix.md` (разделы за 2026-12-19 и 2026-12-20).
 
 ---
 
@@ -20,8 +20,9 @@
 6. **Раздельные слоты ADetailer**: Промпты лица (`face_slot`) и рук (`hand_slot`) изолированы в `VisualIntent` и `ArtDirector`. Неиспользуемые слоты получают маркер `[SKIP]` -> `ad_model = "None"`.
 7. **Детерминизм геометрии кадра**: Явный флаг `--ar` напрямую задает разрешение холста без эвристики `has_human`. ADetailer отвязан от геометрии (`force_ad: True` во всех бакетах).
 8. **Чистые миксины UI и модальная безопасность**: Контроллеры в `ui/controllers/` — чистые Python-классы без наследования от `QObject`/`QWidget`. Фоновые `QThread` создаются с `parent=None` и очищаются при закрытии. **Правило создания новых модальных окон**: все новые модальные диалоги обязаны наследоваться от `IsolatedFramelessDialog` (`ui/common/isolated_frameless_dialog.py`, база `FramelessDialog`) с собственным `FluentTitleBar` (запрет прямого наследования `FramelessDialog` с передачей `parent=MainWindow` и запрет вложенных `MaskDialogBase`/`MessageBoxBase` поверх других модальных окон). `IsolatedFramelessDialog` инициализирует Qt с `parent=None` и `Qt.WindowModality.ApplicationModal` (логический родитель доступен через `self.logical_parent()` / `self._parent_ref`, без привязки Win32 owner HWND `GWLP_HWNDPARENT`), что предотвращает рассинхрон DWM-композиции главного `FramelessMainWindow` с Mica при сворачивании/разворачивании. Открытие модалок из превью баблов выполняется асинхронно через `QTimer.singleShot(0, ...)`, а при закрытии через `reject()`/`accept()`/`finally` гарантированно сбрасываются все `overrideCursor` и вызывается `unsetCursor()`.
-9. **Контракты Инженера (`interface_spec`)**: Режим `strict_contract=True` (Hard Contract) применяется только при наличии `verification_script` (TDD). Для самодостаточных GUI/CLI/игр (`strict_contract=False`) действует Structural Blueprint без принуждения к процедурным оберткам.
-10. **CWD-независимость, потокобезопасный конфиг и Zero-Fsync**: Запись JSON выполняется атомарно через `atomic_write_json` (`os.replace`), динамический путь к конфигу разрешается через `get_config_path()`, операции `ConfigManager` (`load_config`, `save_config`, `update_setting`) защищены реентрантным мьютексом `threading.RLock()` от гонок `Read-Modify-Write` между UI и фоновыми потоками, а сессии пишутся в SQLite WAL (`data/memory.db`) с зеркалированием.
+9. **CWD-независимость, потокобезопасный конфиг и Zero-Fsync**: Запись JSON выполняется атомарно через `atomic_write_json` (`os.replace`), динамический путь к конфигу разрешается через `get_config_path()`, операции `ConfigManager` (`load_config`, `save_config`, `update_setting`) защищены реентрантным мьютексом `threading.RLock()` от гонок `Read-Modify-Write` между UI и фоновыми потоками, а сессии пишутся в SQLite WAL (`data/memory.db`) с зеркалированием.
+10. **Граница DSH-рантайма**: в десктопном режиме «Инженер» агентный цикл, системный промпт, инструменты, права и ограничения принадлежат штатному автономному CLI `@deepseek-ai/dsh` (совместимая версия `0.3.0-rc.*`, эталон `0.3.0-rc.3`). NeonRoute не дублирует agent-loop и не подменяет инструменты DSH: он владеет только моделью, сессией/сэмплированием, рабочей директорией, изолированным профилем, жизненным циклом процесса, loopback-шлюзом модели и UI-мостом событий. Все LLM-вызовы DSH обязаны проходить через `DshModelGateway` (токен-защищённый loopback SSE) и `LMStudioClient.stream_agent_completion`, сохраняя арбитраж VRAM, контекст и облачную маршрутизацию NeonRoute.
+11. **Опциональный и ограниченный tool loop Ассистента**: нативный вызов инструментов включается флагом `assistant_tools_enabled` (по умолчанию `False`). При включённом флаге инструменты передаются только как OpenAI-совместимые `tools`-схемы, никогда не добавляются в статический `messages[0]`, а цикл ограничен `max_tool_steps` (по умолчанию 2 шага, затем принудительный финальный ответ без `tools`). Read-only инструменты кэшируются в рамках хода, мутирующие — нет; группы `assistant(tool_calls) + tool` сохраняются атомарно; внешние read-only инструменты обязаны иметь тайм-ауты, лимиты выдачи, SSRF/scope-валидацию и редактируемый аудит без сырых путей, запросов и секретов.
 
 ---
 
@@ -35,6 +36,8 @@
 4. **Гибридный RAG и ассоциативная память**: трехконтурный гибридный поиск (Контур 1: BM25 с сохранением term frequency; Контур 2: плотные эмбеддинги FastEmbed ONNX `paraphrase-multilingual-MiniLM-L12-v2` с L2-нормализацией и fallback на `BuiltinDenseVectorizer`; Контур 3: Weighted Normalized RRF) и долговременная память на базе SQLite WAL и оптимизированного LanceDB.
 5. **Headless Mobile Gateway (`mobile_server`)**: асинхронный REST/SSE шлюз на базе FastAPI для взаимодействия с мобильными клиентами через локальную сеть или VPN (Tailscale) с единой очередью инференса.
 6. **Отложенная сборка контекста (Deferred Context Assembly Runner)**: перенос ресурсоемкого поиска по базе знаний и памяти из UI-потока в рабочий поток очереди задач, снижающий латентность отправки сообщений до $< 0.2$ мс.
+7. **Автономный агентный рантайм DSH («Инженер»)**: десктопный режим «Инженер» исполняется во внешнем CLI `@deepseek-ai/dsh` (Node.js, профиль `sdk`), который общается с NeonRoute по официальному JSON-RPC SDK через stdio, а LLM-запросы получает через локальный токен-защищённый OpenAI-совместимый шлюз `DshModelGateway`, прокидывающий `messages`/`tools` без трансформации в `LMStudioClient.stream_agent_completion`.
+8. **Нативный tool loop Ассистента**: опциональный ограниченный цикл function calling (`set_reminder`, `inspect_pc`, `web_search`, `get_weather`, `search_in_files`, `manage_reminders`, `fetch_webpage`) с read-only кэшем на ход, контекстным бюджетом tool-схем, аудитом без утечки секретов и русскоязычными Fluent-плашками источников в бабле ответа.
 
 ### Аппаратный манифест 8 ГБ VRAM
 
@@ -55,6 +58,8 @@
 | **Мобильный шлюз (BFF)** | FastAPI, Uvicorn, Server-Sent Events (SSE), Pydantic v2, CORS Middleware |
 | **Хранение данных** | SQLite 3 (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`), LanceDB (`table.optimize()`), Zero-Fsync JSON-зеркала |
 | **Сетевые контракты** | FastAPI / Uvicorn (Mobile BFF Gateway REST + Server-Sent Events), Gradio/Automatic1111 REST API, HTTP Keep-Alive |
+| **Агентный рантайм «Инженера»** | Node.js 24+, `@deepseek-ai/dsh 0.3.0-rc.3` (профиль `sdk`, JSON-RPC SDK через stdio), локальный loopback-шлюз FastAPI/SSE с Bearer-токеном |
+| **Инструменты Ассистента** | OpenAI-совместимый function calling, `services/tool_specs.py` + `ToolEngine`, DuckDuckGo/SearXNG, Open-Meteo, HTMLParser, SSRF/scope-guard |
 | **Управление ОС и процессами** | Win32 API (`kernel32.dll`: Windows Job Objects `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000`, дескрипторы скрытых процессов `CREATE_NO_WINDOW`) |
 | **Контроль качества** | Pytest, pytest-mock, pytest-cov, Headless GUI Smoke Harness, AST CodeValidator, SubstanceGuard (948 тестов) |
 
@@ -71,10 +76,10 @@ flowchart TD
     subgraph UI ["Presentation Layer (ui/)"]
         MW["MainWindow (Frameless, 3-Column Splitter)"]
         UI_CTX["UIContext (SSOT State & Turn Lifecycle)"]
-        CTRL["13 Controllers / Mixins (Clean Python Classes)"]
+        CTRL["14 Controllers / Mixins (Clean Python Classes)"]
         PRES["Dedicated Presenters (ReminderController, HeaderStateController)"]
-        COMP["UI Components & Widgets (23 виджета)"]
-        DLG["Modal Dialogs (29 окон, Lazy Loaded via PEP 562)"]
+        COMP["UI Components & Widgets (30 модулей)"]
+        DLG["Modal Dialogs (32 модуля, Lazy Loaded via PEP 562)"]
     end
 
     subgraph MOB ["Mobile Gateway Layer (mobile_server/)"]
@@ -89,8 +94,10 @@ flowchart TD
         LB["LayerBudgeter (GGUF & Topology)"]
         TQ["TaskQueueWorker (Single Worker, Priority Queue)"]
         DEF["Deferred RAG Runners (Assistant & RP)"]
+        DSH["DshAgentRuntime (JSON-RPC over stdio) + DshModelGateway (loopback SSE)"]
+        AT["Assistant Tool Loop (bounded, abortable, per-turn cache)"]
         AD["ArtDirector Engine (Directives, --neg, Hand Anchor)"]
-        ENG["SubagentEngineer & TDD (SandboxGuard, AST)"]
+        ENG["Legacy SubagentEngineer & TDD (SandboxGuard, AST)"]
         RAG["KnowledgeManager & HybridSearch (BM25 TF + FastEmbed ONNX)"]
         MEM["MemoryDB (SQLite WAL + LanceDB table.optimize)"]
         MC["ModeCoordinator (FSM Transitions)"]
@@ -105,6 +112,8 @@ flowchart TD
     subgraph EXT ["External AI Backends & OS"]
         LLAMA["llama-server.exe / LM Studio (SSE, reasoning_content)"]
         FORGE["SD WebUI Forge (Gradio REST, FP8 E4M3FN, ADetailer)"]
+        DSHPROC["@deepseek-ai/dsh CLI (Node.js, SDK profile)"]
+        WEB["DuckDuckGo/SearXNG, Open-Meteo, public web pages"]
         OS_KERNEL["Windows Kernel (Job Object, NTFS, NVML)"]
         SQLITE["SQLite WAL (data/memory.db)"]
     end
@@ -115,7 +124,11 @@ flowchart TD
     CTRL --> COMP
     CTRL --> DLG
     CTRL --> DEF
+    CTRL --> DSH
+    CTRL --> AT
     DEF --> TQ
+    DSH --> DSHPROC
+    AT --> WEB
 
     FASTAPI --> ROUTERS
     ROUTERS --> DEPS
@@ -130,6 +143,7 @@ flowchart TD
     PM --> FL
     PM --> LLAMA
     PM --> FORGE
+    DSH --> LLAMA
 ```
 
 1. **Core Domain (`core/`)**:
@@ -145,7 +159,9 @@ flowchart TD
    - `services/lm_studio.py`: клиент LLM инференса с поддержкой SSE-стриминга, Keep-Alive, парсинга DeepSeek-R1 `reasoning_content`, фильтрацией технического плейсхолдера `default` и перехватом HTTP 400 (Jinja/ролевые конфликты).
    - `services/art_director/`: подсистема режиссуры кадра (резолвинг стилей, LoRA, нативный флаг `--neg`, Hand Anchor Protocol, матрица флагов `--ar`, геометрия кадра, политика оффлоада).
    - `services/task_queue.py`: приоритетная однопоточная очередь инференса (`max_workers=1`, уровни `HIGH=0`, `NORMAL=10`, `LOW=20`) с поддержкой Deferred Context Assembly.
-   - `services/subagent_engineer.py`, `services/engineer_tdd.py`, `services/tool_engine.py`, `services/sandbox_manager.py`: изолированная песочница и двухфазный TDD-пайплайн.
+   - `services/dsh_agent_runtime.py`, `services/dsh_model_gateway.py`, `services/dsh_tool_event_normalizer.py`, `services/tool_presentation.py`: активный агентный рантайм «Инженера» на `@deepseek-ai/dsh`, loopback-шлюз модели, нормализация tool-событий и единый реестр представления DSH-инструментов в UI.
+   - `services/assistant_flow.py`, `services/tool_specs.py`, `services/tool_engine.py`, `services/tool_audit.py`, `services/web_search.py`, `services/weather_service.py`, `services/webpage_fetcher.py`, `services/pc_inspector.py`: ограниченный нативный tool loop Ассистента, SSOT-реестр инструментов, диспетчеризация, read-only поиск/погода/веб и аудит без утечки секретов.
+   - `services/subagent_engineer.py`, `services/engineer_tdd.py`, `services/sandbox_manager.py`: legacy-конвейер «Инженера» и изолированная песочница (в десктопе инженерный маршрут делегирован DSH, legacy сохранён для совместимости и тестов).
    - `services/knowledge_manager.py`, `services/hybrid_search.py`, `services/memory_db.py`: гибридный поиск RAG (BM25 TF + FastEmbed ONNX + RRF + непрерывность соседних чанков) и двухконтурная память с `LanceDB.table.optimize()`.
    - `services/mode_coordinator.py`: конечный автомат переключения режимов (Ассистент, Ролевой чат, Инженер).
 3. **Headless Mobile Gateway (`mobile_server/`)**:
@@ -155,10 +171,10 @@ flowchart TD
    - `mobile_server/routes/`: асинхронные эндпоинты генерации (`art.py`), чата, отмены и SSE-стриминга (`chat.py`), управления сессиями и `PATCH`-метаданных (`sessions.py`), персонажей (`characters.py`), телеметрии VRAM и управления LLM-моделью (`system.py`), статических медиа (`media.py`).
 4. **Presentation Layer (`ui/`)**:
    - `ui/main_window.py`: главное окно с 3-колоночным сплиттером (`SidebarWidget` | `MainContent` | `WorkspaceInspectorWidget`), интегрированное с `UIContext`.
-   - `ui/controllers/`: 13 специализированных миксинов контроллеров без прямого наследования от `QObject`, включая отложенные раннеры контекста и кинематику скролла в `ChatFlowControllerMixin`.
+   - `ui/controllers/`: 14 специализированных миксинов контроллеров без прямого наследования от `QObject`, включая отложенные раннеры контекста, кинематику скролла в `ChatFlowControllerMixin` и мост событий DSH в `DshEngineerControllerMixin`.
    - Выделенные контроллеры/презентеры: `ReminderController` с явным жизненным циклом `cleanup()` и `HeaderStateController` для шапки и прогресса Forge.
-   - `ui/components/`: 23 графических виджета ввода, баблов сообщений, статуса, шапки с кинематографической глубиной, сглаженных аватаров, инспектора песочницы, 16K спойлеров рассуждений `<think>`.
-   - `ui/dialogs/`: 29 модальных диалогов с ленивой загрузкой через PEP 562 (включая `MobileServerDialog`, `DependencyDialog`, `ModelSamplingDialog`, `ForgeSettingsDialog`).
+   - `ui/components/`: 30 модулей графических виджетов ввода, баблов сообщений, статуса, шапки с кинематографической глубиной, сглаженных аватаров, инспектора песочницы, 16K спойлеров рассуждений `<think>`; `KnowledgeHUDWidget`/`KnowledgeSourceChip` отображают русскоязычные Fluent-плашки источников инструментов Ассистента.
+   - `ui/dialogs/`: 32 модуля модальных диалогов с ленивой загрузкой через PEP 562 (включая `DshUserQuestionDialog`, `MobileServerDialog`, `DependencyDialog`, `ModelSamplingDialog`, `ForgeSettingsDialog`).
 5. **Configuration & Utilities (`config.py`, `utils/`)**:
    - `config.py`: единый источник правды (SSOT) путей, лимитов памяти, профилей режимов, динамический метод `get_forge_models_dir()`, независимость от рабочего каталога (CWD-independence).
    - `utils/`: `concurrency.py` (адаптивные лимиты потоков и неблокирующий расчёт задержки стартового прогрева), `system_monitor.py` (NVML/psutil), `health_checker.py` (сокетный опрос без блокировок), `file_utils.py` (атомарная запись `atomic_write_json`), `config_manager.py`.
@@ -180,6 +196,7 @@ NeonRoute/
 ├── README.md                            # Документация пользователя, быстрый старт, режимы LLM/Forge и CLI
 ├── config.py                            # Единый источник правды (SSOT): пути, лимиты VRAM, get_forge_models_dir()
 ├── main.py                              # Точка входа: QApplication, setup_environment_and_logging, exception handler
+├── bin/dsh/                             # Автономный CLI @deepseek-ai/dsh (node_modules, lib/bin.js); ставится download_dsh.py
 ├── run_mobile_server.py                 # Точка входа Headless Mobile Gateway Server (FastAPI на порту 8000)
 ├── server_config.ini                    # Пользовательская конфигурация путей [PATHS] (forge_root_dir, forge_path)
 │
@@ -216,7 +233,7 @@ NeonRoute/
 │   ├── __init__.py                      # Инициализация пакета services
 │   ├── art_director_config.py           # Загрузка/сохранение data/art_director_models.json
 │   ├── asset_validator.py               # Динамический каскадный аудит Forge, чекпоинтов SD, LoRA, ADetailer и ESRGAN
-│   ├── assistant_flow.py                # Пошаговый пайплайн Ассистента
+│   ├── assistant_flow.py                # Пошаговый пайплайн Ассистента, run_assistant_tool_loop, per-turn кэш и trace инструментов
 │   ├── assistant_prompt_builder.py      # Сборщик промпта Эларии, resolve_gallery_target_profile, директивы SD 1.5/SDXL (thigh-up, HAND ANCHOR, --self, --neg)
 │   ├── bug_report_service.py            # Изолированный сервис баг-репортов: санитизация путей/секретов, сбор окружения, сборка и отправка отчёта
 │   ├── card_translator.py               # Пошаговый переводчик карточек с CJK Quality Gate
@@ -227,15 +244,18 @@ NeonRoute/
 │   ├── context_window_builder.py        # Сборщик контекста LLM, «Три якоря», Sliding CoT, проброс selected_forge_checkpoint
 │   ├── direct_command_parser.py         # Парсер CLI-параметров прямого рендера (!арт / !art)
 │   ├── document_parser.py               # Универсальный CPU-парсер документов (.pdf, .docx, .xlsx, .pptx, etc.) и format_markdown_table
-│   ├── engineer_context.py              # Сбор файлового контекста, детерминированная нормализация форматов по границам слов (_resolve_interactive_loop_format)
-│   ├── engineer_diagnostics.py          # Очистка стектрейсов, стабильный отпечаток ошибок extract_error_fingerprint, экспертные рецепты Tkinter/Pygame
-│   ├── engineer_parser.py               # Отказоустойчивый парсер инструментов и Markdown (python:file, **file.py**, lookahead write_file)
-│   ├── engineer_planner.py              # Фаза «Архитектор»: 3-уровневая AST-локализация узлов >250 строк, фиксация ручного скилла
-│   ├── engineer_prompts.py              # Мета-промпты Архитектора, Инженера и RCA (запрет оборванных локальных импортов)
-│   ├── engineer_review.py               # Ветка статического аудита, Git Diff и чекпоинтов
-│   ├── engineer_skill_router.py         # Векторный роутер 5 архетипов на CPU (FastEmbed), контракт точки входа 'main' и правила монолитности
-│   ├── engineer_stream.py               # Потоковый парсинг токенов LLM (CodeStreamExtractor)
-│   ├── engineer_tdd.py                  # Code-First TDD пайплайн (защита эталонных тестов, детектор зацикливания TEST_FAIL, worker_temp=0.20)
+│   ├── dsh_agent_runtime.py             # DshAgentRuntime: автономный CLI @deepseek-ai/dsh, SDK-профиль, JSON-RPC over stdio, агрегация телеметрии хода
+│   ├── dsh_model_gateway.py             # Loopback OpenAI-совместимый шлюз DSH -> LMStudioClient.stream_agent_completion (Bearer, SSE)
+│   ├── dsh_tool_event_normalizer.py     # Нормализация tool/call и tool/result DSH в NormalizedToolEvent для UI и телеметрии
+│   ├── engineer_context.py              # [Legacy/общий] Сбор файлового контекста и нормализация форматов для SubagentEngineer; detect_document_intent используется в маршрутизации Ассистента
+│   ├── engineer_diagnostics.py          # [Legacy] Очистка стектрейсов, extract_error_fingerprint и рецепты Tkinter/Pygame для TDD-конвейера
+│   ├── engineer_parser.py               # [Legacy] Парсер инструментов и Markdown SubagentEngineer (python:file, **file.py**, lookahead write_file)
+│   ├── engineer_planner.py              # [Legacy] Фаза «Архитектор» SubagentEngineer: AST-локализация и interface_spec
+│   ├── engineer_prompts.py              # [Legacy/общий] Мета-промпты Архитектора, Инженера и RCA; get_engineer_system_prompt востребован legacy-совместимостью и мобильным контекстом
+│   ├── engineer_review.py               # [Legacy] Ветка статического аудита, Git Diff и чекпоинтов SubagentEngineer
+│   ├── engineer_skill_router.py         # [Legacy] Векторный роутер скиллов SubagentEngineer; DSH использует собственные скиллы и инструменты
+│   ├── engineer_stream.py               # [Legacy] Потоковый парсинг токенов LLM (CodeStreamExtractor) для SubagentEngineer
+│   ├── engineer_tdd.py                  # [Legacy] Code-First TDD пайплайн SubagentEngineer (не используется DSH-рантаймом)
 │   ├── entity_mapper.py                 # Детерминированный конвертер кириллических сущностей в теги SD 1.5
 │   ├── environment_doctor.py            # Аудит окружения и фоновая установка пакетов через PipInstallWorker (--default-timeout 60 --retries 3)
 │   ├── file_generator.py                # Генератор стилизованных документов Excel (.xlsx) и Word (.docx)
@@ -254,13 +274,14 @@ NeonRoute/
 │   ├── macro_engine.py                  # Парсер макросов {{user}}, {{char}}, {{random: ...}}, {{roll: XdY+Z}}
 │   ├── markdown_chunker.py              # Структурный нарезчик Markdown с защитой целостности кодовых блоков
 │   ├── memory_consolidator.py           # Фоновый консолидатор портрета пользователя в простое (MemoryConsolidator)
-│   ├── memory_db.py                     # Хранилище памяти: SQLite WAL (версионирование слотов + user_dossier) + LanceDB + BM25 RRF
+│   ├── memory_db.py                     # Хранилище памяти: SQLite WAL (версионирование слотов + user_dossier) + LanceDB + BM25 RRF; manage_reminders/delete_reminder и Smart Forget guard
 │   ├── memory_extractor.py              # Асинхронный экстрактор фактов (id_slot=None, stream=True) и CPU-трекер стиля речи
 │   ├── minor_safety.py                  # Детектор несовершеннолетних персонажей и фильтр безопасности
 │   ├── mode_coordinator.py              # Конечный автомат режимов (Teardown -> Switch -> Boot -> Mount)
 │   ├── model_catalog_service.py         # Каскадный резолвер параметров (GitHub -> data/model_presets_catalog.json -> Civitai -> Fallback), единый парсер meta, нормализация и [AutoFill:<id>] трассировка
 │   ├── model_router.py                  # Гибридный роутер моделей Арт-директора (триггеры + FastEmbed, reset_instance, изоляция таймера)
 │   ├── patch_engine.py                  # Хирургический PatchApplier и SelfHealingEngine
+│   ├── pc_inspector.py                  # Read-only inspect_pc и search_in_files в фиксированных scope-алиасах (workspace/docs/downloads/desktop)
 │   ├── process_manager.py               # Оркестратор процессов: llama-server, Forge (resolve_forge_startup_flags), L4+L7, thread isolation
 │   ├── regex_filter.py                  # Очистка тегов <think>, спецтокенов, нормализация тире
 │   ├── roleplay_flow_controller.py      # Контроллер диалогового цикла RP: run_roleplay_inference_deferred, SSOT-парсинг флагов арта
@@ -272,24 +293,30 @@ NeonRoute/
 │   ├── rp_scene_updater.py              # Транзакционное применение изменений сцены к cast_data
 │   ├── rpg_parser.py                    # SSOT-парсер РП-тегов (RPGContentParser, RPGBundle) для десктопа и mobile_server
 │   ├── sandbox_guard.py                 # Периметр безопасности рантайма: sys.addaudithook, блокировка сети
-│   ├── sandbox_manager.py               # Менеджер песочницы: изоляция проектов, Headless GUI Smoke Harness
+│   ├── sandbox_manager.py               # Менеджер песочницы: изоляция проектов, Assistant scope-корни, Headless GUI Smoke Harness
 │   ├── sandbox_runner.py                # Изолированный раннер пользовательских скриптов
 │   ├── search_tokenizer.py              # Токенизатор для BM25 со стеммингом Портера RU/EN
 │   ├── server_config.py                 # 3-уровневый каскад ServerConfigResolver (llama-server, CUDA, GGUF)
 │   ├── session_manager.py               # Управление сессиями диалогов (SQLite WAL + Zero-fsync JSON mirror)
 │   ├── skill_router.py                  # Роутер микро-скиллов Ассистента (7 базовых + custom)
 │   ├── stt_service.py                   # Сервис голосового ввода (Faster-Whisper stub)
-│   ├── subagent_engineer.py             # Автономный субагент «Инженер»: двухфазный цикл, разделение температур (architect/worker=0.20), анти-ступор (0.20->0.50), SubstanceGuard
+│   ├── subagent_engineer.py             # [Legacy] Субагент «Инженер» до перехода на DSH: двухфазный цикл, TDD, SubstanceGuard; не вызывается десктопным UI
 │   ├── task_queue.py                    # Однопоточная приоритетная очередь задач (TaskQueueWorker)
 │   ├── tavern_models.py                 # Модели CharacterCard и LoreEntry: 11 архетипов, пол, POV
 │   ├── tavern_parser.py                 # Парсер карточек Tavern V1/V2/CCv3 и Chub (JSON/PNG/WebP)
 │   ├── thought_stream_parser.py         # Потоковый FSM тегов <think> с 16K буфером и reasoning_content
 │   ├── token_budget_manager.py          # Оценка токенов BPE, светофор карточек и 2-контурный бюджет
-│   ├── tool_engine.py                   # Диспетчер инструментов песочницы (write_file, patch_file, run_pytest)
+│   ├── tool_audit.py                    # Централизованный redacted-аудит вызовов инструментов (хэши параметров/результата, safe error code)
+│   ├── tool_engine.py                   # Диспетчер инструментов: песочница (write_file, patch_file, run_pytest) и Assistant-инструменты (inspect_pc, web_search, get_weather, search_in_files, manage_reminders, fetch_webpage, set_reminder)
 │   ├── tool_parser.py                   # Парсер тегов <TOOL:...> с поддержкой SEARCH/REPLACE
+│   ├── tool_presentation.py             # SSOT представления DSH-инструментов: русские заголовки, icon_key, статусы, ToolStepView, legacy v1->v2
+│   ├── tool_specs.py                    # SSOT-реестр TOOL_SPECS, права по режимам, OpenAI-схемы и безопасные JSON-парсеры аргументов Assistant
 │   ├── tts_service.py                   # Клиент синтеза речи F5-TTS на CPU с резервным WAV-генератором
 │   ├── user_profile_manager.py          # Менеджер профилей пользователя и кэша приветствий карточек
 │   ├── vision_utils.py                  # LANCZOS-сжатие изображений в base64 для Vision-моделей
+│   ├── weather_service.py               # Read-only погода и прогноз 1-3 дня через Open-Meteo (без API-ключей, safe error codes)
+│   ├── web_search.py                    # Read-only веб-поиск: DuckDuckGo HTML -> SearXNG (опционально) -> DDG Lite, per-turn кэш
+│   ├── webpage_fetcher.py               # Read-only загрузка public http/https HTML/plain -> текст с SSRF- и redirect-guard
 │   ├── vram_arbiter.py                  # Централизованный арбитр видеопамяти (GPUOwner, идемпотентные выгрузки)
 │   ├── workspace_launcher.py            # Интерактивный запуск скриптов в отдельном окне cmd.exe /k
 │   │
@@ -308,16 +335,18 @@ NeonRoute/
 │   ├── __init__.py                      # Инициализация пакета ui
 │   ├── main_window.py                   # Главное окно MainWindow (3-колоночный сплиттер, UIContext)
 │   ├── models_manager_dialog.py         # Модульный пульт управления моделями Forge, Civitai AutoFill, FP8
-│   ├── engineer_skills_dialog.py        # Центр управления знаниями инженера (Skills Hub)
+│   ├── engineer_skills_dialog.py        # [Legacy] Skills Hub EngineerSkillRouter (SubagentEngineer); DSH-рантайм его скиллы не использует
 │   ├── log_console.py                   # Live-консоль логов (QtLogHandler, кольцевой буфер на 2000 записей)
 │   ├── styles.py                        # Глобальная таблица стилей NEON_THEME_QSS
 │   │
 │   ├── common/                          # Общие утилиты и контекст UI
 │   │   ├── __init__.py                  # Инициализация пакета common
+│   │   ├── elided_label.py              # Elided* подписи с elision для Fluent-карточек и спойлеров DSH
 │   │   ├── icon_utils.py                # Утилиты векторных иконок Fluent
 │   │   ├── isolated_frameless_dialog.py # IsolatedFramelessDialog: базовый модальный диалог без Win32 owner-связи (parent=None + ApplicationModal)
 │   │   ├── spinbox_utils.py             # Синхронизация геометрии QLineEdit (sync_spinbox_lineedit_geometry)
 │   │   ├── toast_helper.py              # Централизованный хелпер показа плашек InfoBar (show_toast, TOP_RIGHT)
+│   │   ├── tool_icons.py                # Безопасное преобразование icon_key DSH-инструмента в FluentIcon (fallback DEVELOPER_TOOLS)
 │   │   └── ui_context.py                # UIContext: Single Source of Truth состояния интерфейса
 │   │
 │   ├── builders/                        # Строители интерфейсных элементов
@@ -325,13 +354,14 @@ NeonRoute/
 │   │   ├── chat_bubble_builder.py       # Построитель баблов чата
 │   │   └── menu_builder.py              # MenuBuilder, ClickOnlyMenuBar
 │   │
-│   ├── controllers/                     # 13 чистых Python-миксинов и контроллеров MainWindow
+│   ├── controllers/                     # 14 чистых Python-миксинов и контроллеров MainWindow
 │   │   ├── __init__.py                  # Инициализация пакета controllers
-│   │   ├── assistant_flow_controller.py # run_assistant_inference_deferred, проброс selected_forge_checkpoint, арт-проход (--self)
+│   │   ├── assistant_flow_controller.py # run_assistant_inference_deferred, tool trace/HUD-плашки, проброс selected_forge_checkpoint, арт-проход (--self)
 │   │   ├── avatar_controller.py         # Синхронизация аватаров, меню скиллов, вызов диалогов
 │   │   ├── chat_flow_controller.py      # Диспетчеризация ввода, кинематика скролла, стрим 28 FPS
 │   │   ├── dialog_controller.py         # Управление модальными окнами настроек, базы знаний, экспорта
-│   │   ├── engineer_controller.py       # Маршрутизация задач в SubagentEngineer, инспектор песочницы
+│   │   ├── dsh_engineer_controller.py   # UI-мост DSH: dispatch-поток, событие-контроллер, approval/user-question, шаги, deliverables, история и отмена
+│   │   ├── engineer_controller.py       # Режим «Инженер»: активация, выбор модели режима, legacy-алиасы (dispatch перенаправлен в DSH), инспектор
 │   │   ├── hardware_engine.py           # Управление процессами LLM/Forge, автотюн KV, guard VRAM thrashing
 │   │   ├── header_controller.py         # HeaderStateController: реактивный контроллер шапки чата и Forge
 │   │   ├── reminder_controller.py       # ReminderController: пуллинг напоминаний, cleanup() жизненного цикла
@@ -341,7 +371,7 @@ NeonRoute/
 │   │   ├── task_lifecycle_controller.py # Маршрутизация задач в очередь, перехват команд памяти
 │   │   └── window_state_controller.py   # Кэширование фона главного окна и полный экран (F11)
 │   │
-│   ├── dialogs/                         # 31 модальное диалоговое окно приложения (Lazy Loaded via PEP 562)
+│   ├── dialogs/                         # 32 модуля модальных диалогов (Lazy Loaded via PEP 562)
 │   │   ├── __init__.py                  # Реэкспорт диалогов через PEP 562
 │   │   ├── about_dialog.py              # Окно «О программе», лицензии, системная информация
 │   │   ├── anchor_viewer_dialog.py      # Инспектор активных системных якорей и промптов
@@ -358,7 +388,8 @@ NeonRoute/
 │   │   ├── civitai_lora_dialog.py       # Браузер и загрузчик LoRA-адаптеров с Civitai API
 │   │   ├── clean_cache_dialog.py        # Очиститель кэша Forge, логов, превью и LanceDB
 │   │   ├── dependency_dialog.py         # Менеджер внешних пакетов и утилит окружения (cb_dont_show)
-│   │   ├── engineer_settings_dialog.py  # Настройки субагента «Инженер»: лимиты итераций, тайм-ауты
+│   │   ├── dsh_user_question_dialog.py  # IsolatedFramelessDialog ответа на структурированные user-question запросы DSH
+│   │   ├── engineer_settings_dialog.py  # Выбор постоянных GGUF-моделей по режимам (алиас ModeModelSettingsDialog), не настройки legacy-субагента
 │   │   ├── forge_onboarding_dialog.py   # Однократный онбординг SD WebUI Forge при первом запуске
 │   │   ├── forge_settings_dialog.py     # Настройки SD Forge: пути, лаунчер, FP8, авто-арт, патчер и игнорирование
 │   │   ├── gallery/                     # Модули расширенной галереи
@@ -381,7 +412,7 @@ NeonRoute/
 │   │   ├── updates_dialog.py            # Проверка целостности, 3-way анализ и выборочное обновление с GitHub Releases
 │   │   └── user_settings_dialog.py      # Профили пользователя («О себе» + «Знания о вас») и игровые персоны
 │   │
-│   ├── components/                      # 23 специализированных графических компонента
+│   ├── components/                      # 30 модулей специализированных графических компонентов
 │   │   ├── __init__.py                  # Инициализация пакета components
 │   │   ├── assistant_chat_bubble.py     # Бабл ассистента с видоискателем арт-генерации (28 FPS)
 │   │   ├── audio_player.py              # Встроенный аудиоплеер озвучки F5-TTS
@@ -396,7 +427,7 @@ NeonRoute/
 │   │   ├── chat_header_widget.py        # Шапка диалога (выровнена с 32px FluentTitleBar, статус модели, выбор чекпоинта Forge)
 │   │   ├── chat_input_panel.py          # Нижняя парящая капсула ввода с чипами вложений
 │   │   ├── chat_list_item.py            # Элемент списка сессий в минималистичном сайдбаре
-│   │   ├── chat_message_widget.py       # KnowledgeHUDWidget (прозрачный FlowLayout) и капсулы KnowledgeSourceChip (память/документы)
+│   │   ├── chat_message_widget.py       # KnowledgeHUDWidget (прозрачный FlowLayout) и капсулы KnowledgeSourceChip (память/документы/веб/ПК/погода/напоминания)
 │   │   ├── chat_stream_widget.py        # Виджет потокового вывода токенов с мягким скроллом
 │   │   ├── emoji_picker.py              # Всплывающая панель эмодзи
 │   │   ├── file_card.py                 # Карточка прикрепленного документа / файла
@@ -423,6 +454,10 @@ NeonRoute/
 │   │   ├── widgets.py                   # Карточки, SamplingSpinBox/DoubleSpinBox (белый текст, Compact), пресеты, ячейки
 │   │   └── workers.py                   # Фоновые воркеры QThread, сканирование Forge/Civitai, FP8 квантование, изоляция потоков
 │   │
+│   ├── widgets/                         # Самостоятельные виджеты приложения
+│   │   ├── __init__.py                  # Инициализация пакета widgets
+│   │   └── engineer_task_card.py        # Карточка Инженера: шаги инструментов, спойлеры мыслей, diff/консоль, DeliverableFilesWidget
+│   │
 │   └── workers/                         # Фоновые воркеры интерфейса
 │       ├── __init__.py                  # Инициализация пакета workers
 │       ├── bug_report_worker.py         # Фоновый QThread отправки отчёта об ошибке на Cloudflare Worker
@@ -446,8 +481,9 @@ NeonRoute/
 │   ├── build_model_catalog.py           # Детерминированный генератор и merger версионированного каталога data/model_presets_catalog.json (вызывается в build_release.bat)
 │   ├── build_release.py                 # Автоматический конвейер релизной сборки (AST-аудит, Quality Gate, release_manifest.json, ZIP, ISCC Setup.exe, GitHub Releases)
 │   ├── download_llama_server.py         # CLI-утилита загрузки и распаковки бинарников llama-server с верификацией версии и ETA
+│   ├── download_dsh.py                  # Установщик @deepseek-ai/dsh в bin/dsh (--if-missing, --target-dir, --version, --skip-dsh)
 │   ├── download_voice_models.py         # CLI-утилита загрузки Silero TTS v5, Whisper ASR и портативного FFmpeg с ETA
-│   ├── setup_environment.py             # Единый CLI-оркестратор установки (deps/llama/voice) для install.bat и Setup.exe (progress/done/pid-файлы, install_state.json)
+│   ├── setup_environment.py             # Единый CLI-оркестратор установки (deps/llama/voice/dsh) для install.bat и Setup.exe (progress/done/pid-файлы, install_state.json)
 │   ├── forge_neonroute.patch            # Эталонный git diff патча ядра Forge 2.0 (free-vram, VRAM offload, config=None)
 │   └── patch_forge.py                   # CLI-утилита инспекции, авто-бэкапа, применения и отката патчей Forge
 │
@@ -455,17 +491,19 @@ NeonRoute/
 │   ├── apply_hotfix.bat                 # Пакетный лаунчер в 1 клик с поиском рантайма Python и chcp 65001
 │   └── hotfix_llama_v098.py             # Скрипт бэкапа, патчинга кода, докачки CUDA DLL и проверки устройств
 │
-└── tests/                               # Пирамида тестирования (112 модулей, 1100 passed, 1 xfailed, ~86 с)
+└── tests/                               # Пирамида тестирования (169 тестовых модулей)
     ├── conftest.py                      # Airgap-фикстуры (_apply_airgap_paths, fast_test_guards, check_sandbox_state_leak)
     │
-    ├── integration/                     # 5 сьютов интеграционных тестов безопасности, шлюза, TDD и отказоустойчивости
+    ├── integration/                     # 7 сьютов интеграционных тестов безопасности, шлюза, DSH, TDD и отказоустойчивости
+    │   ├── test_dsh_agent_runtime.py    # DSH-рантайм: per-session модель/thinking/sampling, JSON-RPC, tool-цикл, отмена, телеметрия
+    │   ├── test_dsh_model_gateway.py    # Loopback-шлюз: Bearer-авторизация, stream-only, проброс tools/SSE, abort и wait_for_idle
     │   ├── test_e2e_fault_tolerance.py  # Сквозная отказоустойчивость с реальными LMStudioClient/ForgeClient и обрывами SSE
-    │   ├── test_engineer_tdd_pipeline.py# Интеграция CodeFirstTDDPipeline: Red->Green, лимит зацикливания, защита путей
+    │   ├── test_engineer_tdd_pipeline.py# [Legacy] Интеграция CodeFirstTDDPipeline: Red->Green, лимит зацикливания, защита путей
     │   ├── test_mobile_server_gateway.py# Комплексный аудит эндпоинтов мобильного шлюза (REST, SSE, media, системные снимки)
     │   ├── test_sandbox_security.py     # Периметр SandboxGuard: изоляция Temp, обход pytest-, симлинки, тайм-ауты, хуки
     │   └── test_vram_arbitrage_flow.py  # Сквозное переключение VRAMArbiter между LLM и Diffusion, идемпотентность выгрузок
     │
-    ├── smoke/                           # 16 сьютов сквозного смоук-тестирования компонентов и профилей
+    ├── smoke/                           # 17 сьютов сквозного смоук-тестирования компонентов и профилей
     │   ├── __init__.py                  # Инициализация пакета smoke
     │   ├── conftest.py                  # Изоляция смоук-сьюта (smoke_isolation_guard, assert_diag)
     │   ├── test_adetailer_prompt_passthrough_smoke.py # Проброс основного позитива/негатива в слоты ADetailer
@@ -474,7 +512,7 @@ NeonRoute/
     │   ├── test_clean_pc_startup_smoke.py # Холодный старт на чистом ПК без Forge (отсутствие модальных блокировок)
     │   ├── test_core_lifecycle_e2e_smoke.py # Жизненный цикл ядра, MainWindow и фоновых сервисов
     │   ├── test_dialog_sync_smoke.py    # Синхронизация при закрытии ModelsManagerDialog через reject()
-    │   ├── test_engineer_e2e_smoke.py   # Жизненный цикл субагента «Инженер» (Архитектор -> TDD -> Fix)
+    │   ├── test_engineer_e2e_smoke.py   # [Legacy] Жизненный цикл SubagentEngineer (Архитектор -> TDD -> Fix)
     │   ├── test_forge_patcher_and_env_smoke.py # Базовые пути, окружение и патчинг SD WebUI Forge
     │   ├── test_forge_settings_dialog_smoke.py # Ленивый импорт, автосейв и патч в ForgeSettingsDialog
     │   ├── test_forge_vram_profiles_smoke.py # Матрица профилей памяти (2–12 ГБ VRAM), 4 ГБ RAM Guard, VAE tiling
@@ -485,7 +523,7 @@ NeonRoute/
     │   ├── test_roleplay_e2e_smoke.py   # Сквозной пайплайн ролевого хода, карточек и арта сцены
     │   └── test_user_personas_journey_smoke.py # Сквозные пользовательские сценарии под разные профили ПК
     │
-    ├── ui/                              # 31 сьют PyQt6 offscreen-тестов диалогов, виджетов, контроллеров и воркеров
+    ├── ui/                              # 39 сьютов PyQt6 offscreen-тестов диалогов, виджетов, контроллеров и воркеров
     │   ├── test_adetailer_dialog.py     # Настройки ADetailer без полей промптов, флаги шагов/окна
     │   ├── test_background_dialog.py    # Выбор/сброс обоев и адаптивная палитра
     │   ├── test_bubble_thought_geometry.py # Геометрия спойлеров мыслей в баблах чата
@@ -494,6 +532,9 @@ NeonRoute/
     │   ├── test_default_avatars.py      # Разрешение и фоллбэк штатных аватаров
     │   ├── test_default_background.py   # Разрешение штатного фона и рендеринг
     │   ├── test_dependency_dialog.py    # Диалог диагностики окружения и зависимостей
+    │   ├── test_dsh_engineer_controller.py # UI-мост DSH: dispatch, события, approval/user-question, deliverables, отмена
+    │   ├── test_dsh_history_persistence.py # Сохранение/восстановление v2-шагов, блоков и файлов результата DSH в истории
+    │   ├── test_dsh_user_question_dialog.py # Диалог структурированных user-question запросов DSH
     │   ├── test_dialogs_smoke.py        # Сводный смоук простых FramelessDialog (About, Help, ImagePreview)
     │   ├── test_engineer_task_card.py   # Карточка задач инженера и двойные спойлеры мыслей
     │   ├── test_gguf_catalog_dialog.py  # Каталог GGUF, поиск HF и фоновая загрузка
@@ -518,12 +559,13 @@ NeonRoute/
     │   ├── test_window_state_layout.py  # Сохранение/восстановление геометрии и сплиттера окна
     │   └── test_workers_contracts.py    # Контракты QThread-воркеров (Integrity, BugReport, ModelDiscovery, ToolExecution)
     │
-    └── unit/                            # 60 сьютов изолированных модульных тестов
+    └── unit/                            # 104 сьюта изолированных модульных тестов
         ├── test_about_dialog.py         # Вспомогательная логика окна «О программе»
         ├── test_adaptive_context.py     # Матрица адаптивного контекста 6 конфигураций ПК RTX/AMD x 3 модели
         ├── test_art_director_geometry_resolution.py # Разрешение геометрии и бакетов холста
         ├── test_asset_validator.py      # Динамический каскад корня Forge, чекпоинтов, LoRA, ADetailer и ESRGAN
         ├── test_assistant_flow.py       # Резолвинг температур и диспетчеризация арт-прохода
+        ├── test_assistant_tool_loop.py  # Bounded tool loop Ассистента: лимит шагов, abort, кэш, дедупликация, HUD, аудит
         ├── test_bug_report_service.py   # Формирование и отправка баг-репортов
         ├── test_build_release_versioning.py # Версионирование, валидация формата, ведение hotfix.md и откат
         ├── test_chat.py                 # Чат-эндпоинты и базовая логика диалога
@@ -532,7 +574,9 @@ NeonRoute/
         ├── test_config_manager_corruption.py # Устойчивость ConfigManager к битым JSON, 0-байтным файлам и атомарность
         ├── test_core_services.py        # Модульные тесты базовых утилит (AST, парсеры, песочница)
         ├── test_deferred_rag_execution.py # Отложенная сборка контекста (Deferred RAG), 0 мс UI-блока
+        ├── test_dsh_tool_event_normalizer.py # Нормализация tool/call и tool/result DSH, exit code, diff, длительность
         ├── test_embedding_service.py    # Сервис эмбеддингов и загрузка моделей
+        ├── test_fetch_webpage.py        # fetch_webpage: SSRF- и redirect-guard, лимиты, коды ошибок, abort
         ├── test_forge_client.py         # Watchdog, deepcopy payload, 1.5s poller, reload fix, 404 free-vram fallback
         ├── test_forge_custom_paths.py   # Парсинг --models-dir, --ckpt-dir, пробелов, кавычек, симлинков
         ├── test_forge_downloader.py     # Автоустановка Forge, DreamShaper 8 и ADetailer
@@ -561,6 +605,7 @@ NeonRoute/
         ├── test_memory_db_normalization_and_syntax.py # L2-нормализация, косинусная метрика и дедупликация
         ├── test_memory_extractor_reasoning.py # Экстрактор фактов и фильтрация рассуждений
         ├── test_memory_smart_forget_and_passive_prompt.py # Умное удаление фактов и <PassiveMemory>
+        ├── test_manage_reminders.py     # manage_reminders: list/complete/delete, include_done, лимиты
         ├── test_message_delete_role_alternation.py # Сохранение альтернации ролей при удалении сообщений
         ├── test_model_catalog_service.py# Каталог моделей: canonical_key, parse_civitai_meta, build_model_catalog
         ├── test_path_normalization.py   # Проверка CWD-независимости и исключения хардкода диска C:
@@ -579,7 +624,13 @@ NeonRoute/
         ├── test_three_anchors_context_eviction.py # Вытеснение середины контекста при сохранении трёх якорей
         ├── test_token_budget_manager.py # Токенизация BPE, двухконтурная модель и светофор
         ├── test_tool_engine.py          # Парсинг <<TOOL:...>>, preflight-линтинг и диспетчеризация ToolEngine
+        ├── test_tool_presentation.py    # SSOT представления DSH-инструментов: русские заголовки, иконки, v1->v2
+        ├── test_tool_audit.py           # Централизованный redacted-аудит вызовов инструментов
         ├── test_tool_loop_persistence_audit.py # Персистентность цикла инструментов в истории
+        ├── test_weather_service.py      # get_weather: Open-Meteo, единицы, дни, safe error codes
+        ├── test_web_search.py           # web_search: провайдеры, timeout/offline, дедупликация и лимиты
+        ├── test_inspect_pc.py           # inspect_pc: scope-алиасы, traversal, symlink, truncated
+        ├── test_search_in_files.py      # search_in_files: glob, лимиты, sensitive skip, timeout
         ├── test_vram_guard.py           # Защита от VRAM Thrashing при оффлайн Forge
         └── test_win32_job.py            # Windows Job Objects: Singleton, fallback на Linux, Popen handle
 ```
@@ -1060,7 +1111,7 @@ sequenceDiagram
 
 ### 5.1. Архитектура MainWindow и шина событий (EventBus)
 
-Главное окно `ui/main_window.py` спроектировано на базе `qframelesswindow.FramelessMainWindow` с композицией из 13 специализированных миксинов контроллеров, выделенных презентеров и единого контекста интерфейса `UIContext`:
+Главное окно `ui/main_window.py` спроектировано на базе `qframelesswindow.FramelessMainWindow` с композицией из 14 специализированных миксинов контроллеров, выделенных презентеров и единого контекста интерфейса `UIContext`:
 
 ```mermaid
 classDiagram
@@ -1167,10 +1218,20 @@ classDiagram
     }
     class EngineerControllerMixin {
         +is_engineer_mode_active()
+        +_activate_engineering_mode()
+        +_deactivate_engineering_mode()
         +_open_mode_model_settings_dialog()
         +_dispatch_ephemeral_doc_worker()
-        +_handle_tool_call_flow()
-        +_handle_engineer_task_finished()
+        +_execute_workspace_script()
+    }
+    class DshEngineerControllerMixin {
+        +_dispatch_dsh_engineer_worker()
+        +_run_dsh_prompt()
+        +_on_dsh_event()
+        +_on_dsh_host_request()
+        +_on_dsh_run_finished()
+        +_cancel_dsh_engineer()
+        +_stop_dsh_engineer_runtime()
     }
     class ReminderController {
         +main_window: MainWindow
@@ -1211,16 +1272,18 @@ classDiagram
     RoleplayFlowControllerMixin <|-- MainWindow
     HardwareEngineMixin <|-- MainWindow
     EngineerControllerMixin <|-- MainWindow
+    DshEngineerControllerMixin <|-- MainWindow
 
     MainWindow *-- UIContext
     MainWindow *-- ReminderController
     MainWindow *-- HeaderStateController
 ```
 
-- **Предотвращение коллизий sip.wrappertype**: все 13 миксинов контроллеров являются чистыми классами Python без прямого наследования от `QObject` или `QWidget`. Точкой входа в метакласс Qt выступает сам `MainWindow`.
+- **Предотвращение коллизий sip.wrappertype**: все 14 миксинов контроллеров являются чистыми классами Python без прямого наследования от `QObject` или `QWidget`. Точкой входа в метакласс Qt выступает сам `MainWindow`.
 - **Выделенные Presenter-классы и автономные напоминания**:
-  - `ReminderController`: полностью инкапсулирует опрос SQLite-базы напоминаний, показ всплывающих карточек `ReminderToast`, безопасный PowerShell Windows Toast (`NR_TOAST_TEXT` с проверкой stderr/кода возврата в daemon-потоке), сквозное `[Reminder]`-логирование и метод жизненного цикла `cleanup()` для предотвращения утечек таймеров при закрытии окна. Создание напоминаний в режиме Ассистента переведено на автономный вызов LLM `<<TOOL:set_reminder ...>>` (инструкция в статическом ядре `AssistantPromptBuilder`, удержание незавершённого тега в `_flush_stream_buffer()`, однопроходное выполнение и очистка в `AssistantFlowControllerMixin._handle_assistant_llm_response()`, автокоррекция перехода через полночь `<24ч` в `ToolEngine.set_reminder()` и идемпотентность `±60 с` в `MemoryDB.add_reminder()`).
+  - `ReminderController`: полностью инкапсулирует опрос SQLite-базы напоминаний, показ всплывающих карточек `ReminderToast`, безопасный PowerShell Windows Toast (`NR_TOAST_TEXT` с проверкой stderr/кода возврата в daemon-потоке), сквозное `[Reminder]`-логирование и метод жизненного цикла `cleanup()` для предотвращения утечек таймеров при закрытии окна. Создание напоминаний в режиме Ассистента доступно как по нативному вызову `tools` (`set_reminder` при включённом `assistant_tools_enabled`), так и через legacy-тег `<<TOOL:set_reminder ...>>` при выключенном флаге; просмотр/завершение/удаление существующих напоминаний выполняет мутирующий инструмент `manage_reminders` (инструкция в статическом ядре `AssistantPromptBuilder`, удержание незавершённого тега в `_flush_stream_buffer()`, однопроходное выполнение и очистка в `AssistantFlowControllerMixin._handle_assistant_llm_response()`, автокоррекция перехода через полночь `<24ч` в `ToolEngine.set_reminder()` и идемпотентность `±60 с` в `MemoryDB.add_reminder()`).
   - `HeaderStateController`: управляет динамическим состоянием шапки окна, светодиодными индикаторами, прогресс-баром генерации Forge и синхронизацией визуальной темы режимов.
+- **Мост событий DSH (`DshEngineerControllerMixin`)**: принимает `session.event`/`session.status` из `DshAgentRuntime` через Qt-сигналы, фильтрует устаревшие сессии/ходы, нормализует `tool/call` и `tool/result` в `ToolStepView` (`schema_version = 2`), ведёт спойлеры мыслей/консоли/diff, привязывает `deliverables/presented` к шагу или блоку «Файлы результата», сохраняет ход в историю и обслуживает server-initiated запросы `approval/request` и `user-question/ask` через изолированные модальные диалоги.
 - **Инкапсуляция кинематики скролла**: логика мягкой автопрокрутки, флаг залипания внизу (`_is_at_bottom`) и обработка плавающей кнопки `FloatingScrollDownButton` инкапсулированы в `ChatFlowControllerMixin`, исключив захламление основного класса окна.
 - **Шина событий (EventBus)**: слабосвязанное взаимодействие между слоями через типизированные сигналы PyQt6 (`lms_status_changed`, `forge_status_changed`, `action_completed`, `model_installed`, `hardware_stats`).
 - **Единый источник правды (UIContext SSOT)**: состояние интерфейса, активная сессия, текущий ход генерации и привязка артефактов изолированы в объекте `ui.common.ui_context.UIContext`.
@@ -1251,6 +1314,7 @@ classDiagram
    - `ChatFlowControllerMixin._on_send_clicked`: входная точка пользовательской отправки, фиксирующая режим (`current_mode`), занятость UI (`is_busy`), статус сессии, длину текста и количество вложений. Блок подготовки и маршрутизации защищен барьером перехвата исключений `[SendFlow] Необработанное исключение в _on_send_clicked` без изменения логики возвратов.
    - `TaskLifecycleMixin._route_and_enqueue`: логирование параметров маршрутизации (`is_eng`, `has_vision`, `is_excel`, `is_word`) непосредственно перед передачей в контроллеры режимов.
    - `AssistantFlowControllerMixin`: фиксация метаданных задач (`id`, `name`, `task_type`, `model`, `ctx`, `max_tokens`) непосредственно перед вызовом `self.task_queue.enqueue(task)` в основном потоке Ассистента и вторичном сервисном галерейном проходе.
+6. **Нативный tool loop Ассистента в Deferred-раннере**: при `assistant_tools_enabled=True` `run_assistant_inference_deferred()` после сборки контекста передаёт управление `run_assistant_tool_loop()` в том же воркере `TaskQueueWorker`. Цикл получает `abort_event = task.is_aborted` и `task_id`, подрезает историю под бюджет tool-схем перед каждым вызовом (`ContextWindowBuilder.fit_messages_for_tool_budget`), исполняет разрешённые инструменты через `ToolEngine` и публикует накопленный `tool_trace` в контроллер для HUD-плашек и персистентности (подробнее — раздел 6.8).
 
 ```mermaid
 sequenceDiagram
@@ -1878,6 +1942,93 @@ flowchart TD
 - **Паспорт ArtDirector (`services/art_director/director.py`)**: метод `_format_adetailer_log_blocks()` выводит тег источника `[src=json|override|fallback]` для каждого слота, а при значении `[SKIP]` — явный статус `SKIPPED [src=json] | Model=None`.
 - **Пайплайн Forge (`services/forge_client.py`)**: в строке активных слотов `slots_summary` отключенный слот логируется как `SlotN(SKIPPED)`.
 
+### 6.8. Нативный tool loop Ассистента и библиотека инструментов (Assistant Tools)
+
+Инструменты Ассистента подключены как опциональный OpenAI-совместимый function calling. Флаг `assistant_tools_enabled` (`DEFAULT_SETTINGS` в `utils/config_manager.py`, дублируется константой `config.ASSISTANT_TOOLS_ENABLED`) по умолчанию равен `False`: при выключенном флаге сохраняются прежний legacy-путь `<<TOOL:set_reminder>>`, статический системный префикс и поведение без `tools` в LLM-запросе.
+
+#### 6.8.1. SSOT-реестр инструментов и права по режимам
+
+- **`services/tool_specs.py`** — единый декларативный реестр `TOOL_SPECS: Dict[str, ToolSpec]`. `ToolSpec` хранит `name`, `mutating`, `allowed_modes`, `prompt_signature`, `exposed_in_prompt_modes`, `description` и `parameters_schema`. `is_tool_allowed(name, mode)` проверяет право до обращения к файловой системе; `normalize_tool_mode()` приводит режим к строке.
+- **Разрешённые инструменты режима `assistant` (7 шт.)**:
+
+| Инструмент | Тип | Сервис/реализация | Назначение |
+| :--- | :--- | :--- | :--- |
+| `set_reminder` | мутирующий | `ToolEngine.set_reminder()` → `MemoryDB.add_reminder()` | Создать одноразовое напоминание (`text`, `time`: дата-время, `HH:MM` или относительное `+5m/+1h/+1d`) |
+| `inspect_pc` | read-only | `services/pc_inspector.py::inspect_pc` | Просмотр файлов/папок в фиксированных scope-алиасах |
+| `search_in_files` | read-only | `services/pc_inspector.py::search_in_files` | Регистронезависимый поиск подстроки внутри файлов |
+| `web_search` | read-only | `services/web_search.py::search_web` | Веб-поиск с коротким списком `title/url/snippet` |
+| `get_weather` | read-only | `services/weather_service.py::get_weather` | Текущая погода и прогноз на 1–3 дня |
+| `manage_reminders` | мутирующий | `ToolEngine.manage_reminders()` → `MemoryDB` | `list` / `complete` / `delete` существующих напоминаний |
+| `fetch_webpage` | read-only | `services/webpage_fetcher.py::fetch_webpage` | Загрузка и очистка читаемого текста public http/https страницы |
+
+- **Схемы для модели**: `build_tool_schema(name)` / `build_tool_schemas(mode="assistant")` строят плоские JSON Schema без `anyOf`/`oneOf` (совместимость с локальными chat-template `llama-server`). Параметры валидируются безопасными парсерами (`parse_set_reminder_arguments`, `parse_inspect_pc_arguments`, `parse_web_search_arguments`, `parse_get_weather_arguments`, `parse_search_in_files_arguments`, `parse_manage_reminders_arguments`, `parse_fetch_webpage_arguments`); битые аргументы возвращают `INVALID_ARGS: ...`, а не исключение.
+- **Статический префикс не затрагивается**: у всех новых инструментов `exposed_in_prompt_modes = set()`, их описания не попадают в `messages[0]`; схемы передаются только в поле `tools` конкретного запроса. Это сохраняет побитовую стабильность системного промпта и KV-cache Ассистента.
+
+#### 6.8.2. Ограниченный цикл выполнения (`run_assistant_tool_loop`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as AssistantFlowController (MainThread)
+    participant TQ as TaskQueueWorker (Deferred)
+    participant LOOP as run_assistant_tool_loop
+    participant LM as LMStudioClient / llama-server
+    participant TE as ToolEngine + Assistant-сервисы
+
+    UI->>TQ: enqueue(InferenceTask(assistant_tools_enabled=True, abort_event=task.is_aborted))
+    TQ->>LOOP: context assembled -> tool loop
+    loop до max_tool_steps (по умолчанию 2)
+        LOOP->>LOOP: fit_messages_for_tool_budget(working, tool_schemas)
+        LOOP->>LM: chat_completion(tools, tool_choice="auto", return_tool_dto=True)
+        LM-->>LOOP: ChatCompletionResult(content, tool_calls)
+        alt tool_calls пусты
+            LOOP-->>TQ: финальный content
+        else есть tool_calls
+            LOOP->>TE: execute_tool_call(name, params, mode="assistant", abort_event)
+            TE-->>LOOP: JSON-результат инструмента
+            LOOP->>LOOP: append assistant(tool_calls) + tool messages в working и trace
+        end
+    end
+    LOOP->>LM: принудительный финальный запрос без tools
+    LOOP-->>TQ: content + tool_trace (в controller)
+```
+
+- **Точка входа**: `run_assistant_inference_deferred()` вызывает `run_assistant_tool_loop()` только при `assistant_tools_enabled=True`; цикл исполняется в рабочем потоке `TaskQueueWorker` без блокировки UI.
+- **Лимит шагов**: `ASSISTANT_MAX_TOOL_STEPS = 2`. После исчерпания лимита цикл не обращается к инструментам, а делает принудительный финальный запрос к модели **без `tools`** и с `return_tool_dto=False`.
+- **Табличная диспетчеризация**: `_ASSISTANT_TOOL_DISPATCH` (в `services/assistant_flow.py`) хранит для каждого инструмента `parser`, `cache_key` и `is_readonly`; `set_reminder` обрабатывается отдельной ветвью (с проверкой дублей в рамках хода).
+- **Per-turn кэш read-only вызовов**: одинаковые `(query, scope)` для `web_search`, `(location, units, days)` для `get_weather`, `(query, scope, path, glob, max_results)` для `search_in_files`, `(url, max_chars)` для `fetch_webpage`, `(scope, path)` для `inspect_pc` возвращаются из памяти без повторного сетевого/дискового вызова. Мутирующие `set_reminder` и `manage_reminders` не кэшируются; дубль `set_reminder` в одном ходе возвращает `already_scheduled: ...`.
+- **Отмена и защита от «залипшего» abort**: на первом шаге до первого `chat_completion()` проверяется только `abort_event` новой задачи (устаревший `client._is_aborted` от прошлой отмены игнорируется); на последующих шагах учитываются оба флага. При отмене выбрасывается `InterruptedError("LLM call aborted (assistant-tools)")` без повторного обращения к модели, а в лог пишутся только безопасные диагностические поля (`abort_event_set`, `client_aborted`, `task_id`, `caller`, `tools`, `est_tokens`, `messages_count`).
+- **Устойчивость к ошибкам инструментов**: `ToolEngine`/сервисы возвращают JSON со `status` (`ok`, `error`, `offline`, `timeout`, `aborted`, `invalid_args` и т.п.), поэтому сбой поиска, погоды или загрузки страницы не роняет диалог — модель получает результат инструмента и продолжает формирование ответа.
+
+#### 6.8.3. Read-only инструменты и границы безопасности
+
+- **`inspect_pc`**: доступны только фиксированные scope-алиасы `workspace`, `docs`, `downloads`, `desktop` (`ASSISTANT_INSPECT_SCOPES`), произвольный `search_root` не принимается. `SandboxManager.validate_assistant_scope_path(scope, path)` разрешает только относительные пути внутри корня scope, отклоняет `..`, абсолютные пути, `.env`/`.git`/`.ssh`, symlink/junction-escape. Лимиты: до 50 файлов, глубина 3, чтение файла до 128 KiB, фрагмент до 4000 символов, тайм-аут 3 с; `truncated=True` при срабатывании любого лимита.
+- **`search_in_files`**: регистронезависимый поиск подстроки в тех же scope-алиасах, опциональный `glob` (`*.py`, `*.md`), лимиты `max_files=200`, `max_depth=4`, `max_results<=20`, `max_output_chars=4000`, тайм-аут 3 с; бинарные/чувствительные файлы и symlink-выходы пропускаются, `abort_event` проверяется в процессе обхода.
+- **`manage_reminders`**: `action: "list" | "complete" | "delete"`, `id` для `complete`/`delete`, `limit<=20`, `include_done` для `list`; вызовы мутируют SQLite-базу напоминаний и не кэшируются. Метод `MemoryDB.delete_reminder()` и фильтр `include_done` в `get_all_reminders()` добавлены вместе с инструментом.
+- **`web_search`**: провайдерная цепочка `auto`: DuckDuckGo HTML → SearXNG (если задан `web_search.searxng_url`) → DuckDuckGo Lite; также явные режимы `duckduckgo`, `duckduckgo_lite`, `searxng`; API-ключи не требуются. Настройки в `DEFAULT_SETTINGS["web_search"]`: `timeout_seconds` (по умолчанию 6.0, зажим 1–30), `max_results` (по умолчанию 5, зажим 1–10), `provider`, `searxng_url`. Сетевые тайм-ауты/отсутствие сети дают `status="offline"`, HTTP/парсерные ошибки — `status="error"` с коротким сообщением; цикл Ассистента продолжает работу. При временных HTTP-статусах (`202/403/429/500/502/503/504`) выполняется переход к следующему провайдеру цепочки; поддерживается разбор HTML-выдачи обоих DuckDuckGo-эндпоинтов.
+- **`get_weather`**: Open-Meteo geocoding + forecast без API-ключей, `units` (`metric`/`imperial`), `days` 1–3, тайм-аут 5 с, `abort_event` на каждом этапе; ошибки — безопасные коды `INVALID_LOCATION`, `NOT_FOUND`, `TIMEOUT`, `OFFLINE`, `HTTP_ERROR`, `BAD_RESPONSE`, `ABORTED`.
+- **`fetch_webpage`**: только `http`/`https`, запрет credentials в URL, `localhost`/`.local`/`.internal`, а также private/loopback/link-local/reserved/multicast/unspecified IP (включая IPv4-mapped IPv6) — проверка DNS/IP выполняется до запроса и повторно на каждом ручном редиректе (`allow_redirects=False`, до 5 редиректов). Лимиты: тело до 512 KiB, извлечённый текст 500–6000 символов (по умолчанию 3000), тайм-аут 6 с; допускаются `text/html`, `application/xhtml+xml`, `text/plain`; ошибки — `INVALID_URL`, `BLOCKED_HOST`, `TOO_MANY_REDIRECTS`, `UNSUPPORTED_CONTENT`, `TIMEOUT`, `OFFLINE`, `HTTP_ERROR`, `ABORTED`. HTML очищается через `HTMLParser` (удаляются `script/style/noscript/svg/template/head`), заголовок и текст обрезаются по лимитам.
+- **Примечание по `llama-server`**: для реального вызова `tools` модель/шаблон чата должны поддерживать роли `tool` и `tool_calls`; в текущей сборке флаг `--jinja` автоматически не добавляется (это не входило в патч инструментов Ассистента).
+
+#### 6.8.4. Контекстный бюджет, сохранение tool-групп и HUD-плашки
+
+- **Бюджет токенов**: `TokenBudgetManager.estimate_tools_tokens()` учитывает JSON-схемы инструментов; `LMStudioClient.chat_completion()` добавляет `tools_tokens` в `est_tokens` до проверки `PromptBudgetExceededError`, а `ContextWindowBuilder.fit_messages_for_tool_budget()` подрезает старые группы перед каждым вызовом, сохраняя последнюю tool-группу. В телеметрию добавляется `tools_rag_tokens`.
+- **Атомарность истории**: `ContextWindowBuilder` и `AssistantPromptBuilder` при нормализации strict-шаблонов и тримминге не разрывают пары `assistant(tool_calls)` + `tool`; ведущая tool-группа не удаляется, а `messages[0]` остаётся неизменным.
+- **Персистентность**: `tool_trace` (сообщения `assistant(tool_calls)` и `tool`) сохраняется в `chat_history` / `session["chat_history"]` до синхронизации хода и не добавляется в UI-сообщения напрямую; после завершения ответа `_append_assistant_tool_trace()` фиксирует его в сессии.
+- **HUD-плашки источников**: `_build_tool_trace_sources()` в `services/assistant_flow.py` превращает tool-trace в компактные русскоязычные записи, которые `KnowledgeHUDWidget`/`KnowledgeSourceChip` (`ui/components/chat_message_widget.py`) показывает под ответом:
+  - `web` — до 3 уникальных доменов (`web_search`/`fetch_webpage`) с кликабельной ссылкой только для валидных `http/https` URL, остальные сворачиваются в «Ещё +N»; статусы «Интернет недоступен», «Поиск ограничен» (HTTP 202/429) и «Ошибка поиска»;
+  - `pc` — «ПК: <область>» (`workspace` → «Рабочая папка», `docs` → «Документы», `downloads` → «Загрузки», `desktop` → «Рабочий стол») и «Поиск: <область>» с числом совпадений/проверенных файлов;
+  - `weather` — «Погода: <город>» с температурой/условием из ответа Open-Meteo;
+  - `reminder` — «Напоминания», «Напоминание выполнено», «Напоминание удалено», а также статусы `scheduled`/`already_scheduled` для `set_reminder`;
+  - типы `memory`/`knowledge` остаются за RAG-памятью и базой знаний. Новые плашки не содержат эмодзи и используют Fluent-иконки `GLOBE`, `FOLDER`, `CLOUD`, `CALENDAR`; список источников сохраняется в `session.json` через `_sync_turn(..., knowledge_sources=...)`.
+
+#### 6.8.5. Аудит, маскирование и Smart Forget
+
+- **`services/tool_audit.py`**: `log_tool_event(tool_name, params, status, result, duration_ms, truncated, error, preview)` пишет только метаданные — имя инструмента, статус, ключи и SHA-256-отпечаток параметров (16 hex), длительность, длину и хэш результата, `truncated`, безопасный код ошибки и redacted-превью. Сырые пути, запросы, параметры и секреты не логируются; `redact_tool_text()` маскирует Windows/UNC-пути, query-параметры URL и известные токены через `sanitize_text()`.
+- **Безопасные коды ошибок**: `_tool_result_meta()` извлекает из JSON-ответа инструмента `status`, `truncated` и `error`; в аудит передаётся только код, соответствующий `^[A-Za-z0-9_.:-]{1,64}$`, иначе `ERROR_DETAIL_REDACTED`.
+- **Smart Forget guard**: в `MemoryDB.handle_memory_command()` добавлены регулярные защиты, чтобы команды удаления напоминаний/файлов/папок и голые местоимения (*«Удали эти напоминания»*, *«Удали его»*, *«Удали файл …»*) без явного указания *«из памяти»*/*«факт»* не перехватывались логикой удаления фактов и доходили до модели.
+- **Тесты и контракты**: `tests/unit/test_assistant_tool_loop.py` (bounded loop, лимит шагов, дубли, битые аргументы, abort, кэш, HUD, аудит), `test_tool_history_groups.py` (атомарность tool-групп), `test_inspect_pc.py`, `test_web_search.py`, `test_weather_service.py`, `test_search_in_files.py`, `test_manage_reminders.py`, `test_fetch_webpage.py`, `test_tool_audit.py`, `test_lm_studio.py` и `tests/ui/test_memory_hud_chip.py`.
+
 ---
 
 ## 7. Контроль качества и тестовая инфраструктура (Testing & Quality Gates)
@@ -1888,10 +2039,10 @@ flowchart TD
 
 | Контур | Модулей | Область покрытия |
 | :--- | :---: | :--- |
-| **`tests/smoke/`** | 16 | Быстрые сквозные смоук-тесты: контракт синхронизации закрытия диалога моделей (`test_dialog_sync_smoke.py`), единый сьют РП-чата (`test_roleplay_e2e_smoke.py`), гигиена batch-файлов, проброс ADetailer, матрица профилей VRAM/RAM Forge, Layer Budgeter, MTP-пайплайн, холодный старт на чистом ПК без Forge (`test_clean_pc_startup_smoke.py`), краевые кейсы `README.md` (1 документированный `xfail`) |
-| **`tests/ui/`** | 31 | Offscreen PyQt6-тестирование диалогов, виджетов, контроллеров и фоновых `QThread`-воркеров (`test_workers_contracts.py`), контракты `MainWindow`, `ModelsManagerDialog`, `SettingsDialog`, `SplashScreen`, геометрия спинбоксов и баблов, HiDPI-обои |
-| **`tests/unit/`** | 60 | Изолированное модульное тестирование: адаптивный контекст и матрица 6 ПК RTX/AMD × 3 модели (`test_adaptive_context.py`), `ToolEngine` (`test_tool_engine.py`), устойчивость `ConfigManager` и `SessionManager` к битым JSON, миграции `MemoryDB`, `HealthChecker` и `SystemMonitor` на системных границах, `LMStudioClient` (SSE-обрывы `ChunkedEncodingError`/`ReadTimeout`), `ForgeClient`, `LayerBudgeter`, `ForgeLocator`, FastEmbed ONNX, Deferred RAG |
-| **`tests/integration/`** | 5 | Сквозные интеграционные тесты: периметр `SandboxGuard` (`test_sandbox_security.py`), двухфазный `CodeFirstTDDPipeline` (`test_engineer_tdd_pipeline.py`), отказоустойчивость с реальными клиентами (`test_e2e_fault_tolerance.py`), Mobile Gateway (`test_mobile_server_gateway.py`) и арбитраж видеопамяти (`test_vram_arbitrage_flow.py`) |
+| **`tests/smoke/`** | 17 | Быстрые сквозные смоук-тесты: контракт синхронизации закрытия диалога моделей (`test_dialog_sync_smoke.py`), единый сьют РП-чата (`test_roleplay_e2e_smoke.py`), гигиена batch-файлов, проброс ADetailer, матрица профилей VRAM/RAM Forge, Layer Budgeter, MTP-пайплайн, холодный старт на чистом ПК без Forge (`test_clean_pc_startup_smoke.py`), краевые кейсы `README.md` (1 документированный `xfail`) |
+| **`tests/ui/`** | 39 | Offscreen PyQt6-тестирование диалогов, виджетов, контроллеров и фоновых `QThread`-воркеров (`test_workers_contracts.py`), контракты `MainWindow`, `ModelsManagerDialog`, `SettingsDialog`, `SplashScreen`, геометрия спинбоксов и баблов, HiDPI-обои, DSH-мост (`test_dsh_engineer_controller.py`, `test_dsh_history_persistence.py`, `test_dsh_user_question_dialog.py`) |
+| **`tests/unit/`** | 104 | Изолированное модульное тестирование: адаптивный контекст и матрица 6 ПК RTX/AMD × 3 модели (`test_adaptive_context.py`), `ToolEngine` (`test_tool_engine.py`), tool loop и инструменты Ассистента (`test_assistant_tool_loop.py`, `test_web_search.py`, `test_fetch_webpage.py`, `test_weather_service.py`, `test_inspect_pc.py`, `test_search_in_files.py`, `test_manage_reminders.py`, `test_tool_audit.py`), нормализатор DSH (`test_dsh_tool_event_normalizer.py`), устойчивость `ConfigManager` и `SessionManager` к битым JSON, миграции `MemoryDB`, `HealthChecker` и `SystemMonitor` на системных границах, `LMStudioClient` (SSE-обрывы `ChunkedEncodingError`/`ReadTimeout`), `ForgeClient`, `LayerBudgeter`, `ForgeLocator`, FastEmbed ONNX, Deferred RAG |
+| **`tests/integration/`** | 7 | Сквозные интеграционные тесты: периметр `SandboxGuard` (`test_sandbox_security.py`), legacy TDD-пайплайн `CodeFirstTDDPipeline` (`test_engineer_tdd_pipeline.py`), DSH-рантайм (`test_dsh_agent_runtime.py`) и loopback-шлюз (`test_dsh_model_gateway.py`), отказоустойчивость с реальными клиентами (`test_e2e_fault_tolerance.py`), Mobile Gateway (`test_mobile_server_gateway.py`) и арбитраж видеопамяти (`test_vram_arbitrage_flow.py`) |
 
 ### 7.2. Правила верификации для ИИ-агента
 
@@ -1902,209 +2053,93 @@ flowchart TD
 
 ---
 
-## 8. Архитектура автономного субагента «Инженер» (Autonomous Software Engineer Subagent Architecture)
+## 8. Режим «Инженер» (Autonomous Engineer Runtime)
 
-Подсистема автономного субагента «Инженер» (`services/subagent_engineer.py`) представляет собой изолированный программный конвейер полного цикла разработки, инспекции, тестирования и самокоррекции программного кода в песочнице. Архитектура оптимизирована под локальные квантованные 7B/8B LLM (Qwen2.5-Coder-7B, Llama-3-8B) в условиях жесткого аппаратного бюджета (8 ГБ VRAM).
+С версии **v1.0.1.3-beta** десктопный режим «Инженер» исполняется автономным CLI **`@deepseek-ai/dsh 0.3.0-rc.3`** (пакет `@deepseek-ai/dsh`, профиль `sdk`, совместимый префикс версий `0.3.0-rc.*`). NeonRoute **не** реализует собственный agent-loop, системный промпт, инструменты или права DSH: ядро агента, цикл, инструменты и ограничения остаются штатными DSH. NeonRoute управляет только:
+
+- моделью, сессией, thinking и сэмплированием (per-session, как в остальных режимах);
+- рабочей директорией сессии (`workspace` песочницы) и инициализацией Git-репозитория;
+- изолированным DSH-профилем (`DSH_HOME`, `DSH_PROFILE`, `cordis.patch.yml`);
+- жизненным циклом процесса DSH (`start` / `stop` / `session/prompt` / `session/wait` / `session/resume`);
+- loopback-шлюзом модели `DshModelGateway` и трансляцией событий DSH в UI/историю/телеметрию NeonRoute.
 
 ```mermaid
-flowchart TD
-    subgraph UI ["Пользовательский интерфейс"]
-        USER["Запрос пользователя\n(CLI, GUI, Игра, Модуль, Документ)"]
-        SKILL_SELECT["Выбор скилла / Векторный роутер\n(interactive_loop, pure_logic_tdd, batch_artifact, cli_automation)"]
+flowchart LR
+    subgraph NEON["NeonRoute (Python / PyQt6)"]
+        UI["ChatFlow / TaskLifecycle / EngineerController\n-> _dispatch_dsh_engineer_worker()"]
+        CTRL["DshEngineerControllerMixin\nUI-мост событий, шаги, история, approval/question"]
+        RT["DshAgentRuntime\nJSON-RPC over stdio, профиль, lifecycle, телеметрия"]
+        GW["DshModelGateway\n127.0.0.1, свободный порт, Bearer, SSE"]
+        LM["LMStudioClient\nstream_agent_completion()"]
+        NORM["DshToolEventNormalizer\n+ ToolPresentation (schema_version=2)"]
     end
 
-    subgraph PHASE1 ["Фаза 1: Архитектор (Планирование и контракт)"]
-        ARCH_PLAN["EngineerPlanner.plan_architecture\n(Температура = architect_temp / user_temp)"]
-        AST_LOCALIZE["3-уровневая AST-локализация контекста\n(Скелетирование модулей > 250 строк)"]
-        CONTRACT_SPEC["interface_spec (JSON)\n(Классы, методы, функции, точка входа 'main')"]
-        SKILL_INJECT["Инъекция стандартов реализации скилла\n(worker_rules в системный промпт)"]
+    subgraph DSH["Автономный @deepseek-ai/dsh (Node.js)"]
+        CLI["dsh CLI\nprofiles/sdk + cordis.patch.yml"]
+        AGENT["Штатный agent-loop, tools, системный промпт и лимиты DSH"]
     end
 
-    subgraph PHASE2 ["Фаза 2: Работяга-кодер (Детерминированная кодогенерация)"]
-        WORKER_TEMP["worker_temp = min(architect_temp, 0.20)\n(Детерминированная генерация)"]
-        ANTI_STALL["Динамический анти-ступор температуры\n(При повторе ошибки: 0.20 -> 0.35 -> 0.50)"]
-        IDLE_GUARD["Инструментальный якорь и STRICT_NO_TEXT\n(Защита от холостых ходов и текстовых согласий)"]
-        PARSER["EngineerResponseParser\n(<<TOOL:write_file>>, python:file, **file.py**)"]
-        LOOKAHEAD["Lookahead защита от поглощения\n(?=<<TOOL:write_file)"]
-    end
-
-    subgraph VALIDATION ["Контур статической AST-валидации (CodeValidator)"]
-        V_PARSE["1. Синтаксический разбор ast.parse"]
-        V_SAFETY["2. AST Safety Guard (Блокировка сокетов/низкоуровневых модулей)"]
-        V_ENTRY["3. MissingEntryPoint Guard (if __name__ == '__main__':)"]
-        V_SCOPE["4. Scope Guard (Проверка объявленности имен)"]
-        V_STUB["5. Квалифицированный Stub Guard (Class.method, запрет pass/...)"]
-        V_CONTRACT["6. Cross-Module Contract Validator (MissingMethod)"]
-        V_FREEZE["7. Anti-Freeze Guard (Запрет pygame.time.delay / sleep)"]
-        V_FLIP["8. MissingDisplayFlip (Наличие display.flip / update)"]
-    end
-
-    subgraph TDD_FLOW ["TDD-конвейер (CodeFirstTDDPipeline)"]
-        TDD_RUN["Двустороннее исцеление (до 15 попыток)"]
-        TDD_TEST_GUARD["Иммутабельность тестов на шагах кода\n(Запрет деградации test_<mod>.py)"]
-        TDD_LOOP_DETECTOR["Детектор зацикливания TEST_FAIL\n(Лимит 3 повторения отпечатка)"]
-    end
-
-    subgraph RUNTIME_SANDBOX ["Песочница и сенсоры рантайма (SandboxManager & ToolEngine)"]
-        SMOKE_GUI["16x16 детерминированный сэмплер пикселей Pygame\n(Кадры 3 и 30, синтез ввода)"]
-        PALETTE_CHECK["Анализ палитры и детекция статичности\n(Контраст объектов и фона)"]
-        TK_EMPTY_CHECK["Детектор пустых окон Tkinter\n(Проверка наличия .pack/.grid/.place)"]
-        SUBSTANCE["SubstanceGuard (Dual-Mode: strict_contract TDD vs Monolith Blueprint)"]
-        GIT_SANDBOX["GitSandboxManager (Локальные чекпоинты и rollback)"]
-    end
-
-    subgraph DIAGNOSTICS ["Диагностика и адаптивная эскалация"]
-        FINGERPRINT["Стабильный цифровой отпечаток ошибки\n(ModuleNotFoundError без смещения строк)"]
-        EXPERT_DIAG["diagnose_runtime_error (Рецепты Tkinter, Pygame, docx, SQLite)"]
-        BOTTOM_ANCHOR["Нижний якорь ошибки (Bottom Error Anchor)\n(Нейтрализация recency bias, синхронизация last_error)"]
-        ESCALATION["Контекстная эскалация при повторах\n(Дифференциация NameError vs архитектура)"]
-    end
-
-    USER --> SKILL_SELECT
-    SKILL_SELECT --> ARCH_PLAN
-    ARCH_PLAN --> AST_LOCALIZE
-    AST_LOCALIZE --> CONTRACT_SPEC
-    CONTRACT_SPEC --> SKILL_INJECT
-    SKILL_INJECT --> WORKER_TEMP
-    WORKER_TEMP --> ANTI_STALL
-    ANTI_STALL --> PARSER
-    PARSER --> LOOKAHEAD
-    LOOKAHEAD --> VALIDATION
-    VALIDATION -- "TDD модуль" --> TDD_FLOW
-    VALIDATION -- "Скрипт / GUI / Игра" --> RUNTIME_SANDBOX
-    TDD_FLOW -- "Сбой тестов" --> DIAGNOSTICS
-    RUNTIME_SANDBOX -- "Ошибка рантайма" --> DIAGNOSTICS
-    DIAGNOSTICS --> ANTI_STALL
-    RUNTIME_SANDBOX -- "Успех (rc=0)" --> GIT_SANDBOX
+    UI --> CTRL
+    CTRL --> RT
+    RT <-->|"JSON-RPC: initialize, session/prompt,\nsession/wait, session.resume, shutdown"| CLI
+    RT -->|"session.event / session.status\n(notifications)"| CTRL
+    CLI --> AGENT
+    AGENT -->|"POST /v1/chat/completions\nstream=true + tools"| GW
+    GW -->|"messages/tools/tool_choice без трансформации"| LM
+    LM -->|"SSE delta/content/tool_calls/usage"| GW
+    GW -->|"исходные SSE-чанки"| AGENT
+    CTRL --> NORM
+    RT -->|"TurnMetrics / ContextSnapshot"| TELEM["TelemetryStore"]
 ```
 
-### 8.1. Двухфазный архитектурный цикл и разделение температур
+### 8.1. Границы ответственности и запуск CLI (`services/dsh_agent_runtime.py`)
 
-1. **Фаза «Архитектор» (`EngineerPlanner.plan_architecture`)**:
-   - Работает на пользовательской температуре $T_{\text{architect}} = T_{\text{user}}$ (по умолчанию 0.70; при ручной настройке до 0.85). Это обеспечивает гибкость архитектурного проектирования, разнообразие игровых механик и генерацию сценариев.
-   - Формирует строгую JSON-спецификацию контрактов `interface_spec`: классы, сигнатуры методов, типы аргументов и обязательную функцию точки входа `'main'`.
-   - Производит 3-уровневую локализацию контекста: при объеме существующих файлов $> 250$ строк передаются не сырые файлы, а их AST-скелеты (`ASTSkeletonizer`), экономя контекстное окно LLM.
+- **Разрешение путей (`_resolve_dsh_paths`)**: установка ищется в `DSH_INSTALL_DIR` → `config.LOCAL_BIN_DIR/dsh` (`bin/dsh`); CLI определяется по каскаду `lib/bin.js` → `node_modules/@deepseek-ai/dsh/lib/bin.js` → desktop-путь `resources/app.asar/dsh/...`; исполняемый Node берётся из `DSH_NODE_EXECUTABLE` или `PATH`. Поддерживается Electron-рантайм (`ELECTRON_RUN_AS_NODE=1`, `--expose-internals`) и обычный `node.exe`.
+- **Версия**: перед стартом `_dsh_version()` вызывает CLI `--version` (тайм-аут 30 с), кэширует результат и отвергает несовместимые версии (кроме префикса `0.3.0-rc.*`); ожидаемая — `DSH_EXPECTED_VERSION = "0.3.0-rc.3"`.
+- **Изолированный профиль**: `data/dsh_home/profiles/sdk/` содержит `package.json` с бандлами `@deepseek-ai/dsh-base` и `@deepseek-ai/dsh-sdk-app` и `cordis.patch.yml` с провайдером `neonroute` (`api: openai-completions`, `baseURL` loopback-шлюза, `apiKeyEnv: NEONROUTE_DSH_TOKEN`, `defaultMaxTokens`, `models[0].contextWindow`). Профиль переписывается при старте с актуальными `context_window`/`max_tokens` из резолвера контекста/сэмплинга NeonRoute.
+- **Модель и сессия**: `configure_session(session, fallback_model)` фиксирует per-session модель (`resolve_session_model`), thinking (`resolve_session_thinking_override`), сэмплирование (`get_effective_sampling_params`) и лимит контекста (`resolve_context_limit`) и пробрасывает их в `DshModelGateway.configure_generation()`; при наличии рантайма профиль и параметры генерации обновляются через этот же путь.
+- **Запуск (`start()`)**: проверяет workspace и версию, поднимает loopback-шлюз, пишет профиль, запускает `[node|electron, cli, --profile sdk, --patch cordis.patch.yml]` с `cwd=workspace`, `DSH_HOME`, `DSH_PROFILE`, `NEONROUTE_DSH_TOKEN`, скрытым окном (`CREATE_NO_WINDOW`) и UTF-8 stdio; затем выполняет JSON-RPC `initialize` с `cwd`, `provider`, `model`, `maxTokens`, `approvalRequests=true`, `capabilities.userQuestions=true` и проверяет handshake `serverInfo.name == "deepseek-harness-sdk-runtime"`. При ошибке процесс и шлюз останавливаются.
+- **Остановка (`stop()`)**: при инициализированном рантайме отправляет `shutdown` с коротким тайм-аутом, затем `terminate()` → `wait` → `kill`; закрывает потоки, будит ожидающие JSON-RPC-запросы ошибкой, останавливает шлюз. `cancel()` = немедленный `stop()`.
 
-2. **Фаза «Работяга-кодер» (`SubagentEngineer.execute_worker`)**:
-   - Введена константа `SubagentEngineer.CODER_TEMPERATURE = 0.20`.
-   - Температура рабочего кодера рассчитывается как:
-     $$T_{\text{worker}} = \min(T_{\text{architect}}, \text{CODER\_TEMPERATURE})$$
-   - Это гарантирует строгую детерминированность кодогенерации, точное следование сигнатурам `interface_spec` и отсутствие стохастических галлюцинаций в синтаксисе. Если пользователь вручную выставил низкую температуру (напр. 0.10–0.15), она сохраняется и не завышается до 0.20.
-   - Финальный синтез текста ответа пользователю выполняется на температуре Архитектора $T_{\text{architect}}$.
+### 8.2. Loopback-шлюз модели (`services/dsh_model_gateway.py`)
 
-### 8.2. Динамический анти-ступор температуры при самокоррекции
+- **Назначение**: принять OpenAI-совместимый запрос от DSH и передать его в низкоуровневый streaming-путь `LMStudioClient.stream_agent_completion()`, не содержа никакой логики агента и не трансформируя `tool_calls`.
+- **Сеть и авторизация**: Uvicorn на `127.0.0.1` с автоматически выбранным свободным портом (или явным `port`), случайный Bearer-токен (`secrets.token_urlsafe(32)`, `hmac.compare_digest`), только `POST /v1/chat/completions`; документация FastAPI (`docs/redoc/openapi`) отключена.
+- **Валидация контракта**: принимается только JSON-объект, `stream=true`, массив `messages`, опциональный массив `tools`; `tool_choice` прокидывается. Поля, которыми владеет оркестрация NeonRoute (`model`, `stream`, `stream_options`, температура/топы/штрафы, `max_tokens`, `id_slot`, `chat_template_kwargs`, `reasoning_effort`, `thinking`, `stop`, `seed` и др.), из тела DSH **не пробрасываются** в LLM: модель, сэмплирование, слот `0` и thinking задаёт NeonRoute. При этом `messages`, `tools` и `tool_choice` берутся из запроса DSH и передаются в LLM без изменений.
+- **Проброс в LLM**: `messages`, `tools`, `tool_choice` и «чужие» extra-поля уходят как есть в `stream_agent_completion(..., purpose="dsh-agent", on_call_metrics=...)`; перед upstream-вызовом выполняется `prepare_task` (по умолчанию `VRAMArbiter.prepare_for_task("llm", ...)`), поэтому DSH соблюдает общий арбитраж VRAM и облачную маршрутизацию.
+- **Поток и отмена**: upstream-продюсер работает в отдельном daemon-потоке, складывая чанки в `asyncio.Queue`; SSE-ответ отдаёт исходные чанки (включая `delta.tool_calls`), при ошибке — JSON-ошибку и `data: [DONE]`, при отмене клиента — `abort_event.set()`. `DshModelGateway` отслеживает активные upstream-потоки через condition и предоставляет `wait_for_idle(timeout)` для корректного завершения телеметрии.
 
-При работе на низкой температуре ($0.20$) в случае отклонения кода валидатором 7B-модели склонны застревать в локальном минимуме, посимвольно воспроизводя отклонённый фрагмент. Для преодоления этой проблемы внедрен адаптивный алгоритм анти-ступора:
+### 8.3. JSON-RPC SDK, события и server-initiated запросы
 
-$$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text{consecutive\_same\_error} = 0 \\ \min\left(0.50, \text{round}(T_{\text{worker}} + 0.15 \times \text{consecutive\_same\_error}, 2)\right), & \text{если } \text{consecutive\_same\_error} > 0 \end{cases}$$
+- **Транспорт**: DSH-процесс общается построчным JSON-RPC 2.0 через stdin/stdout; `DshAgentRuntime.request(method, params, timeout)` ведёт реестр ожидающих `id`, ответы/ошибки доставляются из stdout-ридера, stderr читается в кольцевой буфер (200 строк) для диагностики. Не-JSON строки stdout логируются и пропускаются.
+- **Методы**: `initialize`, `session/prompt` (contentBlocks `[{"type":"text","text":...}]`), `session/wait` (тайм-аут по умолчанию 3600 с из контроллера), `session/resume` (восстановление сохранённой DSH-сессии с опциональным `permissionMode`), `shutdown`.
+- **Уведомления**: `session.event` (типы `turn/start`, `assistant/message`, `assistant/live-chunk`, `tool/call`, `tool/result`, `step/end`, `turn/end`, `deliverables/presented` и др.) складываются в потокобезопасный `_event_log` и передаются в `event_callback`; `session.status` (`running`/`idle`) — в `status_callback`. `prompt()` возвращает срез событий, накопленных за конкретный ход.
+- **Server-initiated запросы**: `approval/request` и `user-question/ask` приходят от DSH как запросы с `id`; рантайм запускает обработчик в отдельном daemon-потоке, валидирует результат (`allowed-once`/`rejected`/`cancelled` для approval; dict для вопроса; при отсутствии/исключении — безопасный fallback `cancelled`) и отвечает JSON-RPC-result. Остальные методы получают JSON-RPC ошибку `-32601`.
+- **Отмена/устаревание**: DSH-сессия получает собственный UUID (`_dsh_active_session_id`), события чужой сессии/завершённого/устаревшего `turn` отбрасываются в контроллере; после отмены события игнорируются (`_dsh_ignore_events`), pending host-запросы получают `cancelled`, а `_on_dsh_run_finished()` отсекает устаревший finish по `dsh_session_id`/`turn`.
 
-- **Ход 1 (чистый ход)**: $T = 0.20$ — максимальная точность генерации.
-- **Повтор ошибки 1/3**: $T = 0.35$ — легкое расширение вариативности для поиска альтернативного решения.
-- **Повтор ошибки 2/3**: $T = 0.50$ — достаточная энтропия для изменения структуры кода и выхода из застрявшего паттерна.
-- **Потолок**: жестко ограничен $0.50$, исключая деградацию кода в галлюцинации.
+### 8.4. UI-мост, нормализация инструментов и история (`ui/controllers/dsh_engineer_controller.py`)
 
-### 8.3. Многоуровневый контур статической AST-валидации (`CodeValidator`)
+- **Диспетчеризация**: `_dispatch_dsh_engineer_worker()` вызывается из `ChatFlowControllerMixin`/`TaskLifecycleMixin`/`EngineerControllerMixin`; проверяет занятость (`_dsh_busy`/живой worker), получает workspace через `SandboxManager.get_workspace_dir(create=True)`, инициализирует Git-песочницу, сбрасывает состояние прошлого хода и запускает daemon-поток `DSHEngineerPrompt` с `_run_dsh_prompt()`. Рантайм создаётся/останавливается в этом рабочем потоке; при смене инженерной сессии предыдущий `DshAgentRuntime` останавливается, а новый получает актуальный снимок сессии и профиль. `resume_session()` предусмотрен для восстановления сохранённой DSH-сессии после перезапуска процесса.
+- **Событийный рендер**: `_on_dsh_event()` маршрутизирует события в `_dsh_handle_live_chunk()` (только `reasoning-delta`/`text-delta`, без утечки `tool-call-delta`/usage в текст), `assistant/message` (reasoning/text/tool-call blocks + delta, продвижение промежуточного текста в спойлер мыслей перед tool-call), `tool/call` и `tool/result` (шаги, diff/консоль), `deliverables/presented` (файлы результата), `turn/end` (финал/ошибка/отмена, fallback-сводка, сохранение хода).
+- **Единый нормализатор**: `DshToolEventNormalizer` (`services/dsh_tool_event_normalizer.py`) не зависит от Qt и превращает `tool/call`/`tool/result` в `NormalizedToolEvent` (статус, exit code/signal, пути, diff, output, `seq`/`turn`/`step`/`duration_ms`, `is_test_run`). Контроллер строит `ToolStepView` через `services/tool_presentation.py` — SSOT русских заголовков/статусов, `icon_key`, разбора аргументов и политики «В инспектор»; схема шага в сообщении — `schema_version = 2`, история v1 мигрирует через `resolve_legacy_step_view()`. Для `apply_patch`/`present` извлекаются списки файлов, для `pwsh` — команда/описание, MCP-инструменты получают нейтральный «Внешний инструмент», неизвестные — fallback и однократное предупреждение в лог.
+- **Карточка и артефакты**: `ui/widgets/engineer_task_card.py` отображает шаги с Fluent-иконками, спойлеры мыслей, diff/консоль; `deliverables/presented` ограничен 8 файлами и меткой 120 символов, привязывается к шагу по `callId` или выводится блоком «Файлы результата» над `summary`; `DeliverableFilesWidget` даёт быстрый переход в инспектор. `chat_bubble_builder.py` восстанавливает v2-шаги/блоки и файлы результата из истории.
+- **Человеческие запросы DSH**: approval показывается через изолированный `ConfirmDialog` с переведённым названием инструмента (`resolve_tool_view`), user-question — через `DshUserQuestionDialog(IsolatedFramelessDialog)`; ответ уходит в ожидающий host-запрос. При отмене/остановке ожидание прерывается, шаги переводятся в `cancelled`, ход сохраняется как ошибочный/отменённый.
+- **Завершение**: `ShutdownWorker` синхронно вызывает `_stop_dsh_engineer_runtime(synchronous=True)`; `_cancel_dsh_engineer()` инициирует асинхронную остановку рантайма и финализацию текущего хода без блокировки UI.
 
-Перед сохранением любого файла на диск и передачей в песочницу скрипт проходит 8-ступенчатый синхронный статический аудит:
+### 8.5. Телеметрия DSH в `TelemetryStore`
 
-1. **AST Parse**: проверка синтаксиса Python без запуска интерпретатора.
-2. **AST Safety Guard**: блокировка импортов из черного списка низкоуровневых/сетевых библиотек песочницы.
-3. **MissingEntryPoint Guard**: для исполняемых скриптов обязательно наличие корневого вызова и блока `if __name__ == '__main__':`.
-4. **Scope Guard (`check_undefined_names`)**: выявление необъявленных переменных, пропущенных импортов и `UnboundLocalError`.
-5. **Квалифицированный AST Stub Guard**: запрет пустых функций и методов, содержащих только `pass`, `...` или docstring. Ошибка выводится с квалифицированным именем родительского класса (`qual_name = f"{parent_cls}.{node.name}"`, напр. `'Level.update'`), предлагая два выхода: реализовать полную логику либо удалить пустой метод вместе с его вызовами.
-6. **Cross-Module Contract Validator (`check_cross_module_contracts`)**: устранена тупиковая вилка валидаторов `MissingMethod`. При вызове отсутствующего метода диагностика сообщает: *«Либо добавь рабочую реализацию `def <method>(self):` в класс, либо удали лишний вызов `<obj>.<method>()`, если метод не нужен»*.
-7. **Anti-Freeze Guard (`BlockingFreeze`)**: запрет вызовов `pygame.time.delay` и `time.sleep` внутри функций, методов и игрового цикла. Вся анимация и тайминги должны управляться через скорости, гравитацию и `clock.tick(60)`.
-8. **MissingDisplayFlip Guard**: проверка обязательного наличия `pygame.display.flip()` или `pygame.display.update()`. Ложный статический счетчик `InsufficientRenderCalls` (`draw_calls_count < 2`) полностью ликвидирован, что открыло нативную поддержку `pygame.sprite.Group.draw(screen)` и модульных архитектур.
+- `LMStudioClient.stream_agent_completion()` измеряет TTFT, decode/total и разбирает SSE `usage`/`timings` тем же helper-ом `_apply_sse_usage_and_timings()`, что и `chat_completion()`; по завершении upstream-вызова вызывает `on_call_metrics` с метриками одного LLM-вызова.
+- `DshModelGateway` прокидывает этот колбэк в `DshAgentRuntime`; рантайм потокобезопасно копит вызовы одного `prompt`, а в `finally` агрегирует их в один `TurnMetrics`: `purpose="engineer"`, `is_service=False`, суммарные `prompt_tokens`/`completion_tokens`, реальный `tokens_per_second` (по сумме `decode_ms`), `cache`/`ContextSnapshot` от финального вызова, а также `steps`/`tool_calls`/`tool_duration_ms` из реальных DSH-событий через `DshToolEventNormalizer`.
+- `session_id` берётся из NeonRoute (`neonroute_session_id`), а не из DSH UUID; при отсутствии `usage`/`timings` поля остаются `None`, `usage_source="none"`, UI показывает «—». При ошибке после хотя бы одного вызова метрики всё равно эмитятся в `finally`.
 
-### 8.4. Сенсорная песочница и Smoke-тесты GUI (`SandboxManager`)
+### 8.6. Установка, версия и интеграция с установщиками
 
-Для проверки фактической работоспособности оконных приложений песочница запускает автономный Smoke-тест с синтетическими сенсорами:
+- `scripts/download_dsh.py` устанавливает `@deepseek-ai/dsh@0.3.0-rc.3` через `npm install --prefix <target>` в `config.LOCAL_BIN_DIR/dsh` (`bin/dsh`), создавая при необходимости `package.json`; поддерживает `--if-missing`, `--target-dir`, `--version`, `--skip-dsh`/`NEONROUTE_SKIP_DSH=1`, проверяет точку входа `lib/bin.js`/`node_modules/@deepseek-ai/dsh/lib/bin.js` и `--version`. Требуется Node.js 24+ и npm в `PATH` (или `DSH_NODE_EXECUTABLE`).
+- `scripts/setup_environment.py --step dsh` вызывает `download_dsh.py --if-missing` и сохраняет статус шага в `logs/install_state.json`. Шаг встроен в `install.bat` (`[7/7]`, нефатальный: при ошибке установка продолжается с предупреждением) и в `installer/NeonRoute.iss` как опциональная задача `download_dsh` (`Step 4/4`, по умолчанию включена; сбой не фатален, статус отражается в сводке `wpFinished`). Флаг `--skip-dsh`/`NEONROUTE_SKIP_DSH=1` пропускает шаг.
 
-1. **16×16 детерминированный сэмплер пикселей Pygame**:
-   - Сэмплирует состояние экрана на кадрах 3 и 30.
-   - **Детектор однотонного экрана**: если количество уникальных цветов палитры $\le 1$, фиксируется пустой холст (`sys.exit(2)`).
-   - **Детектор статичного экрана и слияния цветов**: если нажатия клавиш управления (синтезированные события стрелок и пробела) и течение времени не меняют картинку между кадрами 3 и 30, приложение бракуется. Диагностический отчет выводит реальный процентный срез палитры экрана (напр. `[(0, 255, 0): 98%, (255, 255, 255): 2%]`) и выдает рекомендацию сделать цвет персонажа/объектов контрастным фону.
-2. **Детектор пустых окон Tkinter**:
-   - Инспектирует дерево виджетов корневого окна `root.winfo_children()`.
-   - Если виджеты не добавлены или не размещены через менеджеры геометрии (`.pack()`, `.grid()`, `.place()`), окно закрывается с кодом 2 и выдачей диагностической подсказки.
-3. **SubstanceGuard (Dual-Mode AST & Size Validator)**:
-   - Автоматическая отбраковка файлов размером менее 350 байт как подозрительно неполных, предотвращающая сохранение скелетов-пустышек.
-   - Запрет пустых функций и методов-заглушек (`pass`, `...`, чистый docstring) для рабочего кода, исключая разрешенные хуки жизненного цикла (`on_*`, `noop*`, `__init__`).
-   - Проверка соответствия архитектурному контракту `interface_spec` с автоматическим переключением между режимами Hard Contract (для TDD с внешним `verification_script`) и Structural Blueprint (для монолитных GUI/CLI/игр).
+### 8.7. Legacy-конвейер и совместимость
 
-4. **Периметр изоляции песочницы (`services/sandbox_guard.py`)**:
-   - В `_is_safe_path()` и аудит-хуках (`open`, `os.remove`, `os.unlink`, `os.replace`, `shutil.rmtree`) разрешается исключительно активный `workspace` (с учётом `allow_ws_root`), а при активном `pytest` (`_is_pytest_runtime()`) — только изолированный каталог сессии `pytest-of-*` и `.pytest_cache`. Произвольный доступ к системному `Temp` (`tempfile.gettempdir()`) и обход по подстроке `"pytest-"` в имени файла/каталога строго заблокированы.
-
-### 8.5. Двусторонний Code-First TDD-конвейер (`CodeFirstTDDPipeline`)
-
-Для задач чистой бизнес-логики и алгоритмов (`pure_logic_tdd`) развернут 15-шаговый итерационный конвейер:
-- **Нечетные шаги**: модель выступает как инженер и исправляет код реализации. Файл тестов `test_<module>.py` защищен от перезаписи: любые попытки модели переписать или упростить тесты пресекаются принудительным откатом тестов к эталонной версии.
-- **Четные шаги**: модель выступает как тестировщик и уточняет тесты только при контрактных изменениях спецификации.
-- **Детектор зацикливания TDD**: отслеживает цифровой отпечаток `TEST_FAIL::<file>::<test>::<error>`. При повторе одной и той же ошибки 3 раза подряд цикл немедленно прерывается с сохранением безопасного отката.
-- **Инъекция базы рецептов**: при падении тестов стектрейс `pytest` обогащается целевыми рекомендациями из `diagnose_runtime_error`.
-
-### 8.6. Отказоустойчивый многофайловый парсер (`EngineerResponseParser`)
-
-1. **Универсальный захват блоков**:
-   - Распознает стандартные теги `<<TOOL:write_file filename="...">>`, Markdown с двоеточием ````python:filename.py```, атрибуты `filename=`/`file=` и контекстные заголовки Markdown (`**player.py**`, `### level.py`, `# player.py`).
-   - Автоматически активирует многофайловую запись, если найдено $\ge 2$ блоков с уникальными именами, предотвращая потерю вспомогательных модулей при разбиении на файлы.
-2. **Защита от поглощения файлов (Lookahead Guard)**:
-   - В регулярное выражение `write_pattern` добавлен позитивный lookahead `(?=<<TOOL:write_file\b)`, предотвращающий проглатывание последующих файлов, если модель опустила закрывающий тег `<</TOOL:write_file>>`.
-3. **Стабильный цифровой отпечаток ошибок (`extract_error_fingerprint`)**:
-   - Для `ModuleNotFoundError` и `ImportError` отпечаток формируется без номера строки (`f"{file_name}::{last_line}"`). Смещение строки `import player` на $\pm 1$ строчку не сбрасывает счетчик детектора зацикливания.
-4. **Запрет оборванных локальных импортов**:
-   - В системный промпт инженера (`get_engineer_system_prompt`) и правила скилла `interactive_loop` внедрено строгое требование: запрещено импортировать локальные модули (`from player import Player`), если файлы не создаются в этом же ответе. Для однофайловых проектов все классы реализуются внутри целевого файла.
-
-### 8.7. Детерминированная нормализация форматов (`EngineerContext`)
-
-Метод `EngineerContext.normalize_artifact_format` очищен от подстрочных дублей и переведен на централизованный резолвер `_resolve_interactive_loop_format` с регулярными выражениями строго по границам начала и конца слов `(?<![а-яёa-z0-9_])`:
-- **Приоритет 1 (Явный фреймворк)**: `tkinter`, `customtkinter`, `ttk`, `pyqt`, `pyside` $\rightarrow$ `"tkinter"`; `pygame` $\rightarrow$ `"pygame"`.
-- **Приоритет 2 (Жанр игры vs Десктопная форма)**:
-  - Игровые маркеры (`марио`, `платформер`, `аркада`, `шутер`, `змейка`, `тетрис`, `монета`, `враг`) проверяются первыми $\rightarrow$ `"pygame"`.
-  - Десктопные маркеры (`калькулятор`, `конвертер`, `таймер`, `заметки`, `форм(?:а|ы|у|е|ой|ами)?`, `виджет`, `кнопка`) $\rightarrow$ `"tkinter"`. Слово «платформами» больше не вызывает ложного срабатывания на корень «форм».
-- **Защита от деградации в модуль**: проверка интерактивных маркеров вынесена до общих слов «класс» и «структура», благодаря чему запросы вроде *«калькулятор с классом истории»* корректно маршрутизируются в `"tkinter"`, а не в `"module"`.
-
-### 8.8. Чистая двухрежимная архитектура контрактов interface_spec (Hard Contract vs Structural Blueprint)
-
-Спецификация `interface_spec` играет две принципиально разные роли в зависимости от наличия внешнего тестирующего скрипта (`verification_script`):
-
-1. **Режим внешней верификации (`strict_contract = True`, TDD / изолированные модули)**:
-   - Внешний тестовый скрипт импортирует классы, методы и свободные функции по точным строковым именам из `interface_spec`.
-   - Валидатор `ToolEngine.check_artifact_substance` работает в режиме **Hard Contract**: все заявленные классы, методы каждого класса (кроме `__init__`/`init`) и функции из секции `functions` обязаны физически присутствовать в AST анализируемого файла. Отсутствие любого элемента немедленно бракует файл с регистрацией в `missing_items`.
-
-2. **Режим самодостаточного монолитного артефакта (`strict_contract = False`, GUI, CLI, сервисы, игры)**:
-   - Никакой внешний модуль не импортирует внутренности скрипта по именам; работоспособность подтверждается запуском точки входа интерпретатором в песочнице. Спецификация служит **структурным чертежом (Structural Blueprint)**:
-     - **ООП-архитектура (`defined_classes` не пуст)**: обязательными структурными единицами являются только заявленные классы (`interface_spec["classes"]`) и наличие у каждого класса хотя бы одного рабочего метода (`if not cls_methods`). Инженер обладает полным архитектурным правом инкапсулировать логику из `functions` или вспомогательные методы внутрь основных методов классов (`update`, `run`, `process` и др.) без создания искусственных процедурных функций-обёрток.
-     - **Процедурная архитектура (`defined_classes` пуст)**: проверяется наличие вызываемых функций в теле файла (`if not defined_callables`).
-   - Из валидатора и планировщика полностью устранены частные эвристики (списки синонимов `ENTRYPOINT_ALIASES`, `OPTIONAL_CLASS_METHODS`, префиксы `player_`, эвристический подсчет AST-веса `class_logic_weight` и привязка к игровым словам).
-
-### 8.9. Защита от холостых циклов, синхронизация стейта ошибок и нижний якорь (Bottom Error Anchor)
-
-Для предотвращения деградации диалогового конвейера при самокоррекции на 7B-моделях внедрена трехуровневая система синхронизации стейта:
-
-1. **Синхронизация `last_error` и сохранение упавшего кода**:
-   - При срабатывании `SubstanceGuard REJECT` переменная `last_error` детерминированно обновляется текстом `substance_err`. На последующих ходах при отсутствии действий модели `retry_msg` транслирует актуальную причину браковки файла, а не устаревшую ошибку с Хода 1.
-   - Код упавшей ревизии (`clean_code` или его AST-скелет + срез места сбоя) сохраняется в `last_rejected_code_context` при синтаксических ошибках, рантайм-сбоях интерпретатора и отказах SubstanceGuard. Устранен преждевременный сброс контекста на шаге парсинга до валидации.
-
-2. **Ликвидация few-shot ловушки холостых ответов**:
-   - При получении текстового подтверждения согласия (~39–80 символов) без вызова инструментов, такое сообщение блокируется от сохранения в историю как plain text.
-   - В историю диалога в реплику `assistant` подставляется фиктивный инструментальный якорь:
-     ```python
-     <<TOOL:write_file filename="...">>
-     # (предыдущая ревизия отклонена проверкой)
-     <</TOOL:write_file>>
-     ```
-   - В диагностическое сообщение `user` добавляется жесткая директива: *«ВАЖНО: Не пиши текстовых подтверждений согласия без кода! Сразу выведи полный исправленный код внутри блока <<TOOL:write_file filename="..." >> и вызови <<TOOL:run_script filename="..." >>»*.
-
-3. **Нижний якорь ошибки (Bottom Error Anchor)**:
-   - Вследствие эффекта *Recency Bias* в декодерах LLM, когда блок отклонённого кода (>100 строк) размещался в самом конце сообщения, модель игнорировала описание ошибки в начале промпта и посимвольно копировала старый ошибочный код.
-   - Во всех точках самокоррекции (синтаксис, рантайм, SubstanceGuard) непосредственно после блока отклонённого кода перед вызовом инструментов размещается нижний якорь:
-     ```text
-     🚨 КОНКРЕТНОЕ ТРЕБОВАНИЕ К ИСПРАВЛЕНИЮ ЭТОГО КОДА:
-     <конкретный текст ошибки или нарушения контракта>
-     Запрещено возвращать приведённый выше код без изменений! Обязательно внеси указанные правки в код перед записью в <<TOOL:write_file>>.
-     ```
-   - Это гарантирует, что модель видит конкретное предписание исправления в непосредственной близости к точке генерации ответа.
+`SubagentEngineer`, `CodeFirstTDDPipeline`, `EngineerPlanner`, `EngineerResponseParser`, `CodeValidator`, `EngineerSkillRouter` и остальные `engineer_*`-сервисы остаются в кодовой базе и покрыты тестами (`test_engineer_*`, `test_engineer_tdd_pipeline.py`); `SessionManager.run_ephemeral_engineer_worker()` по-прежнему делегирует в `SubagentEngineer.run_worker()`, а `SandboxManager`/`GitSandboxManager` используются как общий слой песочницы. Однако десктопный UI больше не запускает legacy-инженера: `_dispatch_ephemeral_doc_worker()` перенаправляет в DSH, а `ChatFlowControllerMixin`/`TaskLifecycleMixin` при активном инженерном режиме вызывают только `_dispatch_dsh_engineer_worker()`. При отсутствии DSH-диспетчера/рантайма пользователю показывается явная ошибка, а не тихий откат на устаревший конвейер.
 
 ---
 
@@ -2121,7 +2156,7 @@ $$T_{\text{current}} = \begin{cases} T_{\text{worker}}, & \text{если } \text
    - На этапе версионирования обновляется `config.APP_VERSION` без автоматической перезаписи `hotfix.md`. Описание релиза (`body`) при публикации читается из `hotfix.md` строго в режиме чтения (`read_hotfix_section`).
    - В `assemble_release()` перед генерацией манифеста и упаковкой ZIP проверяется строгое совпадение `config.py APP_VERSION`, версии релиза и `release_manifest.json["app_version"]`, затем формируется `release_manifest.json` (`schema_version = 1`, `app_version`, `tag`, `target_branch = "ui-fluent-redesign"`, `aggregate_hash`, `files`), который упаковывается в `dist/NeonRoute_v{version}.zip` и дублируется в `dist/release_manifest.json`. В `RELEASE_ROOT_FILES` включён `requirements-voice.txt`, а в `runtime/python/` распаковывается лёгкий базовый CPython 3.10.16 с проверкой `pip --version`.
    - При наличии Inno Setup 6 (`ISCC.exe`) вызывается `build_inno_setup_installer()`, компилирующий `installer/NeonRoute.iss` в `dist/NeonRoute_v{version}_Setup.exe` (~24 МБ).
-   - **Единый источник правды установки (`scripts/setup_environment.py`)**: и `install.bat`, и `installer/NeonRoute.iss` (`ssPostInstall`) выполняют шаги `--step deps|llama|voice` через `scripts/setup_environment.py` (скрыто через `SW_HIDE`/`CREATE_NO_WINDOW` с записью лога в `logs/install.log` и статуса в `logs/install_state.json`). `NeonRoute.iss` отображает живую скорость (`МБ/с`/`КБ/с`) и `ETA` через `NEONROUTE_INSTALL_PROGRESS_FILE`, обрабатывает сбои сети (`Повтор / Пропустить / Прервать`), поддерживает отмену на лету (`taskkill /F /T /PID` с полным откатом при первичной установке и сохранением данных при обновлении поверх) и выводит сводку на `wpFinished`.
+   - **Единый источник правды установки (`scripts/setup_environment.py`)**: и `install.bat`, и `installer/NeonRoute.iss` (`ssPostInstall`) выполняют шаги `--step deps|llama|voice|dsh` через `scripts/setup_environment.py` (скрыто через `SW_HIDE`/`CREATE_NO_WINDOW` с записью лога в `logs/install.log` и статуса в `logs/install_state.json`; шаг `dsh` устанавливает автономный CLI `@deepseek-ai/dsh` в `bin/dsh` и не является фатальным для остальных этапов). `NeonRoute.iss` отображает живую скорость (`МБ/с`/`КБ/с`) и `ETA` через `NEONROUTE_INSTALL_PROGRESS_FILE`, обрабатывает сбои сети (`Повтор / Пропустить / Прервать`), поддерживает отмену на лету (`taskkill /F /T /PID` с полным откатом при первичной установке и сохранением данных при обновлении поверх) и выводит сводку на `wpFinished`.
    - После успешного прохождения всех этапов сборки и тестов `build_release.bat` запрашивает `[Y/N]` на публикацию в GitHub Releases (`ZabotaOblizkih/NeonRoute`) через `--publish-only` с авторизацией через `git credential fill`, удалением одноимённых ассетов и загрузкой ZIP, `release_manifest.json` и `Setup.exe` (при наличии).
 
 3. **Фоновая проверка при старте и контроль версий (Warn-Only)**:

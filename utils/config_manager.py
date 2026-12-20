@@ -1404,6 +1404,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "web_search": {
         "timeout_seconds": 6.0,
         "max_results": 5,
+        "provider": "auto",
+        "searxng_url": "",
     },
 
     # 2. LM Studio Context & Architecture (Честные контексты по режимам)

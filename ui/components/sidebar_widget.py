@@ -9,8 +9,8 @@ import os
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QCursor
+from PyQt6.QtCore import Qt, pyqtSignal, QSize, QPointF, QRectF
+from PyQt6.QtGui import QCursor, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel,
     QListWidget, QSizePolicy
@@ -30,6 +30,41 @@ logger = logging.getLogger("NeonRoute.SidebarWidget")
 
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
+
+
+def _create_new_session_icon(color: str = "#E2E8F0", size: int = 64) -> QIcon:
+    """Create a crisp hi-DPI Fluent speech-bubble-with-plus icon."""
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color))
+        pen.setWidthF(size * 0.075)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        # Rounded speech bubble arc with a subtle bottom-left tail
+        rect = QRectF(size * 0.14, size * 0.14, size * 0.72, size * 0.68)
+        path = QPainterPath()
+        path.moveTo(size * 0.30, size * 0.76)
+        path.lineTo(size * 0.18, size * 0.86)
+        path.lineTo(size * 0.22, size * 0.68)
+        path.arcTo(rect, 212, -310)
+        path.closeSubpath()
+        painter.drawPath(path)
+
+        # Centered '+' inside the bubble
+        cx = size * 0.50
+        cy = size * 0.48
+        arm = size * 0.15
+        painter.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+        painter.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
+    finally:
+        painter.end()
+    return QIcon(pix)
 
 
 class SidebarWidget(QFrame):
@@ -96,34 +131,53 @@ class SidebarWidget(QFrame):
 
         # 4. Chat Sessions List
         chats_header = QHBoxLayout()
-        c_title = QLabel("ДИАЛОГИ", self)
-        c_title.setStyleSheet("color: #64748B; font-size: 10px; font-weight: bold;")
-        chats_header.addWidget(c_title)
-        chats_header.addStretch(1)
+        chats_header.setContentsMargins(6, 2, 6, 4)
+        chats_header.setSpacing(0)
 
-        self.btn_new_chat = PushButton("Новый чат", self)
+        self.btn_new_chat = PushButton("", self)
+        self.btn_new_chat.setFixedHeight(36)
+        self.btn_new_chat.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.btn_new_chat.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_new_chat.setMinimumWidth(160)
         self.btn_new_chat.setStyleSheet("""
             PushButton {
-                background-color: rgba(255, 255, 255, 0.03);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 6px;
-                color: #E2E8F0;
-                font-size: 12px;
-                font-weight: 500;
-                padding: 4px 18px;
-                text-align: center;
+                background-color: rgba(255, 255, 255, 0.05);
+                border: 1px solid rgba(255, 255, 255, 0.10);
+                border-radius: 10px;
+                padding: 0px 14px;
             }
             PushButton:hover {
-                background-color: rgba(0, 0, 0, 0.28);
-                border-color: rgba(255, 255, 255, 0.14);
-                color: #FFFFFF;
+                background-color: rgba(255, 255, 255, 0.10);
+                border: 1px solid rgba(255, 255, 255, 0.16);
             }
             PushButton:pressed {
-                background-color: rgba(0, 0, 0, 0.40);
+                background-color: rgba(255, 255, 255, 0.04);
+                border: 1px solid rgba(255, 255, 255, 0.10);
             }
         """)
+        btn_inner = QHBoxLayout(self.btn_new_chat)
+        btn_inner.setContentsMargins(0, 0, 0, 0)
+        btn_inner.setSpacing(8)
+        btn_inner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        new_chat_icon_lbl = QLabel(self.btn_new_chat)
+        new_chat_icon_lbl.setFixedSize(16, 16)
+        new_chat_icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        new_chat_icon_lbl.setStyleSheet("background: transparent; border: none;")
+        new_chat_icon_lbl.setPixmap(_create_new_session_icon("#E2E8F0", 64).pixmap(16, 16))
+        btn_inner.addWidget(new_chat_icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        new_chat_text_lbl = QLabel("Новая сессия", self.btn_new_chat)
+        new_chat_text_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        new_chat_text_lbl.setStyleSheet(
+            "color: #F1F5F9; "
+            "font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; "
+            "font-size: 13px; "
+            "font-weight: 500; "
+            "background: transparent; "
+            "border: none;"
+        )
+        btn_inner.addWidget(new_chat_text_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.btn_new_chat.clicked.connect(self._handle_new_chat_clicked)
         chats_header.addWidget(self.btn_new_chat)
         layout.addLayout(chats_header)
@@ -141,31 +195,28 @@ class SidebarWidget(QFrame):
             QListWidget:focus {
                 outline: none;
             }
-            /* 1. Аккуратная плоская строчка Fluent в покое: полупрозрачный фон с видимыми гранями */
+            /* Fluent flat borderless rows */
             QListWidget::item {
-                background-color: rgba(255, 255, 255, 0.03);
-                border: 1px solid rgba(255, 255, 255, 0.07);
-                border-radius: 6px;
-                margin: 2px 6px;
+                background-color: transparent;
+                border: none;
+                border-radius: 8px;
+                margin: 1px 6px;
                 padding: 2px 4px;
                 outline: none;
             }
-            /* 2. Наведение мыши: легкое затемнение фона */
             QListWidget::item:hover {
-                background-color: rgba(0, 0, 0, 0.28);
-                border: 1px solid rgba(255, 255, 255, 0.12);
+                background-color: rgba(255, 255, 255, 0.06);
+                border: none;
             }
-            /* 3. Выбранный активный диалог: полупрозрачный фон с нейтральными мягкими гранями (без неона) */
             QListWidget::item:selected {
-                background-color: rgba(255, 255, 255, 0.08);
-                border: 1px solid rgba(255, 255, 255, 0.15);
-                border-radius: 6px;
+                background-color: rgba(255, 255, 255, 0.11);
+                border: none;
+                border-radius: 8px;
                 color: #FFFFFF;
             }
-            /* 4. Выбранный диалог при наведении: легкое затемнение */
             QListWidget::item:selected:hover {
-                background-color: rgba(0, 0, 0, 0.35);
-                border: 1px solid rgba(255, 255, 255, 0.18);
+                background-color: rgba(255, 255, 255, 0.15);
+                border: none;
             }
         """)
         self.chat_list_widget.itemClicked.connect(self.window._on_chat_list_item_clicked)
