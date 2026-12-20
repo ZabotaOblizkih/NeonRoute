@@ -6,6 +6,7 @@ Implements the two-circuit context management model:
 - Circuit 2: Emergency Hardware Guard (VRAM < 150 MB cutoff)
 """
 
+import json
 import re
 from typing import Dict, Any, List, Tuple, Optional, Union
 
@@ -161,6 +162,22 @@ class TokenBudgetManager:
         if not messages:
             return 0
         return sum(cls.estimate_message_tokens(m) for m in messages if isinstance(m, dict))
+
+    @classmethod
+    def estimate_tools_tokens(cls, tools: Optional[List[Dict[str, Any]]]) -> int:
+        """Estimates prompt tokens occupied by tool schema definitions."""
+        if not tools:
+            return 0
+        try:
+            serialized = json.dumps(
+                tools,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            )
+        except Exception:
+            serialized = str(tools)
+        return cls.estimate_text_tokens(serialized)
 
     @classmethod
     def estimate_card_budget(

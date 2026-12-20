@@ -264,6 +264,21 @@ class ChatFlowControllerMixin:
 
 
 
+    def _append_assistant_tool_trace(self, trace: List[Dict[str, Any]]) -> None:
+        """Persists assistant(tool_calls)/tool messages in the model-facing history.
+
+        UI message rendering remains unchanged: tool trace lives in chat_history and
+        is mirrored to session["chat_history"] by _sync_turn().
+        """
+        if not trace:
+            return
+        if not hasattr(self, "chat_history") or not isinstance(self.chat_history, list):
+            return
+        self.chat_history.extend([dict(message) for message in trace if isinstance(message, dict)])
+        if getattr(self, "current_session", None) and isinstance(self.current_session, dict):
+            self.current_session["chat_history"] = list(self.chat_history)
+
+
     def _sync_turn(
         self,
         role: str = "assistant",

@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 from unittest.mock import MagicMock
 import shutil
 import pytest
@@ -109,11 +109,21 @@ def test_analysis_worker_loop_executes_read_only_tools_and_finishes(isolated_ws)
 
 
 def test_mobile_server_mode_guard_session_scope_and_context_builder(isolated_ws):
-    """3. В assistant разрешён только set_reminder; _execute_mobile_tool_calls восстанавливает session_scope; ContextWindowBuilder инжектит worker_rules."""
+    """3. Assistant allowlist содержит только разрешённые read-only/reminder tools; engineer/analysis не расширены."""
     from mobile_server.services.chat_service import _execute_mobile_tool_calls
 
-    assert {k for k, s in TOOL_SPECS.items() if "assistant" in s.allowed_modes} == {"set_reminder"}
+    assert {k for k, s in TOOL_SPECS.items() if "assistant" in s.allowed_modes} == {
+        "set_reminder",
+        "inspect_pc",
+        "web_search",
+    }
     assert {k for k, s in TOOL_SPECS.items() if "roleplay" in s.allowed_modes} == set()
+    engineer_tools = {k for k, s in TOOL_SPECS.items() if "engineer" in s.allowed_modes}
+    analysis_tools = {k for k, s in TOOL_SPECS.items() if "analysis" in s.allowed_modes}
+    assert "inspect_pc" not in engineer_tools
+    assert "web_search" not in engineer_tools
+    assert "inspect_pc" not in analysis_tools
+    assert "web_search" not in analysis_tools
 
     for forbidden in ("write_file", "patch_file", "run_script", "read_file"):
         res = ToolEngine.execute_tool_call(

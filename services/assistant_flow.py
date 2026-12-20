@@ -20,6 +20,13 @@ from services.assistant_prompt_builder import (
     IMAGE_GENERATION_SKILLS,
     ART_DIRECTOR_ASSISTANT_JSON_SCHEMA,
 )
+from services.tool_specs import (
+    build_tool_schemas,
+    parse_inspect_pc_arguments,
+    parse_set_reminder_arguments,
+    parse_web_search_arguments,
+)
+from services.tool_audit import log_tool_event
 from services.art_director import (
     ArtDirector,
     VisualIntent,
@@ -29,6 +36,8 @@ from services.art_director import (
 )
 
 logger = logging.getLogger("NeonRoute.AssistantFlow")
+
+ASSISTANT_MAX_TOOL_STEPS = 2
 
 RE_IMAGE_TAG = TextRegexFilter.RE_IMAGE_TAG
 RE_GALLERY_TRIGGER = re.compile(
@@ -482,6 +491,406 @@ def assemble_assistant_context(
     return assembled_messages, matched_knowledge_docs, knowledge_block
 
 
+def _assistant_tool_loop_aborted(
+    client: Any,
+    abort_event: Optional[Any],
+    *,
+    check_client_flag: bool = True,
+) -> bool:
+    if abort_event is not None:
+        try:
+            if abort_event.is_set():
+                return True
+        except Exception:
+            pass
+    if not check_client_flag:
+        return False
+    checker = getattr(client, "_is_call_aborted", None)
+    if callable(checker):
+        try:
+            return bool(checker(abort_event))
+        except Exception:
+            pass
+    return bool(getattr(client, "_is_aborted", False))
+
+
+def _estimate_tool_loop_tokens(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+) -> int:
+    try:
+        from services.token_budget_manager import TokenBudgetManager
+
+        msg_tokens = sum(
+            TokenBudgetManager.estimate_message_tokens(m)
+            for m in (messages or [])
+            if isinstance(m, dict)
+        )
+        tool_tokens = TokenBudgetManager.estimate_tools_tokens(tools or [])
+        return int(msg_tokens + tool_tokens)
+    except Exception:
+        return 0
+
+
+def _publish_assistant_tool_trace(controller: Optional[Any], trace: List[Dict[str, Any]]) -> None:
+    if controller is None:
+        return
+    try:
+        setattr(controller, "_pending_assistant_tool_trace", list(trace) if trace else None)
+    except Exception:
+        logger.debug("[AssistantTools] Не удалось сохранить tool-trace в контроллере", exc_info=True)
+
+
+def _tool_result_status(output: str) -> Tuple[str, Optional[bool]]:
+    try:
+        data = json.loads(output)
+        if isinstance(data, dict):
+            return str(data.get("status") or "unknown"), data.get("truncated")
+    except Exception:
+        pass
+    return ("ok" if output else "error"), None
+
+
+def _execute_assistant_tool_call(
+    name: str,
+    arguments: Any,
+    scheduled: Dict[Tuple[str, str], str],
+    readonly_cache: Dict[Tuple[Any, ...], str],
+    abort_event: Optional[Any] = None,
+) -> str:
+    """Executes one Assistant tool call and centralizes redacted audit logging."""
+    from services.tool_engine import ToolCall, ToolEngine
+
+    started = time.perf_counter()
+    name = str(name or "").strip().lower()
+
+    if name == "set_reminder":
+        parsed, error = parse_set_reminder_arguments(arguments)
+        if error:
+            log_tool_event(
+                name,
+                status="INVALID_ARGS",
+                error=error,
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
+            return f"INVALID_ARGS: {error}"
+
+        key = (parsed["text"], parsed["time"])
+        if key in scheduled:
+            log_tool_event(
+                name,
+                parsed,
+                status="already_scheduled",
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
+            return f"already_scheduled: {scheduled[key]}"
+
+        try:
+            result = ToolEngine.execute_tool_call(
+                ToolCall(name="set_reminder", params=parsed),
+                mode="assistant",
+                abort_event=abort_event,
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            log_tool_event(
+                name,
+                parsed,
+                status="error",
+                error=f"{type(exc).__name__}: {exc}",
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
+            return "INVALID_ARGS: tool execution failed"
+
+        output = str(getattr(result, "output", "") or "").strip()
+        duration_ms = (time.perf_counter() - started) * 1000
+        if getattr(result, "success", False):
+            scheduled[key] = output
+            log_tool_event(
+                name,
+                parsed,
+                status="scheduled",
+                result=output,
+                duration_ms=duration_ms,
+            )
+            return f"scheduled: {output}"
+        log_tool_event(
+            name,
+            parsed,
+            status="INVALID_ARGS",
+            result=output,
+            error="tool execution failed",
+            duration_ms=duration_ms,
+        )
+        return f"INVALID_ARGS: {output or 'tool execution failed'}"
+
+    if name in ("inspect_pc", "web_search"):
+        if name == "inspect_pc":
+            parsed, error = parse_inspect_pc_arguments(arguments)
+        else:
+            parsed, error = parse_web_search_arguments(arguments)
+        if error:
+            log_tool_event(
+                name,
+                status="INVALID_ARGS",
+                error=error,
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
+            return f"INVALID_ARGS: {error}"
+
+        if name == "web_search":
+            cache_key = (
+                "web_search",
+                " ".join(parsed["query"].split()).lower(),
+                parsed["scope"].lower(),
+            )
+        else:
+            cache_key = ("inspect_pc", parsed["scope"], parsed["path"])
+        if cache_key in readonly_cache:
+            log_tool_event(
+                name,
+                parsed,
+                status="deduplicated",
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
+            return readonly_cache[cache_key]
+
+        try:
+            result = ToolEngine.execute_tool_call(
+                ToolCall(name=name, params=parsed),
+                mode="assistant",
+                abort_event=abort_event,
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            log_tool_event(
+                name,
+                parsed,
+                status="error",
+                error=f"{type(exc).__name__}: {exc}",
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
+            return f"INVALID_ARGS: {name} execution failed"
+
+        output = str(getattr(result, "output", "") or "").strip()
+        readonly_cache[cache_key] = output
+        status, truncated = _tool_result_status(output)
+        log_tool_event(
+            name,
+            parsed,
+            status=status,
+            result=output,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            truncated=truncated,
+        )
+        return output
+
+    error = f"unsupported tool '{name or 'unknown'}'"
+    log_tool_event(
+        name or "unknown",
+        status="INVALID_ARGS",
+        error=error,
+        duration_ms=(time.perf_counter() - started) * 1000,
+    )
+    return f"INVALID_ARGS: {error}"
+
+
+def run_assistant_tool_loop(
+    client: Any,
+    initial_messages: List[Dict[str, Any]],
+    call_kwargs: Dict[str, Any],
+    *,
+    controller: Optional[Any] = None,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    max_tool_steps: int = ASSISTANT_MAX_TOOL_STEPS,
+    abort_event: Optional[Any] = None,
+    task_id: Optional[str] = None,
+    caller: str = "assistant_tool_loop",
+) -> str:
+    """Runs a bounded tool loop (default: one tool round, then the final answer)."""
+    from services.lm_studio import ChatCompletionResult
+
+    tool_schemas = tools if tools is not None else build_tool_schemas(mode="assistant")
+    base_call_kwargs = dict(call_kwargs)
+    for key in (
+        "messages",
+        "tools",
+        "tool_choice",
+        "return_tool_dto",
+        "assistant_tools_enabled",
+    ):
+        base_call_kwargs.pop(key, None)
+    if abort_event is not None:
+        base_call_kwargs["abort_event"] = abort_event
+    if not tool_schemas:
+        trace: List[Dict[str, Any]] = []
+        _publish_assistant_tool_trace(controller, trace)
+        return client.chat_completion(messages=initial_messages, **base_call_kwargs)
+
+    try:
+        step_limit = max(0, int(max_tool_steps))
+    except (TypeError, ValueError):
+        step_limit = ASSISTANT_MAX_TOOL_STEPS
+
+    working = [dict(message) for message in initial_messages if isinstance(message, dict)]
+    trace: List[Dict[str, Any]] = []
+    scheduled: Dict[Tuple[str, str], str] = {}
+    readonly_cache: Dict[Tuple[Any, ...], str] = {}
+    steps = 0
+
+    def ensure_not_aborted() -> None:
+        abort_evt_set = False
+        if abort_event is not None:
+            try:
+                abort_evt_set = bool(abort_event.is_set())
+            except Exception:
+                abort_evt_set = False
+        client_aborted = bool(getattr(client, "_is_aborted", False))
+        # Before the first chat_completion call, client._is_aborted may be stale
+        # from a prior aborted request or mode switch; chat_completion resets it.
+        check_client_flag = steps > 0
+        if not check_client_flag and client_aborted and not abort_evt_set:
+            logger.info(
+                "[AssistantTools] Ignoring stale client._is_aborted before first call "
+                "(abort_event_set=%s, client_aborted=%s, task_id=%s, caller=%s, "
+                "tools=%d, est_tokens=%d, messages_count=%d)",
+                abort_evt_set,
+                client_aborted,
+                task_id or "-",
+                caller,
+                len(tool_schemas),
+                _estimate_tool_loop_tokens(working, tool_schemas),
+                len(working),
+            )
+        if _assistant_tool_loop_aborted(
+            client,
+            abort_event,
+            check_client_flag=check_client_flag,
+        ):
+            logger.warning(
+                "[AssistantTools] Aborting tool loop "
+                "(abort_event_set=%s, client_aborted=%s, task_id=%s, caller=%s, "
+                "step=%d, tools=%d, est_tokens=%d, messages_count=%d)",
+                abort_evt_set,
+                client_aborted,
+                task_id or "-",
+                caller,
+                steps,
+                len(tool_schemas),
+                _estimate_tool_loop_tokens(working, tool_schemas),
+                len(working),
+            )
+            raise InterruptedError("LLM call aborted (assistant-tools)")
+
+    def fit_messages(active_tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        from services.context_window_builder import ContextWindowBuilder
+
+        context_limit = (
+            base_call_kwargs.get("context_length")
+            or base_call_kwargs.get("configured_limit")
+        )
+        reserve = (
+            base_call_kwargs.get("max_tokens")
+            or base_call_kwargs.get("response_reserve_tokens")
+            or 0
+        )
+        return ContextWindowBuilder.fit_messages_for_tool_budget(
+            working,
+            tools=active_tools,
+            context_limit=context_limit,
+            response_reserve_tokens=reserve,
+        )
+
+    while True:
+        ensure_not_aborted()
+        if steps >= step_limit:
+            logger.warning(
+                "[AssistantTools] Лимит шагов исчерпан (max_tool_steps=%s); "
+                "принудительный финальный ответ без tools.",
+                step_limit,
+            )
+            final_kwargs = dict(base_call_kwargs)
+            final_kwargs.pop("tools", None)
+            final_kwargs.pop("tool_choice", None)
+            final_kwargs["return_tool_dto"] = False
+            working = fit_messages([])
+            result = client.chat_completion(messages=working, **final_kwargs)
+            _publish_assistant_tool_trace(controller, trace)
+            if isinstance(result, ChatCompletionResult):
+                return str(result.content or "")
+            return str(result or "")
+
+        steps += 1
+        working = fit_messages(tool_schemas)
+        result = client.chat_completion(
+            messages=working,
+            tools=tool_schemas,
+            tool_choice="auto",
+            assistant_tools_enabled=True,
+            return_tool_dto=True,
+            **base_call_kwargs,
+        )
+        if not isinstance(result, ChatCompletionResult):
+            _publish_assistant_tool_trace(controller, trace)
+            return str(result or "")
+        if not result.tool_calls:
+            _publish_assistant_tool_trace(controller, trace)
+            return str(result.content or "")
+
+        ensure_not_aborted()
+        raw_tool_calls: List[Dict[str, Any]] = []
+        for index, tool_call in enumerate(result.tool_calls):
+            call_id = str(getattr(tool_call, "id", "") or f"call_{steps}_{index}")
+            call_name = str(getattr(tool_call, "name", "") or "unknown")
+            raw_arguments = getattr(tool_call, "arguments", "")
+            if raw_arguments is None:
+                raw_arguments = ""
+            elif not isinstance(raw_arguments, str):
+                try:
+                    raw_arguments = json.dumps(raw_arguments, ensure_ascii=False)
+                except Exception:
+                    raw_arguments = str(raw_arguments)
+            raw_tool_calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": call_name,
+                        "arguments": raw_arguments,
+                    },
+                }
+            )
+
+        assistant_message = {
+            "role": "assistant",
+            "content": str(result.content or ""),
+            "tool_calls": raw_tool_calls,
+        }
+        working.append(assistant_message)
+        trace.append(assistant_message)
+
+        for raw_call in raw_tool_calls:
+            tool_content = _execute_assistant_tool_call(
+                raw_call["function"]["name"],
+                raw_call["function"]["arguments"],
+                scheduled,
+                readonly_cache,
+                abort_event=abort_event,
+            )
+            tool_message = {
+                "role": "tool",
+                "tool_call_id": raw_call["id"],
+                "name": raw_call["function"]["name"],
+                "content": tool_content,
+            }
+            working.append(tool_message)
+            trace.append(tool_message)
+
+        ensure_not_aborted()
+
+
 def run_assistant_inference_deferred(
     prompt: Optional[str] = None,
     user_prompt: Optional[str] = None,
@@ -490,6 +899,10 @@ def run_assistant_inference_deferred(
     lm_client: Optional[Any] = None,
     controller: Optional[Any] = None,
     telemetry_context: Optional[Any] = None,
+    assistant_tools_enabled: Optional[bool] = None,
+    max_tool_steps: int = ASSISTANT_MAX_TOOL_STEPS,
+    abort_event: Optional[Any] = None,
+    task_id: Optional[str] = None,
     **kwargs
 ) -> Any:
     """
@@ -498,27 +911,57 @@ def run_assistant_inference_deferred(
     - Если messages уже передан: прямой вызов lm_client.chat_completion без повторного RAG.
     - Если messages is None: асинхронный поиск в KnowledgeManager и MemoryDB,
       сборка системного промпта и контекста через SessionManager, затем инференс.
+    - При assistant_tools_enabled=True запускается ограниченный цикл set_reminder
+      (по умолчанию не более двух шагов с tools, затем финальный ответ без tools).
     """
     client = lm_client or (getattr(controller, "lm_client", None) if controller else None)
     if client is None:
         raise ValueError("[DeferredRAG] Отсутствует lm_client для выполнения задачи инференса.")
+
+    if assistant_tools_enabled is None:
+        try:
+            from config import ASSISTANT_TOOLS_ENABLED
+            from utils.config_manager import ConfigManager
+
+            assistant_tools_enabled = bool(
+                ConfigManager.load_config().get(
+                    "assistant_tools_enabled",
+                    ASSISTANT_TOOLS_ENABLED,
+                )
+            )
+        except Exception:
+            assistant_tools_enabled = False
 
     _ignored_keys = (
         "controller", "user_prompt", "prompt", "session_id", "history_limit",
         "effective_user_name", "include_memory", "vision_content", "art_guidance",
         "enable_reasoning", "session_persona_id", "is_excel", "is_word",
         "lm_client", "history", "selected_forge_checkpoint", "active_assistant_skill",
-        "session_metadata",
+        "session_metadata", "assistant_tools_enabled", "max_tool_steps", "abort_event",
+        "task_id", "return_tool_dto", "tools", "tool_choice",
     )
 
     # ── ВЕТКА 1: ГОТОВЫЙ КОНТЕКСТ (LEGACY / ТЕСТЫ) ──
     if messages is not None:
         call_kwargs = dict(kwargs)
-        call_kwargs["messages"] = messages
         if telemetry_context is not None:
             call_kwargs["telemetry_context"] = telemetry_context
         for k in _ignored_keys:
             call_kwargs.pop(k, None)
+        if assistant_tools_enabled:
+            return run_assistant_tool_loop(
+                client,
+                messages,
+                call_kwargs,
+                controller=controller,
+                max_tool_steps=max_tool_steps,
+                abort_event=abort_event,
+                task_id=task_id,
+                caller="run_assistant_inference_deferred",
+            )
+        call_kwargs["messages"] = messages
+        if abort_event is not None:
+            call_kwargs["abort_event"] = abort_event
         return client.chat_completion(**call_kwargs)
 
     # ── ВЕТКА 2: ОТЛОЖЕННАЯ СБОРКА КОНТЕКСТА В ПОТОКЕ ВОРКЕРА ──
@@ -532,7 +975,6 @@ def run_assistant_inference_deferred(
 
     # Делегирование в LM Studio
     call_kwargs = dict(kwargs)
-    call_kwargs["messages"] = assembled_messages
     call_kwargs["is_roleplay"] = False
     call_kwargs["is_engineer"] = False
     if telemetry_context is not None:
@@ -540,6 +982,20 @@ def run_assistant_inference_deferred(
     for k in _ignored_keys:
         call_kwargs.pop(k, None)
 
+    if assistant_tools_enabled:
+        return run_assistant_tool_loop(
+            client,
+            assembled_messages,
+            call_kwargs,
+            controller=controller,
+            max_tool_steps=max_tool_steps,
+            abort_event=abort_event,
+            task_id=task_id,
+            caller="run_assistant_inference_deferred",
+        )
+    call_kwargs["messages"] = assembled_messages
+    if abort_event is not None:
+        call_kwargs["abort_event"] = abort_event
     return client.chat_completion(**call_kwargs)
 
 

@@ -16,7 +16,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 from pathlib import Path
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import List, Dict, Optional, Tuple, Any, Iterator, Union, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -102,6 +102,139 @@ def _apply_sse_usage_and_timings(chunk: Any, state: Dict[str, Any]) -> None:
         first = choices[0]
         if isinstance(first, dict) and first.get("finish_reason"):
             state["finish_reason"] = str(first["finish_reason"])
+
+
+@dataclass
+class ToolCallDTO:
+    """Normalized function-call block returned by the chat-completions transport."""
+
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+    index: Optional[int] = None
+
+
+@dataclass
+class ChatCompletionResult:
+    """Opt-in normalized result for callers that need tool-call metadata."""
+
+    content: str
+    tool_calls: List[ToolCallDTO] = field(default_factory=list)
+    finish_reason: str = "unknown"
+
+
+def _merge_tool_name(existing: str, incoming: str) -> str:
+    if not incoming:
+        return existing
+    if not existing:
+        return incoming
+    if existing.endswith(incoming):
+        return existing
+    return existing + incoming
+
+
+def _coerce_tool_arguments(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except Exception:
+        return str(value)
+
+
+def _merge_tool_call_items(accumulator: Dict[int, Dict[str, Any]], items: Any) -> None:
+    """Merges streaming deltas and complete non-streaming tool_calls into one shape."""
+    if not isinstance(items, list):
+        return
+    for position, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        raw_index = item.get("index", position)
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError):
+            index = position
+        entry = accumulator.setdefault(
+            index,
+            {"id": "", "name": "", "arguments": "", "index": index},
+        )
+        if item.get("id"):
+            entry["id"] = str(item["id"])
+        function_obj = item.get("function")
+        if isinstance(function_obj, dict):
+            name_part = function_obj.get("name")
+            if name_part:
+                entry["name"] = _merge_tool_name(entry["name"], str(name_part))
+            if "arguments" in function_obj:
+                entry["arguments"] += _coerce_tool_arguments(function_obj.get("arguments"))
+
+
+def _build_tool_call_dtos(accumulator: Dict[int, Dict[str, Any]]) -> List[ToolCallDTO]:
+    results: List[ToolCallDTO] = []
+    for index in sorted(accumulator):
+        entry = accumulator[index]
+        if not (entry.get("id") or entry.get("name") or entry.get("arguments")):
+            continue
+        results.append(
+            ToolCallDTO(
+                id=str(entry.get("id") or ""),
+                name=str(entry.get("name") or ""),
+                arguments=str(entry.get("arguments") or ""),
+                index=index,
+            )
+        )
+    return results
+
+
+def _tools_fallback_reason(status_code: int, body_text: str) -> str:
+    """Returns a non-empty reason when a tools request should be retried without tools."""
+    if status_code <= 0:
+        return ""
+    lower = str(body_text or "").lower()
+    tool_marker = any(
+        marker in lower
+        for marker in (
+            "tool",
+            "tool_choice",
+            "tool_calls",
+            "function_call",
+            "function calling",
+            "parallel_tool_calls",
+        )
+    )
+    unsupported_marker = any(
+        marker in lower
+        for marker in (
+            "not supported",
+            "unsupported",
+            "does not support",
+            "doesn't support",
+            "unknown field",
+            "unrecognized",
+            "unexpected",
+            "invalid",
+            "not allowed",
+            "unknown parameter",
+            "unexpected parameter",
+            "unknown argument",
+            "unexpected argument",
+        )
+    )
+    if tool_marker and unsupported_marker:
+        return f"HTTP {status_code}: tools/parameters are not supported by server"
+    if status_code == 400 and any(
+        marker in lower
+        for marker in (
+            "jinja exception",
+            "unable to generate parser for this template",
+            "conversation roles must alternate",
+            "roles must alternate",
+        )
+    ):
+        return f"HTTP {status_code}: chat template rejected tool messages"
+    return ""
 
 
 class ModelNotFoundError(RuntimeError):
@@ -967,11 +1100,19 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         abort_event: Optional[threading.Event] = None,
         abort_reason: Optional[Union[str, Callable[[], Optional[str]]]] = None,
         telemetry_context: Optional[TelemetryContext] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        assistant_tools_enabled: Optional[bool] = None,
+        return_tool_dto: bool = False,
         **kwargs
-    ) -> str:
+    ) -> Union[str, ChatCompletionResult]:
         """
-        Sends chat completion request to LM Studio with streaming and tool interception.
+        Sends chat completion request to LM Studio with optional tool transport.
+
         Supports Structured Outputs (response_format) for strict JSON validation.
+        Tool payloads are sent only when both ``tools`` and the opt-in feature flag
+        are enabled. ``return_tool_dto=True`` returns normalized tool-call metadata
+        instead of a plain string.
         """
         is_eng = kwargs.pop("is_engineer", False)
         chunk_callback = kwargs.pop("chunk_callback", None)
@@ -981,10 +1122,20 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             respect_master_cap = kwargs.pop("respect_master_cap")
 
         from utils.config_manager import ConfigManager
-        from config import HARDWARE_MAX_CONTEXT_LENGTH, MASTER_MAX_RESPONSE_TOKENS, MODE_PROFILES
+        from config import (
+            ASSISTANT_TOOLS_ENABLED,
+            HARDWARE_MAX_CONTEXT_LENGTH,
+            MASTER_MAX_RESPONSE_TOKENS,
+            MODE_PROFILES,
+        )
         app_cfg = ConfigManager.load_config()
         cloud_cfg = self._resolve_cloud_target(model, app_cfg)
         is_cloud = cloud_cfg is not None
+        if assistant_tools_enabled is None:
+            assistant_tools_enabled = bool(
+                app_cfg.get("assistant_tools_enabled", ASSISTANT_TOOLS_ENABLED)
+            )
+        tools_requested = bool(tools) and bool(assistant_tools_enabled)
         request_started_mono = time.perf_counter()
 
         if is_cloud:
@@ -1061,6 +1212,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
         from services.session_manager import SessionManager
         from services.context_window_builder import ContextWindowBuilder
+        from services.token_budget_manager import TokenBudgetManager
 
         req_messages = list(messages or [])
         req_messages = ContextWindowBuilder.sanitize_messages_for_strict_template(
@@ -1070,6 +1222,12 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         req_messages = list(req_messages)
 
         est_tokens = sum(SessionManager._estimate_message_tokens(m) for m in req_messages if isinstance(m, dict))
+        tools_tokens = (
+            TokenBudgetManager.estimate_tools_tokens(tools)
+            if tools_requested
+            else 0
+        )
+        est_tokens += tools_tokens
 
         if is_cloud:
             context_limit = int(target_ctx or 0)
@@ -1219,6 +1377,13 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             }
             endpoint = f"{self.base_url}/chat/completions"
 
+        tools_sent = False
+        if tools_requested:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+            tools_sent = True
+
         try:
             self._raise_if_aborted(purpose, abort_event, abort_reason, "pre_request", t_start)
             if purpose is not None:
@@ -1238,6 +1403,30 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 stream=stream,
                 timeout=req_timeout
             )
+            if tools_sent and resp.status_code != 200:
+                fallback_reason = _tools_fallback_reason(resp.status_code, getattr(resp, "text", ""))
+                if fallback_reason:
+                    logger.warning(
+                        "[LMStudio] Tools request failed (%s) for model '%s'; "
+                        "retrying once without tools on the same endpoint.",
+                        fallback_reason,
+                        active_model_id,
+                    )
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    payload.pop("tools", None)
+                    payload.pop("tool_choice", None)
+                    tools_sent = False
+                    self._raise_if_aborted(purpose, abort_event, abort_reason, "tools_fallback", t_start)
+                    resp = self._current_session.post(
+                        endpoint,
+                        json=payload,
+                        headers=headers,
+                        stream=stream,
+                        timeout=req_timeout
+                    )
             self._active_response = resp
             resp.encoding = "utf-8"
 
@@ -1354,6 +1543,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 raise RuntimeError(err_text)
 
             content = ""
+            tool_calls_acc: Dict[int, Dict[str, Any]] = {}
             usage_state = _new_sse_usage_state()
 
             if stream:
@@ -1401,6 +1591,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                                 delta = choices[0].get("delta", {})
                                 rc_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
                                 content_piece = delta.get("content") or ""
+                                _merge_tool_call_items(tool_calls_acc, delta.get("tool_calls"))
 
                                 if not rc_piece and not content_piece:
                                     continue
@@ -1494,7 +1685,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
                 content = "".join(accumulated)
                 self._raise_if_aborted(purpose, abort_event, abort_reason, "stream_iter", t_start)
-                if not content and not self._is_call_aborted(abort_event):
+                if not content and not tool_calls_acc and not self._is_call_aborted(abort_event):
                     raise RuntimeError("LLM stream closed with 0 tokens (server disconnected/crashed)")
 
             if not content:
@@ -1508,6 +1699,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         reasoning = msg.get("reasoning_content", "") or msg.get("reasoning", "") or ""
                         if reasoning and "<think>" not in content:
                             content = f"<think>\n{reasoning}\n</think>\n{content}"
+                        _merge_tool_call_items(tool_calls_acc, msg.get("tool_calls"))
                     _apply_sse_usage_and_timings(data, usage_state)
                 except Exception:
                     pass
@@ -1523,6 +1715,9 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             draft_n = int(usage_state["draft_n"] or 0)
             draft_n_accepted = int(usage_state["draft_n_accepted"] or 0)
             finish_reason = str(usage_state["finish_reason"] or "unknown")
+            tool_call_dtos = _build_tool_call_dtos(tool_calls_acc)
+            if tool_call_dtos and finish_reason in ("unknown", "", "None"):
+                finish_reason = "tool_calls"
 
             if tokens_count == 0 and completion_tokens > 0:
                 tokens_count = completion_tokens
@@ -1612,7 +1807,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 except Exception:
                     system_est = 0
                 est_total = max(0, int(est_tokens or 0))
-                history_est = max(0, est_total - system_est)
+                history_est = max(0, est_total - system_est - int(tools_tokens or 0))
                 context_snapshot = ContextSnapshot(
                     session_id=telemetry_context.session_id,
                     turn_id=telemetry_context.turn_id,
@@ -1627,7 +1822,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     reserved_output_tokens=int(safe_max_tokens or 0),
                     source="server_usage" if prompt_tokens > 0 else "estimate",
                     system_tokens=system_est if system_est > 0 else None,
-                    tools_rag_tokens=None,
+                    tools_rag_tokens=int(tools_tokens) if tools_tokens else None,
                     history_tokens=history_est,
                     other_tokens=None,
                     breakdown_source="estimate",
@@ -1672,8 +1867,14 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 )
                 self.generation_telemetry.emit(turn_metrics)
 
-            if emit_signal:
+            if emit_signal and not (return_tool_dto and tool_call_dtos):
                 self.response_received.emit(content)
+            if return_tool_dto:
+                return ChatCompletionResult(
+                    content=content,
+                    tool_calls=tool_call_dtos,
+                    finish_reason=finish_reason,
+                )
             return content
 
         except InterruptedError:

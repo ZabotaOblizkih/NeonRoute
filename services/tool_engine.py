@@ -5,6 +5,7 @@ and Read-Only System Storage.
 """
 import os
 import re
+import json
 import sys
 import ast
 import time
@@ -916,7 +917,7 @@ class ToolEngine:
             except Exception:
                 pass
         if not target_dt:
-            logger.warning(f"[Reminder] Невалидное время от модели: raw={time!r}, parsed={target_dt}")
+            logger.warning("[Reminder] Невалидное время от модели: не удалось распознать time.")
             return f"[Ошибка]: Не удалось распознать время '{time}'."
         if target_dt < now:
             if (now - target_dt) < timedelta(hours=24):
@@ -927,7 +928,7 @@ class ToolEngine:
                     f"скорректировано на {target_dt.strftime('%Y-%m-%d %H:%M:%S')}"
                 )
             else:
-                logger.warning(f"[Reminder] Невалидное время от модели: raw={time!r}, parsed={target_dt}")
+                logger.warning("[Reminder] Невалидное время от модели: указанное время уже прошло.")
                 return "[Ошибка]: Указанное время уже прошло."
         target_iso = target_dt.strftime("%Y-%m-%d %H:%M:%S")
         r_id = memory_db.add_reminder(text, target_iso)
@@ -942,6 +943,7 @@ class ToolEngine:
         call: ToolCall,
         session_id: Optional[str] = None,
         mode: Optional[str] = None,
+        abort_event: Optional[Any] = None,
     ) -> ToolResult:
         name = (call.name or "").strip().lower()
         p = call.params
@@ -1030,6 +1032,32 @@ class ToolEngine:
             out = cls.set_reminder(text=r_text, time=r_time)
             is_err = out.startswith("[Ошибка") or out.startswith("Ошибка")
             return ToolResult(tool_name="set_reminder", success=not is_err, output=out)
+        elif name == "inspect_pc":
+            from services.pc_inspector import inspect_pc
+
+            result = inspect_pc(
+                str(p.get("scope") or ""),
+                str(p.get("path") or ""),
+                abort_event=abort_event,
+            )
+            return ToolResult(
+                tool_name="inspect_pc",
+                success=result.get("status") == "ok",
+                output=json.dumps(result, ensure_ascii=False),
+            )
+        elif name == "web_search":
+            from services.web_search import search_web
+
+            result = search_web(
+                str(p.get("query") or ""),
+                str(p.get("scope") or "web"),
+                abort_event=abort_event,
+            )
+            return ToolResult(
+                tool_name="web_search",
+                success=result.get("status") == "ok",
+                output=json.dumps(result, ensure_ascii=False),
+            )
         elif name == "git_checkpoint":
             msg = p.get("message") or p.get("msg") or p.get("m") or (call.body or "")
             b_val = p.get("backup", "true")
@@ -1046,9 +1074,16 @@ class ToolEngine:
 
     @classmethod
 
-    def execute_tool(cls, name: str, params: Dict[str, Any], content: str = "", mode: Optional[str] = None) -> str:
+    def execute_tool(
+        cls,
+        name: str,
+        params: Dict[str, Any],
+        content: str = "",
+        mode: Optional[str] = None,
+        abort_event: Optional[Any] = None,
+    ) -> str:
         call = ToolCall(name=name, params=dict(params), body=content)
-        res = cls.execute_tool_call(call, mode=mode)
+        res = cls.execute_tool_call(call, mode=mode, abort_event=abort_event)
         return res.output
     _parse_attributes = staticmethod(ToolParser._parse_attributes)
     normalize_tool_text = staticmethod(ToolParser.normalize_tool_text)

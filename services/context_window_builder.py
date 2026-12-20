@@ -8,11 +8,16 @@ import re
 import json
 import hashlib
 import logging
+import copy
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Union
 
 from config import MASTER_MAX_RESPONSE_TOKENS
-from services.context_resolver import compute_trim_threshold
+from services.context_resolver import (
+    CONTEXT_SAFETY_TOKENS,
+    MIN_RESPONSE_RESERVE_TOKENS,
+    compute_trim_threshold,
+)
 from services.token_budget_manager import TokenBudgetManager
 from services.tavern_parser import CharacterCard, TavernParser
 from services.roleplay_prompt_builder import RoleplayPromptBuilder
@@ -379,25 +384,43 @@ class ContextWindowBuilder:
         Гарантирует корректное чередование ролей (user/assistant) в истории диалога:
         - При strip_leading_assistant=True отбрасывает ведущие реплики assistant
           (например, UI-приветствие в режиме Ассистента или остаток после срезки по токен-бюджету).
+          Ведущая tool-группа сохраняется целиком, чтобы не оставить осиротевший tool.
         - Объединяет подряд идущие сообщения с одинаковой ролью (включая multimodal list-контент),
           исключая HTTP 400 ошибки шаблона вроде 'Conversation roles must alternate'.
+        - Не склеивает tool-сообщения и assistant-сообщения с tool_calls.
         """
         if not history:
             return []
 
         normalized: List[Dict[str, Any]] = []
-        for raw_m in history:
+        index = 0
+        while index < len(history):
+            raw_m = history[index]
             if not isinstance(raw_m, dict):
+                index += 1
                 continue
             m = dict(raw_m)
             role = m.get("role") or ("user" if m.get("is_user") else "assistant")
             m["role"] = role
 
             if strip_leading_assistant and not normalized and role == "assistant":
-                continue
+                if not AssistantPromptBuilder.has_tool_calls_message(m):
+                    index += 1
+                    continue
 
             if normalized and normalized[-1].get("role") == role:
                 prev = normalized[-1]
+                can_merge = role != "tool" and not (
+                    role == "assistant"
+                    and (
+                        AssistantPromptBuilder.has_tool_calls_message(prev)
+                        or AssistantPromptBuilder.has_tool_calls_message(m)
+                    )
+                )
+                if not can_merge:
+                    normalized.append(m)
+                    index += 1
+                    continue
                 prev_content = prev.get("content")
                 cur_content = m.get("content")
                 if role == "assistant" and isinstance(prev_content, str) and isinstance(cur_content, str):
@@ -408,6 +431,7 @@ class ContextWindowBuilder:
                     prev["thought"] = dict(m["thought"]) if isinstance(m["thought"], dict) else m["thought"]
             else:
                 normalized.append(m)
+            index += 1
 
         return normalized
 
@@ -567,6 +591,7 @@ class ContextWindowBuilder:
             else:
                 content_val = str(text or "").strip()
 
+            has_tool_calls = role == "assistant" and bool(m.get("tool_calls"))
             had_thought = False
             if role == "assistant":
                 if idx == target_cot_idx:
@@ -645,13 +670,21 @@ class ContextWindowBuilder:
                 elif not content_val:
                     if m.get("image_path") or m.get("file_paths"):
                         content_val = "[Generated image]"
-                    elif had_thought:
+                    elif had_thought and not has_tool_calls:
                         # Jinja Alternation Guard: сохраняем реплику с безопасным плейсхолдером
                         content_val = "*(Анализ завершен)*"
-                    else:
+                    elif not has_tool_calls:
                         continue
 
-            normalized_history.append({"role": role, "content": content_val})
+            entry: Dict[str, Any] = {"role": role, "content": content_val}
+            if has_tool_calls:
+                entry["tool_calls"] = copy.deepcopy(m.get("tool_calls"))
+            if role == "tool":
+                if m.get("tool_call_id") is not None:
+                    entry["tool_call_id"] = m.get("tool_call_id")
+                if m.get("name") is not None:
+                    entry["name"] = m.get("name")
+            normalized_history.append(entry)
 
         return normalized_history
 
@@ -671,6 +704,74 @@ class ContextWindowBuilder:
         if not args and not kwargs:
             return ContextWindowBuilder.prepare_history_for_llm(history, mode=mode)
         return ContextWindowBuilder.get_lm_studio_messages(history, *args, mode=mode, **kwargs)
+
+    @staticmethod
+    def fit_messages_for_tool_budget(
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        context_limit: Optional[int] = None,
+        response_reserve_tokens: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Trims old history groups so messages + tool schemas fit the context before a request.
+
+        The newest group is always retained, even when it is a complete
+        assistant(tool_calls) + tool group. Older groups are removed atomically.
+        """
+        if not messages:
+            return []
+        try:
+            limit = int(context_limit or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        if limit <= 0:
+            return [dict(m) for m in messages if isinstance(m, dict)]
+
+        tools_tokens = TokenBudgetManager.estimate_tools_tokens(tools or [])
+        try:
+            reserve = max(int(response_reserve_tokens or 0), MIN_RESPONSE_RESERVE_TOKENS)
+        except (TypeError, ValueError):
+            reserve = MIN_RESPONSE_RESERVE_TOKENS
+        available = limit - tools_tokens - reserve - CONTEXT_SAFETY_TOKENS
+
+        system_message = None
+        conversation = list(messages)
+        if (
+            conversation
+            and isinstance(conversation[0], dict)
+            and conversation[0].get("role") == "system"
+        ):
+            system_message = conversation[0]
+            conversation = conversation[1:]
+
+        groups = AssistantPromptBuilder.group_history_messages(conversation)
+        if not groups:
+            return [dict(m) for m in messages if isinstance(m, dict)]
+
+        used = (
+            TokenBudgetManager.estimate_message_tokens(system_message)
+            if isinstance(system_message, dict)
+            else 0
+        )
+        selected_reversed: List[List[Dict[str, Any]]] = []
+        for group in reversed(groups):
+            group_tokens = sum(
+                TokenBudgetManager.estimate_message_tokens(message)
+                for message in group
+                if isinstance(message, dict)
+            )
+            if used + group_tokens <= available or not selected_reversed:
+                selected_reversed.append(group)
+                used += group_tokens
+            else:
+                break
+
+        selected_reversed.reverse()
+        fitted: List[Dict[str, Any]] = []
+        if isinstance(system_message, dict):
+            fitted.append(dict(system_message))
+        for group in selected_reversed:
+            fitted.extend(dict(message) for message in group if isinstance(message, dict))
+        return fitted
 
     @staticmethod
     def get_lm_studio_messages(
@@ -1099,21 +1200,30 @@ class ContextWindowBuilder:
                 tail_reversed.reverse()
                 recent_history = root_anchor + tail_reversed
             else:
-                # Для assistant: чистое скользящее окно по токенному бюджету tail_reversed без root_anchor
+                # Для assistant: скользящее окно по токенному бюджету, но режем
+                # неделимые tool-группы целиком, а не по отдельным сообщениям.
                 remaining_budget = max(0, target_history_tokens)
-                tail_reversed = []
+                tail_groups: List[List[Dict[str, Any]]] = []
                 tail_tok = 0
 
-                for m in reversed(history):
-                    m_tok = TokenBudgetManager.estimate_message_tokens(m)
-                    if tail_tok + m_tok <= remaining_budget:
-                        tail_reversed.append(dict(m))
-                        tail_tok += m_tok
+                for group in reversed(AssistantPromptBuilder.group_history_messages(history)):
+                    group_tok = sum(
+                        TokenBudgetManager.estimate_message_tokens(m)
+                        for m in group
+                        if isinstance(m, dict)
+                    )
+                    if tail_tok + group_tok <= remaining_budget:
+                        tail_groups.append([dict(m) for m in group if isinstance(m, dict)])
+                        tail_tok += group_tok
                     else:
                         break
 
-                tail_reversed.reverse()
-                recent_history = tail_reversed
+                tail_groups.reverse()
+                recent_history = [
+                    message
+                    for group in tail_groups
+                    for message in group
+                ]
 
             messages = [{"role": "system", "content": system_content}]
 

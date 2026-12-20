@@ -1888,7 +1888,7 @@ class MemoryDB:
                 )
                 conn.commit()
                 r_id = cursor.lastrowid
-                logger.info(f"[Reminder] Записано в SQLite: id={r_id}, remind_at={clean_remind_at}, text={clean_text!r}")
+                logger.info(f"[Reminder] Записано в SQLite: id={r_id}, remind_at={clean_remind_at}")
                 return r_id
         except Exception as e:
             logger.error(f"Error adding reminder: {e}")
@@ -2050,4 +2050,3 @@ def warmup_memory_engine(delay: float = 6.0, on_finished=None):
                     logger.debug(f"warmup_memory_engine callback error: {cb_err}")
 
     threading.Thread(target=_run, daemon=True, name="FastEmbedWarmup").start()
-

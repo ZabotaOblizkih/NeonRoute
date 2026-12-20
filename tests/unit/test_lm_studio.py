@@ -25,9 +25,11 @@ import pytest
 import requests
 
 from services.lm_studio import (
+    ChatCompletionResult,
     LMStudioClient,
     ModelNotFoundError,
     LlamaServerStartupError,
+    PromptBudgetExceededError,
     _get_vram_telemetry_str,
     _is_rtx_gpu_available,
 )
@@ -922,4 +924,331 @@ class TestAuditRegressionCases:
         assert "</think>" not in res
 
 
+class TestAssistantToolTransport:
+    """Transport-only tool support; no Assistant loop or UI behavior is enabled here."""
 
+    @staticmethod
+    def _tools():
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_reminder",
+                    "description": "Create a reminder",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+
+    @staticmethod
+    def _sse(chunk):
+        return b"data: " + json.dumps(chunk, ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _patch_client(client, monkeypatch, post_handler):
+        monkeypatch.setattr(client, "is_model_loaded", lambda *a, **k: True)
+        monkeypatch.setattr(client, "ensure_model_loaded", lambda *a, **k: True)
+        monkeypatch.setattr(client._persistent_session, "post", post_handler)
+
+    def test_flag_defaults_are_off(self):
+        import config
+        from utils.config_manager import DEFAULT_SETTINGS
+
+        assert config.ASSISTANT_TOOLS_ENABLED is False
+        assert DEFAULT_SETTINGS["assistant_tools_enabled"] is False
+
+    def test_streaming_tool_calls_return_normalized_dto(self, lms_client, monkeypatch):
+        payloads = []
+        tool_chunks = [
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "set_reminder",
+                                        "arguments": '{"text":"tea",',
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "function": {"arguments": '"time":"+5m"}'},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+        ]
+
+        def fake_post(url, *, json=None, **kwargs):
+            payloads.append(json)
+            resp = MagicMock(status_code=200, text="", content=b"")
+            resp.iter_lines.return_value = [
+                self._sse(chunk) for chunk in tool_chunks
+            ] + [b"data: [DONE]"]
+            return resp
+
+        self._patch_client(lms_client, monkeypatch, fake_post)
+        received_signals = []
+        lms_client.response_received.connect(received_signals.append)
+
+        result = lms_client.chat_completion(
+            messages=[{"role": "user", "content": "remind me"}],
+            model="test-model",
+            context_length=8192,
+            stream=True,
+            tools=self._tools(),
+            tool_choice="auto",
+            assistant_tools_enabled=True,
+            return_tool_dto=True,
+        )
+
+        assert isinstance(result, ChatCompletionResult)
+        assert result.content == ""
+        assert result.finish_reason == "tool_calls"
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].id == "call_1"
+        assert result.tool_calls[0].name == "set_reminder"
+        assert json.loads(result.tool_calls[0].arguments) == {
+            "text": "tea",
+            "time": "+5m",
+        }
+        assert received_signals == []
+        assert payloads[0]["tools"] == self._tools()
+        assert payloads[0]["tool_choice"] == "auto"
+
+    def test_non_streaming_message_tool_calls_are_parsed(self, lms_client, monkeypatch):
+        response_data = {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "set_reminder",
+                                    "arguments": '{"text":"call mom","time":"+1h"}',
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        }
+
+        def fake_post(url, *, json=None, **kwargs):
+            resp = MagicMock(status_code=200, text="")
+            resp.iter_lines.return_value = []
+            resp.content = response_bytes
+            return resp
+
+        response_bytes = json.dumps(response_data).encode("utf-8")
+        self._patch_client(lms_client, monkeypatch, fake_post)
+
+        result = lms_client.chat_completion(
+            messages=[{"role": "user", "content": "remind me"}],
+            model="test-model",
+            context_length=8192,
+            stream=False,
+            emit_signal=False,
+            tools=self._tools(),
+            assistant_tools_enabled=True,
+            return_tool_dto=True,
+        )
+
+        assert isinstance(result, ChatCompletionResult)
+        assert result.content == ""
+        assert result.finish_reason == "tool_calls"
+        assert result.tool_calls[0].id == "call_2"
+        assert result.tool_calls[0].name == "set_reminder"
+        assert json.loads(result.tool_calls[0].arguments)["time"] == "+1h"
+
+    def test_tool_calls_only_do_not_raise_zero_tokens_without_dto(self, lms_client, monkeypatch):
+        def fake_post(url, *, json=None, **kwargs):
+            resp = MagicMock(status_code=200, text="", content=b"")
+            resp.iter_lines.return_value = [
+                self._sse(
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_3",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "set_reminder",
+                                                "arguments": "{}",
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ),
+                self._sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+                b"data: [DONE]",
+            ]
+            return resp
+
+        self._patch_client(lms_client, monkeypatch, fake_post)
+
+        result = lms_client.chat_completion(
+            messages=[{"role": "user", "content": "remind me"}],
+            model="test-model",
+            context_length=8192,
+            stream=True,
+            emit_signal=False,
+            tools=self._tools(),
+            assistant_tools_enabled=True,
+        )
+
+        assert result == ""
+
+    def test_http_400_tools_fallback_retries_once_without_tools(
+        self, lms_client, monkeypatch, caplog
+    ):
+        payloads = []
+        responses = [
+            MagicMock(status_code=400, text="tools are not supported by this model"),
+            MagicMock(status_code=200, text="", content=b""),
+        ]
+        responses[1].iter_lines.return_value = [
+            self._sse({"choices": [{"delta": {"content": "ok"}}]}),
+            b"data: [DONE]",
+        ]
+
+        def fake_post(url, **kwargs):
+            payloads.append(json.loads(json.dumps(kwargs["json"])))
+            return responses[len(payloads) - 1]
+
+        self._patch_client(lms_client, monkeypatch, fake_post)
+
+        with caplog.at_level("WARNING", logger="NeonRoute.LMStudio"):
+            result = lms_client.chat_completion(
+                messages=[{"role": "user", "content": "remind me"}],
+                model="test-model",
+                context_length=8192,
+                stream=True,
+                emit_signal=False,
+                tools=self._tools(),
+                tool_choice="auto",
+                assistant_tools_enabled=True,
+            )
+
+        assert result == "ok"
+        assert len(payloads) == 2
+        assert payloads[0]["tools"] == self._tools()
+        assert payloads[0]["tool_choice"] == "auto"
+        assert "tools" not in payloads[1]
+        assert "tool_choice" not in payloads[1]
+        assert "retrying once without tools" in caplog.text
+
+    def test_http_400_unrelated_error_does_not_retry_without_tools(
+        self, lms_client, monkeypatch
+    ):
+        payloads = []
+        resp = MagicMock(status_code=400, text="context length exceeded")
+
+        def fake_post(url, *, json=None, **kwargs):
+            payloads.append(json)
+            return resp
+
+        self._patch_client(lms_client, monkeypatch, fake_post)
+
+        with pytest.raises(RuntimeError, match="HTTP 400"):
+            lms_client.chat_completion(
+                messages=[{"role": "user", "content": "remind me"}],
+                model="test-model",
+                context_length=8192,
+                stream=False,
+                emit_signal=False,
+                tools=self._tools(),
+                assistant_tools_enabled=True,
+            )
+
+        assert len(payloads) == 1
+        assert "tools" in payloads[0]
+
+    def test_disabled_flag_does_not_send_tools(self, lms_client, monkeypatch):
+        payloads = []
+
+        def fake_post(url, *, json=None, **kwargs):
+            payloads.append(json)
+            resp = MagicMock(status_code=200, text="", content=b"")
+            resp.iter_lines.return_value = [
+                self._sse({"choices": [{"delta": {"content": "ok"}}]}),
+                b"data: [DONE]",
+            ]
+            return resp
+
+        self._patch_client(lms_client, monkeypatch, fake_post)
+
+        result = lms_client.chat_completion(
+            messages=[{"role": "user", "content": "remind me"}],
+            model="test-model",
+            context_length=8192,
+            stream=True,
+            emit_signal=False,
+            tools=self._tools(),
+            tool_choice="auto",
+            assistant_tools_enabled=False,
+        )
+
+        assert result == "ok"
+        assert len(payloads) == 1
+        assert "tools" not in payloads[0]
+        assert "tool_choice" not in payloads[0]
+
+    def test_tool_schemas_count_toward_prompt_budget(self, lms_client, monkeypatch):
+        posted = []
+        huge_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "huge",
+                    "description": "x" * 20000,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+
+        def fake_post(url, **kwargs):
+            posted.append(kwargs)
+            raise AssertionError("Request must not be sent when prompt budget is exceeded")
+
+        self._patch_client(lms_client, monkeypatch, fake_post)
+
+        with pytest.raises(PromptBudgetExceededError):
+            lms_client.chat_completion(
+                messages=[{"role": "user", "content": "hi"}],
+                model="test-model",
+                context_length=4096,
+                stream=False,
+                emit_signal=False,
+                tools=huge_tools,
+                assistant_tools_enabled=True,
+            )
+
+        assert posted == []

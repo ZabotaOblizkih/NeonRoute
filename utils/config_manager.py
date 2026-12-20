@@ -1400,6 +1400,11 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "background_path": "",
     "background_dim_opacity": 140,
     "assistant_custom_prompt_template": "",
+    "assistant_tools_enabled": False,
+    "web_search": {
+        "timeout_seconds": 6.0,
+        "max_results": 5,
+    },
 
     # 2. LM Studio Context & Architecture (Честные контексты по режимам)
     "context_length": 24576,

@@ -138,6 +138,11 @@ FORGE_AD_NO_HUGGINGFACE = True
 DEFAULT_THINKING_MODE = "auto"
 THINKING_MODEL_KEYWORDS = ("r1", "qwq", "qwen3", "gemma-4", "gemma4", "think", "reasoning")
 
+# Native Assistant tool calling is opt-in. Keep disabled by default.
+ASSISTANT_TOOLS_ENABLED = False
+WEB_SEARCH_TIMEOUT_SECONDS = 6.0
+WEB_SEARCH_MAX_RESULTS = 5
+
 # Strict 8 GB VRAM Safety Controls
 # Maximum heavy tasks executed at once: strictly 1
 # Sliding dialog context window for Assistant (6 user-assistant pairs to minimize prefill latency)
@@ -286,4 +291,3 @@ MODE_PROFILES = {
         }
     }
 }
-

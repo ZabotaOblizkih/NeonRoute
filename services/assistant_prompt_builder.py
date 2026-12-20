@@ -610,12 +610,85 @@ class AssistantPromptBuilder:
         return cls._instance
 
     @staticmethod
+    def has_tool_calls_message(message: Any) -> bool:
+        """True only for an Assistant message carrying a non-empty tool_calls list."""
+        if not isinstance(message, dict) or not message.get("tool_calls"):
+            return False
+        role = message.get("role") or ("user" if message.get("is_user") else "assistant")
+        return role == "assistant"
+
+    @staticmethod
+    def group_history_messages(history: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+        """Groups an assistant(tool_calls) message with the immediately following tool messages.
+
+        Ordinary messages remain one-message groups. An orphan tool message (without a
+        preceding tool-call assistant) is kept as its own group rather than guessed into
+        a neighbouring turn.
+        """
+        if not history:
+            return []
+
+        groups: List[List[Dict[str, Any]]] = []
+        index = 0
+        while index < len(history):
+            message = history[index]
+            if not isinstance(message, dict):
+                groups.append([message])
+                index += 1
+                continue
+
+            role = message.get("role") or ("user" if message.get("is_user") else "assistant")
+            if role == "assistant" and AssistantPromptBuilder.has_tool_calls_message(message):
+                group = [message]
+                index += 1
+                while index < len(history):
+                    following = history[index]
+                    if not isinstance(following, dict):
+                        break
+                    if (following.get("role") or "") != "tool":
+                        break
+                    group.append(following)
+                    index += 1
+                groups.append(group)
+                continue
+
+            if role == "tool":
+                group = [message]
+                index += 1
+                while index < len(history):
+                    following = history[index]
+                    if not isinstance(following, dict):
+                        break
+                    if (following.get("role") or "") != "tool":
+                        break
+                    group.append(following)
+                    index += 1
+                groups.append(group)
+                continue
+
+            groups.append([message])
+            index += 1
+        return groups
+
+    @staticmethod
     def slice_history(history: List[Dict[str, Any]], max_history_messages: int = 60) -> List[Dict[str, Any]]:
         if not history:
             return []
         if max_history_messages is None or max_history_messages <= 0:
             return list(history)
-        return list(history[-max_history_messages:]) if len(history) > max_history_messages else list(history)
+        # Keep the old fast path bit-for-bit for ordinary histories without tool calls.
+        if not any(AssistantPromptBuilder.has_tool_calls_message(m) for m in history):
+            return list(history[-max_history_messages:]) if len(history) > max_history_messages else list(history)
+
+        selected_groups: List[List[Dict[str, Any]]] = []
+        selected_count = 0
+        for group in reversed(AssistantPromptBuilder.group_history_messages(history)):
+            if selected_count + len(group) > max_history_messages:
+                break
+            selected_groups.append(group)
+            selected_count += len(group)
+        selected_groups.reverse()
+        return [message for group in selected_groups for message in group]
 
     @staticmethod
     def get_current_datetime_str(dt: Optional[datetime] = None) -> str:

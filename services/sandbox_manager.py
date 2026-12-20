@@ -21,6 +21,7 @@ from typing import Set, Optional, Union, Tuple, List, Iterable
 from dataclasses import dataclass
 
 from config import BASE_DIR, WORKSPACE_DIR, OUTPUTS_DIR, FORGE_ROOT_DIR
+from services.tool_specs import ASSISTANT_INSPECT_SCOPES
 from utils.file_utils import get_python_cli_executable
 
 logger = logging.getLogger("NeonRoute.SandboxManager")
@@ -970,6 +971,64 @@ class SandboxManager:
             if r not in unique_roots:
                 unique_roots.append(r)
         return unique_roots
+
+    @classmethod
+    def get_assistant_scope_root(cls, scope: str) -> Path:
+        """Resolves one of the fixed Assistant inspection aliases to a root directory."""
+        scope_norm = str(scope or "").strip().lower()
+        if scope_norm not in ASSISTANT_INSPECT_SCOPES:
+            raise PermissionError(
+                f"Unknown inspect_pc scope '{scope}'. Allowed scopes: "
+                + ", ".join(ASSISTANT_INSPECT_SCOPES)
+            )
+        if scope_norm == "workspace":
+            root = cls.get_workspace_dir()
+        elif scope_norm == "docs":
+            root = Path.home() / "Documents"
+        elif scope_norm == "downloads":
+            root = Path.home() / "Downloads"
+        else:
+            root = Path.home() / "Desktop"
+        return Path(root).resolve()
+
+    @classmethod
+    def validate_assistant_scope_path(
+        cls,
+        scope: str,
+        relative_path: str = "",
+    ) -> Tuple[Path, Path]:
+        """Validates a relative path inside a fixed scope and rejects escapes/symlinks."""
+        import html
+
+        root = cls.get_assistant_scope_root(scope)
+        raw = html.unescape(str(relative_path or "")).strip().strip("'\"`")
+        relative = Path(raw)
+        if relative.is_absolute():
+            raise PermissionError("inspect_pc path must be relative to the selected scope.")
+        if any(part == ".." for part in relative.parts):
+            raise PermissionError("inspect_pc path traversal is forbidden.")
+        for part in relative.parts:
+            part_clean = part.strip().lower()
+            if not part_clean or part_clean == ".":
+                continue
+            if cls.is_ignored_directory(part_clean) or part_clean in {
+                ".ssh",
+                ".git",
+                ".env",
+            }:
+                raise PermissionError("inspect_pc path touches a restricted directory.")
+
+        resolved_root = root.resolve()
+        candidate = (resolved_root / relative).resolve()
+        try:
+            candidate.relative_to(resolved_root)
+        except ValueError as exc:
+            raise PermissionError(
+                "inspect_pc path escapes the selected scope (including symlink escape)."
+            ) from exc
+        if not candidate.exists():
+            raise FileNotFoundError("inspect_pc path does not exist.")
+        return resolved_root, candidate
 
     @classmethod
     def validate_find_roots(

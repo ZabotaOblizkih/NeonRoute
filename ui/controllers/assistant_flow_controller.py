@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple, Union
 
-from config import MASTER_MAX_RESPONSE_TOKENS, THINKING_MODEL_KEYWORDS
+from config import ASSISTANT_TOOLS_ENABLED, MASTER_MAX_RESPONSE_TOKENS, THINKING_MODEL_KEYWORDS
 from services.session_manager import SessionManager, get_mode_profile
 from services.token_budget_manager import TokenBudgetManager
 from services.regex_filter import TextRegexFilter
@@ -37,6 +37,7 @@ from services.assistant_flow import (
 )
 from services.document_parser import DocumentParser, ParsedDocument
 from services.thought_stream_parser import ThoughtStreamParser, ThinkParserState
+from services.tool_audit import log_tool_event
 from ui.components.chat_bubble import ChatMessageWidget
 
 logger = logging.getLogger("NeonRoute.AssistantFlow")
@@ -256,7 +257,8 @@ class AssistantFlowControllerMixin:
         is_word: bool = False,
         vision_content: Optional[List[Dict[str, Any]]] = None,
         art_guidance: Optional[str] = None,
-        enable_reasoning: Optional[bool] = None
+        enable_reasoning: Optional[bool] = None,
+        assistant_tools_enabled: Optional[bool] = None,
     ):
         """Формирует контекст Ассистента и передает задачу в TaskQueue с отложенной сборкой (Deferred RAG)."""
         self._requested_word_export = is_word
@@ -272,6 +274,10 @@ class AssistantFlowControllerMixin:
         )
         _cfg_m = getattr(self, "app_config", None)
         _live_cfg = ConfigManager.load_config() or (_cfg_m if isinstance(_cfg_m, dict) else {})
+        if assistant_tools_enabled is None:
+            assistant_tools_enabled = bool(
+                _live_cfg.get("assistant_tools_enabled", ASSISTANT_TOOLS_ENABLED)
+            )
         _curr_sess_obj = getattr(self, "current_session", None)
         _fallback_model = (
             (self.lm_combo.currentText().strip() if hasattr(self, "lm_combo") and self.lm_combo else "")
@@ -462,6 +468,7 @@ class AssistantFlowControllerMixin:
             "effective_user_name": effective_user_name,
             "session_persona_id": sess_persona_id,
             "selected_forge_checkpoint": getattr(self, "selected_forge_checkpoint", None),
+            "assistant_tools_enabled": assistant_tools_enabled,
             "controller": self,
             "lm_client": self.lm_client
         }
@@ -495,6 +502,10 @@ class AssistantFlowControllerMixin:
                 curr_sess_id,
                 context_limit_source=target_ctx_source,
             )
+        if assistant_tools_enabled:
+            task.kwargs["abort_event"] = task.is_aborted
+            task.kwargs["task_id"] = task.id
+        self._pending_assistant_tool_trace = None
         self._active_tasks[task.id] = task
         # Инициализация потокового парсера мыслей <think>...</think>
         self._thought_stream_parser = ThoughtStreamParser()
@@ -1034,15 +1045,19 @@ class AssistantFlowControllerMixin:
                     p = getattr(call, "params", {}) or {}
                     r_text = p.get("text") or p.get("message") or p.get("remind") or p.get("content") or (getattr(call, "body", "") or "")
                     r_time = p.get("time") or p.get("remind_at") or p.get("at") or p.get("when") or ""
-                    logger.info(f"[Reminder] LLM вызвала set_reminder: text={r_text!r}, raw_time={r_time!r}")
                     res = ToolEngine.execute_tool_call(call, mode="assistant")
+                    log_tool_event(
+                        "set_reminder",
+                        {"text": r_text, "time": r_time},
+                        status="scheduled" if res.success else "error",
+                        result=getattr(res, "output", ""),
+                        logger=logger,
+                    )
                     if res.success:
-                        logger.info(f"[Reminder] Успешно сохранено: {res.output}")
                         detail = re.sub(r'^\[Успешно\]:\s*', '', str(res.output)).strip()
                         detail = re.sub(r'^Напоминание\s+#\d+\s+установлено\s+на\s+', '', detail).rstrip('.')
                         reminder_statuses.append(f"⏰ *Напоминание установлено ({detail})*")
                     else:
-                        logger.warning(f"[Reminder] Ошибка установки напоминания: {res.output}")
                         reminder_statuses.append(f"⚠️ *Не удалось установить напоминание: {res.output}*")
             text = ToolEngine.strip_tool_tags(text).strip()
             if reminder_statuses:
@@ -1192,6 +1207,11 @@ class AssistantFlowControllerMixin:
             print(f"[DIAG_THINK][3. FINALIZE] thought content preview: {repr(thought_data.get('content', ''))[:120]}")
         print(f"[DIAG_THINK][3. FINALIZE] raw text preview (UI): {repr(text)[:120]}")
         print(f"[DIAG_THINK][3. FINALIZE] memory text preview (LLM): {repr(memory_content)[:120]}")
+        pending_tool_trace = getattr(self, "_pending_assistant_tool_trace", None)
+        if pending_tool_trace and hasattr(self, "_append_assistant_tool_trace"):
+            self._append_assistant_tool_trace(pending_tool_trace)
+        if hasattr(self, "_pending_assistant_tool_trace"):
+            self._pending_assistant_tool_trace = None
         self._sync_turn(role="assistant", content=memory_content, replace_last=True, thought=thought_data)
         if hasattr(self, "_check_mode_lock"):
             self._check_mode_lock()
