@@ -42,6 +42,18 @@ _DSH_BUNDLES = (
     "@deepseek-ai/dsh-sdk-app",
 )
 
+# Штатное сжатие DSH (compaction-basic). Политика всегда производна от
+# итогового контекстного окна NeonRoute: ручное окно не пересчитывается.
+_DSH_COMPACTION_ROW_ID = "compaction-basic"
+_DSH_COMPACTION_THRESHOLD_RATIO = 0.65
+_DSH_COMPACTION_MIN_MESSAGE_BUDGET_TOKENS = 1024
+_DSH_COMPACTION_MIN_HEADROOM_TOKENS = 512
+_DSH_COMPACTION_MAX_HEADROOM_TOKENS = 4096
+_DSH_COMPACTION_MIN_RETAIN_TOKENS = 256
+_DSH_COMPACTION_MAX_RETAIN_TOKENS = 4096
+_DSH_COMPACTION_MIN_SUMMARY_TOKENS = 256
+_DSH_COMPACTION_MAX_SUMMARY_TOKENS = 2048
+
 _version_cache: Dict[str, str] = {}
 _version_cache_lock = threading.Lock()
 
@@ -52,6 +64,99 @@ class DshRuntimeError(RuntimeError):
 
 class DshProtocolError(DshRuntimeError):
     pass
+
+
+def _build_dsh_compaction_policy(
+    context_window: int,
+    max_tokens: int,
+    *,
+    provider: str = DSH_PROVIDER,
+    model: str = DSH_MODEL_ID,
+) -> Optional[Dict[str, Any]]:
+    """Строит политику compaction-basic под уже выбранное окно модели.
+
+    Окно не изменяется и не подгоняется: все ограничения DSH вычисляются
+    относительно переданного context_window. Если окно физически не оставляет
+    места под историю и резерв ответа, возвращается None (автосжатие
+    отключается, ручное окно остаётся прежним).
+    """
+    try:
+        window = int(context_window)
+        reserve = max(0, int(max_tokens))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if window <= 0:
+        return None
+
+    message_budget = window - reserve
+    if message_budget < _DSH_COMPACTION_MIN_MESSAGE_BUDGET_TOKENS:
+        return None
+
+    headroom = min(
+        _DSH_COMPACTION_MAX_HEADROOM_TOKENS,
+        max(_DSH_COMPACTION_MIN_HEADROOM_TOKENS, message_budget // 8),
+    )
+    threshold = min(
+        int(window * _DSH_COMPACTION_THRESHOLD_RATIO),
+        message_budget - headroom,
+    )
+    if threshold <= 0:
+        return None
+
+    retain = min(
+        _DSH_COMPACTION_MAX_RETAIN_TOKENS,
+        max(_DSH_COMPACTION_MIN_RETAIN_TOKENS, threshold // 4),
+    )
+    if retain >= threshold:
+        retain = max(0, threshold - 1)
+
+    summary_max = min(
+        _DSH_COMPACTION_MAX_SUMMARY_TOKENS,
+        max(_DSH_COMPACTION_MIN_SUMMARY_TOKENS, message_budget // 8),
+    )
+    if (
+        headroom >= message_budget
+        or threshold > message_budget - headroom
+        or retain >= threshold
+        or summary_max <= 0
+    ):
+        return None
+
+    return {
+        "provider": str(provider or DSH_PROVIDER),
+        "model": str(model or DSH_MODEL_ID),
+        "thresholdRatio": _DSH_COMPACTION_THRESHOLD_RATIO,
+        "headroomTokens": int(headroom),
+        "maxTokens": int(summary_max),
+        "retainTokens": int(retain),
+    }
+
+
+def _render_dsh_compaction_patch(policy: Optional[Dict[str, Any]]) -> str:
+    """Рендерит YAML-строку compaction-basic для cordis.patch.yml."""
+    if not policy:
+        return (
+            f"- id: {_DSH_COMPACTION_ROW_ID}\n"
+            "  config:\n"
+            "    auto: false\n"
+        )
+    provider = str(policy.get("provider") or DSH_PROVIDER)
+    model = str(policy.get("model") or DSH_MODEL_ID)
+    threshold_ratio = float(
+        policy.get("thresholdRatio", _DSH_COMPACTION_THRESHOLD_RATIO)
+    )
+    return (
+        f"- id: {_DSH_COMPACTION_ROW_ID}\n"
+        "  config:\n"
+        "    auto: true\n"
+        "    modelPolicies:\n"
+        f"      - provider: {provider}\n"
+        f"        model: {model}\n"
+        f"        thresholdRatio: {threshold_ratio:g}\n"
+        f"        headroomTokens: {int(policy['headroomTokens'])}\n"
+        f"        maxTokens: {int(policy['maxTokens'])}\n"
+        f"        retainTokens: {int(policy['retainTokens'])}\n"
+    )
 
 
 def _windows_hidden_kwargs() -> Dict[str, Any]:
@@ -427,11 +532,19 @@ class DshAgentRuntime:
             context_window = explicit_ctx
         else:
             context_window = int(context_limit.limit_tokens or 0)
+        # Явно переданное рантайму окно является ручным и имеет высший приоритет.
+        if self._context_limit_explicit and self._context_limit_tokens > 0:
+            context_window = int(self._context_limit_tokens)
         if context_window <= 0:
             context_window = 14336
         return max(1, context_window), max_tokens
 
-    def _write_profile(self, context_window: int, max_tokens: int) -> Path:
+    def _write_profile(
+        self,
+        context_window: int,
+        max_tokens: int,
+        compaction_policy: Optional[Dict[str, Any]] = None,
+    ) -> Path:
         profile_dir = self._dsh_home / "profiles" / self._profile_name
         profile_dir.mkdir(parents=True, exist_ok=True)
 
@@ -449,6 +562,14 @@ class DshAgentRuntime:
             encoding="utf-8",
         )
 
+        if compaction_policy is None:
+            compaction_policy = _build_dsh_compaction_policy(
+                context_window,
+                max_tokens,
+                provider=self._provider,
+                model=self._model_id,
+            )
+
         patch = (
             "- id: llm-pi-ai\n"
             "  config:\n"
@@ -463,6 +584,8 @@ class DshAgentRuntime:
             f"          - id: {self._model_id}\n"
             "            name: NeonRoute Engineer\n"
             f"            contextWindow: {context_window}\n"
+            "\n"
+            f"{_render_dsh_compaction_patch(compaction_policy)}"
         )
         patch_path = profile_dir / "cordis.patch.yml"
         patch_path.write_text(patch, encoding="utf-8")
@@ -504,7 +627,32 @@ class DshAgentRuntime:
 
         try:
             context_window, max_tokens = self._resolve_generation_profile()
-            patch_path = self._write_profile(context_window, max_tokens)
+            compaction_policy = _build_dsh_compaction_policy(
+                context_window,
+                max_tokens,
+                provider=self._provider,
+                model=self._model_id,
+            )
+            if compaction_policy is None:
+                logger.warning(
+                    f"[DSH-Runtime] Автосжатие DSH отключено: contextWindow={context_window}, "
+                    f"maxTokens={max_tokens}; ручное контекстное окно не изменено."
+                )
+            else:
+                logger.info(
+                    f"[DSH-Runtime] compaction: contextWindow={context_window} | "
+                    f"provider={compaction_policy['provider']} | "
+                    f"model={compaction_policy['model']} | "
+                    f"thresholdRatio={compaction_policy['thresholdRatio']} | "
+                    f"headroom={compaction_policy['headroomTokens']} | "
+                    f"retain={compaction_policy['retainTokens']} | "
+                    f"summaryMax={compaction_policy['maxTokens']}"
+                )
+            patch_path = self._write_profile(
+                context_window,
+                max_tokens,
+                compaction_policy,
+            )
             self._process = subprocess.Popen(
                 [
                     *_dsh_cli_args(self._node_executable, self._cli_path),

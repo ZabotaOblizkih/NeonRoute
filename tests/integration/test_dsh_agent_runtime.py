@@ -68,6 +68,14 @@ def _sse_chunk(delta, finish_reason=None):
     }
 
 
+def _is_compaction_request(body) -> bool:
+    """DSH просит модель о checkpoint-пересказе отдельным служебным запросом."""
+    try:
+        return "CONTEXT CHECKPOINT COMPACTION" in json.dumps(body, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return False
+
+
 def _start_tool_cycle_upstream(marker: str, victim_file: Path):
     state = {
         "requests": [],
@@ -88,7 +96,12 @@ def _start_tool_cycle_upstream(marker: str, victim_file: Path):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
 
-            if marker in json.dumps(body, ensure_ascii=False):
+            if _is_compaction_request(body):
+                chunks = [
+                    _sse_chunk({"content": "COMPACTED_SUMMARY_OK"}),
+                    _sse_chunk({}, "stop"),
+                ]
+            elif marker in json.dumps(body, ensure_ascii=False):
                 chunks = [
                     _sse_chunk({"content": "READ_OK"}),
                     _sse_chunk({}, "stop"),
@@ -142,7 +155,12 @@ def _start_single_tool_upstream(tool_name: str, arguments: dict, final_text: str
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
 
-            if len(state["requests"]) == 1:
+            if _is_compaction_request(body):
+                chunks = [
+                    _sse_chunk({"content": "COMPACTED_SUMMARY_OK"}),
+                    _sse_chunk({}, "stop"),
+                ]
+            elif len(state["requests"]) == 1:
                 chunks = [
                     _sse_chunk(
                         {
@@ -288,6 +306,10 @@ def test_dsh_base_cycle_executes_read_tool_through_loopback_gateway(
             marker in json.dumps(request, ensure_ascii=False)
             for request in upstream_state["requests"][1:]
         ), "DSH не передал результат read-инструмента обратно модели"
+        assert any(
+            _is_compaction_request(request)
+            for request in upstream_state["requests"]
+        ), "DSH не запросил штатное сжатие контекста"
         assert "READ_OK" in json.dumps(prompt_events, ensure_ascii=False)
         assert "DSH_TOOL_RESULT_MARKER_7F3A" in json.dumps(prompt_events, ensure_ascii=False)
 
@@ -295,7 +317,14 @@ def test_dsh_base_cycle_executes_read_tool_through_loopback_gateway(
         assert (profile / "package.json").is_file()
         assert (profile / "cordis.patch.yml").is_file()
         assert "@deepseek-ai/dsh-base" in (profile / "package.json").read_text(encoding="utf-8")
-        assert runtime.gateway.base_url in (profile / "cordis.patch.yml").read_text(encoding="utf-8")
+        profile_patch = (profile / "cordis.patch.yml").read_text(encoding="utf-8")
+        assert runtime.gateway.base_url in profile_patch
+        assert "contextWindow: 4096" in profile_patch
+        assert "- id: compaction-basic" in profile_patch
+        assert "auto: true" in profile_patch
+        assert "provider: neonroute" in profile_patch
+        assert "model: neonroute-engineer" in profile_patch
+        assert "headroomTokens: 65536" not in profile_patch
     finally:
         try:
             runtime.stop()
@@ -500,9 +529,12 @@ def test_dsh_native_tool_error_is_returned_to_model(tmp_path, monkeypatch):
         events = runtime.prompt("tool-error-session", "Read missing.txt.", timeout=120.0)
         assert "TOOL_ERROR_OK" in json.dumps(events, ensure_ascii=False)
         assert len(state["requests"]) >= 2
-        second_request = json.dumps(state["requests"][1], ensure_ascii=False)
-        assert "missing.txt" in second_request
-        assert "error" in second_request.lower()
+        later_requests = "\n".join(
+            json.dumps(request, ensure_ascii=False)
+            for request in state["requests"][1:]
+        )
+        assert "missing.txt" in later_requests
+        assert "error" in later_requests.lower()
     finally:
         try:
             runtime.stop()
@@ -567,7 +599,11 @@ def test_dsh_approval_allowed_once_executes_native_tool(tmp_path, monkeypatch):
         assert approvals
         assert "APPROVAL_ALLOWED_OK" in json.dumps(events, ensure_ascii=False)
         assert len(state["requests"]) >= 2
-        assert "APPROVED_OUTPUT" in json.dumps(state["requests"][1], ensure_ascii=False)
+        later_requests = "\n".join(
+            json.dumps(request, ensure_ascii=False)
+            for request in state["requests"][1:]
+        )
+        assert "APPROVED_OUTPUT" in later_requests
     finally:
         try:
             runtime.stop()
