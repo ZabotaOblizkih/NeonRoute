@@ -1285,7 +1285,7 @@ def run_assistant_tool_loop(
             final_kwargs.pop("tool_choice", None)
             final_kwargs["return_tool_dto"] = False
             working = fit_messages([])
-            logger.info(
+            logger.debug(
                 "[ToolLoop.Diag] Messages roles=%s (step=%d, final=true)",
                 _format_roles(working),
                 steps + 1,
@@ -1299,12 +1299,12 @@ def run_assistant_tool_loop(
         steps += 1
         working = fit_messages(tool_schemas)
         if steps == 1:
-            logger.info(
+            logger.debug(
                 "[ToolLoop.Diag] Sent tools=%s",
                 tool_names,
             )
         else:
-            logger.info(
+            logger.debug(
                 "[ToolLoop.Diag] Messages roles=%s (step=%d)",
                 _format_roles(working),
                 steps,
@@ -1324,13 +1324,13 @@ def run_assistant_tool_loop(
             f"{getattr(tc, 'name', 'unknown')}(args_len={len(str(getattr(tc, 'arguments', '') or ''))})"
             for tc in (result.tool_calls or [])
         ]
-        content_preview = " ".join(str(result.content or "").split())[:160]
-        logger.info(
-            "[ToolLoop.Diag] finish_reason=%s tool_calls=%s (count=%d) content_preview=%r",
+        content_len = len(str(result.content or ""))
+        logger.debug(
+            "[ToolLoop.Diag] finish_reason=%s tool_calls=%s (count=%d) content_len=%d",
             str(getattr(result, "finish_reason", "") or "-"),
             tc_summary,
             len(tc_summary),
-            content_preview,
+            content_len,
         )
         if not result.tool_calls:
             _publish_assistant_tool_degradation(

@@ -1622,7 +1622,11 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                                 break
                             try:
                                 chunk = json.loads(data_str)
-                            except Exception:
+                            except Exception as exc:
+                                logger.debug(
+                                    "[LMStudio] SSE JSON decode error: %s",
+                                    type(exc).__name__,
+                                )
                                 continue
 
                             # Перехват SSE chunk с полем "error" от сервера
@@ -1635,6 +1639,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                                 logger.error(f"[LMStudio] Сервер вернул ошибку в SSE-потоке: {err_msg}")
                                 raise RuntimeError(f"LLM stream error: {err_msg}")
 
+                            delta: Any = None
                             try:
                                 # Извлекаем usage и timings до проверки choices (в финальном служебном чанке choices=[])
                                 _apply_sse_usage_and_timings(chunk, usage_state)
@@ -1712,7 +1717,13 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                                     if rc_loop_broken:
                                         break
 
-                            except Exception:
+                            except Exception as exc:
+                                has_tc = bool(delta.get("tool_calls")) if isinstance(delta, dict) else False
+                                logger.debug(
+                                    "[LMStudio] SSE chunk parse error: %s (has_tool_calls=%s)",
+                                    type(exc).__name__,
+                                    has_tc,
+                                )
                                 continue
                         if rc_loop_broken:
                             break
@@ -1772,6 +1783,18 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             tool_call_dtos = _build_tool_call_dtos(tool_calls_acc)
             if tool_call_dtos and finish_reason in ("unknown", "", "None"):
                 finish_reason = "tool_calls"
+            elif tools_sent and not tool_call_dtos:
+                content_str = str(content or "")
+                marker_hits = sum(
+                    1
+                    for m in ("<tool_call", "<|tool_call", "<<TOOL:", '"tool_calls"', '"function_call"')
+                    if m in content_str
+                )
+                if marker_hits:
+                    logger.debug(
+                        "[LMStudio] tools_sent=True but tool_calls empty; textual_tool_markers=%d",
+                        marker_hits,
+                    )
 
             if tokens_count == 0 and completion_tokens > 0:
                 tokens_count = completion_tokens
