@@ -916,6 +916,12 @@ class ServerConfigResolver:
         return args
 
     @staticmethod
+    def compute_swa_checkpoint_min_step(active_ctx: int) -> int:
+        """Returns the adaptive --checkpoint-min-step value for SWA models."""
+        ctx_val = max(1, int(active_ctx or 14336))
+        return max(512, min(2048, ctx_val // 16))
+
+    @staticmethod
     def resolve_swa_checkpoint_args(
         server_exe: Optional[Path | str] = None,
         cuda_dir: Optional[Path | str] = None,
@@ -946,8 +952,7 @@ class ServerConfigResolver:
         if not supported:
             return []
 
-        ctx_val = max(1, int(active_ctx or 14336))
-        step = max(512, min(2048, ctx_val // 16))
+        step = ServerConfigResolver.compute_swa_checkpoint_min_step(active_ctx)
         return ["--checkpoint-min-step", str(step)]
 
 

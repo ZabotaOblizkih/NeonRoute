@@ -30,7 +30,7 @@ from config import (
     DEFAULT_LLAMA_UBATCH_SIZE,
     HARDWARE_MAX_CONTEXT_LENGTH,
 )
-from services.server_config import resolve_kv_cache_types
+from services.server_config import ServerConfigResolver, resolve_kv_cache_types
 
 logger = logging.getLogger("NeonRoute.LayerBudgeter")
 MODELS_CACHE_PATH = DATA_DIR / "models_cache.json"
@@ -1221,6 +1221,126 @@ class LayerBudgeter:
         token_mb_per_layer = (kb_per_token / 32.0) / 1024.0
         raw_mb = (effective_layer_tokens + nextn_layers * ctx) * token_mb_per_layer
         return int(math.ceil(raw_mb * 1.15))
+
+    @classmethod
+    def estimate_swa_checkpoint_max_mb(
+        cls,
+        context_length: int,
+        cache_type: str = "q8_0",
+        gguf_meta: Optional[Dict[str, Any]] = None,
+        checkpoint_min_step: Optional[int] = None,
+    ) -> float:
+        """
+        Worst-case total size (MiB) of SWA context checkpoints that llama-server
+        may serialize into a saved slot dump for SWA/hybrid models.
+
+        For SWA models llama-server stores the slot as a base state plus a chain
+        of context checkpoints; each checkpoint snapshots the KV cache of the
+        SWA layers over the sliding window. The checkpoint count is bounded by
+        the context length and --checkpoint-min-step. Non-SWA models return 0.0.
+        """
+        ctx = max(0, int(context_length or 0))
+        if ctx <= 0 or not isinstance(gguf_meta, dict):
+            return 0.0
+
+        sliding_window = int(gguf_meta.get("sliding_window") or 0)
+        total_layers = int(gguf_meta.get("total_layers") or 0)
+        if sliding_window <= 0 or total_layers <= 0:
+            return 0.0
+
+        ctk, ctv = resolve_kv_cache_types(cache_type)
+        type_bytes_map = {
+            "f16": 2.0,
+            "q8_0": 1.0625,
+            "q4_0": 0.5625,
+        }
+        type_bytes_k = type_bytes_map.get(ctk, 1.0625)
+        type_bytes_v = type_bytes_map.get(ctv, 1.0625)
+
+        raw_hkv_layers = gguf_meta.get("head_count_kv_layers")
+        raw_hkv = gguf_meta.get("head_count_kv")
+        if isinstance(raw_hkv, (list, tuple)) and raw_hkv and not raw_hkv_layers:
+            raw_hkv_layers = raw_hkv
+
+        if raw_hkv_layers and isinstance(raw_hkv_layers, (list, tuple)):
+            hkv_layers = [float(x) for x in raw_hkv_layers]
+            hkv_scalar = float(sum(hkv_layers)) / len(hkv_layers) if hkv_layers else 0.0
+        elif isinstance(raw_hkv, (int, float)):
+            hkv_layers = None
+            hkv_scalar = float(raw_hkv)
+        else:
+            hkv_layers = None
+            hkv_scalar = 0.0
+
+        if hkv_scalar <= 0 and not hkv_layers:
+            return 0.0
+
+        def _to_float(v) -> float:
+            if isinstance(v, (list, tuple)) and v:
+                return float(sum(v)) / len(v)
+            if isinstance(v, (int, float)):
+                return float(v)
+            return 0.0
+
+        k_len = _to_float(gguf_meta.get("key_length"))
+        v_len = _to_float(gguf_meta.get("value_length"))
+        k_len_swa = _to_float(gguf_meta.get("key_length_swa"))
+        v_len_swa = _to_float(gguf_meta.get("value_length_swa"))
+
+        if k_len <= 0 and k_len_swa > 0:
+            k_len = k_len_swa
+        if k_len_swa <= 0 and k_len > 0:
+            k_len_swa = k_len
+        if v_len <= 0 and v_len_swa > 0:
+            v_len = v_len_swa
+        if v_len_swa <= 0 and v_len > 0:
+            v_len_swa = v_len
+        if k_len <= 0 and v_len > 0:
+            k_len = v_len
+        elif v_len <= 0 and k_len > 0:
+            v_len = k_len
+        if k_len_swa <= 0 and v_len_swa > 0:
+            k_len_swa = v_len_swa
+        elif v_len_swa <= 0 and k_len_swa > 0:
+            v_len_swa = k_len_swa
+
+        pattern = gguf_meta.get("sliding_window_pattern")
+        full_attn_interval = int(gguf_meta.get("full_attention_interval") or 0)
+        global_layers_cnt = max(1, total_layers // 6)
+        local_layers_cnt = total_layers - global_layers_cnt
+        checkpoint_ctx = min(ctx, sliding_window)
+
+        total_bytes = 0.0
+        for i in range(total_layers):
+            if full_attn_interval > 1 and (i + 1) % full_attn_interval != 0:
+                continue
+            if isinstance(pattern, (list, tuple)) and i < len(pattern):
+                is_swa = bool(pattern[i])
+            else:
+                is_swa = i < local_layers_cnt
+            if not is_swa:
+                continue
+            if hkv_layers and i < len(hkv_layers):
+                h_i = hkv_layers[i]
+            else:
+                h_i = hkv_scalar
+            if h_i <= 0:
+                continue
+            k_dim = k_len_swa if k_len_swa > 0 else k_len
+            v_dim = v_len_swa if v_len_swa > 0 else v_len
+            total_bytes += checkpoint_ctx * h_i * (k_dim * type_bytes_k + v_dim * type_bytes_v)
+
+        if total_bytes <= 0:
+            return 0.0
+
+        per_checkpoint_mb = total_bytes / (1024.0 * 1024.0)
+        step = int(checkpoint_min_step or 0)
+        if step <= 0:
+            step = ServerConfigResolver.compute_swa_checkpoint_min_step(ctx)
+        if step <= 0:
+            step = max(1, ctx)
+        max_checkpoints = int(math.ceil(ctx / float(step))) + 1
+        return per_checkpoint_mb * max_checkpoints
 
     # -------------------------------------------------------------------------
     # 4. Расчет распределения слоев (calculate_layer_offload)

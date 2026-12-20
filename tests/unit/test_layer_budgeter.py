@@ -595,6 +595,34 @@ class TestAnalyticalBudgetAndGGUFStreaming:
         assert LayerBudgeter.estimate_kv_cache_mb(14336, cache_type="q8_0", gguf_meta=meta_gemma4_3_5) == 368
         assert LayerBudgeter.estimate_kv_cache_mb(14336, cache_type="q8_0", gguf_meta={**meta_gemma4_3_5, "sliding_window": 0}) == 1437
 
+    def test_estimate_swa_checkpoint_max_mb_matches_gemma4_layout(self):
+        meta_swa = {
+            "total_layers": 48,
+            "sliding_window": 1024,
+            "sliding_window_pattern": [True] * 40 + [False] * 8,
+            "head_count_kv": [8] * 40 + [1] * 8,
+            "key_length": 512,
+            "value_length": 512,
+            "key_length_swa": 256,
+            "value_length_swa": 256,
+        }
+        # 40 SWA-слоёв * 8 KV-голов * (256 + 256) * 1024 токена * q8_0 = 170 MiB/checkpoint.
+        # При ctx=28672 и шаге ctx//16=1792 максимум 17 checkpoint'ов -> 2890 MiB.
+        assert LayerBudgeter.estimate_swa_checkpoint_max_mb(
+            28672, cache_type="q8_0", gguf_meta=meta_swa
+        ) == pytest.approx(2890.0)
+        assert LayerBudgeter.estimate_swa_checkpoint_max_mb(
+            28672, cache_type="q8_0", gguf_meta=meta_swa, checkpoint_min_step=1792
+        ) == pytest.approx(2890.0)
+        # Без SWA-слоёв или без скользящего окна checkpoint'ов нет.
+        assert LayerBudgeter.estimate_swa_checkpoint_max_mb(
+            28672, cache_type="q8_0", gguf_meta={**meta_swa, "sliding_window": 0}
+        ) == 0.0
+        meta_all_global = {**meta_swa, "sliding_window_pattern": [False] * 48}
+        assert LayerBudgeter.estimate_swa_checkpoint_max_mb(
+            28672, cache_type="q8_0", gguf_meta=meta_all_global
+        ) == 0.0
+
     def test_gemma4_offload_increases_with_ubatch_256(self):
         gemma4_meta = {
             "total_layers": 48,
@@ -686,5 +714,4 @@ class TestAnalyticalBudgetAndGGUFStreaming:
         kv_full = LayerBudgeter.estimate_kv_cache_mb(14336, cache_type="q8_0", gguf_meta=meta_full)
         assert kv_hybrid < kv_full
         assert abs((kv_full / kv_hybrid) - 4.0) < 0.15
-
 

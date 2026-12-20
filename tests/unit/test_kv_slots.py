@@ -187,6 +187,94 @@ def test_anomalous_dump_size_rejected_and_cache_purged(mock_kv_dir):
     assert not huge_dump.exists()
 
 
+def test_swa_checkpointed_dump_restored_within_aware_limit(mock_kv_dir):
+    pm = ProcessManager()
+    slot_file = mock_kv_dir / "evicted_slot_0_swa.bin"
+    with open(slot_file, "wb") as f:
+        f.truncate(int(1413.7 * 1024 * 1024))
+
+    meta = {
+        "filename": "evicted_slot_0_swa.bin",
+        "model_path": "C:/models/gemma-4-12b.gguf",
+        "model_mtime": 100.0,
+        "context_length": 28672,
+        "gpu_layers": 48,
+        "kv_cache_type_k": "q8_0",
+        "kv_cache_type_v": "q8_0",
+        "flash_attn": "on",
+        "mtp_enabled": False,
+        "mtp_draft_max": 0,
+    }
+    meta_file = mock_kv_dir / "slot_metadata.json"
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+
+    swa_meta = {
+        "total_layers": 48,
+        "sliding_window": 1024,
+        "sliding_window_pattern": [True] * 40 + [False] * 8,
+        "head_count_kv": [8] * 40 + [1] * 8,
+        "key_length": 512,
+        "value_length": 512,
+        "key_length_swa": 256,
+        "value_length_swa": 256,
+    }
+    mock_restore_resp = MagicMock(status_code=200)
+    with patch.object(LayerBudgeter, "parse_gguf_metadata", return_value=swa_meta), \
+         patch.object(LayerBudgeter, "estimate_kv_cache_mb", return_value=567.0), \
+         patch("psutil.virtual_memory", return_value=MagicMock(available=10 * 1024 * 1024 * 1024)), \
+         patch.object(pm, "erase_kv_slot_sync") as mock_erase, \
+         patch("requests.post", return_value=mock_restore_resp) as mock_post:
+        assert pm._restore_kv_slot_after_start(meta) is True
+        mock_post.assert_called_once()
+        assert mock_post.call_args.args[0].endswith("/slots/0?action=restore")
+        mock_erase.assert_not_called()
+
+    assert not slot_file.exists()
+    assert not meta_file.exists()
+
+
+def test_swa_checkpointed_dump_above_aware_limit_rejected(mock_kv_dir):
+    pm = ProcessManager()
+    huge_dump = mock_kv_dir / "evicted_slot_0_swa_huge.bin"
+    with open(huge_dump, "wb") as f:
+        f.truncate(400 * 1024 * 1024)
+
+    meta = {
+        "filename": "evicted_slot_0_swa_huge.bin",
+        "model_path": "C:/models/gemma-4-12b.gguf",
+        "model_mtime": 100.0,
+        "context_length": 512,
+        "gpu_layers": 48,
+        "kv_cache_type_k": "q8_0",
+        "kv_cache_type_v": "q8_0",
+        "flash_attn": "on",
+    }
+    meta_file = mock_kv_dir / "slot_metadata.json"
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+
+    swa_meta = {
+        "total_layers": 48,
+        "sliding_window": 1024,
+        "sliding_window_pattern": [True] * 40 + [False] * 8,
+        "head_count_kv": [8] * 40 + [1] * 8,
+        "key_length": 512,
+        "value_length": 512,
+        "key_length_swa": 256,
+        "value_length_swa": 256,
+    }
+    with patch.object(LayerBudgeter, "parse_gguf_metadata", return_value=swa_meta), \
+         patch.object(LayerBudgeter, "estimate_kv_cache_mb", return_value=100.0), \
+         patch("psutil.virtual_memory", return_value=MagicMock(available=10 * 1024 * 1024 * 1024)), \
+         patch.object(pm, "erase_kv_slot_sync") as mock_erase, \
+         patch("requests.post") as mock_post:
+        assert pm._restore_kv_slot_after_start(meta) is False
+        mock_post.assert_not_called()
+        mock_erase.assert_called_once_with(slot_id=0)
+
+    assert not huge_dump.exists()
+    assert not meta_file.exists()
+
+
 def test_kv_slot_save_and_restore_fault_tolerance(mock_kv_dir):
     pm = ProcessManager()
     pm._llama_process = MagicMock()

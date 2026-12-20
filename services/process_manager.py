@@ -968,8 +968,14 @@ class ProcessManager(QObject):
                 gguf_meta=exp_gguf_meta,
                 mtp_enabled=bool(expected_meta.get("mtp_enabled", False)),
             )
+            expected_checkpoint_mb = LayerBudgeter.estimate_swa_checkpoint_max_mb(
+                exp_ctx,
+                cache_type=eff_k,
+                gguf_meta=exp_gguf_meta,
+            )
         except Exception:
             expected_kv_mb = 500.0
+            expected_checkpoint_mb = 0.0
 
         import psutil
         try:
@@ -979,9 +985,20 @@ class ProcessManager(QObject):
 
         is_anomalous = False
         anomaly_reason = ""
-        if expected_kv_mb > 0 and size_mb > 1.5 * expected_kv_mb:
+        # SWA-модели сохраняют слот как базовое состояние + цепочку context
+        # checkpoint'ов; каждый checkpoint дублирует KV SWA-слоёв на окно.
+        # Допускаем 1.5x базового KV-кэша плюс рассчитанный максимум checkpoint'ов.
+        expected_max_mb = 1.5 * expected_kv_mb + expected_checkpoint_mb
+        if expected_kv_mb > 0 and size_mb > expected_max_mb:
             is_anomalous = True
-            anomaly_reason = f"размер дампа {size_mb:.1f} МБ превышает 1.5x расчетного KV-кэша ({expected_kv_mb:.1f} МБ)"
+            if expected_checkpoint_mb > 0:
+                anomaly_reason = (
+                    f"размер дампа {size_mb:.1f} МБ превышает допустимый максимум "
+                    f"({expected_max_mb:.1f} МБ = 1.5x расчетного KV-кэша "
+                    f"{expected_kv_mb:.1f} МБ + SWA-чекпоинты {expected_checkpoint_mb:.1f} МБ)"
+                )
+            else:
+                anomaly_reason = f"размер дампа {size_mb:.1f} МБ превышает 1.5x расчетного KV-кэша ({expected_kv_mb:.1f} МБ)"
         elif avail_ram_mb > 0 and size_mb > 0.40 * avail_ram_mb:
             is_anomalous = True
             anomaly_reason = f"размер дампа {size_mb:.1f} МБ превышает 40% доступной RAM ({avail_ram_mb:.1f} МБ)"
