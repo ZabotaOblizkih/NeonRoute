@@ -33,6 +33,7 @@ from services.assistant_flow import (
     sanitize_messages_for_memory,
     should_trigger_assistant_art,
     _build_pending_knowledge_sources,
+    _build_tool_trace_sources,
     run_assistant_inference_deferred,
 )
 from services.document_parser import DocumentParser, ParsedDocument
@@ -1141,8 +1142,11 @@ class AssistantFlowControllerMixin:
 
         self._pending_gallery_art_widget = msg_widget
 
-        # Применяем метаданные источников знаний к HUD-контейнеру бабла
-        sources = getattr(self, "_pending_knowledge_sources", None)
+        # Объединяем источники знаний/памяти с источниками из assistant tool trace
+        pending_tool_trace = getattr(self, "_pending_assistant_tool_trace", None)
+        base_sources = list(getattr(self, "_pending_knowledge_sources", None) or [])
+        tool_sources = _build_tool_trace_sources(pending_tool_trace)
+        sources = base_sources + tool_sources
         if sources:
             if msg_widget and hasattr(msg_widget, "set_knowledge_sources"):
                 msg_widget.set_knowledge_sources(sources)
@@ -1207,12 +1211,17 @@ class AssistantFlowControllerMixin:
             print(f"[DIAG_THINK][3. FINALIZE] thought content preview: {repr(thought_data.get('content', ''))[:120]}")
         print(f"[DIAG_THINK][3. FINALIZE] raw text preview (UI): {repr(text)[:120]}")
         print(f"[DIAG_THINK][3. FINALIZE] memory text preview (LLM): {repr(memory_content)[:120]}")
-        pending_tool_trace = getattr(self, "_pending_assistant_tool_trace", None)
         if pending_tool_trace and hasattr(self, "_append_assistant_tool_trace"):
             self._append_assistant_tool_trace(pending_tool_trace)
         if hasattr(self, "_pending_assistant_tool_trace"):
             self._pending_assistant_tool_trace = None
-        self._sync_turn(role="assistant", content=memory_content, replace_last=True, thought=thought_data)
+        self._sync_turn(
+            role="assistant",
+            content=memory_content,
+            replace_last=True,
+            thought=thought_data,
+            knowledge_sources=sources or None,
+        )
         if hasattr(self, "_check_mode_lock"):
             self._check_mode_lock()
 

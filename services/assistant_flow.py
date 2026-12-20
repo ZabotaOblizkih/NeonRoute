@@ -268,6 +268,190 @@ def _build_pending_knowledge_sources(docs: List[Dict[str, Any]]) -> List[Dict[st
     ]
 
 
+_MAX_WEB_SOURCE_CHIPS = 3
+_PC_SCOPE_LABELS = {
+    "downloads": "ПК: Загрузки",
+    "docs": "ПК: Документы",
+    "documents": "ПК: Документы",
+    "desktop": "ПК: Рабочий стол",
+    "workspace": "ПК: Рабочая папка",
+}
+
+
+def _safe_http_url(raw_url: Any) -> Tuple[str, str]:
+    """Возвращает (url, domain) только для валидных http/https ссылок."""
+    from urllib.parse import urlparse
+
+    url = str(raw_url or "").strip()
+    if not url:
+        return "", ""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return "", ""
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return "", ""
+    domain = parsed.netloc.lower()
+    if domain.startswith("www."):
+        domain = domain[4:]
+    return url, domain
+
+
+def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Извлекает компактные русскоязычные источники (без эмодзи) из assistant tool trace."""
+    if not trace or not isinstance(trace, list):
+        return []
+
+    sources: List[Dict[str, Any]] = []
+    web_domains_seen = set()
+    web_items: List[Dict[str, Any]] = []
+    web_status_seen = set()
+    pc_seen = set()
+    reminder_seen = set()
+
+    for message in trace:
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        name = str(message.get("name") or "").strip().lower()
+        raw_content = str(message.get("content") or "").strip()
+        if not raw_content:
+            continue
+
+        if name == "web_search":
+            try:
+                payload = json.loads(raw_content)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            status = str(payload.get("status") or "").strip().lower()
+            if status == "ok":
+                results = payload.get("results")
+                if not isinstance(results, list):
+                    continue
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    url, domain = _safe_http_url(item.get("url"))
+                    if not url or not domain or domain in web_domains_seen:
+                        continue
+                    web_domains_seen.add(domain)
+                    title = " ".join(str(item.get("title") or "").split())[:160]
+                    snippet = " ".join(str(item.get("snippet") or "").split())[:300]
+                    web_items.append(
+                        {
+                            "kind": "web",
+                            "filename": domain,
+                            "label": domain,
+                            "domain": domain,
+                            "url": url,
+                            "title": title,
+                            "chunk_id": len(web_items) + 1,
+                            "snippet": snippet,
+                            "score": 1.0,
+                        }
+                    )
+            elif status in ("offline", "timeout", "error"):
+                label = "Интернет недоступен" if status in ("offline", "timeout") else "Ошибка поиска"
+                if label not in web_status_seen:
+                    web_status_seen.add(label)
+                    detail = str(payload.get("message") or payload.get("error") or status).strip()[:200]
+                    sources.append(
+                        {
+                            "kind": "web_status",
+                            "filename": f"web_status:{status}",
+                            "label": label,
+                            "chunk_id": status,
+                            "snippet": detail,
+                            "score": 0.0,
+                        }
+                    )
+
+        elif name == "inspect_pc":
+            try:
+                payload = json.loads(raw_content)
+            except Exception:
+                continue
+            if not isinstance(payload, dict) or str(payload.get("status") or "").strip().lower() != "ok":
+                continue
+            scope = str(payload.get("scope") or "").strip().lower()
+            if scope in pc_seen:
+                continue
+            pc_seen.add(scope)
+            label = _PC_SCOPE_LABELS.get(scope, f"ПК: {scope}" if scope else "Проверка ПК")
+            files = payload.get("files")
+            if isinstance(files, list):
+                detail = f"Найдено элементов: {len(files)}"
+            else:
+                rel_name = str(payload.get("name") or "").strip()
+                if not rel_name:
+                    rel_path = str(payload.get("path") or "").strip().replace("\\", "/")
+                    rel_name = rel_path.rsplit("/", 1)[-1] if rel_path else ""
+                detail = f"Файл: {rel_name}" if rel_name else "Чтение области выполнено"
+            sources.append(
+                {
+                    "kind": "pc",
+                    "filename": f"pc:{scope or 'ok'}",
+                    "label": label,
+                    "chunk_id": scope or "ok",
+                    "snippet": detail[:300],
+                    "score": 1.0,
+                }
+            )
+
+        elif name == "set_reminder":
+            if raw_content.startswith("scheduled:"):
+                status = "scheduled"
+                label = "Напоминание"
+                detail = raw_content[len("scheduled:"):].strip()
+            elif raw_content.startswith("already_scheduled:"):
+                status = "already_scheduled"
+                label = "Уже запланировано"
+                detail = raw_content[len("already_scheduled:"):].strip()
+            else:
+                continue
+            key = (status, detail[:120])
+            if key in reminder_seen:
+                continue
+            reminder_seen.add(key)
+            sources.append(
+                {
+                    "kind": "reminder",
+                    "filename": f"reminder:{status}",
+                    "label": label,
+                    "chunk_id": len(reminder_seen),
+                    "snippet": detail[:300] or label,
+                    "score": 1.0,
+                }
+            )
+
+    if web_items:
+        visible = web_items[:_MAX_WEB_SOURCE_CHIPS]
+        overflow = web_items[_MAX_WEB_SOURCE_CHIPS:]
+        sources = visible + sources
+        if overflow:
+            overflow_lines = [
+                f"{item['domain']} — {item['title']}" if item.get("title") else item["domain"]
+                for item in overflow
+            ]
+            sources.insert(
+                len(visible),
+                {
+                    "kind": "web",
+                    "filename": f"web_more_{len(overflow)}",
+                    "label": f"Ещё +{len(overflow)}",
+                    "domain": "",
+                    "url": "",
+                    "title": "Дополнительные источники",
+                    "chunk_id": f"more_{len(overflow)}",
+                    "snippet": "\n".join(overflow_lines)[:300],
+                    "score": 1.0,
+                },
+            )
+
+    return sources
+
+
 def assemble_assistant_context(
     actual_prompt: str,
     session_id: Optional[str] = None,

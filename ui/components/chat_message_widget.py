@@ -9,9 +9,11 @@ Provides:
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Union
 
-from PyQt6.QtCore import Qt, QRectF
+from urllib.parse import urlparse
+
+from PyQt6.QtCore import Qt, QRectF, QUrl
 from PyQt6.QtGui import (
-    QPainter, QPainterPath, QColor, QLinearGradient, QBrush, QPen, QImage
+    QPainter, QPainterPath, QColor, QLinearGradient, QBrush, QPen, QImage, QDesktopServices
 )
 from PyQt6.QtWidgets import (
     QWidget, QFrame, QHBoxLayout, QLabel, QLayout, QSizePolicy
@@ -25,7 +27,7 @@ from qfluentwidgets import (
 )
 
 # Re-exports for clean API and tests
-from ui.common.icon_utils import SafeFIF
+from ui.common.icon_utils import SafeFIF, safe_fif
 from ui.components.chat_bubble import ChatMessageWidget
 from ui.components.assistant_chat_bubble import AssistantChatMessageWidget
 from ui.components.thought_spoiler_widget import ThoughtSpoilerWidget
@@ -45,6 +47,10 @@ class KnowledgeSourceChip(QFrame):
         snippet: str = "",
         score: float = 0.0,
         is_memory: bool = False,
+        kind: str = "",
+        label: str = "",
+        url: str = "",
+        title: str = "",
         parent: Optional[QWidget] = None
     ):
         super().__init__(parent)
@@ -54,8 +60,16 @@ class KnowledgeSourceChip(QFrame):
         self.snippet = snippet or ""
         self.score = float(score)
         self.is_memory = is_memory
+        self.title = str(title or "").strip()
+        self.url = self._validate_http_url(url)
+        normalized_kind = str(kind or "").strip().lower()
+        if normalized_kind in ("memory", "knowledge", "web", "web_status", "pc", "reminder"):
+            self.kind = normalized_kind
+        else:
+            self.kind = "memory" if self.is_memory else "knowledge"
+        if self.kind == "memory":
+            self.is_memory = True
         self._hovered = False
-        self._base_rgb = (168, 85, 247) if self.is_memory else (0, 240, 255)
 
         # Вычисление номера чанка
         cid_str = str(chunk_id) if chunk_id is not None else "0"
@@ -68,7 +82,8 @@ class KnowledgeSourceChip(QFrame):
 
         c_display = f"#{c_num}" if c_num not in ("", "None", "0") else ""
 
-        if self.is_memory:
+        if self.kind == "memory":
+            self._base_rgb = (168, 85, 247)
             icon = None
             badge_text = f"🧠 Память {c_display}".strip() if c_display else "🧠 Память"
             text_color = "#C084FC"
@@ -79,7 +94,56 @@ class KnowledgeSourceChip(QFrame):
                     border-radius: 10px;
                 }
             """
+        elif self.kind == "web":
+            self._base_rgb = (20, 184, 166)
+            icon = safe_fif("GLOBE", FIF.INFO)
+            badge_text = str(label or self.filename or "Интернет").strip()
+            text_color = "#5EEAD4"
+            chip_style = """
+                #KnowledgeSourceChip {
+                    background-color: rgba(20, 184, 166, 0.0);
+                    border: none;
+                    border-radius: 10px;
+                }
+            """
+        elif self.kind == "web_status":
+            self._base_rgb = (100, 116, 139)
+            icon = safe_fif("GLOBE", FIF.INFO)
+            badge_text = str(label or "Ошибка поиска").strip()
+            text_color = "#CBD5E1"
+            chip_style = """
+                #KnowledgeSourceChip {
+                    background-color: rgba(100, 116, 139, 0.0);
+                    border: none;
+                    border-radius: 10px;
+                }
+            """
+        elif self.kind == "pc":
+            self._base_rgb = (59, 130, 246)
+            icon = safe_fif("FOLDER", FIF.DOCUMENT)
+            badge_text = str(label or "Проверка ПК").strip()
+            text_color = "#93C5FD"
+            chip_style = """
+                #KnowledgeSourceChip {
+                    background-color: rgba(59, 130, 246, 0.0);
+                    border: none;
+                    border-radius: 10px;
+                }
+            """
+        elif self.kind == "reminder":
+            self._base_rgb = (245, 158, 11)
+            icon = safe_fif("CALENDAR", FIF.INFO)
+            badge_text = str(label or "Напоминание").strip()
+            text_color = "#FCD34D"
+            chip_style = """
+                #KnowledgeSourceChip {
+                    background-color: rgba(245, 158, 11, 0.0);
+                    border: none;
+                    border-radius: 10px;
+                }
+            """
         else:
+            self._base_rgb = (0, 240, 255)
             compact_name = Path(self.filename).name
             badge_text = f"{compact_name} {c_display}".strip() if c_display else compact_name
             ext = Path(self.filename).suffix.lower()
@@ -126,13 +190,33 @@ class KnowledgeSourceChip(QFrame):
         elif clean_snip and not clean_snip.endswith("..."):
             clean_snip += "..."
 
-        if self.is_memory:
+        if self.kind == "memory":
             self.tooltip_text = (
                 f"🧠 Долговременная память\n"
                 f"Извлечённые факты о вас:\n"
                 f"---\n"
                 f"{clean_snip}"
             )
+        elif self.kind == "web":
+            if self.url:
+                lines = ["Источник из интернета"]
+                if self.title:
+                    lines.append(self.title)
+                lines.append(self.url)
+                if clean_snip:
+                    lines.extend(["---", clean_snip])
+                self.tooltip_text = "\n".join(lines)
+            else:
+                lines = ["Дополнительные источники"]
+                if clean_snip:
+                    lines.extend(["---", clean_snip])
+                self.tooltip_text = "\n".join(lines)
+        elif self.kind == "web_status":
+            self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
+        elif self.kind == "pc":
+            self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
+        elif self.kind == "reminder":
+            self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
         else:
             frag_str = f"Фрагмент #{c_num}" if c_num not in ("", "None") else "Фрагмент #0"
             self.tooltip_text = (
@@ -143,6 +227,19 @@ class KnowledgeSourceChip(QFrame):
             )
         self.setToolTip(self.tooltip_text)
         self.installEventFilter(ToolTipFilter(self, showDelay=150, position=ToolTipPosition.TOP))
+
+    @staticmethod
+    def _validate_http_url(raw_url: str) -> str:
+        value = str(raw_url or "").strip()
+        if not value:
+            return ""
+        try:
+            parsed = urlparse(value)
+        except Exception:
+            return ""
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return ""
+        return value
 
     def enterEvent(self, event):
         self._hovered = True
@@ -210,7 +307,14 @@ class KnowledgeSourceChip(QFrame):
         painter.end()
 
     def mousePressEvent(self, event):
-        """Безопасная обработка клика по чипу: показывает тултип/цитату без попытки открыть несуществующий файл."""
+        """Для web-чипа с валидным http/https URL открывает ссылку; иначе показывает тултип."""
+        if self.kind == "web" and self.url and event is not None and event.button() == Qt.MouseButton.LeftButton:
+            try:
+                QDesktopServices.openUrl(QUrl(self.url))
+                super().mousePressEvent(event)
+                return
+            except Exception:
+                pass
         try:
             from PyQt6.QtWidgets import QToolTip
             from PyQt6.QtGui import QCursor
@@ -261,10 +365,17 @@ class KnowledgeHUDWidget(QFrame):
 
         seen = set()
         for s in sources:
+            if not isinstance(s, dict):
+                continue
             fn = s.get("filename", "")
             cid = s.get("chunk_id", 0)
-            is_mem = bool(s.get("is_memory", False)) or ("память" in str(fn).lower())
-            key = (fn, str(cid))
+            kind = str(s.get("kind") or "").strip().lower()
+            is_mem = (kind == "memory") or (
+                not kind and (bool(s.get("is_memory", False)) or ("память" in str(fn).lower()))
+            )
+            effective_kind = kind or ("memory" if is_mem else "knowledge")
+            url = str(s.get("url") or "").strip()
+            key = (effective_kind, url or fn, str(cid))
             if key in seen:
                 continue
             seen.add(key)
@@ -275,6 +386,10 @@ class KnowledgeHUDWidget(QFrame):
                 snippet=s.get("snippet", ""),
                 score=float(s.get("score", 0.0)),
                 is_memory=is_mem,
+                kind=effective_kind,
+                label=str(s.get("label") or ""),
+                url=url,
+                title=str(s.get("title") or ""),
                 parent=self
             )
             self.chips.append(chip)

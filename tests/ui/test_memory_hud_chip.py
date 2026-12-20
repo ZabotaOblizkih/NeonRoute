@@ -141,3 +141,156 @@ def test_knowledge_hud_widget_set_sources_repeated_updates(qapp):
     finally:
         hud.deleteLater()
 
+
+def test_build_tool_trace_sources_web_dedup_overflow_and_safety():
+    import json
+    from services.assistant_flow import _build_tool_trace_sources
+
+    trace = [
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {
+            "role": "tool",
+            "name": "web_search",
+            "content": json.dumps(
+                {
+                    "status": "ok",
+                    "results": [
+                        {"title": "Invalid JS", "url": "javascript:alert(1)", "snippet": "bad"},
+                        {"title": "Invalid File", "url": "file:///C:/secret.txt", "snippet": "bad"},
+                        {"title": "Погода 1", "url": "https://www.gismeteo.ru/weather-moscow/", "snippet": "+1"},
+                        {"title": "Погода дубль", "url": "https://gismeteo.ru/tomorrow/", "snippet": "+2"},
+                        {"title": "Яндекс", "url": "https://yandex.ru/pogoda", "snippet": "пасмурно"},
+                        {"title": "Метеоинфо", "url": "https://meteoinfo.ru/", "snippet": "ветер"},
+                        {"title": "Четвёртый", "url": "https://example.org/4", "snippet": "4"},
+                        {"title": "Пятый", "url": "https://example.net/5", "snippet": "5"},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "role": "tool",
+            "name": "web_search",
+            "content": json.dumps({"status": "offline", "message": "Нет подключения"}),
+        },
+        {
+            "role": "tool",
+            "name": "web_search",
+            "content": json.dumps({"status": "aborted", "message": "cancelled"}),
+        },
+    ]
+
+    sources = _build_tool_trace_sources(trace)
+    web_labels = [s["label"] for s in sources if s["kind"] == "web"]
+    assert web_labels == ["gismeteo.ru", "yandex.ru", "meteoinfo.ru", "Ещё +2"]
+    overflow = next(s for s in sources if s["label"] == "Ещё +2")
+    assert "example.org" in overflow["snippet"]
+    assert "example.net" in overflow["snippet"]
+    assert overflow["url"] == ""
+
+    status_chips = [s for s in sources if s["kind"] == "web_status"]
+    assert len(status_chips) == 1
+    assert status_chips[0]["label"] == "Интернет недоступен"
+
+
+def test_build_tool_trace_sources_pc_reminder_and_invalid_inputs():
+    import json
+    from services.assistant_flow import _build_tool_trace_sources
+
+    assert _build_tool_trace_sources(None) == []
+    assert _build_tool_trace_sources([]) == []
+    assert _build_tool_trace_sources(["bad-entry", {"role": "tool", "name": "web_search", "content": "{broken"}]) == []
+
+    trace = [
+        {
+            "role": "tool",
+            "name": "inspect_pc",
+            "content": json.dumps({"status": "ok", "scope": "downloads", "files": ["a.txt", "b.txt"]}),
+        },
+        {
+            "role": "tool",
+            "name": "inspect_pc",
+            "content": json.dumps({"status": "ok", "scope": "docs", "files": ["letter.docx"]}),
+        },
+        {
+            "role": "tool",
+            "name": "inspect_pc",
+            "content": json.dumps({"status": "error", "error": "INVALID_PATH"}),
+        },
+        {"role": "tool", "name": "set_reminder", "content": "scheduled: Чай через 5 мин"},
+        {"role": "tool", "name": "set_reminder", "content": "already_scheduled: Чай через 5 мин"},
+        {"role": "tool", "name": "set_reminder", "content": "INVALID_ARGS: bad"},
+    ]
+
+    sources = _build_tool_trace_sources(trace)
+    assert [(s["kind"], s["label"]) for s in sources] == [
+        ("pc", "ПК: Загрузки"),
+        ("pc", "ПК: Документы"),
+        ("reminder", "Напоминание"),
+        ("reminder", "Уже запланировано"),
+    ]
+    assert "Найдено элементов: 2" in sources[0]["snippet"]
+
+
+def test_web_pc_reminder_chips_rendering_and_safe_click(qapp, monkeypatch):
+    from ui.components.chat_message_widget import KnowledgeHUDWidget, KnowledgeSourceChip
+
+    opened_urls = []
+    monkeypatch.setattr(
+        "ui.components.chat_message_widget.QDesktopServices.openUrl",
+        lambda qurl: opened_urls.append(qurl.toString()) or True,
+    )
+
+    hud = KnowledgeHUDWidget()
+    try:
+        hud.set_sources(
+            [
+                {"filename": "🧠 Долговременная память", "chunk_id": "#5", "snippet": "Факт", "score": 1.0, "is_memory": True},
+                {
+                    "kind": "web",
+                    "filename": "gismeteo.ru",
+                    "label": "gismeteo.ru",
+                    "url": "https://gismeteo.ru/weather-moscow/",
+                    "title": "Погода в Москве",
+                    "snippet": "+1°C, пасмурно",
+                    "chunk_id": 1,
+                },
+                {
+                    "kind": "web",
+                    "filename": "bad.local",
+                    "label": "bad.local",
+                    "url": "javascript:alert(1)",
+                    "snippet": "invalid url",
+                    "chunk_id": 2,
+                },
+                {"kind": "pc", "filename": "pc:downloads", "label": "ПК: Загрузки", "snippet": "Найдено элементов: 3", "chunk_id": "downloads"},
+                {"kind": "reminder", "filename": "reminder:scheduled", "label": "Напоминание", "snippet": "Чай через 5 мин", "chunk_id": 1},
+            ]
+        )
+        assert len(hud.chips) == 5
+
+        web_chip = hud.chips[1]
+        assert isinstance(web_chip, KnowledgeSourceChip)
+        assert web_chip.url == "https://gismeteo.ru/weather-moscow/"
+        assert "Источник из интернета" in web_chip.tooltip_text
+        assert "Погода в Москве" in web_chip.tooltip_text
+
+        bad_url_chip = hud.chips[2]
+        assert bad_url_chip.url == ""
+
+        click_event = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            QPointF(10.0, 10.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        web_chip.mousePressEvent(click_event)
+        bad_url_chip.mousePressEvent(click_event)
+        hud.chips[3].mousePressEvent(click_event)
+        hud.chips[4].mousePressEvent(click_event)
+
+        assert opened_urls == ["https://gismeteo.ru/weather-moscow/"]
+    finally:
+        hud.deleteLater()
+
