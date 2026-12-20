@@ -116,6 +116,10 @@ def test_mobile_server_mode_guard_session_scope_and_context_builder(isolated_ws)
         "set_reminder",
         "inspect_pc",
         "web_search",
+        "get_weather",
+        "search_in_files",
+        "manage_reminders",
+        "fetch_webpage",
     }
     assert {k for k, s in TOOL_SPECS.items() if "roleplay" in s.allowed_modes} == set()
     engineer_tools = {k for k, s in TOOL_SPECS.items() if "engineer" in s.allowed_modes}

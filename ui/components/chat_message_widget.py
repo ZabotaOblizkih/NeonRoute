@@ -63,7 +63,7 @@ class KnowledgeSourceChip(QFrame):
         self.title = str(title or "").strip()
         self.url = self._validate_http_url(url)
         normalized_kind = str(kind or "").strip().lower()
-        if normalized_kind in ("memory", "knowledge", "web", "web_status", "pc", "reminder"):
+        if normalized_kind in ("memory", "knowledge", "web", "web_status", "pc", "weather", "reminder"):
             self.kind = normalized_kind
         else:
             self.kind = "memory" if self.is_memory else "knowledge"
@@ -126,6 +126,18 @@ class KnowledgeSourceChip(QFrame):
             chip_style = """
                 #KnowledgeSourceChip {
                     background-color: rgba(59, 130, 246, 0.0);
+                    border: none;
+                    border-radius: 10px;
+                }
+            """
+        elif self.kind == "weather":
+            self._base_rgb = (56, 189, 248)
+            icon = safe_fif("CLOUD", FIF.INFO)
+            badge_text = str(label or "Погода").strip()
+            text_color = "#7DD3FC"
+            chip_style = """
+                #KnowledgeSourceChip {
+                    background-color: rgba(56, 189, 248, 0.0);
                     border: none;
                     border-radius: 10px;
                 }
@@ -214,6 +226,8 @@ class KnowledgeSourceChip(QFrame):
         elif self.kind == "web_status":
             self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
         elif self.kind == "pc":
+            self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
+        elif self.kind == "weather":
             self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
         elif self.kind == "reminder":
             self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text

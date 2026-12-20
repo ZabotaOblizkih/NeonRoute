@@ -1,6 +1,96 @@
 # История изменений и релизов NeonRoute
 
-## Патчлог текущей сессии (2026-12-19)
+## Патчлог: расширение инструментов Ассистента, Fluent-плашки и фиксы (2026-12-20)
+
+> **Ключевое обновление:** исправлено мгновенное прерывание `LLM call aborted (assistant-tools)` из-за залипшего `LMStudioClient._is_aborted`, добавлены русские Fluent-плашки источников инструментов без эмодзи, подключены 4 новых инструмента Ассистента (`get_weather`, `search_in_files`, `manage_reminders`, `fetch_webpage`), улучшен `ToolAudit` и устранены ложные перехваты команд удаления напоминаний/файлов в Smart Forget.
+
+### Что изменилось
+
+#### Надёжность tool loop и диагностика
+- **Фикс залипшего `_is_aborted` (`services/assistant_flow.py`, `ui/controllers/assistant_flow_controller.py`):** на первом входе в `run_assistant_tool_loop()` (`steps == 0`, до первого `chat_completion()`) проверяется только `abort_event.is_set()` новой задачи, чтобы устаревший `client._is_aborted` от прошлой отмены/переключения режима не прерывал запрос до отправки в `llama-server`. На последующих шагах проверяются оба флага.
+- **Безопасная диагностика:** добавлен `_estimate_tool_loop_tokens()` и логирование `abort_event_set`, `client_aborted`, `task_id`, `caller`, `tools`, `est_tokens`, `messages_count` без утечки текста, путей и секретов.
+- **Прозрачный `ToolAudit`:** добавлен `_tool_result_meta()` с безопасной фильтрацией кодов ошибок (`_SAFE_ERROR_CODE_RE`, fallback `ERROR_DETAIL_REDACTED`), передачей `error=` при `status=error` от read-only/инструментальных вызовов.
+- **Табличная диспетчеризация:** ручные ветвления `if name in (...)` в `_execute_assistant_tool_call()` заменены на словарь `_ASSISTANT_TOOL_DISPATCH` (`parser`, `cache_key`, `is_readonly`).
+- **Разводка legacy `<<TOOL:set_reminder>>`:** в `ui/controllers/assistant_flow_controller.py` текстовый fallback-парсинг выполняется только при `assistant_tools_enabled=False`. Удалён неиспользуемый импорт `render_tools_prompt` из `services/assistant_prompt_builder.py`.
+
+#### Русскоязычные Fluent-плашки источников в бабле Ассистента
+- **Единый контейнер (`ui/components/chat_message_widget.py`, `services/assistant_flow.py`, `ui/controllers/assistant_flow_controller.py`):** расширен `KnowledgeSourceChip` / `KnowledgeHUDWidget` необязательными полями `kind`, `label`, `url`, `title` (без эмодзи для новых чипов, с Fluent-иконками `GLOBE`, `FOLDER`, `CLOUD`, `CALENDAR` и эффектом `Edge Feathering`).
+- **Поддерживаемые плашки:** домены `web_search`/`fetch_webpage` (до 3 уникальных доменов + `Ещё +N`, кликабельные только валидные `http`/`https` URL), статусы `Интернет недоступен`/`Ошибка поиска`, `ПК: <область>` (исправлен ключ `docs` → `ПК: Документы`), `Поиск: <область>`, `Погода: <город>`, `Напоминания`/`Напоминание выполнено`/`Напоминание удалено`.
+- **Персистентность:** `pending_tool_trace` объединяется с `_pending_knowledge_sources` до вызова `set_knowledge_sources()` и сохраняется в `session.json` через `_sync_turn(..., knowledge_sources=...)`.
+
+#### Новые инструменты режима `assistant` (`tools=7`, плоские схемы без `anyOf`/`oneOf`)
+- **`get_weather` (`services/weather_service.py`):** read-only погода и прогноз на 1–3 дня через Open-Meteo (без API-ключей), таймаут `5.0` с, поддержка `abort_event`, per-turn кэш, безопасные коды ошибок (`OFFLINE`, `TIMEOUT`, `NOT_FOUND`, `HTTP_ERROR`, `BAD_RESPONSE`, `ABORTED`).
+- **`search_in_files` (`services/pc_inspector.py`):** read-only регистронезависимый поиск подстроки внутри `ASSISTANT_INSPECT_SCOPES` (`workspace`, `docs`, `downloads`, `desktop`) с переиспользованием `SandboxManager.validate_assistant_scope_path`, фильтром `glob`, пропуском бинарных/чувствительных файлов и симлинков, лимитами (`max_files=200`, `max_depth=4`, `max_results <= 20`, `max_output_chars=4000`, `timeout=3.0` с).
+- **`manage_reminders` (`services/memory_db.py`, `services/tool_engine.py`):** `action: "list" | "complete" | "delete"` (разведено с `set_reminder`), `delete_reminder()` и фильтр `include_done` в `get_all_reminders()`, `is_readonly=False` (мутации не кэшируются).
+- **`fetch_webpage` (`services/webpage_fetcher.py`):** read-only загрузка и очистка HTML→текст (`HTMLParser`) с жёсткой **SSRF-защитой** (`http`/`https`, запрет credentials, `localhost`/`.local`/`.internal`, `private`/`loopback`/`link-local`/`reserved`/`multicast`/`unspecified` IP и IPv4-mapped IPv6 до запроса и на каждом шаге ручного редиректа при `allow_redirects=False`), лимитами (`512 КБ`, `500..6000` символов, `5` редиректов, `6.0` с) и кодами `INVALID_URL`, `BLOCKED_HOST`, `TOO_MANY_REDIRECTS`, `UNSUPPORTED_CONTENT`, `TIMEOUT`, `OFFLINE`, `HTTP_ERROR`, `ABORTED`.
+
+#### Фиксы `inspect_pc` и Smart Forget
+- **`workspace` scope (`services/sandbox_manager.py`):** `get_assistant_scope_root("workspace")` теперь возвращает общий `WORKSPACE_DIR` (`C:\NeonRoute\workspace`) вместо несуществующей подпапки сессии `projects/<session_id>`.
+- **Smart Forget (`services/memory_db.py`):** в `handle_memory_command()` добавлены `_NON_MEMORY_DELETE_TARGET_RE` и `_ANAPHORA_ONLY_DELETE_RE`, чтобы команды удаления напоминаний/файлов/папок и голые местоимения (*«Удали эти напоминания»*, *«Удали его»*, *«Удали файл …»*) без явного указания *«из памяти»*/*«факт»* не перехватывались `MemoryDB` и доходили до модели.
+
+#### Тесты
+- Добавлены: `tests/unit/test_weather_service.py`, `tests/unit/test_search_in_files.py`, `tests/unit/test_manage_reminders.py`, `tests/unit/test_fetch_webpage.py`.
+- Расширены: `tests/unit/test_assistant_tool_loop.py` (регрессии `_is_aborted`, безопасные коды `ToolAudit`, кэш/мутации/HUD для всех 7 инструментов), `tests/unit/test_inspect_pc.py`, `tests/ui/test_memory_hud_chip.py`, `tests/unit/test_engineer_tool_specs.py`.
+
+---
+
+## Патчлог текущей сессии (2026-12-20)
+
+> **Ключевое обновление:** опциональный нативный tool loop Ассистента для `set_reminder`, read-only `inspect_pc` в фиксированных scope-алиасах и `web_search` с явным офлайн-статусом; сохранение атомарных tool-групп, учёт tool-схем в контекстном бюджете, фоновое исполнение с `abort_event` и централизованное redacted-логирование.
+
+### Что изменилось
+
+#### Нативный tool loop Ассистента
+
+- **Опциональный режим:** нативный вызов инструментов включается флагом `assistant_tools_enabled` (по умолчанию `False`). При выключенном флаге прежний текстовый путь и статический системный префикс не меняются.
+- **Сохранение tool-групп:** история Ассистента нормализуется и триммится атомарными группами `assistant(tool_calls)` + `tool`; ведущая tool-группа не удаляется, а `<TurnContext>` и `messages[0]` остаются статическими.
+- **`set_reminder`:** ограниченный цикл (`max_tool_steps`, по умолчанию два шага с tools) исполняет только разрешённый инструмент, возвращает `INVALID_ARGS` при битых аргументах, `already_scheduled` при дубле в рамках хода и делает принудительный финальный запрос без `tools` при исчерпании лимита. При отмене запроса цикл прекращается до повторного обращения к модели.
+- **DTO, стриминг и fallback:** `ToolCallDTO`/`ChatCompletionResult` разбирают `tool_calls` в streaming и non-streaming ответах; промежуточные tool-calls не эмитят `response_received`, а fallback на запрос без tools при HTTP 400 сужен до явных признаков неподдержки tools/параметров или tool-шаблона.
+- **Совместимость:** инструменты добавлены в нативные schema, но не в системный промпт; мобильный Assistant, `process_manager.py` и `--jinja` в этот патч не входили.
+
+#### Read-only `inspect_pc`
+
+- **Жёсткие scope-алиасы:** доступны только `workspace`, `docs`, `downloads`, `desktop`; произвольный `search_root` не принимается. Allowlist режимов `engineer`/`analysis` не изменён.
+- **Валидация путей:** `SandboxManager` разрешает только относительные пути внутри выбранного корня, отклоняет `..`, абсолютные пути, `.env`/`.git`/`.ssh` и symlink/junction escape за пределы scope.
+- **Лимиты и `truncated`:** до 50 файлов, глубина 3, чтение файла до 128 KiB, фрагмент до 4000 символов, таймаут 3 с. Флаг `truncated` выставляется при срабатывании любого лимита, включая глубину и число файлов.
+
+#### `web_search`
+
+- **Провайдер:** read-only клиент HTML-выдачи DuckDuckGo (без API-ключа) с настраиваемыми таймаутом (по умолчанию 6 с) и лимитом результатов (по умолчанию 5).
+- **Offline/error без падения:** сетевой таймаут и отсутствие соединения возвращают `status: "offline"`, ошибки HTTP/парсера — `status: "error"` и короткое сообщение; цикл Ассистента продолжает работу.
+- **Защита от повторов:** идентичный запрос `(query, scope)` в рамках одного хода обслуживается из per-turn кэша без повторного сетевого вызова; общий лимит шагов цикла сохраняется.
+
+#### Фон, бюджет контекста и аудит
+
+- **Фоновое исполнение:** loop выполняется в существующем фоновом `TaskQueueWorker` (deferred-loop), а новые инструменты получают `abort_event` до входа в `ToolEngine`; `ToolExecutionWorker` не менялся.
+- **Контекстный бюджет:** `TokenBudgetManager` оценивает токены tool-схем, `LMStudioClient.chat_completion()` учитывает их в `est_tokens` до `PromptBudgetExceededError`, а `ContextWindowBuilder.fit_messages_for_tool_budget()` подрезает старые группы перед каждым вызовом, сохраняя последнюю tool-группу. В телеметрию добавлен `tools_rag_tokens`.
+- **Аудит:** `services/tool_audit.py` централизует логирование имени инструмента, статуса, ключей/хэша параметров, длины/хэша результата, длительности и `truncated`; сырые пути, запросы и секреты не пишутся. Для превью/ошибок используется `redact_tool_text()` на базе `sanitize_text()`. Raw-логи текста напоминаний в памяти, движке и legacy-контроллере удалены.
+
+> **Примечание:** для реального `llama-server` нужна проверка chat-template с поддержкой `tools` и роли `tool`; при необходимости задействуется `--jinja`, который в этот патч не добавлялся.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Нативный tool loop и контекст (`services/tool_specs.py`, `services/assistant_flow.py`, `services/assistant_prompt_builder.py`, `services/context_window_builder.py`, `services/token_budget_manager.py`, `services/lm_studio.py`, `ui/controllers/assistant_flow_controller.py`, `ui/controllers/chat_flow_controller.py`, `config.py`, `utils/config_manager.py`):**
+  - Добавлены `SET_REMINDER_PARAMETERS_SCHEMA`, `INSPECT_PC_PARAMETERS_SCHEMA`, `WEB_SEARCH_PARAMETERS_SCHEMA`, `build_tool_schema()`, `build_tool_schemas()`, безопасные JSON-парсеры аргументов и allowlist только для `assistant`.
+  - Реализованы `run_assistant_tool_loop()`, `run_assistant_inference_deferred(..., assistant_tools_enabled, max_tool_steps, abort_event)`, per-turn кэш read-only вызовов, дедупликация `(query, scope)` и передача `abort_event` в `ToolEngine`.
+  - В `ToolEngine.execute_tool_call()` добавлены ветки `inspect_pc`/`web_search` и необязательный `abort_event`; `execute_tool()` также принимает его.
+  - Tool-trace из `assistant(tool_calls)` + `tool` сохраняется в `chat_history`/`session["chat_history"]` до синхронизации хода и не добавляется в UI-сообщения напрямую.
+  - `TokenBudgetManager.estimate_tools_tokens()` и `ContextWindowBuilder.fit_messages_for_tool_budget()` учитывают схемы инструментов и усечённые результаты; LM-клиент включает tool-токены в `est_tokens`, `PromptBudgetExceededError` и телеметрию.
+  - `ContextWindowBuilder` и `AssistantPromptBuilder` сохраняют атомарные tool-группы при нормализации strict-шаблонов и тримминге; `messages[0]` не изменяется.
+- **Read-only инструменты (`services/pc_inspector.py`, `services/web_search.py`, `services/sandbox_manager.py`, `services/tool_engine.py`):**
+  - `inspect_pc` ограничен alias-корнями, лимитами обхода/чтения/времени; symlink и junction, ведущие наружу, отклоняются, а `truncated` отражает срабатывание лимитов.
+  - `WebSearchClient`/`search_web()` возвращают `status`, `results`, `truncated` и сообщение об ошибке; сетевые сбои и таймауты не выбрасывают исключение в цикл.
+  - В `config.py`/`DEFAULT_SETTINGS` добавлены `web_search.timeout_seconds` и `web_search.max_results`; `SandboxManager` получил отдельные методы для фиксированных Assistant-scope и не расширял allowlist `engineer`/`analysis`.
+- **Аудит и маскирование (`services/tool_audit.py`, `services/memory_db.py`, `ui/controllers/assistant_flow_controller.py`):**
+  - `log_tool_event()` пишет только метаданные и хэши параметров/результата; `redact_tool_text()` маскирует пользовательские пути, UNC-пути, query-параметры URL и известные токены.
+  - Убраны raw-значения текста/времени напоминаний из логов SQLite, `ToolEngine` и legacy-обработчика `<<TOOL:set_reminder>>`.
+- **Тесты (`tests/unit/test_assistant_tool_loop.py`, `tests/unit/test_tool_history_groups.py`, `tests/unit/test_inspect_pc.py`, `tests/unit/test_web_search.py`, `tests/unit/test_tool_audit.py`, `tests/unit/test_lm_studio.py`, `tests/unit/test_engineer_tool_specs.py`, `tests/unit/test_static_prefix_anchoring.py`, `tests/test_reminders.py`):**
+  - Добавлены проверки tool loop, лимита шагов, дублей, битых аргументов, abort, целостности tool-групп, учёта tool-схем, scope/traversal/symlink/truncated для `inspect_pc`, нормального ответа/таймаута/ошибки/дедупликации `web_search`, redaction логов и неизменности allowlist `engineer`/`analysis`.
+  - Целевой набор Шага 2C: `26 passed, 1 skipped`; расширенный регрессионный набор: `212 passed, 2 skipped`; полный прогон: `1729 passed, 2 skipped, 1 xfailed`.
+
+## Патчлог сессии (2026-12-19)
 
 > **Ключевое обновление:** сохранение `ContextSnapshot` и KV-слота между перезапусками приложения, устойчивость `messages[0]` к переключению Excel/Word-формата и достоверная диагностика изменений системного префикса.
 

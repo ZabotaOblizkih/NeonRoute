@@ -22,7 +22,11 @@ from services.assistant_prompt_builder import (
 )
 from services.tool_specs import (
     build_tool_schemas,
+    parse_fetch_webpage_arguments,
+    parse_get_weather_arguments,
     parse_inspect_pc_arguments,
+    parse_manage_reminders_arguments,
+    parse_search_in_files_arguments,
     parse_set_reminder_arguments,
     parse_web_search_arguments,
 )
@@ -307,6 +311,7 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
     web_items: List[Dict[str, Any]] = []
     web_status_seen = set()
     pc_seen = set()
+    weather_seen = set()
     reminder_seen = set()
 
     for message in trace:
@@ -367,6 +372,33 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
                         }
                     )
 
+        elif name == "fetch_webpage":
+            try:
+                payload = json.loads(raw_content)
+            except Exception:
+                continue
+            if not isinstance(payload, dict) or str(payload.get("status") or "").strip().lower() != "ok":
+                continue
+            url, domain = _safe_http_url(payload.get("url"))
+            if not url or not domain or domain in web_domains_seen:
+                continue
+            web_domains_seen.add(domain)
+            title = " ".join(str(payload.get("title") or "").split())[:160]
+            snippet = " ".join(str(payload.get("content") or "").split())[:300]
+            web_items.append(
+                {
+                    "kind": "web",
+                    "filename": domain,
+                    "label": domain,
+                    "domain": domain,
+                    "url": url,
+                    "title": title,
+                    "chunk_id": len(web_items) + 1,
+                    "snippet": snippet,
+                    "score": 1.0,
+                }
+            )
+
         elif name == "inspect_pc":
             try:
                 payload = json.loads(raw_content)
@@ -394,6 +426,109 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
                     "filename": f"pc:{scope or 'ok'}",
                     "label": label,
                     "chunk_id": scope or "ok",
+                    "snippet": detail[:300],
+                    "score": 1.0,
+                }
+            )
+
+        elif name == "search_in_files":
+            try:
+                payload = json.loads(raw_content)
+            except Exception:
+                continue
+            if not isinstance(payload, dict) or str(payload.get("status") or "").strip().lower() != "ok":
+                continue
+            scope = str(payload.get("scope") or "").strip().lower()
+            key = f"search:{scope}"
+            if key in pc_seen:
+                continue
+            pc_seen.add(key)
+            scope_label = _PC_SCOPE_LABELS.get(scope, f"ПК: {scope}" if scope else "ПК")
+            short_scope = scope_label.replace("ПК: ", "", 1)
+            matches = payload.get("matches")
+            match_count = len(matches) if isinstance(matches, list) else 0
+            scanned = int(payload.get("scanned_files") or 0)
+            detail = f"Совпадений: {match_count}, проверено файлов: {scanned}"
+            if payload.get("truncated"):
+                detail += " (часть скрыта)"
+            sources.append(
+                {
+                    "kind": "pc",
+                    "filename": key,
+                    "label": f"Поиск: {short_scope}",
+                    "chunk_id": scope or "search",
+                    "snippet": detail[:300],
+                    "score": 1.0,
+                }
+            )
+
+        elif name == "get_weather":
+            try:
+                payload = json.loads(raw_content)
+            except Exception:
+                continue
+            if not isinstance(payload, dict) or str(payload.get("status") or "").strip().lower() != "ok":
+                continue
+            loc = " ".join(str(payload.get("location") or "").split()).strip()
+            key = loc.lower()
+            if not loc or key in weather_seen:
+                continue
+            weather_seen.add(key)
+            current = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+            parts = []
+            temp = current.get("temperature")
+            t_unit = str(current.get("temp_unit") or "°C")
+            if temp is not None:
+                parts.append(f"{temp}{t_unit}")
+            cond = str(current.get("condition") or "").strip()
+            if cond:
+                parts.append(cond)
+            snippet = ", ".join(parts) or "open-meteo.com"
+            sources.append(
+                {
+                    "kind": "weather",
+                    "filename": f"weather:{key}",
+                    "label": f"Погода: {loc}",
+                    "chunk_id": key,
+                    "snippet": snippet[:300],
+                    "score": 1.0,
+                }
+            )
+
+        elif name == "manage_reminders":
+            try:
+                payload = json.loads(raw_content)
+            except Exception:
+                continue
+            if not isinstance(payload, dict) or str(payload.get("status") or "").strip().lower() != "ok":
+                continue
+            action = str(payload.get("action") or "").strip().lower()
+            if action == "list":
+                count = int(payload.get("count") or 0)
+                key = ("manage_list", count)
+                label = "Напоминания"
+                detail = f"Найдено: {count}"
+            elif action == "complete":
+                rid = payload.get("id")
+                key = ("manage_complete", rid)
+                label = "Напоминание выполнено"
+                detail = f"#{rid}" if rid is not None else label
+            elif action == "delete":
+                rid = payload.get("id")
+                key = ("manage_delete", rid)
+                label = "Напоминание удалено"
+                detail = f"#{rid}" if rid is not None else label
+            else:
+                continue
+            if key in reminder_seen:
+                continue
+            reminder_seen.add(key)
+            sources.append(
+                {
+                    "kind": "reminder",
+                    "filename": f"reminder:{action}",
+                    "label": label,
+                    "chunk_id": len(reminder_seen),
                     "snippet": detail[:300],
                     "score": 1.0,
                 }
@@ -725,14 +860,87 @@ def _publish_assistant_tool_trace(controller: Optional[Any], trace: List[Dict[st
         logger.debug("[AssistantTools] Не удалось сохранить tool-trace в контроллере", exc_info=True)
 
 
-def _tool_result_status(output: str) -> Tuple[str, Optional[bool]]:
+_SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _tool_result_meta(output: str) -> Tuple[str, Optional[bool], Optional[str]]:
+    """Extracts (status, truncated, safe_error_code) from a JSON tool output."""
     try:
         data = json.loads(output)
         if isinstance(data, dict):
-            return str(data.get("status") or "unknown"), data.get("truncated")
+            status = str(data.get("status") or "unknown")
+            truncated = data.get("truncated")
+            raw_err = data.get("error")
+            error_code: Optional[str] = None
+            if status == "error" and raw_err is not None:
+                cand = str(raw_err).strip()
+                if cand and _SAFE_ERROR_CODE_RE.match(cand):
+                    error_code = cand
+                elif cand:
+                    error_code = "ERROR_DETAIL_REDACTED"
+            return status, truncated, error_code
     except Exception:
         pass
-    return ("ok" if output else "error"), None
+    return ("ok" if output else "error"), None, None
+
+
+def _tool_result_status(output: str) -> Tuple[str, Optional[bool]]:
+    status, truncated, _ = _tool_result_meta(output)
+    return status, truncated
+
+
+_ASSISTANT_TOOL_DISPATCH: Dict[str, Dict[str, Any]] = {
+    "inspect_pc": {
+        "parser": parse_inspect_pc_arguments,
+        "cache_key": lambda parsed: ("inspect_pc", parsed["scope"], parsed["path"]),
+        "is_readonly": True,
+    },
+    "web_search": {
+        "parser": parse_web_search_arguments,
+        "cache_key": lambda parsed: (
+            "web_search",
+            " ".join(parsed["query"].split()).lower(),
+            parsed["scope"].lower(),
+        ),
+        "is_readonly": True,
+    },
+    "get_weather": {
+        "parser": parse_get_weather_arguments,
+        "cache_key": lambda parsed: (
+            "get_weather",
+            " ".join(parsed["location"].split()).lower(),
+            parsed["units"].lower(),
+            int(parsed["days"]),
+        ),
+        "is_readonly": True,
+    },
+    "search_in_files": {
+        "parser": parse_search_in_files_arguments,
+        "cache_key": lambda parsed: (
+            "search_in_files",
+            parsed["query"].lower(),
+            parsed["scope"].lower(),
+            parsed["path"],
+            parsed["glob"].lower(),
+            int(parsed["max_results"]),
+        ),
+        "is_readonly": True,
+    },
+    "manage_reminders": {
+        "parser": parse_manage_reminders_arguments,
+        "cache_key": None,
+        "is_readonly": False,
+    },
+    "fetch_webpage": {
+        "parser": parse_fetch_webpage_arguments,
+        "cache_key": lambda parsed: (
+            "fetch_webpage",
+            parsed["url"],
+            int(parsed["max_chars"]),
+        ),
+        "is_readonly": True,
+    },
+}
 
 
 def _execute_assistant_tool_call(
@@ -809,11 +1017,10 @@ def _execute_assistant_tool_call(
         )
         return f"INVALID_ARGS: {output or 'tool execution failed'}"
 
-    if name in ("inspect_pc", "web_search"):
-        if name == "inspect_pc":
-            parsed, error = parse_inspect_pc_arguments(arguments)
-        else:
-            parsed, error = parse_web_search_arguments(arguments)
+    dispatch = _ASSISTANT_TOOL_DISPATCH.get(name)
+    if dispatch is not None:
+        parser = dispatch["parser"]
+        parsed, error = parser(arguments)
         if error:
             log_tool_event(
                 name,
@@ -823,15 +1030,9 @@ def _execute_assistant_tool_call(
             )
             return f"INVALID_ARGS: {error}"
 
-        if name == "web_search":
-            cache_key = (
-                "web_search",
-                " ".join(parsed["query"].split()).lower(),
-                parsed["scope"].lower(),
-            )
-        else:
-            cache_key = ("inspect_pc", parsed["scope"], parsed["path"])
-        if cache_key in readonly_cache:
+        is_readonly = bool(dispatch.get("is_readonly", False))
+        cache_key = dispatch["cache_key"](parsed) if is_readonly else None
+        if is_readonly and cache_key in readonly_cache:
             log_tool_event(
                 name,
                 parsed,
@@ -859,8 +1060,9 @@ def _execute_assistant_tool_call(
             return f"INVALID_ARGS: {name} execution failed"
 
         output = str(getattr(result, "output", "") or "").strip()
-        readonly_cache[cache_key] = output
-        status, truncated = _tool_result_status(output)
+        if is_readonly and cache_key is not None:
+            readonly_cache[cache_key] = output
+        status, truncated, error_code = _tool_result_meta(output)
         log_tool_event(
             name,
             parsed,
@@ -868,6 +1070,7 @@ def _execute_assistant_tool_call(
             result=output,
             duration_ms=(time.perf_counter() - started) * 1000,
             truncated=truncated,
+            error=error_code,
         )
         return output
 

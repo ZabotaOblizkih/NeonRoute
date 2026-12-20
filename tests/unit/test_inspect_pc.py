@@ -122,6 +122,22 @@ def test_resolved_escape_outside_scope_is_rejected(scoped_root, tmp_path, monkey
     assert result["error"] == "INVALID_PATH"
 
 
+def test_workspace_scope_root_ignores_active_session_id(tmp_path, monkeypatch):
+    import services.sandbox_manager as sbm
+
+    monkeypatch.setattr(sbm, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(SandboxManager, "_active_session_id", "session-without-dir")
+    sample = tmp_path / "test_calc.py"
+    sample.write_text("x = 1\n", encoding="utf-8")
+
+    root = SandboxManager.get_assistant_scope_root("workspace")
+    assert root == tmp_path.resolve()
+
+    result = inspect_pc("workspace", "")
+    assert result["status"] == "ok"
+    assert any(item["path"] == "test_calc.py" for item in result["files"])
+
+
 def test_abort_event_stops_inspection(scoped_root):
     (scoped_root / "a.txt").write_text("a", encoding="utf-8")
     abort_event = threading.Event()

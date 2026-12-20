@@ -1036,34 +1036,43 @@ class AssistantFlowControllerMixin:
             user_requested_art=user_asked_art,
         )
 
-        # Однопроходное исполнение <<TOOL:set_reminder>> строго в режиме Assistant
-        from services.tool_engine import ToolEngine
-        if ToolEngine and ToolEngine.has_tool_call(text):
-            tool_calls = ToolEngine.parse_tool_calls(text)
-            reminder_statuses = []
-            for call in tool_calls:
-                if getattr(call, "name", "").lower() == "set_reminder":
-                    p = getattr(call, "params", {}) or {}
-                    r_text = p.get("text") or p.get("message") or p.get("remind") or p.get("content") or (getattr(call, "body", "") or "")
-                    r_time = p.get("time") or p.get("remind_at") or p.get("at") or p.get("when") or ""
-                    res = ToolEngine.execute_tool_call(call, mode="assistant")
-                    log_tool_event(
-                        "set_reminder",
-                        {"text": r_text, "time": r_time},
-                        status="scheduled" if res.success else "error",
-                        result=getattr(res, "output", ""),
-                        logger=logger,
-                    )
-                    if res.success:
-                        detail = re.sub(r'^\[Успешно\]:\s*', '', str(res.output)).strip()
-                        detail = re.sub(r'^Напоминание\s+#\d+\s+установлено\s+на\s+', '', detail).rstrip('.')
-                        reminder_statuses.append(f"⏰ *Напоминание установлено ({detail})*")
-                    else:
-                        reminder_statuses.append(f"⚠️ *Не удалось установить напоминание: {res.output}*")
-            text = ToolEngine.strip_tool_tags(text).strip()
-            if reminder_statuses:
-                status_block = "\n".join(reminder_statuses)
-                text = f"{text}\n\n{status_block}".strip() if text else status_block
+        # Однопроходное исполнение <<TOOL:set_reminder>> только как fallback при выключенном native tool-calling
+        _native_tools_on = bool(ASSISTANT_TOOLS_ENABLED)
+        try:
+            from utils.config_manager import ConfigManager as _CM
+            _native_tools_on = bool(
+                (_CM.load_config() or {}).get("assistant_tools_enabled", ASSISTANT_TOOLS_ENABLED)
+            )
+        except Exception:
+            pass
+        if not _native_tools_on:
+            from services.tool_engine import ToolEngine
+            if ToolEngine and ToolEngine.has_tool_call(text):
+                tool_calls = ToolEngine.parse_tool_calls(text)
+                reminder_statuses = []
+                for call in tool_calls:
+                    if getattr(call, "name", "").lower() == "set_reminder":
+                        p = getattr(call, "params", {}) or {}
+                        r_text = p.get("text") or p.get("message") or p.get("remind") or p.get("content") or (getattr(call, "body", "") or "")
+                        r_time = p.get("time") or p.get("remind_at") or p.get("at") or p.get("when") or ""
+                        res = ToolEngine.execute_tool_call(call, mode="assistant")
+                        log_tool_event(
+                            "set_reminder",
+                            {"text": r_text, "time": r_time},
+                            status="scheduled" if res.success else "error",
+                            result=getattr(res, "output", ""),
+                            logger=logger,
+                        )
+                        if res.success:
+                            detail = re.sub(r'^\[Успешно\]:\s*', '', str(res.output)).strip()
+                            detail = re.sub(r'^Напоминание\s+#\d+\s+установлено\s+на\s+', '', detail).rstrip('.')
+                            reminder_statuses.append(f"⏰ *Напоминание установлено ({detail})*")
+                        else:
+                            reminder_statuses.append(f"⚠️ *Не удалось установить напоминание: {res.output}*")
+                text = ToolEngine.strip_tool_tags(text).strip()
+                if reminder_statuses:
+                    status_block = "\n".join(reminder_statuses)
+                    text = f"{text}\n\n{status_block}".strip() if text else status_block
 
         msg_widget = getattr(self, "_turn_bubble", None)
         if msg_widget is None:

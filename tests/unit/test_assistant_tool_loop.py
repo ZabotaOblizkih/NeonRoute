@@ -61,6 +61,10 @@ def test_assistant_tool_schemas_are_limited_to_allowlist():
         "set_reminder",
         "inspect_pc",
         "web_search",
+        "get_weather",
+        "search_in_files",
+        "manage_reminders",
+        "fetch_webpage",
     ]
     parameters = schemas[0]["function"]["parameters"]
     assert parameters["required"] == ["text", "time"]
@@ -68,6 +72,10 @@ def test_assistant_tool_schemas_are_limited_to_allowlist():
     prompt_block = render_tools_prompt("assistant")
     assert "inspect_pc" not in prompt_block
     assert "web_search" not in prompt_block
+    assert "get_weather" not in prompt_block
+    assert "search_in_files" not in prompt_block
+    assert "manage_reminders" not in prompt_block
+    assert "fetch_webpage" not in prompt_block
 
 
 def test_parse_set_reminder_arguments_handles_valid_and_broken_json():
@@ -366,7 +374,7 @@ def test_stale_client_aborted_does_not_abort_new_task_before_first_call(caplog):
     assert "abort_event_set=False" in caplog.text
     assert "task_id=task-retry-1" in caplog.text
     assert "caller=run_assistant_inference_deferred" in caplog.text
-    assert "tools=3" in caplog.text
+    assert "tools=7" in caplog.text
     assert "est_tokens=" in caplog.text
     assert "messages_count=1" in caplog.text
     assert "SECRET_PROMPT_TEXT" not in caplog.text
@@ -394,10 +402,310 @@ def test_preset_abort_event_aborts_before_first_call_with_diagnostics(caplog):
     assert "abort_event_set=True" in caplog.text
     assert "task_id=task-aborted-1" in caplog.text
     assert "caller=run_assistant_inference_deferred" in caplog.text
-    assert "tools=3" in caplog.text
+    assert "tools=7" in caplog.text
     assert "est_tokens=" in caplog.text
     assert "messages_count=1" in caplog.text
     assert "SECRET_PROMPT_TEXT" not in caplog.text
+
+
+def test_tool_audit_logs_safe_error_code_for_inspect_pc(monkeypatch, caplog):
+    import json
+
+    fake = _FakeClient(
+        [
+            _result(
+                tools=[
+                    _tool_call(
+                        "call_1",
+                        name="inspect_pc",
+                        arguments='{"scope":"docs","path":"secret.docx"}',
+                    ),
+                    _tool_call(
+                        "call_2",
+                        name="inspect_pc",
+                        arguments='{"scope":"docs","path":"secret.docx"}',
+                    ),
+                ]
+            ),
+            _result(content="Не удалось прочитать файл."),
+        ]
+    )
+    executed = []
+
+    def fake_execute(call, session_id=None, mode=None, abort_event=None):
+        executed.append(call.name)
+        return ToolResult(
+            tool_name="inspect_pc",
+            success=False,
+            output=json.dumps(
+                {
+                    "status": "error",
+                    "error": "INVALID_PATH",
+                    "message": r"C:\Users\Secret\Documents\secret.docx",
+                    "truncated": False,
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    monkeypatch.setattr(ToolEngine, "execute_tool_call", staticmethod(fake_execute))
+
+    with caplog.at_level("INFO", logger="NeonRoute.ToolAudit"):
+        answer = run_assistant_inference_deferred(
+            messages=[{"role": "user", "content": "Проверь файл"}],
+            lm_client=fake,
+            assistant_tools_enabled=True,
+            max_tool_steps=2,
+            stream=False,
+        )
+
+    assert answer == "Не удалось прочитать файл."
+    assert executed == ["inspect_pc"]
+    assert "status=error" in caplog.text
+    assert "error=INVALID_PATH" in caplog.text
+    assert "status=deduplicated" in caplog.text
+    assert r"C:\Users\Secret" not in caplog.text
+    assert "secret.docx" not in caplog.text
+
+
+def test_tool_audit_redacts_unsafe_error_value():
+    import json
+    from services.assistant_flow import _tool_result_meta
+
+    raw = json.dumps(
+        {"status": "error", "error": r"C:\Users\Secret\token.txt failed", "truncated": False}
+    )
+    status, truncated, error_code = _tool_result_meta(raw)
+    assert status == "error"
+    assert truncated is False
+    assert error_code == "ERROR_DETAIL_REDACTED"
+
+
+def test_get_weather_cache_audit_and_hud_source(monkeypatch, caplog):
+    import json
+    from services.assistant_flow import _build_tool_trace_sources
+
+    fake = _FakeClient(
+        [
+            _result(
+                tools=[
+                    _tool_call("call_1", name="get_weather", arguments='{"location":"Москва"}'),
+                    _tool_call("call_2", name="get_weather", arguments='{"location":"москва","units":"metric","days":1}'),
+                ]
+            ),
+            _result(content="В Москве +1°C, пасмурно."),
+        ]
+    )
+    executed = []
+
+    def fake_execute(call, session_id=None, mode=None, abort_event=None):
+        executed.append((call.name, dict(call.params)))
+        return ToolResult(
+            tool_name="get_weather",
+            success=True,
+            output=json.dumps(
+                {
+                    "status": "ok",
+                    "location": "Москва",
+                    "current": {"temperature": 1, "condition": "пасмурно", "temp_unit": "°C"},
+                    "truncated": False,
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    monkeypatch.setattr(ToolEngine, "execute_tool_call", staticmethod(fake_execute))
+    controller = _Controller()
+
+    with caplog.at_level("INFO", logger="NeonRoute.ToolAudit"):
+        answer = run_assistant_inference_deferred(
+            messages=[{"role": "user", "content": "Какая погода в Москве?"}],
+            lm_client=fake,
+            controller=controller,
+            assistant_tools_enabled=True,
+            max_tool_steps=2,
+            stream=False,
+        )
+
+    assert answer == "В Москве +1°C, пасмурно."
+    assert executed == [("get_weather", {"location": "Москва", "units": "metric", "days": 1})]
+    assert "tool=get_weather status=ok" in caplog.text
+    assert "status=deduplicated" in caplog.text
+
+    hud_sources = _build_tool_trace_sources(controller._pending_assistant_tool_trace)
+    assert [(s["kind"], s["label"]) for s in hud_sources] == [("weather", "Погода: Москва")]
+    assert "1°C, пасмурно" in hud_sources[0]["snippet"]
+
+
+def test_search_in_files_cache_audit_and_hud_source(monkeypatch, caplog):
+    import json
+    from services.assistant_flow import _build_tool_trace_sources
+
+    fake = _FakeClient(
+        [
+            _result(
+                tools=[
+                    _tool_call("call_1", name="search_in_files", arguments='{"query":"calc","scope":"workspace"}'),
+                    _tool_call("call_2", name="search_in_files", arguments='{"query":"CALC","scope":"workspace","max_results":10}'),
+                ]
+            ),
+            _result(content="Нашла совпадения."),
+        ]
+    )
+    executed = []
+
+    def fake_execute(call, session_id=None, mode=None, abort_event=None):
+        executed.append((call.name, dict(call.params)))
+        return ToolResult(
+            tool_name="search_in_files",
+            success=True,
+            output=json.dumps(
+                {
+                    "status": "ok",
+                    "scope": "workspace",
+                    "matches": [{"path": "test_calc.py", "line": 1, "snippet": "def calc():"}],
+                    "scanned_files": 4,
+                    "truncated": False,
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    monkeypatch.setattr(ToolEngine, "execute_tool_call", staticmethod(fake_execute))
+    controller = _Controller()
+
+    with caplog.at_level("INFO", logger="NeonRoute.ToolAudit"):
+        answer = run_assistant_inference_deferred(
+            messages=[{"role": "user", "content": "Найди calc в workspace"}],
+            lm_client=fake,
+            controller=controller,
+            assistant_tools_enabled=True,
+            max_tool_steps=2,
+            stream=False,
+        )
+
+    assert answer == "Нашла совпадения."
+    assert executed == [
+        ("search_in_files", {"query": "calc", "scope": "workspace", "path": "", "glob": "", "max_results": 10})
+    ]
+    assert "tool=search_in_files status=ok" in caplog.text
+    assert "status=deduplicated" in caplog.text
+
+    hud_sources = _build_tool_trace_sources(controller._pending_assistant_tool_trace)
+    assert [(s["kind"], s["label"]) for s in hud_sources] == [("pc", "Поиск: Рабочая папка")]
+    assert "Совпадений: 1" in hud_sources[0]["snippet"]
+
+
+def test_manage_reminders_mutations_are_not_cached_and_audit_error(monkeypatch, caplog):
+    import json
+    from services.assistant_flow import _build_tool_trace_sources
+
+    fake = _FakeClient(
+        [
+            _result(
+                tools=[
+                    _tool_call("call_1", name="manage_reminders", arguments='{"action":"delete","id":5}'),
+                    _tool_call("call_2", name="manage_reminders", arguments='{"action":"delete","id":5}'),
+                ]
+            ),
+            _result(content="Готово."),
+        ]
+    )
+    executed = []
+
+    def fake_execute(call, session_id=None, mode=None, abort_event=None):
+        executed.append((call.name, dict(call.params)))
+        if len(executed) == 1:
+            return ToolResult(
+                tool_name="manage_reminders",
+                success=True,
+                output=json.dumps({"status": "ok", "action": "delete", "id": 5, "truncated": False}),
+            )
+        return ToolResult(
+            tool_name="manage_reminders",
+            success=False,
+            output=json.dumps({"status": "error", "error": "NOT_FOUND", "message": "missing", "truncated": False}),
+        )
+
+    monkeypatch.setattr(ToolEngine, "execute_tool_call", staticmethod(fake_execute))
+    controller = _Controller()
+
+    with caplog.at_level("INFO", logger="NeonRoute.ToolAudit"):
+        answer = run_assistant_inference_deferred(
+            messages=[{"role": "user", "content": "Удали напоминание 5"}],
+            lm_client=fake,
+            controller=controller,
+            assistant_tools_enabled=True,
+            max_tool_steps=2,
+            stream=False,
+        )
+
+    assert answer == "Готово."
+    assert len(executed) == 2
+    assert "tool=manage_reminders status=ok" in caplog.text
+    assert "tool=manage_reminders status=error" in caplog.text
+    assert "error=NOT_FOUND" in caplog.text
+
+    hud_sources = _build_tool_trace_sources(controller._pending_assistant_tool_trace)
+    assert [(s["kind"], s["label"]) for s in hud_sources] == [("reminder", "Напоминание удалено")]
+
+
+def test_fetch_webpage_cache_audit_and_hud_source(monkeypatch, caplog):
+    import json
+    from services.assistant_flow import _build_tool_trace_sources
+
+    fake = _FakeClient(
+        [
+            _result(
+                tools=[
+                    _tool_call("call_1", name="fetch_webpage", arguments='{"url":"https://example.com/page"}'),
+                    _tool_call("call_2", name="fetch_webpage", arguments='{"url":"https://example.com/page","max_chars":3000}'),
+                ]
+            ),
+            _result(content="Краткая сводка страницы."),
+        ]
+    )
+    executed = []
+
+    def fake_execute(call, session_id=None, mode=None, abort_event=None):
+        executed.append((call.name, dict(call.params)))
+        return ToolResult(
+            tool_name="fetch_webpage",
+            success=True,
+            output=json.dumps(
+                {
+                    "status": "ok",
+                    "url": "https://example.com/page",
+                    "title": "Example Page",
+                    "content": "Текст статьи",
+                    "content_type": "text/html",
+                    "truncated": False,
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    monkeypatch.setattr(ToolEngine, "execute_tool_call", staticmethod(fake_execute))
+    controller = _Controller()
+
+    with caplog.at_level("INFO", logger="NeonRoute.ToolAudit"):
+        answer = run_assistant_inference_deferred(
+            messages=[{"role": "user", "content": "Открой страницу"}],
+            lm_client=fake,
+            controller=controller,
+            assistant_tools_enabled=True,
+            max_tool_steps=2,
+            stream=False,
+        )
+
+    assert answer == "Краткая сводка страницы."
+    assert executed == [("fetch_webpage", {"url": "https://example.com/page", "max_chars": 3000})]
+    assert "tool=fetch_webpage status=ok" in caplog.text
+    assert "status=deduplicated" in caplog.text
+
+    hud_sources = _build_tool_trace_sources(controller._pending_assistant_tool_trace)
+    assert [(s["kind"], s["label"]) for s in hud_sources] == [("web", "example.com")]
+    assert hud_sources[0]["url"] == "https://example.com/page"
 
 
 def test_append_assistant_tool_trace_updates_chat_history():

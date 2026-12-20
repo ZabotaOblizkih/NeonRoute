@@ -937,7 +937,104 @@ class ToolEngine:
         return "[Ошибка]: Не удалось сохранить напоминание в базу данных."
 
     @classmethod
+    def manage_reminders(
+        cls,
+        action: str,
+        reminder_id: Optional[int] = None,
+        limit: int = 10,
+        include_done: bool = False,
+        abort_event: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Lists, completes, or deletes existing reminders in MemoryDB."""
+        if abort_event is not None:
+            try:
+                if abort_event.is_set():
+                    return {
+                        "status": "aborted",
+                        "error": "ABORTED",
+                        "message": "reminder operation aborted",
+                        "truncated": False,
+                    }
+            except Exception:
+                pass
 
+        from services.memory_db import memory_db
+
+        action_norm = str(action or "").strip().lower()
+        if action_norm == "list":
+            try:
+                safe_limit = max(1, min(20, int(limit)))
+            except (TypeError, ValueError):
+                safe_limit = 10
+            try:
+                rows = memory_db.get_all_reminders(limit=safe_limit, include_done=bool(include_done))
+            except Exception:
+                return {
+                    "status": "error",
+                    "error": "DB_ERROR",
+                    "message": "Failed to list reminders.",
+                    "truncated": False,
+                }
+            items = [
+                {
+                    "id": int(r["id"]),
+                    "text": str(r.get("text") or "")[:200],
+                    "remind_at": str(r.get("remind_at") or ""),
+                    "status": str(r.get("status") or "pending"),
+                }
+                for r in (rows or [])
+                if isinstance(r, dict) and r.get("id") is not None
+            ]
+            return {
+                "status": "ok",
+                "action": "list",
+                "reminders": items,
+                "count": len(items),
+                "truncated": False,
+            }
+
+        if action_norm in ("complete", "delete"):
+            if isinstance(reminder_id, bool) or not isinstance(reminder_id, int) or reminder_id < 1:
+                return {
+                    "status": "error",
+                    "error": "INVALID_ID",
+                    "message": "Reminder id must be a positive integer.",
+                    "truncated": False,
+                }
+            try:
+                if action_norm == "complete":
+                    ok = bool(memory_db.mark_reminder_done(reminder_id))
+                else:
+                    ok = bool(memory_db.delete_reminder(reminder_id))
+            except Exception:
+                return {
+                    "status": "error",
+                    "error": "DB_ERROR",
+                    "message": "Failed to update reminder.",
+                    "truncated": False,
+                }
+            if not ok:
+                return {
+                    "status": "error",
+                    "error": "NOT_FOUND",
+                    "message": "Reminder was not found.",
+                    "truncated": False,
+                }
+            return {
+                "status": "ok",
+                "action": action_norm,
+                "id": reminder_id,
+                "truncated": False,
+            }
+
+        return {
+            "status": "error",
+            "error": "INVALID_ACTION",
+            "message": "Action must be one of: list, complete, delete.",
+            "truncated": False,
+        }
+
+    @classmethod
     def execute_tool_call(
         cls,
         call: ToolCall,
@@ -1055,6 +1152,62 @@ class ToolEngine:
             )
             return ToolResult(
                 tool_name="web_search",
+                success=result.get("status") == "ok",
+                output=json.dumps(result, ensure_ascii=False),
+            )
+        elif name == "get_weather":
+            from services.weather_service import get_weather
+
+            result = get_weather(
+                str(p.get("location") or ""),
+                str(p.get("units") or "metric"),
+                p.get("days", 1),
+                abort_event=abort_event,
+            )
+            return ToolResult(
+                tool_name="get_weather",
+                success=result.get("status") == "ok",
+                output=json.dumps(result, ensure_ascii=False),
+            )
+        elif name == "search_in_files":
+            from services.pc_inspector import search_in_files
+
+            result = search_in_files(
+                str(p.get("query") or ""),
+                str(p.get("scope") or "workspace"),
+                str(p.get("path") or ""),
+                str(p.get("glob") or ""),
+                p.get("max_results", 10),
+                abort_event=abort_event,
+            )
+            return ToolResult(
+                tool_name="search_in_files",
+                success=result.get("status") == "ok",
+                output=json.dumps(result, ensure_ascii=False),
+            )
+        elif name == "manage_reminders":
+            result = cls.manage_reminders(
+                action=str(p.get("action") or ""),
+                reminder_id=p.get("id"),
+                limit=p.get("limit", 10),
+                include_done=bool(p.get("include_done", False)),
+                abort_event=abort_event,
+            )
+            return ToolResult(
+                tool_name="manage_reminders",
+                success=result.get("status") == "ok",
+                output=json.dumps(result, ensure_ascii=False),
+            )
+        elif name == "fetch_webpage":
+            from services.webpage_fetcher import fetch_webpage
+
+            result = fetch_webpage(
+                str(p.get("url") or ""),
+                p.get("max_chars", 3000),
+                abort_event=abort_event,
+            )
+            return ToolResult(
+                tool_name="fetch_webpage",
                 success=result.get("status") == "ok",
                 output=json.dumps(result, ensure_ascii=False),
             )

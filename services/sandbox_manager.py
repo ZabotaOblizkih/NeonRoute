@@ -982,7 +982,8 @@ class SandboxManager:
                 + ", ".join(ASSISTANT_INSPECT_SCOPES)
             )
         if scope_norm == "workspace":
-            root = cls.get_workspace_dir()
+            # Assistant inspect_pc accesses the shared workspace root, not a per-session project dir.
+            root = WORKSPACE_DIR
         elif scope_norm == "docs":
             root = Path.home() / "Documents"
         elif scope_norm == "downloads":

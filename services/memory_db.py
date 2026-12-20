@@ -461,6 +461,18 @@ _DELETE_KEYWORD_REGEX = re.compile(
     r"^\s*(?:забудь(?:\s+факт)?|удали(?:\s+из\s+памяти)?|удали(?:\s+факт)?|сотри(?:\s+из\s+памяти)?|стереть(?:\s+из\s+памяти)?|forget(?:\s+fact)?|delete(?:\s+fact)?)\s+(.+)$",
     re.IGNORECASE | re.DOTALL
 )
+_NON_MEMORY_DELETE_TARGET_RE = re.compile(
+    r"\b(?:напоминан\w*|файл\w*|папк\w*|директори\w*|документ\w*|reminder\w*|file\w*|folder\w*)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_MEMORY_TARGET_RE = re.compile(
+    r"\b(?:память|памяти|факт\w*|memory)\b",
+    re.IGNORECASE,
+)
+_ANAPHORA_ONLY_DELETE_RE = re.compile(
+    r"^(?:его|ее|её|их|это|эту|этот|эти|тот|ту|те|то|it|them|this|that|those|these)[.!?]*$",
+    re.IGNORECASE,
+)
 
 def clean_forget_query(raw_query: str) -> str:
     """
@@ -1920,14 +1932,31 @@ class MemoryDB:
             logger.error(f"Error marking reminder done #{reminder_id}: {e}")
             return False
 
-    def get_all_reminders(self, limit: int = 20) -> List[Dict[str, Any]]:
+    def delete_reminder(self, reminder_id: int) -> bool:
+        """Удаляет напоминание по идентификатору."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.execute("DELETE FROM reminders WHERE id = ?;", (reminder_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error deleting reminder #{reminder_id}: {e}")
+            return False
+
+    def get_all_reminders(self, limit: int = 20, include_done: bool = True) -> List[Dict[str, Any]]:
         """Возвращает последние напоминания."""
         try:
             with self._get_connection() as conn:
-                cursor = conn.execute(
-                    "SELECT id, text, remind_at, status, created_at FROM reminders ORDER BY id DESC LIMIT ?;",
-                    (limit,)
-                )
+                if include_done:
+                    cursor = conn.execute(
+                        "SELECT id, text, remind_at, status, created_at FROM reminders ORDER BY id DESC LIMIT ?;",
+                        (limit,)
+                    )
+                else:
+                    cursor = conn.execute(
+                        "SELECT id, text, remind_at, status, created_at FROM reminders WHERE status = 'pending' ORDER BY id DESC LIMIT ?;",
+                        (limit,)
+                    )
                 return [{"id": r["id"], "text": r["text"], "remind_at": r["remind_at"], "status": r["status"]} for r in cursor.fetchall()]
         except Exception as e:
             logger.error(f"Error getting all reminders: {e}")
@@ -1976,8 +2005,19 @@ def handle_memory_command(text: str, db: Optional[MemoryDB] = None) -> Tuple[boo
     kw_match = _DELETE_KEYWORD_REGEX.match(cleaned)
     if kw_match:
         raw_kw = kw_match.group(1).strip()
+        if (
+            _NON_MEMORY_DELETE_TARGET_RE.search(raw_kw)
+            and not _EXPLICIT_MEMORY_TARGET_RE.search(cleaned)
+        ):
+            return False, None
         if not any(raw_kw.lower().startswith(t) for t in SAVE_TRIGGERS):
             clean_kw = clean_forget_query(raw_kw)
+            if (
+                clean_kw
+                and _ANAPHORA_ONLY_DELETE_RE.match(clean_kw.strip())
+                and not _EXPLICIT_MEMORY_TARGET_RE.search(cleaned)
+            ):
+                return False, None
             if not clean_kw:
                 return True, "Пожалуйста, укажите, какой именно факт нужно забыть."
             deleted_facts = active_db.delete_facts_smart(raw_kw)
