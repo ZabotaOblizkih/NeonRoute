@@ -81,6 +81,7 @@ models/
 
 knowledge_base/ARCHITECTURE.md
 knowledge_base/search_index.json
+knowledge_base/web_cache/
 
 data/update_rollback/
 
