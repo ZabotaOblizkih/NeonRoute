@@ -1,5 +1,40 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: «Дела» DSH, потоковый вывод и защита от утечки compaction (2026-12-21)
+
+> **Ключевое обновление:** режим «Инженер» получил штатную per-session панель «Дела» по каноническим `todo/write`-снимкам и детерминированный Fluent-прогресс её выполнения, живой вывод текста и мыслей из loopback-шлюза DSH с attempt-scoped допуском дельт и сверкой с canonical `assistant/message`, а также защиту от попадания служебных compaction-вызовов в ответ, мысли и сохраняемую историю.
+
+### Что изменилось
+
+#### «Дела»: канонический `todo/write` и отдельный прогресс
+
+- **Панель «Дела» (`ui/widgets/dsh_todo_panel.py`, `ui/components/chat_input_panel.py`):** добавлен отдельный верхний слот композера — компактная Fluent-пилюля «Дела» со счётчиками статусов и раскрываемая карточка со скроллом до 260 px. Пункты отображаются по каноническим статусам DSH: `in_progress` — спиннером во время активного хода, `pending` — нейтральной точкой, `completed` — приглушённой Fluent-галочкой.
+- **Источник истины и per-session хранение (`ui/controllers/dsh_engineer_controller.py`):** список обновляется только из `session.event` типа `todo/write` и только полной заменой `data.todos`; пустой массив очищает и скрывает панель. Добавлено ограничение до 100 пунктов и строгая проверка `content`/`status`; несколько `in_progress` допустимы. Снимок хранится по `owner_session_id` в словаре и в поле сессии `dsh_todo_snapshot` (`schema_version: 1`, `owner_session_id`, `todos`, `updated_at`).
+- **Жизненный цикл и изоляция сессий:** `turn/start` очищает показанный снимок сессии; `turn/end` любого вида сохраняет последний принятый список, но останавливает визуальные спиннеры без переписывания статусов; переключение сессии и загрузка истории показывают снимок именно выбранной сессии. События старого worker-а не создают и не изменяют карточки, шаги или «Дела» новой сессии. `tool/call` с `todo_write` по-прежнему остаётся в шагах выполнения, но снимок «Дел» не меняет.
+- **Детерминированный Fluent-прогресс:** бесконечная `IndeterminateProgressBar` удалена из `EngineerTaskCardWidget` и больше не запускается на `turn/start`, `step/start`, `assistant/message`, `tool/call`, `tool/result`, `turn/end`, отмене или teardown. Вместо неё внутри `DshTodoPanel` используется `qfluentwidgets.ProgressBar(useAni=False)`, который появляется только при непустом списке, показывает `completed / total`, скрывается и сбрасывается при `[]`/`None`, сохраняет достигнутое значение после `turn/end` и при смене сессии. Цвета — приглушённый Fluent-синий: `#5C82A8` для светлой темы и `#789DC2` для тёмной; трек — сине-серый `#DCE5EE` / полупрозрачный тёмный сине-серый.
+
+#### Настоящий потоковый вывод текста и мыслей
+
+- **Поток из шлюза (`services/dsh_model_gateway.py`, `services/dsh_agent_runtime.py`):** `DshModelGateway` получил потокобезопасный `delta_callback(chunk_type, text)` и извлекает `text-delta`/`reasoning-delta` из OpenAI-совместимых SSE-чанков по мере их фактического поступления. `DshAgentRuntime` пробрасывает callback из loopback-шлюза; в `MainWindow` добавлен отдельный Qt-сигнал `_sig_dsh_live_delta` с `QueuedConnection`, не смешивающий живые дельты с durable `session.event`.
+- **Попытка шага как область действия (`ui/controllers/dsh_engineer_controller.py`):** приём дельт открывается на `step/start` и разрешён только внутри текущей агентной попытки. `assistant/message` закрывает её после сверки; `assistant/attempt` откатывает preview неудачной попытки и оставляет шаг открытым для retry; `step/end`, `compaction/start`, `turn/end`, отмена, teardown и смена сессии закрывают и очищают попытку. Compaction и дочерние LLM-вызовы во время инструментов больше не попадают в видимый ответ или мысли родительского агента.
+- **Canonical reconciliation вместо глобальных флагов:** live-текст и live-рассуждения накапливаются в отдельных attempt-буферах вместе с baseline до начала попытки. При приходе `assistant/message` они сравниваются с canonical-блоками DSH: совпадение исключает дубли, а любое расхождение откатывает preview к baseline и заново рендерит canonical-сообщение. `assistant/message` также исправлен так, чтобы массив `stream` DSH не трактовался как boolean-флаг. Незакоммиченный preview отбрасывается на `turn/end`/ошибке/отмене и не попадает в сохраняемую историю.
+- **Плавная подача и мысли (`ui/controllers/dsh_engineer_controller.py`, `ui/components/thought_spoiler_widget.py`):** таймер текста переведён на 30 мс с выдачей следующего слова/короткого фрагмента (до 18 символов) вместо блоков по 24 символа; на нормальном `turn/end` остаток финализируется, после чего таймер явно останавливается. `ThoughtSpoilerWidget.append_thought_chunk()` заменяет повторный `setPlainText()` всего текста на инкрементальную вставку через `QTextCursor.insertText()` и прокручивает внутренний скролл вниз только если пользователь уже был внизу. Добавлен безопасный `restore_thought_text()` для отката live-превью; в `EngineerTaskCardWidget` добавлен соответствующий метод отката текста мыслей.
+- **Автоскролл чата (`ui/controllers/chat_flow_controller.py`):** при `_is_at_bottom == True` мелкие потоковые приросты до 48 px больше не вызывают `_sync_scroll_to()` на каждом тике — «липкое дно» подтягивается не чаще ~12 раз/с, не сбрасывая уже идущую плавную прокрутку. При `_is_at_bottom == False` позиция пользователя по-прежнему строго сохраняется.
+
+#### Совместимость и ограничения
+
+- Файлы `bin/dsh/node_modules` не патчились; используется штатный JSON-RPC DSH и существующий loopback-шлюз. `DSH_MESSAGE_SCHEMA_VERSION = 2` не изменялся, todo-снимок хранится отдельным полем сессии со своей версией схемы.
+- Исправление предотвращает новые утечки compaction-выводов и дублирование canonical-сообщений. Уже сохранённые в старых сессиях загрязнённые сообщения автоматически не переписываются.
+
+### Тесты
+
+- Целевые UI-тесты `test_dsh_todo_panel.py`, `test_dsh_engineer_controller.py`, `test_engineer_task_card.py`, `test_dsh_history_persistence.py`: `65 passed, 1 warning`. Покрыты замена/очистка снимка, per-session переключение, прогресс `completed / total`, скрытие и сброс прогресса, отсутствие бесконечной полоски, attempt-scoped gate, compaction между шагами и во время открытой попытки, откат retry, canonical reconciliation и откат мыслей.
+- Дополнительные UI-проверки `test_chat_model_selector.py`, `test_main_window_baseline.py`: `19 passed, 1 warning`.
+- DSH/gateway/runtime и нормализация: `test_dsh_model_gateway.py`, `test_dsh_agent_runtime.py`, `test_dsh_tool_event_normalizer.py`, `test_tool_presentation.py` — `88 passed, 1 warning`.
+- `git diff --check`: успешно, замечаний по пробелам нет.
+
+---
+
 ## Патчлог: runtime-контекст, телеметрия и статус-бар (2026-12-21)
 
 > **Ключевое обновление:** ручные context-override получили единый потолок по железу и нативному GGUF, runtime-контекст процесса теперь доказывается с поколением и источником, телеметрия LLM хранит pending/known/raw-метрики и расхождение модели сервера, а статус-бар честно показывает отсутствующие данные, облачный prompt cache и реальный свободный контекст.

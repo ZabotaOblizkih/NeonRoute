@@ -20,6 +20,7 @@ from qfluentwidgets import (
     FluentIcon as FIF,
     IconWidget,
     IndeterminateProgressRing,
+    ProgressBar,
     SimpleCardWidget,
     TransparentToolButton,
     isDarkTheme,
@@ -164,6 +165,25 @@ class DshTodoPanel(QWidget):
         self._header.clicked.connect(self.toggle_expanded)
         self._card_layout.addWidget(self._header)
 
+        # Детерминированный прогресс по каноническому todo/write:
+        # completed / total. Никакого бесконечного indeterminate-цикла.
+        self._progress_bar = ProgressBar(self._card, useAni=False)
+        self._progress_bar.setObjectName("DshTodoProgressBar")
+        self._progress_bar.setFixedHeight(3)
+        self._progress_bar.setTextVisible(False)
+        self._progress_bar.setRange(0, 1)
+        self._progress_bar.setVal(0.0)
+        self._progress_bar.setCustomBarColor(
+            QColor("#5C82A8"),
+            QColor("#789DC2"),
+        )
+        self._progress_bar.setCustomBackgroundColor(
+            QColor("#DCE5EE"),
+            QColor(120, 157, 194, 58),
+        )
+        self._progress_bar.setVisible(False)
+        self._card_layout.addWidget(self._progress_bar)
+
         self._scroll = QScrollArea(self._card)
         self._scroll.setObjectName("DshTodoScroll")
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -199,6 +219,14 @@ class DshTodoPanel(QWidget):
     def is_activity_active(self) -> bool:
         return self._activity_active
 
+    @property
+    def progress_value(self) -> int:
+        return int(round(float(self._progress_bar.val)))
+
+    @property
+    def progress_total(self) -> int:
+        return int(self._progress_bar.maximum())
+
     def set_snapshot(
         self,
         snapshot: Optional[Mapping[str, Any]],
@@ -232,9 +260,16 @@ class DshTodoPanel(QWidget):
         self._rebuild_rows()
         if not todos:
             self._expanded = False
+            self._progress_bar.setRange(0, 1)
+            self._progress_bar.setVal(0.0)
+            self._progress_bar.hide()
             self._scroll.hide()
             self.hide()
             return
+        completed = sum(1 for item in todos if item.get("status") == "completed")
+        self._progress_bar.setRange(0, len(todos))
+        self._progress_bar.setVal(float(completed))
+        self._progress_bar.show()
         self._apply_expanded_state()
         self.show()
         self._start_visible_rings()
@@ -388,6 +423,9 @@ class DshTodoPanel(QWidget):
         self._active_rings = []
         self._todos = []
         self._activity_active = False
+        self._progress_bar.setRange(0, 1)
+        self._progress_bar.setVal(0.0)
+        self._progress_bar.hide()
         self.hide()
 
     def showEvent(self, event):  # noqa: N802 (Qt API)

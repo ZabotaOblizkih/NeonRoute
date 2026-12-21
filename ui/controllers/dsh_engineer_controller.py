@@ -566,28 +566,6 @@ class DshEngineerControllerMixin:
         """Хук смены/создания сессии и переключения режима."""
         self._dsh_render_todo_panel()
 
-    def _dsh_stop_steps_activity(self) -> None:
-        bubble = getattr(self, "_dsh_bubble", None)
-        if bubble is None:
-            return
-        try:
-            stop = getattr(bubble, "stop_steps_activity", None)
-            if callable(stop):
-                stop()
-        except Exception:
-            logger.debug("[DSH-Controller] Не удалось остановить индикатор шагов.", exc_info=True)
-
-    def _dsh_start_steps_activity(self) -> None:
-        bubble = getattr(self, "_dsh_bubble", None)
-        if bubble is None:
-            return
-        try:
-            start = getattr(bubble, "start_steps_activity", None)
-            if callable(start):
-                start()
-        except Exception:
-            logger.debug("[DSH-Controller] Не удалось запустить индикатор шагов.", exc_info=True)
-
     def _dsh_stop_stream_timer(self) -> None:
         timer = getattr(self, "_dsh_stream_timer", None)
         if timer is not None:
@@ -962,7 +940,6 @@ class DshEngineerControllerMixin:
                         )
                     self._dsh_set_todo_activity(owner, False)
                     self._dsh_stop_stream_timer()
-                    self._dsh_stop_steps_activity()
             except Exception as exc:
                 logger.debug(
                     f"[DSH-Controller] Ошибка фоновой обработки '{event_type}' "
@@ -995,13 +972,11 @@ class DshEngineerControllerMixin:
                     self._dsh_clear_shown_todo_snapshot(owner)
                     self._dsh_set_todo_activity(owner, True)
                 self._dsh_ensure_bubble()
-                self._dsh_start_steps_activity()
                 return
             if event_type == "assistant/attempt":
                 self._dsh_handle_assistant_attempt()
                 return
             if event_type == "assistant/message":
-                self._dsh_start_steps_activity()
                 message = data.get("message") if isinstance(data.get("message"), dict) else {}
                 content = message.get("content") if isinstance(message.get("content"), list) else []
                 is_stream = data.get("stream") is True
@@ -1122,18 +1097,15 @@ class DshEngineerControllerMixin:
                 return
 
             if event_type == "tool/call":
-                self._dsh_start_steps_activity()
                 self._dsh_handle_tool_call(event, session_id=session_id)
                 return
 
             if event_type == "tool/result":
-                self._dsh_start_steps_activity()
                 self._dsh_handle_tool_result(event, session_id=session_id)
                 return
 
             if event_type == "step/start":
                 self._dsh_open_live_attempt()
-                self._dsh_start_steps_activity()
                 return
 
             if event_type == "step/end":
@@ -2435,7 +2407,6 @@ class DshEngineerControllerMixin:
 
     def _dsh_handle_turn_end(self, data: Dict[str, Any]) -> None:
         self._dsh_abort_live_attempt(rollback=True)
-        self._dsh_stop_steps_activity()
         owner = self._dsh_owner_session_id()
         if owner:
             self._dsh_set_todo_activity(owner, False)
@@ -2532,7 +2503,6 @@ class DshEngineerControllerMixin:
         if owner:
             self._dsh_set_todo_activity(owner, False)
         owner_is_current = self._dsh_owner_matches_current_session(owner)
-        self._dsh_stop_steps_activity()
         if cancelled or error:
             self._dsh_stop_stream_timer()
             self._dsh_finalize_thought()
@@ -2606,7 +2576,6 @@ class DshEngineerControllerMixin:
         owner = self._dsh_owner_session_id()
         if owner:
             self._dsh_set_todo_activity(owner, False)
-        self._dsh_stop_steps_activity()
         self._dsh_stop_stream_timer()
         self._dsh_finalize_thought()
         self._dsh_close_active_turn()
@@ -2647,7 +2616,6 @@ class DshEngineerControllerMixin:
         owner = self._dsh_owner_session_id()
         if owner:
             self._dsh_set_todo_activity(owner, False)
-        self._dsh_stop_steps_activity()
         self._dsh_stop_stream_timer()
         self._dsh_finalize_thought()
         self._dsh_close_active_turn()

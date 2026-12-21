@@ -3,6 +3,7 @@ import os
 import pytest
 from PyQt6.QtCore import QAbstractAnimation
 from PyQt6.QtWidgets import QApplication, QLabel
+from qfluentwidgets import ProgressBar
 
 from ui.widgets.dsh_todo_panel import DshTodoPanel
 
@@ -40,6 +41,15 @@ def test_todo_panel_counts_expansion_and_scroll_limit(qapp):
         assert panel.todos == todos
         assert panel._header.title.text() == "Дела"
         assert panel._header.counts.text() == "1 в процессе · 1 в ожидании · 1 выполнено"
+        assert isinstance(panel._progress_bar, ProgressBar)
+        assert panel._progress_bar.useAni is False
+        assert panel._progress_bar.ani.state() == QAbstractAnimation.State.Stopped
+        assert panel._progress_bar.lightBarColor().name() == "#5c82a8"
+        assert panel._progress_bar.darkBarColor().name() == "#789dc2"
+        assert panel._progress_bar.height() == 3
+        assert panel._progress_bar.isHidden() is False
+        assert panel.progress_total == 3
+        assert panel.progress_value == 1
         assert panel._scroll.maximumHeight() == 260
         assert panel._scroll.isHidden()
         labels = panel.findChildren(QLabel, "DshTodoContent")
@@ -57,6 +67,57 @@ def test_todo_panel_counts_expansion_and_scroll_limit(qapp):
         panel.toggle_expanded()
         assert panel._scroll.isHidden()
         assert ring.aniGroup.state() == QAbstractAnimation.State.Stopped
+    finally:
+        panel.cleanup()
+        panel.deleteLater()
+
+
+def test_todo_progress_tracks_completed_fraction_and_hides_on_empty(qapp):
+    panel = DshTodoPanel()
+    try:
+        assert panel._progress_bar.isHidden()
+        pending = [
+            {"content": f"Пункт {index}", "status": "pending"}
+            for index in range(5)
+        ]
+        panel.set_snapshot(_snapshot(pending), active=True)
+        assert panel._progress_bar.isHidden() is False
+        assert panel.progress_total == 5
+        assert panel.progress_value == 0
+
+        mixed = [
+            {"content": "Готово", "status": "completed"},
+            {"content": "В работе", "status": "in_progress"},
+            {"content": "Ждёт", "status": "pending"},
+        ]
+        panel.set_snapshot(_snapshot(mixed), active=True)
+        assert panel.progress_total == 3
+        assert panel.progress_value == 1
+
+        panel.set_snapshot(
+            _snapshot(
+                [
+                    {"content": "Первое", "status": "completed"},
+                    {"content": "Второе", "status": "completed"},
+                ]
+            ),
+            active=True,
+        )
+        assert panel.progress_total == 2
+        assert panel.progress_value == 2
+
+        panel.set_snapshot(_snapshot([]), active=True)
+        assert panel.isHidden()
+        assert panel._progress_bar.isHidden()
+        assert panel.progress_value == 0
+
+        panel.set_snapshot(_snapshot(mixed), active=False)
+        assert panel._progress_bar.isHidden() is False
+        assert panel.progress_total == 3
+        assert panel.progress_value == 1
+        panel.set_snapshot(None, active=False)
+        assert panel.isHidden()
+        assert panel._progress_bar.isHidden()
     finally:
         panel.cleanup()
         panel.deleteLater()

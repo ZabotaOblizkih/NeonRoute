@@ -1431,6 +1431,9 @@ def test_dsh_todo_write_replaces_snapshot_and_clears_only_on_empty_or_turn_start
             {"type": "todo/write", "data": {"todos": first}},
         )
         assert panel.todos == first
+        assert panel.progress_total == 4
+        assert panel.progress_value == 1
+        assert panel._progress_bar.isHidden() is False
         assert panel._header.counts.text() == "2 в процессе · 1 в ожидании · 1 выполнено"
         snapshot = window.current_session["dsh_todo_snapshot"]
         assert snapshot["schema_version"] == 1
@@ -1446,11 +1449,15 @@ def test_dsh_todo_write_replaces_snapshot_and_clears_only_on_empty_or_turn_start
             {"type": "todo/write", "data": {"todos": replacement}},
         )
         assert panel.todos == replacement
+        assert panel.progress_total == 1
+        assert panel.progress_value == 0
         assert panel._header.counts.text() == "1 в ожидании"
 
         window._on_dsh_event("session-1", {"type": "todo/write", "data": {"todos": []}})
         assert panel.isHidden()
         assert panel.todos == []
+        assert panel._progress_bar.isHidden()
+        assert panel.progress_value == 0
         assert window.current_session["dsh_todo_snapshot"]["todos"] == []
 
         window._on_dsh_event(
@@ -1587,14 +1594,10 @@ def test_dsh_old_worker_does_not_touch_new_session_but_keeps_owner_snapshot():
         panel.deleteLater()
 
 
-def test_dsh_activity_starts_without_tools_or_todo_and_survives_step_end():
+def test_dsh_turn_without_todo_does_not_start_legacy_steps_activity():
     window = _FakeWindow()
     bubble = window._dsh_bubble
     window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
-    assert bubble.steps_activity_active is True
-    assert bubble.steps_activity_start_restarts == 1
-    assert bubble.step_calls == []
-
     window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
     window._on_dsh_event(
         "session-1",
@@ -1604,85 +1607,12 @@ def test_dsh_activity_starts_without_tools_or_todo_and_survives_step_end():
         },
     )
     window._on_dsh_event("session-1", {"type": "step/end", "data": {"turn": 1, "step": 1}})
-    assert bubble.steps_activity_active is True
-    assert bubble.steps_activity_start_restarts == 1
-
     window._on_dsh_event(
         "session-1",
         {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
     )
+    assert bubble.steps_activity_start_restarts == 0
     assert bubble.steps_activity_active is False
-
-
-def test_dsh_activity_stays_active_for_parallel_tools_and_step_end():
-    window = _FakeWindow()
-    bubble = window._dsh_bubble
-    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
-    for call_id in ("call-a", "call-b"):
-        window._on_dsh_event(
-            "session-1",
-            {
-                "type": "tool/call",
-                "data": {"callId": call_id, "name": "read", "arguments": '{"file_path": "x.py"}'},
-            },
-        )
-    for call_id in ("call-a", "call-b"):
-        window._on_dsh_event(
-            "session-1",
-            {
-                "type": "tool/result",
-                "data": {
-                    "message": {
-                        "role": "tool",
-                        "toolCallId": call_id,
-                        "isError": False,
-                        "content": [{"type": "text", "text": "ok"}],
-                    }
-                },
-            },
-        )
-    window._on_dsh_event("session-1", {"type": "step/end", "data": {"turn": 1, "step": 1}})
-    assert bubble.steps_activity_active is True
-    assert bubble.steps_activity_start_restarts == 1
-    window._on_dsh_event(
-        "session-1",
-        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
-    )
-    assert bubble.steps_activity_active is False
-
-
-@pytest.mark.parametrize(
-    "reason_kind",
-    ["completed", "error", "aborted", "max-tokens", "blocked", "interrupted"],
-)
-def test_dsh_activity_stops_for_every_turn_end_reason(reason_kind):
-    window = _FakeWindow()
-    bubble = window._dsh_bubble
-    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
-    assert bubble.steps_activity_active is True
-    window._on_dsh_event(
-        "session-1",
-        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": reason_kind}}},
-    )
-    assert bubble.steps_activity_active is False
-    assert bubble.steps_activity_start_restarts == 1
-
-
-def test_dsh_activity_stops_on_worker_error_and_cancel():
-    window = _FakeWindow()
-    bubble = window._dsh_bubble
-    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
-    window._on_dsh_run_finished(
-        "session-1",
-        {"error": "runtime failed", "dsh_session_id": window._dsh_active_session_id},
-    )
-    assert bubble.steps_activity_active is False
-
-    window2 = _FakeWindow()
-    bubble2 = window2._dsh_bubble
-    window2._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
-    window2._cancel_dsh_engineer()
-    assert bubble2.steps_activity_active is False
 
 
 def test_dsh_live_deltas_deduplicate_following_assistant_message():

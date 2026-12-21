@@ -406,54 +406,15 @@ def test_console_widget_truncates_display_but_keeps_full_text(qapp):
         widget.deleteLater()
 
 
-def test_steps_activity_starts_only_explicitly_and_is_idempotent(qapp, monkeypatch):
+def test_engineer_card_has_no_independent_indeterminate_steps_bar(qapp):
     widget = EngineerTaskCardWidget(sender="Элария", text="Задача", is_active=True)
-    bar = widget.steps_activity_bar
-    assert bar.isStarted() is False
-    assert bar.isHidden()
-    assert bar.height() == 3
-    assert bar.maximumHeight() == 3
-
-    start_calls = []
-    original_start = bar.start
-
-    def counted_start():
-        start_calls.append(True)
-        return original_start()
-
-    monkeypatch.setattr(bar, "start", counted_start)
-    widget.start_steps_activity()
-    widget.start_steps_activity()
-    assert bar.isStarted() is True
-    assert bar.isHidden() is False
-    assert len(start_calls) == 1
-
-    widget.stop_steps_activity()
-    assert bar.isStarted() is False
-    assert bar.isHidden()
-    widget.stop_steps_activity()
-    assert bar.isStarted() is False
-    widget.deleteLater()
-
-
-def test_steps_activity_stops_on_terminal_methods_and_survives_deletion(qapp):
-    widget = EngineerTaskCardWidget(sender="Элария", text="Задача", is_active=True)
-    widget.start_steps_activity()
-    widget.mark_completed()
-    assert widget.steps_activity_bar.isStarted() is False
-    assert widget.steps_activity_bar.isHidden()
-
-    failed = EngineerTaskCardWidget(sender="Элария", text="Задача", is_active=True)
-    failed.start_steps_activity()
-    failed.mark_failed("ошибка")
-    assert failed.steps_activity_bar.isStarted() is False
-    assert failed.steps_activity_bar.isHidden()
-
-    # После C++ удаления вызов обязан быть безопасным no-op.
-    failed.deleteLater()
-    QApplication.processEvents()
-    failed.stop_steps_activity()
-    widget.deleteLater()
+    try:
+        assert not hasattr(widget, "steps_activity_bar")
+        assert not hasattr(widget, "start_steps_activity")
+        assert not hasattr(widget, "stop_steps_activity")
+        widget.mark_completed()
+    finally:
+        widget.deleteLater()
 
 
 def test_thought_append_uses_incremental_cursor_insertion(qapp, monkeypatch):
