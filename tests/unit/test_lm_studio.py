@@ -1046,12 +1046,12 @@ class TestAssistantToolTransport:
         monkeypatch.setattr(client, "ensure_model_loaded", lambda *a, **k: True)
         monkeypatch.setattr(client._persistent_session, "post", post_handler)
 
-    def test_flag_defaults_are_off(self):
+    def test_flag_defaults_are_on(self):
         import config
         from utils.config_manager import DEFAULT_SETTINGS
 
-        assert config.ASSISTANT_TOOLS_ENABLED is False
-        assert DEFAULT_SETTINGS["assistant_tools_enabled"] is False
+        assert config.ASSISTANT_TOOLS_ENABLED is True
+        assert DEFAULT_SETTINGS["assistant_tools_enabled"] is True
 
     def test_streaming_tool_calls_return_normalized_dto(self, lms_client, monkeypatch):
         payloads = []

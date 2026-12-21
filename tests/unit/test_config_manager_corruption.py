@@ -70,3 +70,47 @@ def test_config_manager_update_setting_recovers_from_corrupted_file(isolated_con
 
     on_disk = json.loads(isolated_config_path.read_text(encoding="utf-8"))
     assert on_disk["chat_font_size"] == 18
+
+
+def test_config_manager_migrates_assistant_tools_enabled_once(isolated_config_path):
+    """Старый config.json с assistant_tools_enabled=False однократно мигрирует в True."""
+    isolated_config_path.write_text(
+        json.dumps({"theme": "dark", "assistant_tools_enabled": False}),
+        encoding="utf-8",
+    )
+
+    loaded = ConfigManager.load_config()
+    assert loaded["assistant_tools_enabled"] is True
+    assert loaded["assistant_tools_default_on_migrated"] is True
+
+    on_disk = json.loads(isolated_config_path.read_text(encoding="utf-8"))
+    assert on_disk == {
+        "theme": "dark",
+        "assistant_tools_enabled": True,
+        "assistant_tools_default_on_migrated": True,
+    }
+
+    # Повторное явное отключение пользователем после миграции должно сохраняться
+    ConfigManager.update_setting("assistant_tools_enabled", False)
+    reloaded = ConfigManager.load_config()
+    assert reloaded["assistant_tools_enabled"] is False
+    assert reloaded["assistant_tools_default_on_migrated"] is True
+
+
+def test_config_manager_marks_migration_when_tools_already_enabled(isolated_config_path):
+    """Если assistant_tools_enabled уже True, выставляется только маркер миграции."""
+    isolated_config_path.write_text(
+        json.dumps({"theme": "dark", "assistant_tools_enabled": True}),
+        encoding="utf-8",
+    )
+
+    loaded = ConfigManager.load_config()
+    assert loaded["assistant_tools_enabled"] is True
+    assert loaded["assistant_tools_default_on_migrated"] is True
+
+    on_disk = json.loads(isolated_config_path.read_text(encoding="utf-8"))
+    assert on_disk == {
+        "theme": "dark",
+        "assistant_tools_enabled": True,
+        "assistant_tools_default_on_migrated": True,
+    }

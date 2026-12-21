@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("NeonRoute.Telemetry")
 
-SESSION_METRICS_SCHEMA_VERSION = 3
+SESSION_METRICS_SCHEMA_VERSION = 4
 TELEMETRY_SCHEMA_VERSION = 1
 
 
@@ -129,9 +129,18 @@ class CacheState:
     cached_tokens: Optional[int] = None
     prompt_tokens: Optional[int] = None
     hit_rate: Optional[float] = None
-    source: str = "none"  # server_usage | estimate | none
+    source: str = "none"  # pending | server_usage | none
     reason: str = ""
     updated_at: float = field(default_factory=time.time)
+    known: bool = False
+    pending: bool = False
+    cache_n: Optional[int] = None
+    prompt_n: Optional[int] = None
+    requested_model_id: str = ""
+    server_model_id: str = ""
+    model_mismatch: bool = False
+    process_generation: Optional[int] = None
+    runtime_context_source: str = "none"
 
     @property
     def key(self) -> Tuple[str, str, str]:
@@ -139,15 +148,34 @@ class CacheState:
 
     @property
     def is_valid(self) -> bool:
-        return self.source != "none" and self.hit_rate is not None
+        return (
+            self.source == "server_usage"
+            and self.known
+            and not self.pending
+            and self.hit_rate is not None
+        )
+
+    @property
+    def provenance(self) -> str:
+        return self.source
+
+    @property
+    def is_pending(self) -> bool:
+        return bool(self.pending or self.source == "pending")
 
     def invalidated(self, reason: str = "model_or_slot_changed") -> "CacheState":
-        return CacheState(
-            session_id=self.session_id,
-            model_id=self.model_id,
-            backend_kind=self.backend_kind,
+        return replace(
+            self,
+            cached_tokens=None,
+            prompt_tokens=None,
+            hit_rate=None,
             source="none",
             reason=reason,
+            known=False,
+            pending=False,
+            cache_n=None,
+            prompt_n=None,
+            updated_at=time.time(),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -160,6 +188,12 @@ class CacheState:
         model_id: str,
         backend_kind: str,
         reason: str = "cache_usage_not_reported",
+        *,
+        requested_model_id: str = "",
+        server_model_id: str = "",
+        model_mismatch: bool = False,
+        process_generation: Optional[int] = None,
+        runtime_context_source: str = "none",
     ) -> "CacheState":
         return cls(
             session_id=session_id,
@@ -167,6 +201,13 @@ class CacheState:
             backend_kind=backend_kind,
             source="none",
             reason=reason,
+            known=False,
+            pending=False,
+            requested_model_id=str(requested_model_id or ""),
+            server_model_id=str(server_model_id or ""),
+            model_mismatch=bool(model_mismatch),
+            process_generation=process_generation,
+            runtime_context_source=str(runtime_context_source or "none"),
         )
 
 
@@ -207,20 +248,65 @@ def build_cache_state(
     prompt_tokens: int = 0,
     cached_tokens: Optional[int] = None,
     updated_at: Optional[float] = None,
+    pending: bool = False,
+    requested_model_id: Optional[str] = None,
+    server_model_id: Optional[str] = None,
+    model_mismatch: Optional[bool] = None,
+    process_generation: Optional[int] = None,
+    runtime_context_source: Optional[str] = None,
 ) -> CacheState:
     """Строит CacheState по единым правилам для локальных и облачных бэкендов."""
     sid = str(session_id or "")
     mid = str(model_id or "")
     ts = time.time() if updated_at is None else float(updated_at)
+    requested = str(
+        requested_model_id
+        if requested_model_id is not None
+        else (model_id or "")
+    )
+    server = str(server_model_id or "")
+    mismatch = (
+        bool(model_mismatch)
+        if model_mismatch is not None
+        else bool(
+            requested
+            and server
+            and not model_ids_match(server, requested)
+        )
+    )
+    runtime_source = str(runtime_context_source or "none")
+    generation = _safe_int(process_generation)
+    raw_cache_n = int(cache_n) if cache_n_known else None
+    raw_prompt_n = int(prompt_n) if prompt_n_known else None
 
-    if not sid or not mid:
+    if pending:
         return CacheState(
             session_id=sid,
             model_id=mid,
             backend_kind=backend_kind,
-            source="none",
-            reason="missing_cache_key",
+            source="pending",
+            reason="awaiting_response",
             updated_at=ts,
+            known=False,
+            pending=True,
+            requested_model_id=requested,
+            server_model_id=server,
+            model_mismatch=mismatch,
+            process_generation=generation,
+            runtime_context_source=runtime_source,
+        )
+
+    if not sid or not mid:
+        return CacheState.unknown(
+            sid,
+            mid,
+            backend_kind,
+            reason="missing_cache_key",
+            requested_model_id=requested,
+            server_model_id=server,
+            model_mismatch=mismatch,
+            process_generation=generation,
+            runtime_context_source=runtime_source,
         )
 
     if is_cloud:
@@ -235,9 +321,26 @@ def build_cache_state(
                 hit_rate=hit,
                 source="server_usage",
                 updated_at=ts,
+                known=True,
+                pending=False,
+                cache_n=raw_cache_n,
+                prompt_n=raw_prompt_n,
+                requested_model_id=requested,
+                server_model_id=server,
+                model_mismatch=mismatch,
+                process_generation=generation,
+                runtime_context_source=runtime_source,
             )
         return CacheState.unknown(
-            sid, mid, backend_kind, reason="provider_cache_usage_not_reported"
+            sid,
+            mid,
+            backend_kind,
+            reason="provider_cache_usage_not_reported",
+            requested_model_id=requested,
+            server_model_id=server,
+            model_mismatch=mismatch,
+            process_generation=generation,
+            runtime_context_source=runtime_source,
         )
 
     # Локальный llama-server timings: cache_n — попадание, prompt_n — оценка новых токенов.
@@ -258,9 +361,56 @@ def build_cache_state(
                 hit_rate=hit,
                 source="server_usage",
                 updated_at=ts,
+                known=True,
+                pending=False,
+                cache_n=raw_cache_n,
+                prompt_n=raw_prompt_n,
+                requested_model_id=requested,
+                server_model_id=server,
+                model_mismatch=mismatch,
+                process_generation=generation,
+                runtime_context_source=runtime_source,
             )
+
+    # LM Studio / other local OpenAI-compatible servers may expose prompt-cache
+    # accounting through usage.prompt_tokens_details.cached_tokens instead of
+    # llama.cpp timings.  It is still server-reported data, never an estimate.
+    if (
+        not cache_n_known
+        and cached_tokens is not None
+        and cached_tokens >= 0
+        and prompt_tokens > 0
+    ):
+        hit = min(1.0, float(cached_tokens) / float(prompt_tokens))
+        return CacheState(
+            session_id=sid,
+            model_id=mid,
+            backend_kind=backend_kind,
+            cached_tokens=int(cached_tokens),
+            prompt_tokens=int(prompt_tokens),
+            hit_rate=hit,
+            source="server_usage",
+            updated_at=ts,
+            known=True,
+            pending=False,
+            cache_n=raw_cache_n,
+            prompt_n=raw_prompt_n,
+            requested_model_id=requested,
+            server_model_id=server,
+            model_mismatch=mismatch,
+            process_generation=generation,
+            runtime_context_source=runtime_source,
+        )
     return CacheState.unknown(
-        sid, mid, backend_kind, reason="server_timings_not_reported"
+        sid,
+        mid,
+        backend_kind,
+        reason="server_timings_not_reported",
+        requested_model_id=requested,
+        server_model_id=server,
+        model_mismatch=mismatch,
+        process_generation=generation,
+        runtime_context_source=runtime_source,
     )
 
 
@@ -273,7 +423,7 @@ class ContextSnapshot:
     limit_tokens: int = 0
     used_tokens: int = 0
     reserved_output_tokens: int = 0
-    source: str = "estimate"  # server_usage | estimate
+    source: str = "estimate"  # server_usage | estimate | pending
     system_tokens: Optional[int] = None
     tools_rag_tokens: Optional[int] = None
     history_tokens: Optional[int] = None
@@ -292,6 +442,12 @@ class ContextSnapshot:
     context_epoch: int = 0
     # Requested model when the server had to start a fallback file instead.
     requested_model_id: str = ""
+    request_id: str = ""
+    server_model_id: str = ""
+    model_mismatch: bool = False
+    process_generation: Optional[int] = None
+    runtime_context_source: str = "none"
+    pending: bool = False
 
     @property
     def percent_used(self) -> Optional[float]:
@@ -316,6 +472,14 @@ class ContextSnapshot:
             return False
         return self.limit_tokens > 0 and int(runtime) != int(self.limit_tokens)
 
+    @property
+    def configured_limit(self) -> int:
+        return int(self.limit_tokens)
+
+    @property
+    def is_pending(self) -> bool:
+        return bool(self.pending or self.source == "pending")
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
@@ -331,13 +495,31 @@ class ContextSnapshot:
             logger.debug("[Telemetry] Legacy ContextSnapshot without provenance reset")
             return None
         try:
+            source = str(raw.get("source") or "estimate")
+            pending = bool(raw.get("pending", False)) or source == "pending"
+            if pending:
+                # Pending state belongs to an in-flight request and must not
+                # survive a reload as if it were a completed context snapshot.
+                return None
+            requested_model_id = str(raw.get("requested_model_id") or "")
+            server_model_id = str(raw.get("server_model_id") or "")
+            raw_mismatch = raw.get("model_mismatch")
+            model_mismatch = (
+                bool(raw_mismatch)
+                if raw_mismatch is not None
+                else bool(
+                    requested_model_id
+                    and server_model_id
+                    and not model_ids_match(server_model_id, requested_model_id)
+                )
+            )
             return cls(
                 session_id=str(raw["session_id"]) if raw.get("session_id") else None,
                 turn_id=str(raw.get("turn_id") or ""),
                 limit_tokens=_safe_int(raw.get("limit_tokens"), 0) or 0,
                 used_tokens=_safe_int(raw.get("used_tokens"), 0) or 0,
                 reserved_output_tokens=_safe_int(raw.get("reserved_output_tokens"), 0) or 0,
-                source=str(raw.get("source") or "estimate"),
+                source=source,
                 system_tokens=_safe_int(raw.get("system_tokens")),
                 tools_rag_tokens=_safe_int(raw.get("tools_rag_tokens")),
                 history_tokens=_safe_int(raw.get("history_tokens")),
@@ -349,7 +531,15 @@ class ContextSnapshot:
                 model_id=str(raw.get("model_id") or ""),
                 backend_kind=str(raw.get("backend_kind") or "unknown"),
                 context_epoch=max(0, _safe_int(raw.get("context_epoch"), 0) or 0),
-                requested_model_id=str(raw.get("requested_model_id") or ""),
+                requested_model_id=requested_model_id,
+                request_id=str(raw.get("request_id") or ""),
+                server_model_id=server_model_id,
+                model_mismatch=model_mismatch,
+                process_generation=_safe_int(raw.get("process_generation")),
+                runtime_context_source=str(
+                    raw.get("runtime_context_source") or "none"
+                ),
+                pending=False,
             )
         except Exception:
             return None
@@ -467,6 +657,17 @@ class TurnMetrics:
     tool_calls: Optional[int] = None
     tool_duration_ms: Optional[float] = None
     steps: Optional[int] = None
+    requested_model_id: str = ""
+    server_model_id: str = ""
+    model_mismatch: bool = False
+    process_generation: Optional[int] = None
+    runtime_context_source: str = "none"
+    llm_calls: int = 1
+    aggregation_scope: str = ""
+
+    @property
+    def scope(self) -> str:
+        return self.aggregation_scope
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -479,18 +680,84 @@ class TurnMetrics:
             cache_raw = raw.get("cache")
             cache_state = None
             if isinstance(cache_raw, dict):
+                cache_source = str(cache_raw.get("source") or "none")
+                cache_hit_rate = _safe_float(cache_raw.get("hit_rate"))
+                raw_known = cache_raw.get("known")
+                cache_known = (
+                    bool(raw_known)
+                    if raw_known is not None
+                    else (
+                        cache_source == "server_usage"
+                        and cache_hit_rate is not None
+                    )
+                )
+                cache_pending = (
+                    bool(cache_raw.get("pending", False))
+                    or cache_source == "pending"
+                )
                 cache_state = CacheState(
                     session_id=str(cache_raw.get("session_id") or ""),
                     model_id=str(cache_raw.get("model_id") or ""),
                     backend_kind=str(cache_raw.get("backend_kind") or "unknown"),
                     cached_tokens=_safe_int(cache_raw.get("cached_tokens")),
                     prompt_tokens=_safe_int(cache_raw.get("prompt_tokens")),
-                    hit_rate=_safe_float(cache_raw.get("hit_rate")),
-                    source=str(cache_raw.get("source") or "none"),
+                    hit_rate=cache_hit_rate,
+                    source=cache_source,
                     reason=str(cache_raw.get("reason") or ""),
                     updated_at=_safe_float(cache_raw.get("updated_at"), time.time()) or time.time(),
+                    known=cache_known,
+                    pending=cache_pending,
+                    cache_n=_safe_int(cache_raw.get("cache_n")),
+                    prompt_n=_safe_int(cache_raw.get("prompt_n")),
+                    requested_model_id=str(
+                        cache_raw.get("requested_model_id") or ""
+                    ),
+                    server_model_id=str(cache_raw.get("server_model_id") or ""),
+                    model_mismatch=bool(cache_raw.get("model_mismatch", False)),
+                    process_generation=_safe_int(cache_raw.get("process_generation")),
+                    runtime_context_source=str(
+                        cache_raw.get("runtime_context_source") or "none"
+                    ),
                 )
             context = ContextSnapshot.from_dict(raw.get("context"))
+            requested_model_id = str(raw.get("requested_model_id") or "")
+            if not requested_model_id and cache_state is not None:
+                requested_model_id = str(cache_state.requested_model_id or "")
+            server_model_id = str(raw.get("server_model_id") or "")
+            if not server_model_id and cache_state is not None:
+                server_model_id = str(cache_state.server_model_id or "")
+            raw_mismatch = raw.get("model_mismatch")
+            if raw_mismatch is None and cache_state is not None:
+                raw_mismatch = cache_state.model_mismatch
+            model_mismatch = (
+                bool(raw_mismatch)
+                if raw_mismatch is not None
+                else bool(
+                    requested_model_id
+                    and server_model_id
+                    and not model_ids_match(server_model_id, requested_model_id)
+                )
+            )
+            process_generation = _safe_int(raw.get("process_generation"))
+            if process_generation is None and cache_state is not None:
+                process_generation = cache_state.process_generation
+            if process_generation is None and context is not None:
+                process_generation = context.process_generation
+            runtime_context_source = str(
+                raw.get("runtime_context_source") or ""
+            )
+            if not runtime_context_source and cache_state is not None:
+                runtime_context_source = str(
+                    cache_state.runtime_context_source or ""
+                )
+            if (
+                not runtime_context_source or runtime_context_source == "none"
+            ) and context is not None:
+                runtime_context_source = str(
+                    context.runtime_context_source or ""
+                )
+            if not runtime_context_source:
+                runtime_context_source = "none"
             return cls(
                 session_id=str(raw["session_id"]) if raw.get("session_id") else None,
                 turn_id=str(raw.get("turn_id") or ""),
@@ -514,6 +781,16 @@ class TurnMetrics:
                 tool_calls=_safe_int(raw.get("tool_calls")),
                 tool_duration_ms=_safe_float(raw.get("tool_duration_ms")),
                 steps=_safe_int(raw.get("steps")),
+                requested_model_id=requested_model_id,
+                server_model_id=server_model_id,
+                model_mismatch=model_mismatch,
+                process_generation=process_generation,
+                runtime_context_source=runtime_context_source,
+                llm_calls=max(
+                    1,
+                    _safe_int(raw.get("llm_calls"), 1) or 1,
+                ),
+                aggregation_scope=str(raw.get("aggregation_scope") or ""),
             )
         except Exception:
             return None
@@ -540,6 +817,10 @@ class SessionMetrics:
     context_invalidated_at: Optional[float] = None
     last_turn: Optional[TurnMetrics] = None
     last_context: Optional[ContextSnapshot] = None
+    total_cached_tokens_known: bool = False
+    total_cached_tokens_source: str = "none"
+    llm_calls: int = 0
+    process_generation: Optional[int] = None
 
     @property
     def average_ttft_ms(self) -> Optional[float]:
@@ -566,7 +847,12 @@ class SessionMetrics:
     def cache_hit_rate(self) -> Optional[float]:
         """Mirror of the live cache state; cache is runtime-only and cleared on load."""
         cache = self.last_turn.cache if self.last_turn is not None else None
-        if cache is not None and cache.source == "server_usage":
+        if (
+            cache is not None
+            and cache.source == "server_usage"
+            and cache.hit_rate is not None
+            and not cache.pending
+        ):
             return cache.hit_rate
         return None
 
@@ -575,39 +861,183 @@ class SessionMetrics:
             return self
         if self.session_id and turn.session_id != self.session_id:
             return self
+
+        turn_generation = _safe_int(getattr(turn, "process_generation", None))
+        if turn_generation is None and turn.context is not None:
+            turn_generation = _safe_int(turn.context.process_generation)
+        if turn_generation is None and turn.cache is not None:
+            turn_generation = _safe_int(turn.cache.process_generation)
+
         cached_tokens = 0
-        if turn.cache is not None and turn.cache.source == "server_usage":
+        cache_known = bool(
+            turn.cache is not None
+            and turn.cache.source == "server_usage"
+            and not turn.cache.pending
+            and turn.cache.hit_rate is not None
+        )
+        if cache_known:
             cached_tokens = int(turn.cache.cached_tokens or 0)
+
+        previous_calls = int(self.llm_calls or 0)
+        if previous_calls == 0:
+            total_cached_known = cache_known
+        else:
+            total_cached_known = bool(
+                self.total_cached_tokens_known and cache_known
+            )
+        if total_cached_known:
+            total_cached_source = "server_usage"
+        elif previous_calls == 0 and turn.cache is None:
+            total_cached_source = "none"
+        elif (
+            previous_calls == 0
+            and turn.cache is not None
+            and not cache_known
+        ):
+            total_cached_source = "unknown"
+        elif self.total_cached_tokens_known or cache_known:
+            total_cached_source = "partial"
+        else:
+            total_cached_source = self.total_cached_tokens_source or "unknown"
+
+        raw_llm_calls = _safe_int(getattr(turn, "llm_calls", 1), 1)
+        turn_llm_calls = max(1, int(raw_llm_calls or 1))
+        scope = str(getattr(turn, "aggregation_scope", "") or "").strip().lower()
+        if not scope:
+            purpose = str(turn.purpose or "").strip().lower()
+            scope = (
+                "dsh_prompt"
+                if purpose in ("engineer", "engineering", "dsh", "dsh-agent")
+                else "llm_call"
+            )
+
+        turn_requested = str(getattr(turn, "requested_model_id", "") or "")
+        turn_server = str(getattr(turn, "server_model_id", "") or "")
+        turn_mismatch = bool(getattr(turn, "model_mismatch", False))
+        if turn.cache is not None:
+            if not turn_requested:
+                turn_requested = str(turn.cache.requested_model_id or "")
+            if not turn_server:
+                turn_server = str(turn.cache.server_model_id or "")
+            if not turn_mismatch:
+                turn_mismatch = bool(turn.cache.model_mismatch)
+        if not turn_mismatch and turn_requested and turn_server:
+            turn_mismatch = bool(
+                not model_ids_match(turn_server, turn_requested)
+            )
+
+        turn_runtime_source = str(
+            getattr(turn, "runtime_context_source", "") or ""
+        )
+        if (not turn_runtime_source or turn_runtime_source == "none") and turn.cache is not None:
+            turn_runtime_source = str(
+                turn.cache.runtime_context_source or ""
+            )
+        if (not turn_runtime_source or turn_runtime_source == "none") and turn.context is not None:
+            turn_runtime_source = str(
+                turn.context.runtime_context_source or ""
+            )
+        if not turn_runtime_source:
+            turn_runtime_source = "none"
+
+        previous_turn_generation = None
+        if self.last_turn is not None:
+            previous_turn_generation = _safe_int(
+                self.last_turn.process_generation
+            )
+        if previous_turn_generation is None:
+            previous_turn_generation = _safe_int(self.process_generation)
+        same_turn = bool(
+            turn.turn_id
+            and self.last_turn is not None
+            and self.last_turn.turn_id == turn.turn_id
+            and (
+                turn_generation is None
+                or previous_turn_generation is None
+                or turn_generation == previous_turn_generation
+            )
+        )
+
         context = turn.context
+        if context is not None:
+            if context.pending:
+                context = None
         if context is not None:
             model_id = str(context.model_id or turn.model_id or "")
             backend_kind = str(context.backend_kind or "")
             if not backend_kind or backend_kind == "unknown":
                 backend_kind = str(turn.backend_kind or "unknown")
-            if context.model_id != model_id or context.backend_kind != backend_kind:
-                context = replace(
-                    context,
-                    model_id=model_id,
-                    backend_kind=backend_kind,
-                )
+            updates: Dict[str, Any] = {}
+            if context.model_id != model_id:
+                updates["model_id"] = model_id
+            if context.backend_kind != backend_kind:
+                updates["backend_kind"] = backend_kind
+            if context.process_generation is None and turn_generation is not None:
+                updates["process_generation"] = turn_generation
+            if (
+                (not context.runtime_context_source or context.runtime_context_source == "none")
+                and turn_runtime_source
+                and turn_runtime_source != "none"
+            ):
+                updates["runtime_context_source"] = turn_runtime_source
+            if not context.requested_model_id and turn_requested:
+                updates["requested_model_id"] = turn_requested
+            if not context.server_model_id and turn_server:
+                updates["server_model_id"] = turn_server
+            if not context.model_mismatch and turn_mismatch:
+                updates["model_mismatch"] = True
+            if updates:
+                context = replace(context, **updates)
             if int(context.context_epoch or 0) != int(self.context_epoch or 0):
                 context = replace(context, context_epoch=self.context_epoch)
         last_context = context or self.last_context
+        effective_generation = (
+            turn_generation
+            if turn_generation is not None
+            else self.process_generation
+        )
         if (
             last_context is not None
             and int(last_context.context_epoch or 0) != int(self.context_epoch or 0)
         ):
             last_context = None
-        stored_turn = (
-            turn
-            if turn.context is context
-            else replace(turn, context=context)
-        )
+        if last_context is not None and last_context.pending:
+            last_context = None
+        if (
+            last_context is not None
+            and effective_generation is not None
+            and _safe_int(last_context.process_generation) is not None
+            and int(last_context.process_generation) != int(effective_generation)
+        ):
+            last_context = None
+
+        turn_updates: Dict[str, Any] = {}
+        if turn.context is not context:
+            turn_updates["context"] = context
+        if turn_llm_calls != int(turn.llm_calls or 1):
+            turn_updates["llm_calls"] = turn_llm_calls
+        if scope != str(turn.aggregation_scope or ""):
+            turn_updates["aggregation_scope"] = scope
+        if turn.requested_model_id != turn_requested:
+            turn_updates["requested_model_id"] = turn_requested
+        if turn.server_model_id != turn_server:
+            turn_updates["server_model_id"] = turn_server
+        if bool(turn.model_mismatch) != turn_mismatch:
+            turn_updates["model_mismatch"] = turn_mismatch
+        if turn.process_generation is None and effective_generation is not None:
+            turn_updates["process_generation"] = effective_generation
+        if (
+            (not turn.runtime_context_source or turn.runtime_context_source == "none")
+            and turn_runtime_source
+        ):
+            turn_updates["runtime_context_source"] = turn_runtime_source
+        stored_turn = replace(turn, **turn_updates) if turn_updates else turn
         return replace(
             self,
             session_id=turn.session_id or self.session_id,
             schema_version=SESSION_METRICS_SCHEMA_VERSION,
-            turns=self.turns + 1,
+            turns=self.turns + (0 if same_turn else 1),
+            llm_calls=self.llm_calls + turn_llm_calls,
             total_steps=self.total_steps + int(turn.steps or 0),
             total_tool_ms=self.total_tool_ms + float(turn.tool_duration_ms or 0.0),
             total_ttft_ms=self.total_ttft_ms + float(turn.ttft_ms or 0.0),
@@ -617,9 +1047,12 @@ class SessionMetrics:
             total_prompt_tokens=self.total_prompt_tokens + int(turn.prompt_tokens or 0),
             total_completion_tokens=self.total_completion_tokens + int(turn.completion_tokens or 0),
             total_cached_tokens=self.total_cached_tokens + cached_tokens,
+            total_cached_tokens_known=total_cached_known,
+            total_cached_tokens_source=total_cached_source,
             last_updated_at=time.time(),
             last_turn=stored_turn,
             last_context=last_context,
+            process_generation=effective_generation,
         )
 
     def invalidate_context(self, at: Optional[float] = None) -> "SessionMetrics":
@@ -653,7 +1086,7 @@ class SessionMetrics:
             return cls(session_id=sid)
         try:
             version = _safe_int(raw.get("schema_version"), 0)
-            if version not in (1, 2, SESSION_METRICS_SCHEMA_VERSION):
+            if version not in (1, 2, 3, SESSION_METRICS_SCHEMA_VERSION):
                 logger.warning(
                     "[Telemetry] SessionMetrics: неподдерживаемая версия схемы %r — fallback empty",
                     raw.get("schema_version"),
@@ -675,6 +1108,7 @@ class SessionMetrics:
                 last_turn = replace(last_turn, cache=None)
             invalidated_at = _safe_float(raw.get("context_invalidated_at"))
             context_epoch = max(0, _safe_int(raw.get("context_epoch"), 0) or 0)
+            process_generation = _safe_int(raw.get("process_generation"))
             last_context = ContextSnapshot.from_dict(raw.get("last_context"))
             effective_sid = sid or raw_session_id
             if last_context is not None:
@@ -685,6 +1119,12 @@ class SessionMetrics:
                 ):
                     last_context = None
                 elif int(last_context.context_epoch or 0) != context_epoch:
+                    last_context = None
+                elif (
+                    process_generation is not None
+                    and _safe_int(last_context.process_generation) is not None
+                    and int(last_context.process_generation) != int(process_generation)
+                ):
                     last_context = None
             if (
                 last_context is None
@@ -697,13 +1137,37 @@ class SessionMetrics:
                         and str(last_turn.context.session_id) != effective_sid
                     )
                     or int(last_turn.context.context_epoch or 0) != context_epoch
+                    or (
+                        process_generation is not None
+                        and _safe_int(last_turn.context.process_generation) is not None
+                        and int(last_turn.context.process_generation)
+                        != int(process_generation)
+                    )
                 )
             ):
                 last_turn = replace(last_turn, context=None)
+            turns_value = max(0, _safe_int(raw.get("turns"), 0) or 0)
+            raw_llm_calls = _safe_int(raw.get("llm_calls"))
+            llm_calls = (
+                max(0, int(raw_llm_calls))
+                if raw_llm_calls is not None
+                else turns_value
+            )
+            raw_cached_known = raw.get("total_cached_tokens_known")
+            total_cached_known = (
+                bool(raw_cached_known)
+                if raw_cached_known is not None
+                else False
+            )
+            total_cached_source = str(
+                raw.get("total_cached_tokens_source")
+                or ("server_usage" if total_cached_known else "none")
+            )
             return cls(
                 schema_version=SESSION_METRICS_SCHEMA_VERSION,
                 session_id=str(raw.get("session_id") or sid),
-                turns=max(0, _safe_int(raw.get("turns"), 0) or 0),
+                turns=turns_value,
+                llm_calls=llm_calls,
                 total_steps=max(0, _safe_int(raw.get("total_steps"), 0) or 0),
                 total_tool_ms=max(0.0, _safe_float(raw.get("total_tool_ms"), 0.0) or 0.0),
                 total_ttft_ms=max(0.0, _safe_float(raw.get("total_ttft_ms"), 0.0) or 0.0),
@@ -718,6 +1182,9 @@ class SessionMetrics:
                 context_invalidated_at=invalidated_at,
                 last_turn=last_turn,
                 last_context=last_context,
+                total_cached_tokens_known=total_cached_known,
+                total_cached_tokens_source=total_cached_source,
+                process_generation=process_generation,
             )
         except Exception as exc:
             logger.warning("[Telemetry] SessionMetrics повреждены (%s) — fallback empty", exc)

@@ -1,6 +1,7 @@
 import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PyQt6.QtWidgets import QDialog
@@ -12,6 +13,7 @@ from services.tool_presentation import (
     normalize_tool_status,
 )
 from ui.controllers.dsh_engineer_controller import DshEngineerControllerMixin
+from ui.widgets.dsh_todo_panel import DshTodoPanel
 
 
 pytestmark = pytest.mark.usefixtures("qapp")
@@ -56,6 +58,18 @@ class _FakeBubble:
         self.failed = None
         self.raw_text = ""
         self.original_text = ""
+        self.steps_activity_active = False
+        self.steps_activity_start_restarts = 0
+        self.steps_activity_stop_calls = 0
+
+    def start_steps_activity(self):
+        if not self.steps_activity_active:
+            self.steps_activity_active = True
+            self.steps_activity_start_restarts += 1
+
+    def stop_steps_activity(self):
+        self.steps_activity_stop_calls += 1
+        self.steps_activity_active = False
 
     def get_or_create_thought_spoiler(self, phase="architect"):
         self.reasoning_created = True
@@ -178,6 +192,8 @@ class _FakeWindow(DshEngineerControllerMixin):
         self.lm_client = object()
         self._status_bar = _FakeStatusBar()
         self.synced = []
+        self.appended_messages = 0
+        self._sig_dsh_live_delta = _FakeSignal(self._on_dsh_live_delta)
         self._init_dsh_engineer_controller()
         self._dsh_session_id = "session-1"
         self._dsh_bubble = _FakeBubble()
@@ -201,6 +217,7 @@ class _FakeWindow(DshEngineerControllerMixin):
         return None
 
     def _append_message(self, *args, **kwargs):
+        self.appended_messages += 1
         self._dsh_bubble = _FakeBubble()
         return self._dsh_bubble
 
@@ -1380,3 +1397,356 @@ def test_dsh_deliverables_presented_without_step_uses_fallback_and_persists(tmp_
     assert sync["steps"] == []
     assert sync["deliverable_paths"] == expected_paths
     assert sync["deliverable_label"] == "file0.txt, file1.txt, file2.txt +5"
+
+
+def _attach_todo_panel(window):
+    panel = DshTodoPanel()
+    window.input_panel = SimpleNamespace(todo_panel=panel)
+    return panel
+
+
+def test_dsh_todo_write_replaces_snapshot_and_clears_only_on_empty_or_turn_start():
+    window = _FakeWindow()
+    panel = _attach_todo_panel(window)
+    try:
+        window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+        assert panel.isHidden()
+        assert window.current_session["dsh_todo_snapshot"] is None
+
+        first = [
+            {"content": "Проверить код", "status": "in_progress"},
+            {"content": "Написать тест", "status": "in_progress"},
+            {"content": "Собрать отчёт", "status": "pending"},
+            {"content": "Подготовить окружение", "status": "completed"},
+        ]
+        window._on_dsh_event(
+            "session-1",
+            {"type": "todo/write", "data": {"todos": first}},
+        )
+        assert panel.todos == first
+        assert panel._header.counts.text() == "2 в процессе · 1 в ожидании · 1 выполнено"
+        snapshot = window.current_session["dsh_todo_snapshot"]
+        assert snapshot["schema_version"] == 1
+        assert snapshot["owner_session_id"] == "session-1"
+        assert snapshot["todos"] == first
+        assert isinstance(snapshot["updated_at"], float)
+
+        replacement = [
+            {"content": "Остался один пункт", "status": "pending"},
+        ]
+        window._on_dsh_event(
+            "session-1",
+            {"type": "todo/write", "data": {"todos": replacement}},
+        )
+        assert panel.todos == replacement
+        assert panel._header.counts.text() == "1 в ожидании"
+
+        window._on_dsh_event("session-1", {"type": "todo/write", "data": {"todos": []}})
+        assert panel.isHidden()
+        assert panel.todos == []
+        assert window.current_session["dsh_todo_snapshot"]["todos"] == []
+
+        window._on_dsh_event(
+            "session-1",
+            {"type": "todo/write", "data": {"todos": replacement}},
+        )
+        assert panel.isVisible()
+        window._on_dsh_event(
+            "session-1",
+            {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        )
+        assert panel.isVisible()
+        assert panel.todos == replacement
+
+        window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 2}})
+        assert panel.isHidden()
+        assert window.current_session["dsh_todo_snapshot"] is None
+    finally:
+        panel.cleanup()
+        panel.deleteLater()
+
+
+def test_dsh_turn_end_keeps_todo_statuses_but_stops_todo_spinners():
+    window = _FakeWindow()
+    panel = _attach_todo_panel(window)
+    todos = [
+        {"content": "В работе", "status": "in_progress"},
+        {"content": "Ждёт", "status": "pending"},
+    ]
+    try:
+        window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+        window._on_dsh_event("session-1", {"type": "todo/write", "data": {"todos": todos}})
+        assert panel.is_activity_active is True
+
+        window._on_dsh_event(
+            "session-1",
+            {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "aborted"}}},
+        )
+        assert panel.is_activity_active is False
+        assert panel.todos == todos
+        assert window.current_session["dsh_todo_snapshot"]["todos"] == todos
+    finally:
+        panel.cleanup()
+        panel.deleteLater()
+
+
+def test_dsh_invalid_todo_tool_call_does_not_replace_snapshot():
+    window = _FakeWindow()
+    panel = _attach_todo_panel(window)
+    todos = [{"content": "Канонический пункт", "status": "pending"}]
+    try:
+        window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+        window._on_dsh_event("session-1", {"type": "todo/write", "data": {"todos": todos}})
+        before = window._dsh_todo_snapshots_by_session["session-1"]
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "tool/call",
+                "data": {
+                    "callId": "bad-todo",
+                    "name": "todo_write",
+                    "arguments": '{"todos": [{"content": "", "status": "broken"}]}',
+                },
+            },
+        )
+        assert window._dsh_todo_snapshots_by_session["session-1"] is before
+        assert panel.todos == todos
+        assert panel.isVisible()
+    finally:
+        panel.cleanup()
+        panel.deleteLater()
+
+
+def test_dsh_old_worker_does_not_touch_new_session_but_keeps_owner_snapshot():
+    window = _FakeWindow()
+    panel = _attach_todo_panel(window)
+    try:
+        window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "todo/write",
+                "data": {"todos": [{"content": "Старая задача", "status": "in_progress"}]},
+            },
+        )
+        window.current_session = {
+            "id": "session-2",
+            "mode": "engineer",
+            "type": "engineering",
+            "dsh_todo_snapshot": {
+                "schema_version": 1,
+                "owner_session_id": "session-2",
+                "todos": [{"content": "Новая задача", "status": "pending"}],
+                "updated_at": 1.0,
+            },
+        }
+        window._dsh_bubble = None
+        appended_before = window.appended_messages
+        window._dsh_refresh_todo_panel()
+        assert panel.todos == [{"content": "Новая задача", "status": "pending"}]
+
+        window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "assistant/message",
+                "data": {"message": {"content": [{"type": "text", "text": "Чужой ответ"}]}},
+            },
+        )
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "tool/call",
+                "data": {"callId": "old-call", "name": "read", "arguments": '{"file_path": "x.py"}'},
+            },
+        )
+        window._on_dsh_event(
+            "session-1",
+            {"type": "todo/write", "data": {"todos": [{"content": "Обновление старой", "status": "pending"}]}},
+        )
+        window._on_dsh_event(
+            "session-1",
+            {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        )
+        assert window.appended_messages == appended_before
+        assert window._dsh_bubble is None
+        assert window.current_session["dsh_todo_snapshot"]["owner_session_id"] == "session-2"
+        assert window.current_session["dsh_todo_snapshot"]["todos"][0]["content"] == "Новая задача"
+        assert window._dsh_todo_snapshots_by_session["session-1"]["todos"] == [
+            {"content": "Обновление старой", "status": "pending"}
+        ]
+    finally:
+        panel.cleanup()
+        panel.deleteLater()
+
+
+def test_dsh_activity_starts_without_tools_or_todo_and_survives_step_end():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    assert bubble.steps_activity_active is True
+    assert bubble.steps_activity_start_restarts == 1
+    assert bubble.step_calls == []
+
+    window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "assistant/message",
+            "data": {"message": {"content": [{"type": "text", "text": "Только текст"}]}},
+        },
+    )
+    window._on_dsh_event("session-1", {"type": "step/end", "data": {"turn": 1, "step": 1}})
+    assert bubble.steps_activity_active is True
+    assert bubble.steps_activity_start_restarts == 1
+
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert bubble.steps_activity_active is False
+
+
+def test_dsh_activity_stays_active_for_parallel_tools_and_step_end():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    for call_id in ("call-a", "call-b"):
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "tool/call",
+                "data": {"callId": call_id, "name": "read", "arguments": '{"file_path": "x.py"}'},
+            },
+        )
+    for call_id in ("call-a", "call-b"):
+        window._on_dsh_event(
+            "session-1",
+            {
+                "type": "tool/result",
+                "data": {
+                    "message": {
+                        "role": "tool",
+                        "toolCallId": call_id,
+                        "isError": False,
+                        "content": [{"type": "text", "text": "ok"}],
+                    }
+                },
+            },
+        )
+    window._on_dsh_event("session-1", {"type": "step/end", "data": {"turn": 1, "step": 1}})
+    assert bubble.steps_activity_active is True
+    assert bubble.steps_activity_start_restarts == 1
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert bubble.steps_activity_active is False
+
+
+@pytest.mark.parametrize(
+    "reason_kind",
+    ["completed", "error", "aborted", "max-tokens", "blocked", "interrupted"],
+)
+def test_dsh_activity_stops_for_every_turn_end_reason(reason_kind):
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    assert bubble.steps_activity_active is True
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": reason_kind}}},
+    )
+    assert bubble.steps_activity_active is False
+    assert bubble.steps_activity_start_restarts == 1
+
+
+def test_dsh_activity_stops_on_worker_error_and_cancel():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_run_finished(
+        "session-1",
+        {"error": "runtime failed", "dsh_session_id": window._dsh_active_session_id},
+    )
+    assert bubble.steps_activity_active is False
+
+    window2 = _FakeWindow()
+    bubble2 = window2._dsh_bubble
+    window2._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window2._cancel_dsh_engineer()
+    assert bubble2.steps_activity_active is False
+
+
+def test_dsh_live_deltas_deduplicate_following_assistant_message():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "План")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Привет")
+    assert window._dsh_live_stream_received_reasoning is True
+    assert window._dsh_live_stream_received_text is True
+    assert window._dsh_stream_timer.interval() == 30
+
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "assistant/message",
+            "data": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "text": "План"},
+                        {"type": "text", "text": "Привет"},
+                    ],
+                }
+            },
+        },
+    )
+    assert bubble.reasoning_chunks == [("worker", "План")]
+    assert window._dsh_final_text == "Привет"
+    assert window._dsh_live_stream_received_text is False
+    assert window._dsh_live_stream_received_reasoning is False
+
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert bubble.summary == "Привет"
+    assert bubble.reasoning_chunks == [("worker", "План")]
+
+
+def test_dsh_assistant_message_stream_array_is_not_boolean_stream_flag(monkeypatch):
+    window = _FakeWindow()
+    recorded = []
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    monkeypatch.setattr(
+        window,
+        "_dsh_route_message_text",
+        lambda text, is_stream=False, is_tool_step=False: recorded.append(
+            (text, is_stream, is_tool_step)
+        ),
+    )
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "assistant/message",
+            "data": {
+                "step": 1,
+                "stream": [
+                    {
+                        "type": "text-chunks",
+                        "time0": 1,
+                        "index": 0,
+                        "dt": [0],
+                        "texts": ["Целый"],
+                    }
+                ],
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Целый"}],
+                },
+            },
+        },
+    )
+    assert recorded == [("Целый", False, False)]

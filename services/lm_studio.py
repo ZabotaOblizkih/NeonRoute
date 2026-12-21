@@ -8,6 +8,10 @@ and Structured Outputs (response_format).
 
 import re
 import json
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
 import inspect
 import queue
 import logging
@@ -28,12 +32,21 @@ from services.telemetry import (
     TurnMetrics,
     build_cache_state,
     extract_cached_tokens,
+    model_ids_match,
 )
 from services.context_resolver import CONTEXT_SAFETY_TOKENS, MIN_RESPONSE_RESERVE_TOKENS
 
 logger = logging.getLogger("NeonRoute.LMStudio")
 
 _LMS_SOCKET_LOCK = threading.RLock()
+
+
+def _loads_sse_json(payload: Union[bytes, bytearray, str]) -> Any:
+    if _orjson is not None:
+        return _orjson.loads(payload)
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8", errors="replace")
+    return json.loads(payload)
 
 
 def _is_default_model_placeholder(model_name: Optional[str]) -> bool:
@@ -90,6 +103,7 @@ def _new_sse_usage_state() -> Dict[str, Any]:
         "draft_n": 0,
         "draft_n_accepted": 0,
         "finish_reason": "unknown",
+        "server_model_id": None,
     }
 
 
@@ -108,6 +122,10 @@ def _apply_sse_usage_and_timings(chunk: Any, state: Dict[str, Any]) -> None:
     """
     if not isinstance(chunk, dict) or not isinstance(state, dict):
         return
+
+    raw_model = chunk.get("model")
+    if isinstance(raw_model, str) and raw_model.strip():
+        state["server_model_id"] = raw_model.strip()
 
     usage_obj = chunk.get("usage")
     if isinstance(usage_obj, dict):
@@ -450,6 +468,43 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         except (TypeError, ValueError):
             return None
         return ctx if ctx > 0 else None
+
+    def _runtime_context_evidence(
+        self,
+        is_cloud: bool,
+    ) -> Tuple[Optional[int], str]:
+        """Read process generation and the current runtime-context provenance."""
+        if is_cloud:
+            return None, "none"
+        pm = getattr(self, "process_manager", None)
+        if pm is None:
+            return None, "none"
+        generation = None
+        for raw_generation in (
+            getattr(pm, "_process_generation", None),
+            getattr(pm, "process_generation", None),
+        ):
+            if isinstance(raw_generation, int) and not isinstance(raw_generation, bool):
+                generation = int(raw_generation)
+                break
+            if isinstance(raw_generation, str) and raw_generation.strip().isdigit():
+                generation = int(raw_generation.strip())
+                break
+        evidence = getattr(pm, "_runtime_context", None)
+        if evidence is None:
+            try:
+                evidence = getattr(pm, "runtime_context", None)
+            except Exception:
+                evidence = None
+        source = getattr(evidence, "source", "none") if evidence is not None else "none"
+        source = str(source or "none").strip()
+        if source == "none":
+            direct_source = getattr(pm, "runtime_context_source", None)
+            if isinstance(direct_source, str):
+                source = direct_source.strip() or "none"
+        if source not in ("server_props", "process_args", "cli_load", "none"):
+            source = "none"
+        return generation, source
 
     def _telemetry_vram_str(self) -> str:
         """Форматирует VRAM из последнего snapshot SystemMonitor, не вызывая NVML."""
@@ -1320,6 +1375,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
             fallback_model_id = self._fallback_model_id(requested_model_id)
             if fallback_model_id:
                 recorded_model_id = fallback_model_id
+        process_generation, runtime_context_source = self._runtime_context_evidence(is_cloud)
 
         from services.session_manager import SessionManager
         from services.context_window_builder import ContextWindowBuilder
@@ -1689,13 +1745,23 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         if not line_bytes:
                             continue
 
-                        line = line_bytes.decode("utf-8", errors="replace").strip()
-                        if line.startswith("data: "):
-                            data_str = line[6:].strip()
-                            if data_str == "[DONE]":
-                                break
+                        data_payload: Optional[Union[bytes, str]] = None
+                        if isinstance(line_bytes, (bytes, bytearray)):
+                            line_b = line_bytes.strip()
+                            if line_b.startswith(b"data: "):
+                                data_payload = line_b[6:].strip()
+                                if data_payload == b"[DONE]":
+                                    break
+                        else:
+                            line = line_bytes.strip()
+                            if line.startswith("data: "):
+                                data_payload = line[6:].strip()
+                                if data_payload == "[DONE]":
+                                    break
+
+                        if data_payload is not None:
                             try:
-                                chunk = json.loads(data_str)
+                                chunk = _loads_sse_json(data_payload)
                             except Exception as exc:
                                 logger.debug(
                                     "[LMStudio] SSE JSON decode error: %s",
@@ -1845,6 +1911,18 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
             prompt_tokens = usage_state["prompt_tokens"] or 0
             completion_tokens = usage_state["completion_tokens"] or 0
+            server_model_id = str(usage_state.get("server_model_id") or "").strip()
+            model_mismatch = bool(
+                server_model_id
+                and requested_model_id
+                and not model_ids_match(server_model_id, requested_model_id)
+            )
+            if model_mismatch:
+                logger.warning(
+                    "[LMStudio] Server model mismatch: requested=%r server=%r",
+                    requested_model_id,
+                    server_model_id,
+                )
             cache_n = usage_state["cache_n"] or 0
             prompt_n = usage_state["prompt_n"] or 0
             cache_n_known = usage_state["cache_n"] is not None
@@ -1946,6 +2024,11 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     prompt_tokens=prompt_tokens,
                     cached_tokens=cached_tokens_usage,
                     updated_at=time.time(),
+                    requested_model_id=requested_model_id,
+                    server_model_id=server_model_id,
+                    model_mismatch=model_mismatch,
+                    process_generation=process_generation,
+                    runtime_context_source=runtime_context_source,
                 )
 
                 system_est = 0
@@ -1984,7 +2067,12 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         if recorded_model_id != requested_model_id
                         else ""
                     ),
+                    request_id=telemetry_context.request_id,
+                    server_model_id=server_model_id,
+                    model_mismatch=model_mismatch,
                     backend_kind=backend_kind,
+                    process_generation=process_generation,
+                    runtime_context_source=runtime_context_source,
                 )
                 turn_metrics = TurnMetrics(
                     session_id=telemetry_context.session_id,
@@ -2015,6 +2103,13 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     # The LM client does not know tool/model step counts; those
                     # must come from an explicit producer.  Never fabricate "1".
                     steps=None,
+                    requested_model_id=requested_model_id,
+                    server_model_id=server_model_id,
+                    model_mismatch=model_mismatch,
+                    process_generation=process_generation,
+                    runtime_context_source=runtime_context_source,
+                    llm_calls=1,
+                    aggregation_scope="llm_call",
                 )
                 self.generation_telemetry.emit(turn_metrics)
 
@@ -2328,6 +2423,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         call_started_mono = time.perf_counter()
         call_started_at = time.time()
         usage_state = _new_sse_usage_state()
+        process_generation, runtime_context_source = self._runtime_context_evidence(is_cloud)
         first_token_mono: Optional[float] = None
         response_ok = False
         try:
@@ -2371,20 +2467,33 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     raise InterruptedError(f"LLM call aborted ({purpose})")
                 if not raw_line:
                     continue
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":"):
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if not data_str:
-                    continue
-                if data_str == "[DONE]":
-                    break
+                if isinstance(raw_line, (bytes, bytearray)):
+                    line_b = raw_line.strip()
+                    if not line_b or line_b.startswith(b":") or not line_b.startswith(b"data:"):
+                        continue
+                    data_payload = line_b[5:].strip()
+                    if not data_payload:
+                        continue
+                    if data_payload == b"[DONE]":
+                        break
+                else:
+                    line = raw_line.strip()
+                    if not line or line.startswith(":") or not line.startswith("data:"):
+                        continue
+                    data_payload = line[5:].strip()
+                    if not data_payload:
+                        continue
+                    if data_payload == "[DONE]":
+                        break
                 try:
-                    chunk = json.loads(data_str)
+                    chunk = _loads_sse_json(data_payload)
                 except Exception as exc:
-                    raise RuntimeError(f"Некорректный SSE-чанк модели: {data_str[:200]}") from exc
+                    err_preview = (
+                        data_payload.decode("utf-8", errors="replace")[:200]
+                        if isinstance(data_payload, (bytes, bytearray))
+                        else data_payload[:200]
+                    )
+                    raise RuntimeError(f"Некорректный SSE-чанк модели: {err_preview}") from exc
                 if isinstance(chunk, dict) and chunk.get("error"):
                     err_payload = chunk["error"]
                     if isinstance(err_payload, dict):
@@ -2460,6 +2569,24 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     )
                     cache_n = usage_state.get("cache_n")
                     prompt_n = usage_state.get("prompt_n")
+                    requested_model_id = str(active_model_id or "")
+                    server_model_id = str(
+                        usage_state.get("server_model_id") or ""
+                    ).strip()
+                    model_mismatch = bool(
+                        server_model_id
+                        and requested_model_id
+                        and not model_ids_match(
+                            server_model_id,
+                            requested_model_id,
+                        )
+                    )
+                    if model_mismatch:
+                        logger.warning(
+                            "[DSH-MODEL] Server model mismatch: requested=%r server=%r",
+                            requested_model_id,
+                            server_model_id,
+                        )
                     backend_kind = (
                         "cloud"
                         if is_cloud
@@ -2470,7 +2597,7 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         # A non-empty placeholder lets build_cache_state compute
                         # the hit rate; the unbound session is cleared below.
                         session_id="__dsh_agent_call__",
-                        model_id=str(active_model_id or ""),
+                        model_id=requested_model_id,
                         backend_kind=backend_kind,
                         is_cloud=is_cloud,
                         cache_n=int(cache_n or 0),
@@ -2480,6 +2607,11 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         prompt_tokens=int(prompt_tokens or 0),
                         cached_tokens=usage_state.get("cached_tokens"),
                         updated_at=time.time(),
+                        requested_model_id=requested_model_id,
+                        server_model_id=server_model_id,
+                        model_mismatch=model_mismatch,
+                        process_generation=process_generation,
+                        runtime_context_source=runtime_context_source,
                     )
                     cache_state = replace(cache_state, session_id="")
                     runtime_limit_tokens = None
@@ -2489,7 +2621,10 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         except Exception:
                             runtime_limit_tokens = None
                     on_call_metrics({
-                        "model_id": str(active_model_id or ""),
+                        "model_id": requested_model_id,
+                        "requested_model_id": requested_model_id,
+                        "server_model_id": server_model_id,
+                        "model_mismatch": model_mismatch,
                         "backend_kind": backend_kind,
                         "usage_source": usage_source,
                         "prompt_tokens": prompt_tokens,
@@ -2512,6 +2647,10 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                         "estimated_prompt_tokens": estimated_prompt_tokens,
                         "system_tokens": system_est if system_est > 0 else None,
                         "history_tokens": history_est,
+                        "process_generation": process_generation,
+                        "runtime_context_source": runtime_context_source,
+                        "aggregation_scope": "dsh_prompt",
+                        "llm_calls": 1,
                         "started_at": call_started_at,
                         "finished_at": time.time(),
                     })

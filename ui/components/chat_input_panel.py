@@ -22,6 +22,7 @@ from qfluentwidgets import (
 )
 from ui.common.palette_utils import extract_adaptive_palette
 from ui.components.input_box import ChatInputBox
+from ui.widgets.dsh_todo_panel import DshTodoPanel
 from ui.components.chat_model_selector import (
     ChatModelPopover,
     ChatModelViewState,
@@ -110,6 +111,10 @@ class ChatInputPanel(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(6)
+
+        # 0. Per-session DSH todo/write snapshot (hidden until a non-empty list arrives)
+        self.todo_panel = DshTodoPanel(self)
+        layout.addWidget(self.todo_panel)
 
         # 1. Attachments Chips Container
         self.attachments_container = QWidget(self)

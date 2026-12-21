@@ -11,7 +11,7 @@ import re
 import time
 from typing import Optional, Union
 from PyQt6.QtCore import Qt, QRectF, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QConicalGradient
+from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QConicalGradient, QTextCursor
 from PyQt6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout,
     QTextBrowser, QSizePolicy
@@ -535,11 +535,19 @@ class ThoughtSpoilerWidget(QFrame):
             self.start_thinking()
 
         self._thought_text += cleaned
-        self.text_browser.setPlainText(self._thought_text)
-
-        # Автопрокрутка вниз
         sb = self.text_browser.verticalScrollBar()
-        if sb:
+        was_at_bottom = True
+        if sb is not None:
+            was_at_bottom = sb.maximum() - sb.value() <= 4
+
+        # Инкрементальная вставка вместо повторного setPlainText всего текста:
+        # стоимость одного тика не растёт квадратично с длиной рассуждения.
+        cursor = QTextCursor(self.text_browser.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(cleaned)
+
+        # Автопрокрутка только если пользователь уже находился внизу.
+        if sb is not None and was_at_bottom:
             sb.setValue(sb.maximum())
 
         raw_stripped = self._thought_text.strip()

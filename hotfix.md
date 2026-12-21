@@ -1,5 +1,42 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: runtime-контекст, телеметрия и статус-бар (2026-12-21)
+
+> **Ключевое обновление:** ручные context-override получили единый потолок по железу и нативному GGUF, runtime-контекст процесса теперь доказывается с поколением и источником, телеметрия LLM хранит pending/known/raw-метрики и расхождение модели сервера, а статус-бар честно показывает отсутствующие данные, облачный prompt cache и реальный свободный контекст.
+
+### Что изменилось
+
+#### Runtime-контекст и потолки ручного override
+
+- **`ModelContextCeiling` и `resolve_manual_context_ceiling()` (`services/context_resolver.py`):** ручной лимит модели ограничивается `HARDWARE_MAX_CONTEXT_LENGTH` и известным `context_length` из GGUF; добавлены флаги `native_ctx_known` и `clamped_by_native`.
+- **`LayerBudgeter.get_manual_context_ceiling()` (`services/layer_budgeter.py`):** единый расчёт потолка для резолвера контекста и оценки VRAM; в лог добавлены `native_ctx_known` и `clamped_by_native`.
+- **`RuntimeContextEvidence` (`services/process_manager.py`):** у runtime-контекста появились `context_tokens`, `source` (`process_args` / `cli_load` / `server_props`), `generation` и `slots_total`. `/props` и `/slots` обновляют свидетельство только для текущего поколения процесса; устаревшие и более слабые источники игнорируются. Наружу доступны `runtime_context` и `_process_generation`.
+- **Тесты:** добавлены `tests/unit/test_context_override_ceiling.py` и `tests/unit/test_process_runtime_context.py`.
+
+#### Телеметрия LLM-вызовов и provenance кэша
+
+- **Идентичность модели (`services/lm_studio.py`):** `server_model_id` извлекается из SSE/JSON отдельно от `requested_model_id`; фиксируется `model_mismatch` с предупреждением в лог. Для локального и DSH-путей сохраняются raw `cache_n`/`prompt_n`, передаются `process_generation` и `runtime_context_source`.
+- **`CacheState` / `build_cache_state()` (`services/telemetry.py`):** добавлены `known`, `pending`, raw `cache_n`/`prompt_n`, `requested_model_id`, `server_model_id`, `model_mismatch`, `process_generation` и `runtime_context_source`. Локальный fallback использует `usage.cached_tokens` только при отсутствии `timings.cache_n` и сохраняет `source="server_usage"`; hit rate никогда не строится из `estimate`. Поддержано явное `pending`-состояние.
+- **`ContextSnapshot` / `TurnMetrics` / `SessionMetrics`:** добавлены pending/request/model mismatch/runtime provenance, `llm_calls` и `aggregation_scope`. `turns` теперь считает ходы по `turn_id`, а `llm_calls` — фактические вызовы; агрегат кэша помечается `total_cached_tokens_known` / `total_cached_tokens_source`. DSH-вызовы явно помечаются scope `dsh_prompt`; схема `SessionMetrics` обновлена с чтением старых версий.
+- **`TelemetryStore.begin_request()` (`services/telemetry_store.py`):** добавлено live `pending`-событие, сохраняющее `configured_limit`, `limit_source`, `model_id`, `backend_kind`, `process_generation`, `request_id` и runtime-source. Pending не персистится; при смене поколения процесса старые cache/context runtime-факты сбрасываются и не восстанавливаются привязкой сессии.
+- **Тесты:** добавлен `tests/unit/test_telemetry_pr2.py`; проверки прогнаны вместе с `tests/unit/test_telemetry_contracts.py` и `tests/unit/test_lm_studio.py`.
+
+#### Статус-бар и отображение контекста
+
+- **Pending/known/reason (`ui/components/bottom_status_bar.py`):** незавершённый запрос показывает `…`, неподтверждённые данные — `—`, валидный `0%` остаётся `0%`; причина выводится в tooltip/detail-лог. Сессионный `Cached` скрывается за `—`, если агрегат не подтверждён.
+- **Локальный и облачный кэш разделены:** облачный бэкенд использует `Prompt cache` и отдельные подписи/tooltip, локальный — `Кэш` и `KV-кэш`.
+- **Фактический runtime-лимит:** при `runtime_limit_tokens > limit_tokens` процент, кольцо, `Свободно`, badge и `ContextUsageBar` считаются от эффективного лимита `max(configured_limit, runtime_limit)`, что устраняет ложный ноль свободного и расхождение с кольцом.
+- **Fallback и mismatch:** `_metric_payloads()` и `_log_metric_details()` берут `model_id`/`backend_kind` из `ContextSnapshot`, если `CacheState` отсутствует; `model_mismatch` отражается в subtitle/tooltip/логе. Для оценок `System/History` под серверный `used_tokens` добавлена явная пометка о нормализации.
+- **Тесты:** расширен `tests/ui/test_bottom_status_bar.py`; добавлены проверки pending/known, cloud/local-подписей, runtime-лимита, fallback/mismatch и нормализации.
+
+### Тесты
+
+- Runtime-контекст и ручные override: целевой прогон — `275 passed, 1 warning`.
+- Телеметрия и LM-клиент: `test_telemetry_pr2.py`, `test_telemetry_contracts.py`, `test_lm_studio.py` — `127 passed, 1 warning`.
+- Статус-бар и телеметрия: `test_bottom_status_bar.py`, `test_telemetry_contracts.py`, `test_telemetry_pr2.py` — `99 passed, 1 warning`; дополнительные потребители статус-бара — `39 passed, 1 warning`.
+
+---
+
 ## v1.0.1.4-beta (2026-12-21)
 
 > **Ключевое обновление:** нативный tool loop в режиме «Ассистент» (7 инструментов: погода `get_weather`, поиск по файлам `search_in_files`, управление напоминаниями `manage_reminders`, чтение веб-страниц `fetch_webpage` с SSRF-защитой, `web_search`, `inspect_pc`, `set_reminder`) с русскоязычными Fluent-плашками источников, штатное сжатие контекста DSH (`compaction-basic`) в режиме «Инженер», сохранение `ContextSnapshot` и KV-слота между перезапусками приложения с учётом SWA context checkpoint'ов для Gemma 4, а также телеметрия статус-бара для DSH, составная полоска заполнения контекста и полный перевод интерфейса «Инженера» на Fluent UI без эмодзи.

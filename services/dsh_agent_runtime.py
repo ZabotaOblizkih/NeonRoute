@@ -312,6 +312,7 @@ class DshAgentRuntime:
         status_callback: Optional[Callable[[str, str], None]] = None,
         approval_handler: Optional[Callable[[Dict[str, Any]], str]] = None,
         question_handler: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        delta_callback: Optional[Callable[[str, str], None]] = None,
         gateway_prepare_task: Optional[Callable[[], None]] = None,
         initialize_timeout: float = 120.0,
     ) -> None:
@@ -372,6 +373,7 @@ class DshAgentRuntime:
             enable_thinking=self._enable_thinking,
             sampling_params=self._sampling_params,
             on_call_metrics=self._on_gateway_call_metrics,
+            delta_callback=delta_callback,
         )
         self._process: Optional[subprocess.Popen] = None
         self._stdout_thread: Optional[threading.Thread] = None

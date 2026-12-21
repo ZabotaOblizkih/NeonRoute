@@ -407,6 +407,53 @@ def test_gateway_forwards_upstream_call_metrics(
     assert captured[0]["cache_state"].source == "server_usage"
 
 
+def test_gateway_delta_callback_receives_text_and_reasoning_in_order(
+    lm_client_factory,
+    dsh_model_config,
+    monkeypatch,
+):
+    chunks = [
+        {"id": "c1", "choices": [{"delta": {"reasoning_content": "План "}}]},
+        {"id": "c1", "choices": [{"delta": {"reasoning": "готов"}}]},
+        {"id": "c1", "choices": [{"delta": {"content": "Привет"}}]},
+        {"id": "c1", "choices": [{"delta": {"content": ", мир"}}]},
+        {
+            "id": "c1",
+            "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t1"}]}}],
+        },
+        {"id": "c1", "choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    server, thread, state = _start_sse_upstream(chunks)
+    client = lm_client_factory(f"http://127.0.0.1:{server.server_address[1]}/v1")
+    monkeypatch.setattr(client, "ensure_model_loaded", lambda **kwargs: True)
+    received = []
+    gateway = DshModelGateway(
+        client,
+        prepare_task=lambda: None,
+        delta_callback=lambda chunk_type, text: received.append((chunk_type, text)),
+    )
+    try:
+        base_url = gateway.start()
+        response = requests.post(
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {gateway.token}"},
+            json={"messages": _messages(), "stream": True},
+            timeout=10.0,
+        )
+        response.close()
+        assert gateway.wait_for_idle(timeout=5.0)
+    finally:
+        gateway.stop()
+        _stop_upstream(server, thread, state)
+
+    assert received == [
+        ("reasoning-delta", "План "),
+        ("reasoning-delta", "готов"),
+        ("text-delta", "Привет"),
+        ("text-delta", ", мир"),
+    ]
+
+
 def test_gateway_requires_token_streams_tools_and_ignores_generation_fields(
     lm_client_factory,
     dsh_model_config,

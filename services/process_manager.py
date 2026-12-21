@@ -16,6 +16,7 @@ import threading
 import subprocess
 import urllib.request
 import urllib.error
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Tuple, List, Any, Dict
@@ -40,6 +41,23 @@ from services.server_config import ServerConfigResolver, resolve_kv_cache_types
 from utils.file_utils import atomic_write_json
 
 logger = logging.getLogger("NeonRoute.ProcessManager")
+
+_RUNTIME_CONTEXT_SOURCE_RANK = {
+    "none": 0,
+    "process_args": 1,
+    "cli_load": 2,
+    "server_props": 3,
+}
+
+
+@dataclass(frozen=True)
+class RuntimeContextEvidence:
+    """Provenance of the runtime context window for one managed process generation."""
+
+    context_tokens: int = 0
+    source: str = "none"  # server_props | process_args | cli_load | none
+    generation: int = 0
+    slots_total: Optional[int] = None
 
 
 def verify_forge_http_handshake(host: str = "127.0.0.1", port: int = 7860, timeout: float = 0.8) -> bool:
@@ -204,6 +222,10 @@ class ProcessManager(QObject):
         self._current_running_mtp_draft_path: Optional[str] = None
         self._current_running_port: Optional[int] = None
         self._active_session_id: Optional[str] = None
+        self._process_generation: int = 0
+        self._runtime_context: RuntimeContextEvidence = RuntimeContextEvidence()
+        self._current_running_pid: Optional[int] = None
+        self._current_running_started_at: Optional[float] = None
 
         global _GLOBAL_PROCESS_MANAGER
         _GLOBAL_PROCESS_MANAGER = self
@@ -237,6 +259,10 @@ class ProcessManager(QObject):
     @property
     def server_state(self) -> ServerState:
         return self._server_state
+
+    @property
+    def runtime_context(self) -> RuntimeContextEvidence:
+        return self._runtime_context
 
     @property
     def is_oom_failure(self) -> bool:
@@ -294,6 +320,210 @@ class ProcessManager(QObject):
         except Exception:
             pass
         return False
+
+    def _reset_runtime_context(self) -> None:
+        """Clear process-scoped context evidence without rolling back the generation counter."""
+        self._runtime_context = RuntimeContextEvidence()
+        self._current_running_pid = None
+        self._current_running_started_at = None
+
+    def _register_llama_process(
+        self,
+        proc: Any,
+        log_handle: Any,
+        *,
+        context_tokens: int,
+    ) -> int:
+        """Increment the generation and bind the new process to process_args evidence."""
+        self._process_generation += 1
+        generation = int(self._process_generation)
+        raw_pid = getattr(proc, "pid", None)
+        pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+        started_at = time.time()
+        self._current_running_pid = pid
+        self._current_running_started_at = float(started_at)
+        self._runtime_context = RuntimeContextEvidence(
+            context_tokens=int(context_tokens or 0),
+            source="process_args",
+            generation=generation,
+            slots_total=None,
+        )
+        pid_text = str(pid) if pid is not None else "unknown"
+        marker = (
+            "\n===== NeonRoute llama-server start: "
+            f"process_generation={generation} pid={pid_text} "
+            f"started_at={started_at:.3f} =====\n"
+        )
+        try:
+            if log_handle is not None and not getattr(log_handle, "closed", False):
+                log_handle.write(marker)
+                log_handle.flush()
+        except Exception as exc:
+            logger.debug("[ProcessManager] Не удалось записать маркер запуска в лог: %s", exc)
+        logger.info(
+            "[ProcessManager] llama-server generation=%s pid=%s started_at=%.3f",
+            generation,
+            pid_text,
+            started_at,
+        )
+        return generation
+
+    def _update_runtime_context(
+        self,
+        *,
+        context_tokens: int,
+        source: str,
+        generation: int,
+        slots_total: Optional[int] = None,
+    ) -> bool:
+        """Apply stronger/current evidence only; stale generations and weaker sources are ignored."""
+        if source not in _RUNTIME_CONTEXT_SOURCE_RANK:
+            return False
+        try:
+            expected_generation = int(generation)
+        except (TypeError, ValueError):
+            return False
+        if expected_generation != int(self._process_generation):
+            return False
+
+        current = self._runtime_context
+        current_rank = _RUNTIME_CONTEXT_SOURCE_RANK.get(str(current.source), -1)
+        candidate_rank = _RUNTIME_CONTEXT_SOURCE_RANK[source]
+        if current.generation == expected_generation and current_rank > candidate_rank:
+            if slots_total is not None:
+                self._runtime_context = replace(current, slots_total=int(slots_total))
+            return False
+        if slots_total is None and current.generation == expected_generation:
+            slots_total = current.slots_total
+        self._runtime_context = RuntimeContextEvidence(
+            context_tokens=max(0, int(context_tokens or 0)),
+            source=source,
+            generation=expected_generation,
+            slots_total=int(slots_total) if slots_total is not None else None,
+        )
+        return True
+
+    @staticmethod
+    def _extract_slots_total_from_payload(payload: Any) -> Optional[int]:
+        if isinstance(payload, list):
+            return len(payload)
+        if isinstance(payload, dict):
+            slots = payload.get("slots")
+            if isinstance(slots, list):
+                return len(slots)
+            for key in ("total_slots", "n_slots"):
+                value = payload.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    return value
+            if payload.get("id") is not None:
+                return 1
+        return None
+
+    @staticmethod
+    def _extract_props_n_ctx(payload: Any) -> Optional[int]:
+        if not isinstance(payload, dict):
+            return None
+        candidates = []
+        generation_settings = payload.get("default_generation_settings")
+        if isinstance(generation_settings, dict):
+            candidates.extend(
+                [
+                    generation_settings.get("n_ctx"),
+                    generation_settings.get("n_ctx_slot"),
+                ]
+            )
+        candidates.extend(
+            [
+                payload.get("n_ctx"),
+                payload.get("n_ctx_slot"),
+            ]
+        )
+        for value in candidates:
+            if isinstance(value, bool):
+                continue
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if parsed > 0:
+                return parsed
+        return None
+
+    def _update_runtime_context_from_slots(
+        self,
+        payload: Any,
+        generation: int,
+    ) -> bool:
+        """Attach /slots metadata only to the matching generation and preserve context provenance."""
+        try:
+            expected_generation = int(generation)
+        except (TypeError, ValueError):
+            return False
+        if expected_generation != self._process_generation:
+            return False
+        slots_total = self._extract_slots_total_from_payload(payload)
+        if slots_total is None:
+            return False
+        current = self._runtime_context
+        if current.generation != expected_generation:
+            return False
+        if current.slots_total == slots_total:
+            return False
+        self._runtime_context = replace(current, slots_total=int(slots_total))
+        return True
+
+    def _query_runtime_context_from_props(
+        self,
+        host: str,
+        port: int,
+        *,
+        generation: int,
+        fallback_context_tokens: int = 0,
+    ) -> bool:
+        """Perform one best-effort /props request; never block or fail server startup."""
+        try:
+            expected_generation = int(generation)
+        except (TypeError, ValueError):
+            return False
+        if expected_generation != int(self._process_generation):
+            return False
+        try:
+            resp = requests.get(f"http://{host}:{port}/props", timeout=1.0)
+            if getattr(resp, "status_code", None) != 200:
+                raise RuntimeError(f"HTTP {getattr(resp, 'status_code', 'unknown')}")
+            payload = resp.json()
+            n_ctx = self._extract_props_n_ctx(payload)
+            if not n_ctx:
+                raise ValueError("/props payload has no n_ctx")
+            slots_total = self._extract_slots_total_from_payload(payload)
+            updated = self._update_runtime_context(
+                context_tokens=n_ctx,
+                source="server_props",
+                generation=expected_generation,
+                slots_total=slots_total,
+            )
+            if updated:
+                logger.info(
+                    "[ProcessManager] Runtime context from /props: n_ctx=%s total_slots=%s "
+                    "(generation=%s)",
+                    n_ctx,
+                    slots_total,
+                    expected_generation,
+                )
+            return updated
+        except Exception as exc:
+            logger.debug("[ProcessManager] /props runtime context unavailable: %s", exc)
+            fallback = int(fallback_context_tokens or 0)
+            current = self._runtime_context
+            if fallback > 0 and (
+                current.generation != expected_generation or current.source == "none"
+            ):
+                self._update_runtime_context(
+                    context_tokens=fallback,
+                    source="process_args",
+                    generation=expected_generation,
+                )
+            return False
 
     def _set_server_state(self, new_state: ServerState, message: str = ""):
         self._server_state = new_state
@@ -443,6 +673,8 @@ class ProcessManager(QObject):
                     pass
                 self._llama_log_file = None
 
+            self._reset_runtime_context()
+
             # 2. Check for orphaned llama-server.exe processes
             try:
                 s_info, s_flags = _get_win32_hidden_process_flags()
@@ -591,7 +823,13 @@ class ProcessManager(QObject):
                 return payload
         return None
 
-    def _wait_slot_idle(self, port: int, slot_id: int = 0, timeout_s: float = 1.5) -> bool:
+    def _wait_slot_idle(
+        self,
+        port: int,
+        slot_id: int = 0,
+        timeout_s: float = 1.5,
+        generation: Optional[int] = None,
+    ) -> bool:
         """
         Polls GET /slots outside _process_lock until the target slot is idle.
         Returns False only if the llama-server process has already exited.
@@ -599,6 +837,11 @@ class ProcessManager(QObject):
         """
         url = f"http://127.0.0.1:{port}/slots"
         deadline = time.monotonic() + max(0.0, float(timeout_s))
+        expected_generation = (
+            int(self._process_generation)
+            if generation is None
+            else int(generation)
+        )
 
         while True:
             proc = getattr(self, "_llama_process", None)
@@ -624,6 +867,11 @@ class ProcessManager(QObject):
                     slot_obj is not None
                     and (slot_obj.get("is_processing") is True or slot_obj.get("state") == 1)
                 )
+                if expected_generation == self._process_generation:
+                    self._update_runtime_context_from_slots(
+                        payload,
+                        expected_generation,
+                    )
                 if not is_busy:
                     return True
 
@@ -690,6 +938,7 @@ class ProcessManager(QObject):
             port=int(port),
             slot_id=0,
             timeout_s=max(0.0, float(idle_timeout_s)),
+            generation=self._process_generation,
         ):
             return False
 
@@ -1185,6 +1434,7 @@ class ProcessManager(QObject):
                 if hasattr(self, "lm_client") and self.lm_client:
                     self.lm_client._current_running_ngl = None
                     self.lm_client._current_total_layers = None
+                self._reset_runtime_context()
                 self._set_server_state(ServerState.ERROR, err_msg)
                 self.last_error = err_msg
                 self.lms_status_changed.emit(False, err_msg)
@@ -1528,6 +1778,9 @@ class ProcessManager(QObject):
                 self._set_server_state(ServerState.STOPPED, msg)
                 self._safe_emit("lms_status_changed", False, msg)
                 return False
+
+            # New launch invalidates process-scoped evidence from the previous generation.
+            self._reset_runtime_context()
 
             # Kill existing instance if running
             self._kill_llama_server_instance(preserve_kv_slot=not skip_kv_restore)
@@ -1931,6 +2184,11 @@ class ProcessManager(QObject):
                         startupinfo=startupinfo,
                         creationflags=flags
                     )
+                    process_generation = self._register_llama_process(
+                        self._llama_process,
+                        self._llama_log_file,
+                        context_tokens=int(effective_ctx),
+                    )
                     assigned = Win32JobManager.get_instance().assign_process(self._llama_process)
                     if assigned:
                         logger.info("[ProcessManager] Процесс llama-server привязан к Windows Job Object (KILL_ON_JOB_CLOSE).")
@@ -1946,7 +2204,11 @@ class ProcessManager(QObject):
                     return False
 
                 # 10. Background stream reader for stdout
-                def _stream_llama_stdout(proc: subprocess.Popen, file_handle: Any):
+                def _stream_llama_stdout(
+                    proc: subprocess.Popen,
+                    file_handle: Any,
+                    generation: Optional[int] = None,
+                ):
                     llama_logger = logging.getLogger("NeonRoute.LlamaServer")
                     try:
                         for raw_line in iter(proc.stdout.readline, ''):
@@ -1971,6 +2233,8 @@ class ProcessManager(QObject):
                         if rc is not None and self._server_state in (ServerState.READY, ServerState.STARTING):
                             if self._llama_process is proc:
                                 self._llama_process = None
+                                if generation is None or int(generation) == self._process_generation:
+                                    self._reset_runtime_context()
                             if rc != 0:
                                 detail_msg, is_oom = self._extract_llama_startup_error()
                                 self.is_oom_failure = is_oom
@@ -1982,7 +2246,7 @@ class ProcessManager(QObject):
 
                 threading.Thread(
                     target=_stream_llama_stdout,
-                    args=(self._llama_process, self._llama_log_file),
+                    args=(self._llama_process, self._llama_log_file, process_generation),
                     daemon=True
                 ).start()
 
@@ -2009,6 +2273,12 @@ class ProcessManager(QObject):
                     self._current_running_mtp_draft_path = str(mtp_draft_path) if (mtp_active and mtp_draft_path) else None
                     self._current_running_port = int(port)
                     self.last_error = None
+                    self._query_runtime_context_from_props(
+                        host=host,
+                        port=port,
+                        generation=process_generation,
+                        fallback_context_tokens=int(effective_ctx),
+                    )
 
                     # Попытка восстановления сохраненного KV-слота после выгрузки под Forge
                     resolved_p = ServerConfigResolver.resolve_model_path(model_path) or Path(model_path)
@@ -2193,6 +2463,7 @@ class ProcessManager(QObject):
         threading.Thread(target=self._run_lms_stop, daemon=True).start()
 
     def _run_lms_stop(self):
+        self._reset_runtime_context()
         if self.has_headless_server() or self._llama_process is not None:
             logger.info("Stopping headless llama-server...")
             self._kill_llama_server_instance(for_forge_eviction=False)
@@ -2543,6 +2814,15 @@ class ProcessManager(QObject):
                 creationflags=s_flags
             )
             if res.returncode == 0:
+                self._process_generation += 1
+                self._current_running_pid = None
+                self._current_running_started_at = time.time()
+                self._runtime_context = RuntimeContextEvidence(
+                    context_tokens=int(target_context),
+                    source="cli_load",
+                    generation=int(self._process_generation),
+                    slots_total=None,
+                )
                 self.action_completed.emit("lms_load", True, f"Модель {model_key} загружена.")
             else:
                 self.action_completed.emit("lms_load", False, res.stderr.strip()[:80])

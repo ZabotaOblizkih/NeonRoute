@@ -138,8 +138,8 @@ FORGE_AD_NO_HUGGINGFACE = True
 DEFAULT_THINKING_MODE = "auto"
 THINKING_MODEL_KEYWORDS = ("r1", "qwq", "qwen3", "gemma-4", "gemma4", "think", "reasoning")
 
-# Native Assistant tool calling is opt-in. Keep disabled by default.
-ASSISTANT_TOOLS_ENABLED = False
+# Native Assistant tool calling is enabled by default.
+ASSISTANT_TOOLS_ENABLED = True
 WEB_SEARCH_TIMEOUT_SECONDS = 6.0
 WEB_SEARCH_MAX_RESULTS = 5
 
@@ -199,7 +199,7 @@ DEFAULT_SD_SETTINGS = {
 
 # Application UI Strings & Metadata
 APP_NAME = "NeonRoute"
-APP_VERSION = "1.0.1.3-beta"
+APP_VERSION = "1.0.1.4-beta"
 CODE_APP_VERSION = APP_VERSION  # Версия непосредственно файла config.py до наложения манифеста
 APP_TAGLINE = "Local AI Orchestrator • 8GB VRAM Optimized"
 

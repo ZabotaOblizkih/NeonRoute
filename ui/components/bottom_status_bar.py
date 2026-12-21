@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QAbstractAnimation, QEvent, QPoint, QRectF, QSize, Qt, pyqtSignal
@@ -54,10 +55,13 @@ from qfluentwidgets.components.widgets.flyout import PullUpFlyoutAnimationManage
 
 from services.service_state import ServiceStateStore
 from services.telemetry import (
+    CacheState,
+    ContextSnapshot,
     HardwareSnapshot,
     ServiceStateSnapshot,
     TelemetrySnapshot,
     context_usage_segments,
+    model_ids_match,
 )
 from services.telemetry_store import TelemetryStore
 from ui.common.tool_icons import get_tool_icon, get_tool_qicon
@@ -327,6 +331,7 @@ def _fmt_cache_source(source: str) -> str:
         "server_usage": "данные сервера",
         "estimate": "оценка",
         "none": "нет данных",
+        "pending": "ожидание ответа",
     }.get(str(source or "none"), str(source or "—"))
 
 
@@ -336,6 +341,7 @@ def _fmt_context_source(source: str) -> str:
         "server_usage": "данные сервера",
         "estimate": "оценка",
         "none": "нет данных",
+        "pending": "ожидание ответа",
     }.get(raw)
     return f"{label} ({raw})" if label else raw
 
@@ -352,6 +358,71 @@ def _fmt_limit_source(source: str) -> str:
         "model_default": "значение модели",
     }.get(raw)
     return f"{label} ({raw})" if label else "неизвестно"
+
+
+def _metric_identity(
+    cache: Optional[CacheState],
+    context: Optional[ContextSnapshot],
+) -> Dict[str, Any]:
+    """Resolve visible model/backend identity without inventing missing fields.
+
+    Cache telemetry is authoritative while it is present; a context-only
+    snapshot is still useful after cache invalidation or before the first
+    streaming chunk.  Mismatch provenance from either source is preserved.
+    """
+    cache_model = str(cache.model_id or "").strip() if cache is not None else ""
+    context_model = str(context.model_id or "").strip() if context is not None else ""
+    model_id = cache_model or context_model
+
+    cache_backend = str(cache.backend_kind or "").strip() if cache is not None else ""
+    context_backend = str(context.backend_kind or "").strip() if context is not None else ""
+    backend_kind = (
+        cache_backend
+        if cache_backend and cache_backend != "unknown"
+        else context_backend
+    )
+    if not backend_kind:
+        backend_kind = "unknown"
+
+    requested_model_id = (
+        str(cache.requested_model_id or "") if cache is not None else ""
+    )
+    if not requested_model_id and context is not None:
+        requested_model_id = str(context.requested_model_id or "")
+    server_model_id = (
+        str(cache.server_model_id or "") if cache is not None else ""
+    )
+    if not server_model_id and context is not None:
+        server_model_id = str(context.server_model_id or "")
+
+    model_mismatch = bool(
+        (cache is not None and cache.model_mismatch)
+        or (context is not None and context.model_mismatch)
+    )
+    if (
+        not model_mismatch
+        and requested_model_id
+        and server_model_id
+        and not model_ids_match(server_model_id, requested_model_id)
+    ):
+        model_mismatch = True
+    if (
+        not model_mismatch
+        and server_model_id
+        and model_id
+        and not model_ids_match(server_model_id, model_id)
+    ):
+        model_mismatch = True
+        if not requested_model_id:
+            requested_model_id = model_id
+
+    return {
+        "model_id": model_id,
+        "backend_kind": backend_kind,
+        "requested_model_id": requested_model_id,
+        "server_model_id": server_model_id,
+        "model_mismatch": model_mismatch,
+    }
 
 
 class HardwareChip(QFrame):
@@ -1734,43 +1805,190 @@ class BottomStatusBar(QWidget):
             "инструментов показываются только при наличии продюсера; без него «—»."
         )
 
-        # Tokens and KV cache.
-        cache_hit = (
-            f"{cache.hit_rate * 100.0:.0f}%"
-            if cache is not None and cache.source == "server_usage" and cache.hit_rate is not None
-            else "—"
+        # Tokens and KV/prompt cache.
+        identity = _metric_identity(cache, context)
+        is_cloud_cache = identity["backend_kind"] == "cloud"
+        cache_pending = bool(
+            cache is not None
+            and (cache.pending or cache.source == "pending")
         )
-        tokens_badge = f"Кэш {cache_hit}"
+        cache_known = bool(
+            cache is not None
+            and cache.known
+            and cache.source == "server_usage"
+            and not cache_pending
+            and cache.hit_rate is not None
+        )
+        if cache_pending:
+            cache_hit = "…"
+        elif cache_known:
+            cache_hit = f"{cache.hit_rate * 100.0:.0f}%"
+        else:
+            cache_hit = "—"
+        cache_label = "Prompt cache" if is_cloud_cache else "Кэш"
+        tokens_badge = f"{cache_label} {cache_hit}"
+
+        session_cached_known = bool(
+            getattr(metrics, "total_cached_tokens_known", False)
+        )
+        session_cached_value = max(0, int(metrics.total_cached_tokens or 0))
+        session_cached_source = str(
+            getattr(metrics, "total_cached_tokens_source", "none") or "none"
+        )
+        if session_cached_known:
+            session_cached_text = _fmt_int(session_cached_value)
+        else:
+            session_cached_text = "—"
+
+        last_cache_row_label = (
+            "Prompt cache последнего хода"
+            if is_cloud_cache
+            else "Кэш последнего хода"
+        )
         token_rows = [
             ("Prompt (сессия)", _fmt_int(metrics.total_prompt_tokens)),
             ("Completion (сессия)", _fmt_int(metrics.total_completion_tokens)),
-            ("Cached (сессия)", _fmt_int(metrics.total_cached_tokens)),
-            ("Кэш последнего хода", cache_hit),
+            ("Cached (сессия)", session_cached_text),
+            (last_cache_row_label, cache_hit),
             ("Токенов всего", _fmt_int(metrics.total_tokens)),
         ]
-        cache_source_text = _fmt_cache_source(cache.source if cache is not None else "none")
+
+        cache_reason = (
+            str(cache.reason or "").strip() if cache is not None else ""
+        )
+        if cache_pending:
+            cache_state_text = (
+                "Состояние: pending (ожидание ответа сервера; "
+                "попадание ещё неизвестно)."
+            )
+        elif cache_known:
+            cache_state_text = (
+                "Состояние: server_usage (попадание подтверждено сервером)."
+            )
+        elif cache is not None:
+            cache_state_text = (
+                "Состояние: known=False (данные попадания не подтверждены)."
+            )
+        else:
+            cache_state_text = "Состояние: данных нет."
+        if is_cloud_cache:
+            cache_scope_text = (
+                "Тип: облачный prompt cache (не локальный KV-кэш)."
+            )
+        elif identity["backend_kind"] != "unknown":
+            cache_scope_text = "Тип: локальный KV/prefix cache."
+        else:
+            cache_scope_text = "Тип: не определён."
         tokens_detail = (
-            f"Источник кэша: {cache_source_text}; "
+            f"Источник кэша: {_fmt_cache_source(cache.source if cache is not None else 'none')}; "
+            f"{cache_scope_text} {cache_state_text} "
             "Отсутствие cache usage у бэкенда показывается как «—», а не 0%."
         )
+        if cache_reason:
+            tokens_detail += f" Причина: {cache_reason}."
+        tokens_detail += (
+            f" Сессионный Cached: known={session_cached_known}, "
+            f"source={session_cached_source}."
+        )
+        if identity["model_mismatch"]:
+            requested = (
+                identity["requested_model_id"]
+                or identity["model_id"]
+                or "—"
+            )
+            server = identity["server_model_id"] or "—"
+            tokens_detail += (
+                " Расхождение модели: model_mismatch=True; "
+                f"запрошена {requested}, сервер вернул {server}."
+            )
+
+        if is_cloud_cache:
+            tokens_title = "Токены и prompt cache"
+            tokens_tooltip_base = (
+                "Токены prompt/completion и попадание в облачный prompt cache "
+                "(не локальный KV-кэш)"
+            )
+        else:
+            tokens_title = "Токены и KV-кэш"
+            tokens_tooltip_base = (
+                "Токены prompt/completion и попадание в KV-кэш"
+            )
+
+        subtitle_parts = [
+            identity["model_id"] or "—",
+            identity["backend_kind"] or "—",
+        ]
+        if identity["model_mismatch"]:
+            requested = (
+                identity["requested_model_id"]
+                or identity["model_id"]
+                or "—"
+            )
+            server = identity["server_model_id"] or "—"
+            subtitle_parts.append(
+                f"запрошена {requested} · сервер {server}"
+            )
+        tokens_subtitle = " · ".join(subtitle_parts)
+
+        token_tooltip_parts = [tokens_tooltip_base, cache_state_text]
+        if not session_cached_known:
+            token_tooltip_parts.append(
+                "сессионный Cached не подтверждён полностью "
+                f"(source={session_cached_source})"
+            )
+        if cache_reason:
+            token_tooltip_parts.append(f"причина: {cache_reason}")
+        if identity["model_mismatch"]:
+            requested = (
+                identity["requested_model_id"]
+                or identity["model_id"]
+                or "—"
+            )
+            server = identity["server_model_id"] or "—"
+            token_tooltip_parts.append(
+                "модель не совпадает: "
+                f"запрошена {requested}, сервер вернул {server}"
+            )
+
         tokens_payload = {
             "badge": tokens_badge,
             "compact_badge": tokens_badge,
             "ring_visible": False,
             "ring_percent": None,
-            "title": "Токены и KV-кэш",
-            "subtitle": (
-                f"{cache.model_id if cache is not None else '—'} · "
-                f"{cache.backend_kind if cache is not None else '—'}"
-            ),
+            "title": tokens_title,
+            "subtitle": tokens_subtitle,
             "rows": token_rows,
             "footer": "",
-            "tooltip": "Токены prompt/completion и попадание в KV-кэш",
+            "tooltip": "; ".join(token_tooltip_parts),
         }
 
         # Context.
-        context_usage = context_usage_segments(context)
-        if context is None or context.limit_tokens <= 0:
+        configured_limit = (
+            max(0, int(context.limit_tokens))
+            if context is not None
+            else 0
+        )
+        runtime_limit = (
+            int(context.runtime_limit_tokens)
+            if context is not None
+            and context.runtime_limit_tokens is not None
+            and context.runtime_limit_tokens > 0
+            else 0
+        )
+        # The loaded runtime can exceed the configured target (for example
+        # after reusing a larger slot).  Percent/free/ring must use the actual
+        # capacity, otherwise the UI shows false 0 free and a ring that does
+        # not match the reported usage.
+        effective_limit = max(configured_limit, runtime_limit)
+        usage_context = context
+        if (
+            context is not None
+            and effective_limit > 0
+            and effective_limit != configured_limit
+        ):
+            usage_context = replace(context, limit_tokens=effective_limit)
+        context_usage = context_usage_segments(usage_context)
+        if context is None or effective_limit <= 0:
             context_badge = "—"
             context_compact_badge = "—"
             ring_percent = None
@@ -1791,7 +2009,10 @@ class BottomStatusBar(QWidget):
             )
             context_tooltip = "Текущий контекст: нет данных"
         else:
-            pct = context.percent_used
+            pct = (
+                max(0, int(context.used_tokens))
+                / float(effective_limit)
+            ) * 100.0
             pct_text = f"{pct:.0f}%" if pct is not None else "—"
             ring_percent = (
                 max(0.0, min(100.0, float(pct)))
@@ -1799,23 +2020,41 @@ class BottomStatusBar(QWidget):
                 else None
             )
             context_badge = (
-                f"{pct_text} · {_fmt_k(context.used_tokens)}/{_fmt_k(context.limit_tokens)}"
+                f"{pct_text} · {_fmt_k(context.used_tokens)}/{_fmt_k(effective_limit)}"
             )
             context_compact_badge = pct_text
-            runtime = context.runtime_limit_tokens
-            has_runtime = runtime is not None and runtime > 0
-            mismatch = context.has_limit_mismatch
+            has_runtime = runtime_limit > 0
+            mismatch = bool(
+                has_runtime
+                and configured_limit > 0
+                and runtime_limit != configured_limit
+            )
             runtime_text = (
-                f"{_fmt_int(runtime)} ток. ({_fmt_k(runtime)})" if has_runtime else "—"
+                f"{_fmt_int(runtime_limit)} ток. ({_fmt_k(runtime_limit)})"
+                if has_runtime
+                else "—"
             )
             if has_runtime:
                 if mismatch:
                     runtime_text += " ≠ лимит настройки"
-                else:
+                elif configured_limit > 0:
                     runtime_text += " (= лимит настройки)"
-            free_tokens = context.free_tokens
+                else:
+                    runtime_text += " (лимит настройки не задан)"
+            free_tokens = max(
+                0,
+                effective_limit
+                - max(0, int(context.used_tokens))
+                - max(0, int(context.reserved_output_tokens)),
+            )
+            configured_limit_text = (
+                f"{_fmt_int(configured_limit)} ток. "
+                f"({_fmt_k(configured_limit)})"
+                if configured_limit > 0
+                else "—"
+            )
             context_rows = [
-                ("Лимит", f"{_fmt_int(context.limit_tokens)} ток. ({_fmt_k(context.limit_tokens)})"),
+                ("Лимит", configured_limit_text),
                 ("Загружено у модели", runtime_text),
                 ("Использовано", f"{_fmt_int(context.used_tokens)} ток. ({pct_text})"),
                 ("Резерв ответа", f"{_fmt_int(context.reserved_output_tokens)} ток."),
@@ -1828,10 +2067,36 @@ class BottomStatusBar(QWidget):
                 "Свободно = лимит − использовано − резерв.",
                 "System/History — оценка (estimate); tools/RAG отдельно бэкендом не отдаются.",
             ]
+            if has_runtime and runtime_limit > configured_limit:
+                configured_note = (
+                    _fmt_int(configured_limit)
+                    if configured_limit > 0
+                    else "не задан"
+                )
+                footer_parts.append(
+                    "Процент, кольцо и свободно рассчитаны от загруженного "
+                    f"лимита ({_fmt_int(runtime_limit)}), а не от лимита "
+                    f"настройки ({configured_note})."
+                )
+            estimate_normalized = bool(
+                context.source == "server_usage"
+                and context.breakdown_source == "estimate"
+                and int(context.used_tokens or 0) > 0
+                and (
+                    int(context.system_tokens or 0) > 0
+                    or int(context.history_tokens or 0) > 0
+                )
+            )
+            if estimate_normalized:
+                footer_parts.append(
+                    "Доли System/History (estimate) нормализованы под "
+                    "серверный used_tokens; это не отдельные серверные "
+                    "измерения."
+                )
             if mismatch:
                 footer_parts.append(
-                    f"Лимит настройки ({_fmt_int(context.limit_tokens)}) ≠ "
-                    f"загруженному контексту ({_fmt_int(runtime)})."
+                    f"Лимит настройки ({_fmt_int(configured_limit)}) ≠ "
+                    f"загруженному контексту ({_fmt_int(runtime_limit)})."
                 )
             context_detail = (
                 f"Источник лимита: {_fmt_limit_source(context.limit_source)}; "
@@ -1843,16 +2108,28 @@ class BottomStatusBar(QWidget):
             )
             tooltip_parts = [
                 "Текущий контекст",
-                f"лимит {_fmt_int(context.limit_tokens)} ток.",
+                f"лимит {_fmt_int(effective_limit)} ток.",
                 f"использовано {_fmt_int(context.used_tokens)} ток.",
                 f"резерв ответа {_fmt_int(context.reserved_output_tokens)} ток.",
                 f"свободно с учётом резерва {_fmt_int(free_tokens)} ток.",
             ]
             if has_runtime:
-                runtime_tip = f"загружено у модели: {_fmt_int(runtime)} ток."
+                runtime_tip = (
+                    f"загружено у модели: {_fmt_int(runtime_limit)} ток."
+                )
                 if mismatch:
                     runtime_tip += " (отличается от лимита настройки)"
                 tooltip_parts.append(runtime_tip)
+            if has_runtime and runtime_limit > configured_limit:
+                tooltip_parts.append(
+                    "процент и свободно рассчитаны от загруженного лимита "
+                    f"{_fmt_int(runtime_limit)} ток."
+                )
+            if estimate_normalized:
+                tooltip_parts.append(
+                    "доли System/History нормализованы под серверный "
+                    "used_tokens"
+                )
             context_tooltip = "; ".join(tooltip_parts)
         context_payload = {
             "badge": context_badge,
@@ -1887,15 +2164,44 @@ class BottomStatusBar(QWidget):
         """Stable state signature used to suppress repeated metric-detail INFO lines."""
         cache = snapshot.cache
         context = snapshot.context
+        metrics = snapshot.session
         context_limit = int(context.limit_tokens) if context is not None else 0
+        context_runtime_limit = (
+            int(context.runtime_limit_tokens or 0)
+            if context is not None
+            else 0
+        )
+        context_source = str(context.source) if context is not None else ""
+        identity = _metric_identity(cache, context)
+        cache_pending = bool(
+            cache is not None
+            and (cache.pending or cache.source == "pending")
+        )
         return (
             str(snapshot.session_id or ""),
-            str(cache.model_id) if cache is not None else "",
-            str(cache.backend_kind) if cache is not None else "",
+            str(identity["model_id"] or ""),
+            str(identity["backend_kind"] or ""),
             context_limit,
             str(cache.source) if cache is not None else "",
             str(context.limit_source) if context is not None else "",
             bool(context is not None and context_limit > 0),
+            bool(identity["model_mismatch"]),
+            str(identity["requested_model_id"] or ""),
+            str(identity["server_model_id"] or ""),
+            cache_pending,
+            bool(cache.known) if cache is not None else False,
+            str(cache.reason or "") if cache is not None else "",
+            bool(getattr(metrics, "total_cached_tokens_known", False)),
+            str(
+                getattr(metrics, "total_cached_tokens_source", "") or ""
+            ),
+            context_runtime_limit,
+            max(context_limit, context_runtime_limit),
+            context_source,
+            bool(
+                context is not None
+                and (context.pending or context.source == "pending")
+            ),
         )
 
     def _log_metric_details(self, snapshot: TelemetrySnapshot, details: Dict[str, str]) -> None:
@@ -1912,10 +2218,55 @@ class BottomStatusBar(QWidget):
             self._metric_detail_last_debug_revision = revision
             # An empty startup state is not a lifecycle event; keep it at DEBUG.
             if any(signature):
+                (
+                    session_id,
+                    model_id,
+                    backend_kind,
+                    context_limit,
+                    cache_source,
+                    limit_source,
+                    has_context,
+                    model_mismatch,
+                    requested_model,
+                    server_model,
+                    cache_pending,
+                    cache_known,
+                    cache_reason,
+                    session_cached_known,
+                    session_cached_source,
+                    context_runtime_limit,
+                    effective_context_limit,
+                    context_source,
+                    context_pending,
+                ) = signature
                 logger.info(
                     "[StatusMetricDetail] session=%s model=%s backend=%s context_limit=%s "
-                    "cache_source=%s limit_source=%s has_context=%s revision=%s %s",
-                    *signature,
+                    "cache_source=%s limit_source=%s has_context=%s "
+                    "model_mismatch=%s requested_model=%s server_model=%s "
+                    "cache_pending=%s cache_known=%s cache_reason=%s "
+                    "session_cached_known=%s session_cached_source=%s "
+                    "context_runtime_limit=%s effective_context_limit=%s "
+                    "context_source=%s context_pending=%s "
+                    "revision=%s %s",
+                    session_id,
+                    model_id,
+                    backend_kind,
+                    context_limit,
+                    cache_source,
+                    limit_source,
+                    has_context,
+                    model_mismatch,
+                    requested_model,
+                    server_model,
+                    cache_pending,
+                    cache_known,
+                    cache_reason,
+                    session_cached_known,
+                    session_cached_source,
+                    context_runtime_limit,
+                    effective_context_limit,
+                    context_source,
+                    context_pending,
                     revision,
                     digest,
                 )

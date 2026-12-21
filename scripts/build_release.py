@@ -68,6 +68,7 @@ IMPORT_TO_PYPI: Dict[str, str] = {
     "pywintypes": "pywin32",
     "send2trash": "send2trash",
     "json_repair": "json-repair",
+    "orjson": "orjson",
     "fastembed": "fastembed",
     "lancedb": "lancedb",
     "numpy": "numpy",
@@ -98,6 +99,7 @@ OPTIONAL_MODULES: Set[str] = {
     "accelerate",
     "conftest",
     "sip",
+    "orjson",
 }
 
 INTERNAL_PROJECT_MODULES: Set[str] = {

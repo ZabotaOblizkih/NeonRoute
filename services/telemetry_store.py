@@ -52,6 +52,7 @@ class TelemetryStore(QObject):
         self._context_cache: Dict[str, ContextSnapshot] = {}
         self._cache_by_key: Dict[Tuple[str, str, str], CacheState] = {}
         self._cache: Optional[CacheState] = None
+        self._runtime_process_generation: Optional[int] = None
         self._service_store = service_state_store or ServiceStateStore(parent=self)
         self._services = self._service_store.snapshots()
         self._service_store.snapshot_changed.connect(self._on_service_snapshot_changed)
@@ -65,6 +66,99 @@ class TelemetryStore(QObject):
     def revision(self) -> int:
         with self._lock:
             return self._revision
+
+    @staticmethod
+    def _coerce_generation(value: Any) -> Optional[int]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    @classmethod
+    def _turn_generation(cls, turn: TurnMetrics) -> Optional[int]:
+        generation = cls._coerce_generation(turn.process_generation)
+        if generation is None and turn.context is not None:
+            generation = cls._coerce_generation(turn.context.process_generation)
+        if generation is None and turn.cache is not None:
+            generation = cls._coerce_generation(turn.cache.process_generation)
+        return generation
+
+    def _context_generation_matches(self, context: ContextSnapshot) -> bool:
+        current = self._runtime_process_generation
+        context_generation = self._coerce_generation(context.process_generation)
+        if current is None or context_generation is None:
+            return True
+        return int(context_generation) == int(current)
+
+    def _drop_runtime_facts_for_generation_locked(
+        self,
+        generation: Optional[int],
+    ) -> None:
+        """Drop process-scoped runtime evidence when the generation changes."""
+        next_generation = self._coerce_generation(generation)
+        if next_generation is None:
+            return
+        current = self._runtime_process_generation
+        if current is not None and int(current) == int(next_generation):
+            return
+        # Cache hit rates belong to one server process/generation.
+        self._cache = None
+        self._cache_by_key.clear()
+        for sid, context in list(self._context_cache.items()):
+            ctx_generation = self._coerce_generation(
+                getattr(context, "process_generation", None)
+            )
+            if (
+                ctx_generation is not None
+                and int(ctx_generation) != int(next_generation)
+            ):
+                self._context_cache.pop(sid, None)
+        if self._context is not None:
+            ctx_generation = self._coerce_generation(
+                getattr(self._context, "process_generation", None)
+            )
+            if (
+                ctx_generation is not None
+                and int(ctx_generation) != int(next_generation)
+            ):
+                self._context = None
+        session_metrics = self._session_metrics
+        session_updates: Dict[str, Any] = {}
+        last_context = session_metrics.last_context
+        last_context_generation = (
+            self._coerce_generation(last_context.process_generation)
+            if last_context is not None
+            else None
+        )
+        if (
+            last_context_generation is not None
+            and int(last_context_generation) != int(next_generation)
+        ):
+            session_updates["last_context"] = None
+        last_turn = session_metrics.last_turn
+        if last_turn is not None:
+            turn_updates: Dict[str, Any] = {}
+            if last_turn.cache is not None:
+                # Cache hit rates are process-scoped even when old metrics
+                # predate process_generation provenance.
+                turn_updates["cache"] = None
+            if last_turn.context is not None:
+                turn_context_generation = self._coerce_generation(
+                    last_turn.context.process_generation
+                )
+                if (
+                    turn_context_generation is not None
+                    and int(turn_context_generation) != int(next_generation)
+                ):
+                    turn_updates["context"] = None
+            if turn_updates:
+                session_updates["last_turn"] = replace(last_turn, **turn_updates)
+        if session_updates:
+            self._session_metrics = replace(session_metrics, **session_updates)
+            self._last_turn = self._session_metrics.last_turn
+        self._runtime_process_generation = next_generation
 
     # ------------------------------------------------------------------
     # Hardware
@@ -117,7 +211,7 @@ class TelemetryStore(QObject):
         sid = self._session_id
         if not sid:
             return
-        if self._context is not None:
+        if self._context is not None and not self._context.pending:
             self._context_cache[sid] = self._context
         else:
             self._context_cache.pop(sid, None)
@@ -179,6 +273,8 @@ class TelemetryStore(QObject):
         session_model: str = "",
     ) -> bool:
         if not isinstance(context, ContextSnapshot):
+            return False
+        if context.pending:
             return False
         effective_sid = str(session_id or "").strip()
         if effective_sid and context.session_id and str(context.session_id) != effective_sid:
@@ -265,6 +361,7 @@ class TelemetryStore(QObject):
                 metrics,
                 session_model=session_model,
             )
+            and self._context_generation_matches(candidate)
         ]
         if not valid:
             if session_id:
@@ -306,6 +403,16 @@ class TelemetryStore(QObject):
                 metrics,
                 session_id,
             )
+            if (
+                context is None
+                and metrics.last_turn is not None
+                and metrics.last_turn.context is not None
+                and not self._context_generation_matches(metrics.last_turn.context)
+            ):
+                metrics = replace(
+                    metrics,
+                    last_turn=replace(metrics.last_turn, context=None),
+                )
             if context is not metrics.last_context:
                 metrics = replace(metrics, last_context=context)
             self._session_metrics = metrics
@@ -343,19 +450,27 @@ class TelemetryStore(QObject):
             if not active:
                 # The user switched chats while a background task was finishing; persist only.
                 return updated
+            self._drop_runtime_facts_for_generation_locked(
+                self._turn_generation(turn)
+            )
             if updated is not None:
                 metrics = updated
             else:
                 metrics = self._session_metrics.add_turn(turn)
             session_model = self._active_session_model or str(turn.model_id or "").strip()
             context = metrics.last_context
-            if context is not None and not self._context_matches_provenance(
-                context,
-                self._session_id,
-                metrics,
-                session_model=session_model,
-            ):
-                context = None
+            if context is not None:
+                if (
+                    context.pending
+                    or not self._context_generation_matches(context)
+                    or not self._context_matches_provenance(
+                        context,
+                        self._session_id,
+                        metrics,
+                        session_model=session_model,
+                    )
+                ):
+                    context = None
             if context is None and metrics.last_turn is not None and metrics.last_turn.context is not None:
                 metrics = replace(
                     metrics,
@@ -372,14 +487,110 @@ class TelemetryStore(QObject):
                     self._context_cache[self._session_id] = context
                 else:
                     self._context_cache.pop(self._session_id, None)
-            if turn.cache is not None and turn.cache.session_id == self._session_id:
+            if (
+                turn.cache is not None
+                and not turn.cache.pending
+                and turn.cache.session_id == self._session_id
+            ):
                 self._cache_by_key[turn.cache.key] = turn.cache
                 self._cache = turn.cache
         self._publish()
         return updated
 
+    def begin_request(
+        self,
+        session_id: Optional[str] = None,
+        turn_id: str = "",
+        request_id: str = "",
+        configured_limit: int = 0,
+        limit_source: str = "unknown",
+        model_id: str = "",
+        requested_model_id: str = "",
+        backend_kind: str = "unknown",
+        process_generation: Optional[int] = None,
+        runtime_context_source: str = "none",
+        runtime_limit_tokens: Optional[int] = None,
+        reserved_output_tokens: int = 0,
+    ) -> TelemetrySnapshot:
+        """Publish a live pending snapshot while awaiting the backend response."""
+        sid = str(session_id or self._session_id or "").strip() or None
+        if self._session_id and sid and str(sid) != str(self._session_id):
+            logger.warning(
+                "[TelemetryStore] Ignored pending request for another session: active=%s request=%s",
+                self._session_id,
+                sid,
+            )
+            return self.snapshot()
+
+        generation = self._coerce_generation(process_generation)
+        if generation is None:
+            generation = self._runtime_process_generation
+        now = time.time()
+        requested = str(requested_model_id or "")
+        context = ContextSnapshot(
+            session_id=sid,
+            turn_id=str(turn_id or ""),
+            request_id=str(request_id or ""),
+            limit_tokens=max(0, int(configured_limit or 0)),
+            limit_source=str(limit_source or "unknown"),
+            runtime_limit_tokens=runtime_limit_tokens,
+            used_tokens=0,
+            reserved_output_tokens=max(0, int(reserved_output_tokens or 0)),
+            source="pending",
+            breakdown_source="pending",
+            captured_at=now,
+            model_id=str(model_id or ""),
+            requested_model_id=requested,
+            backend_kind=str(backend_kind or "unknown"),
+            process_generation=generation,
+            runtime_context_source=str(runtime_context_source or "none"),
+            pending=True,
+        )
+        cache = CacheState(
+            session_id=sid or "",
+            model_id=str(model_id or ""),
+            backend_kind=str(backend_kind or "unknown"),
+            source="pending",
+            reason="awaiting_response",
+            updated_at=now,
+            known=False,
+            pending=True,
+            requested_model_id=requested,
+            process_generation=generation,
+            runtime_context_source=str(runtime_context_source or "none"),
+        )
+        with self._lock:
+            self._drop_runtime_facts_for_generation_locked(generation)
+            if self._session_id is None and sid:
+                self._session_id = sid
+                if not self._session_metrics.session_id:
+                    self._session_metrics = replace(
+                        self._session_metrics,
+                        session_id=sid,
+                    )
+                if not self._active_session_model and model_id:
+                    self._active_session_model = str(model_id)
+            self._context = context
+            self._cache = cache
+            if sid:
+                self._context_cache.pop(sid, None)
+        self._publish()
+        return self.snapshot()
+
+    def mark_request_pending(self, *args: Any, **kwargs: Any) -> TelemetrySnapshot:
+        """Alias for begin_request()."""
+        return self.begin_request(*args, **kwargs)
+
+    def start_request(self, *args: Any, **kwargs: Any) -> TelemetrySnapshot:
+        """Alias for begin_request()."""
+        return self.begin_request(*args, **kwargs)
+
     def set_context(self, context: Optional[ContextSnapshot]) -> None:
         with self._lock:
+            if context is not None:
+                self._drop_runtime_facts_for_generation_locked(
+                    context.process_generation
+                )
             if (
                 context is not None
                 and self._session_id
@@ -395,7 +606,9 @@ class TelemetryStore(QObject):
             self._context = context
             if self._session_id:
                 if context is not None:
-                    if (
+                    if context.pending:
+                        self._context_cache.pop(self._session_id, None)
+                    elif (
                         not context.session_id
                         or str(context.session_id) == self._session_id
                     ):

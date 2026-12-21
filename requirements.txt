@@ -27,6 +27,7 @@ pynvml>=11.5.0
 requests>=2.31.0
 urllib3>=1.26.0
 json-repair>=0.25.0
+orjson>=3.9.0
 py7zr>=0.20.0
 
 # 4. Mobile Companion Server (Autonomous API & SSE Streaming)

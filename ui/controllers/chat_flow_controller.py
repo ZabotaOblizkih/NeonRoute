@@ -2133,6 +2133,27 @@ class ChatFlowControllerMixin:
 
         # 1. Если пользователь был у дна: плавно/детерминированно прижимать чат ко дну
         if getattr(self, "_is_at_bottom", True):
+            now = time.monotonic()
+            last_sync = float(getattr(self, "_sticky_bottom_sync_mono", 0.0) or 0.0)
+            delta = max_val - prev_max
+            v_bar = None
+            if hasattr(self, "scroll_area") and self.scroll_area:
+                v_bar = self.scroll_area.verticalScrollBar()
+            near_bottom = bool(
+                v_bar is not None and max_val - v_bar.value() <= 50
+            )
+            # Потоковые 30–40-Гц тики обычно добавляют считаные пиксели.
+            # Не останавливаем уже идущую плавную прокрутку на каждом из них:
+            # подтягиваемся не чаще ~12 раз/с, сохраняя «липкое дно».
+            if (
+                prev_max > 0
+                and 0 < delta <= 48
+                and near_bottom
+                and now - last_sync < 0.08
+            ):
+                self._prev_scroll_max = max_val
+                return
+            self._sticky_bottom_sync_mono = now
             self._sync_scroll_to(max_val)
             self._is_at_bottom = True
             self._hide_scroll_down_button()

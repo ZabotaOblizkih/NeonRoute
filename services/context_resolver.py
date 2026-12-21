@@ -27,6 +27,16 @@ MIN_RESPONSE_RESERVE_TOKENS = 128
 TRIM_THRESHOLD_RATIO = 0.9
 
 
+@dataclass(frozen=True)
+class ModelContextCeiling:
+    """Effective context limit for a manual model override and its cap provenance."""
+
+    context_tokens: int
+    native_ctx_known: bool
+    clamped_by_native: bool
+    hardware_max: int
+
+
 def compute_trim_threshold(limit_tokens: Any) -> int:
     """Target ceiling for the assembled history + system prompt (90% of limit)."""
     parsed = _coerce_int(limit_tokens)
@@ -91,6 +101,8 @@ class ContextResolution:
     mode_config_explicit: bool = False
     model_name: str = ""
     trim_threshold_tokens: int = 0
+    native_ctx_known: bool = False
+    clamped_by_native: bool = False
 
     @property
     def configured_limit(self) -> int:
@@ -124,6 +136,44 @@ def normalize_context_length(
     if maximum is not None:
         parsed = min(parsed, int(maximum))
     return int(parsed)
+
+
+def resolve_manual_context_ceiling(
+    manual_ctx: Any,
+    native_ctx: Any = None,
+    *,
+    hardware_max: Optional[int] = None,
+) -> ModelContextCeiling:
+    """Clamp a manual model-context override to hardware and native GGUF limits.
+
+    ``native_ctx_known`` distinguishes an unknown GGUF context length from a
+    known one.  ``clamped_by_native`` marks that the known native ceiling was
+    applied to the override calculation.
+    """
+    manual = _coerce_int(manual_ctx)
+    if manual is None or manual <= 0:
+        raise ValueError("manual context override must be a positive integer")
+
+    maximum = _coerce_int(hardware_max)
+    if maximum is None or maximum <= 0:
+        from config import HARDWARE_MAX_CONTEXT_LENGTH
+
+        maximum = int(HARDWARE_MAX_CONTEXT_LENGTH)
+    if maximum <= 0:
+        maximum = manual
+
+    limit = min(manual, maximum)
+    native = _coerce_int(native_ctx)
+    native_known = native is not None and native > 0
+    clamped_by_native = native_known
+    if native_known:
+        limit = min(limit, native)
+    return ModelContextCeiling(
+        context_tokens=int(limit),
+        native_ctx_known=native_known,
+        clamped_by_native=clamped_by_native,
+        hardware_max=int(maximum),
+    )
 
 
 def _session_chat_override(session: Optional[Dict[str, Any]]) -> Optional[int]:
@@ -180,15 +230,15 @@ def _resolve_cloud_context(
     return True, normalize_context_length(raw_ctx, maximum=None, fallback=65536)
 
 
-def _resolve_model_effective_context(
+def _resolve_model_effective_context_details(
     model_name: Optional[str],
     *,
     local_max: int,
     cfg: Optional[Dict[str, Any]] = None,
-) -> tuple[Optional[int], Optional[str]]:
+) -> tuple[Optional[int], Optional[str], Optional[ModelContextCeiling]]:
     name = str(model_name or "").strip()
     if not name or name.lower().startswith("default"):
-        return None, None
+        return None, None, None
 
     # Prefer the explicitly supplied config (important for isolated callers
     # and tests that pass app_config without touching ConfigManager).
@@ -213,13 +263,31 @@ def _resolve_model_effective_context(
                     value = lower_map.get(str(candidate).strip().lower())
                 parsed = _coerce_int(value)
                 if parsed is not None and parsed > 0:
-                    return (
-                        normalize_context_length(
+                    ceiling = None
+                    try:
+                        from services.layer_budgeter import LayerBudgeter
+
+                        resolver = getattr(
+                            LayerBudgeter,
+                            "get_manual_context_ceiling",
+                            None,
+                        )
+                        if callable(resolver):
+                            candidate = resolver(name, parsed)
+                            if isinstance(candidate, ModelContextCeiling):
+                                ceiling = candidate
+                    except Exception:
+                        ceiling = None
+                    if ceiling is None:
+                        ceiling = resolve_manual_context_ceiling(
                             parsed,
-                            maximum=local_max,
-                            fallback=parsed,
-                        ),
+                            None,
+                            hardware_max=local_max,
+                        )
+                    return (
+                        ceiling.context_tokens,
                         "model_override",
+                        ceiling,
                     )
     except Exception:
         pass
@@ -266,17 +334,54 @@ def _resolve_model_effective_context(
                     for candidate in resolved_norms
                 )
             if not (has_manual_override or path_matches):
-                return None, None
+                return None, None, None
 
         value = _coerce_int(LayerBudgeter.get_effective_model_context(name))
         if value is None or value <= 0:
-            return None, None
+            return None, None, None
+        source = "model_override" if has_manual_override else "model_default"
+        if source == "model_override":
+            ceiling = None
+            try:
+                resolver = getattr(
+                    LayerBudgeter,
+                    "get_manual_context_ceiling",
+                    None,
+                )
+                if callable(resolver):
+                    candidate = resolver(name, value)
+                    if isinstance(candidate, ModelContextCeiling):
+                        ceiling = candidate
+            except Exception:
+                ceiling = None
+            if ceiling is None:
+                ceiling = resolve_manual_context_ceiling(
+                    value,
+                    None,
+                    hardware_max=local_max,
+                )
+            return ceiling.context_tokens, source, ceiling
         return (
             normalize_context_length(value, maximum=local_max, fallback=value),
-            "model_override" if has_manual_override else "model_default",
+            source,
+            None,
         )
     except Exception:
-        return None, None
+        return None, None, None
+
+
+def _resolve_model_effective_context(
+    model_name: Optional[str],
+    *,
+    local_max: int,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> tuple[Optional[int], Optional[str]]:
+    value, source, _ = _resolve_model_effective_context_details(
+        model_name,
+        local_max=local_max,
+        cfg=cfg,
+    )
+    return value, source
 
 
 def resolve_context_window(
@@ -311,6 +416,7 @@ def resolve_context_window(
 
     model_effective: Optional[int] = None
     model_effective_source: Optional[str] = None
+    model_ceiling: Optional[ModelContextCeiling] = None
     if cloud_active:
         mode_target = int(cloud_ctx or 0)
     else:
@@ -319,7 +425,11 @@ def resolve_context_window(
             maximum=local_max,
             fallback=fallback_mode,
         )
-        model_effective, model_effective_source = _resolve_model_effective_context(
+        (
+            model_effective,
+            model_effective_source,
+            model_ceiling,
+        ) = _resolve_model_effective_context_details(
             model_name,
             local_max=local_max,
             cfg=cfg,
@@ -349,6 +459,16 @@ def resolve_context_window(
         limit = int(mode_target)
         source = "mode_config"
 
+    native_ctx_known = bool(
+        source == "model_override"
+        and model_ceiling is not None
+        and model_ceiling.native_ctx_known
+    )
+    clamped_by_native = bool(
+        source == "model_override"
+        and model_ceiling is not None
+        and model_ceiling.clamped_by_native
+    )
     return ContextResolution(
         limit_tokens=int(limit),
         source=source,
@@ -358,6 +478,8 @@ def resolve_context_window(
         mode_config_explicit=bool(mode_config_explicit),
         model_name=str(model_name or ""),
         trim_threshold_tokens=compute_trim_threshold(int(limit)),
+        native_ctx_known=native_ctx_known,
+        clamped_by_native=clamped_by_native,
     )
 
 
@@ -367,8 +489,10 @@ __all__ = [
     "MIN_RESPONSE_RESERVE_TOKENS",
     "ContextResolution",
     "ContextBudget",
+    "ModelContextCeiling",
     "build_context_budget",
     "compute_trim_threshold",
     "normalize_context_length",
+    "resolve_manual_context_ceiling",
     "resolve_context_window",
 ]

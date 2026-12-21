@@ -536,7 +536,7 @@ def test_context_payload_uses_reserve_sources_and_runtime_mismatch(status_window
     )
     payload = bar.metric_payload("context")
     rows = dict(payload["rows"])
-    assert rows["Свободно"] == "8 208 ток."
+    assert rows["Свободно"] == "22 544 ток."
     assert rows["Загружено у модели"] == "28 672 ток. (28.7K) ≠ лимит настройки"
     assert rows["Системный промт"] == "1 049"
     assert rows["История / ход"] == "1 955"
@@ -546,10 +546,13 @@ def test_context_payload_uses_reserve_sources_and_runtime_mismatch(status_window
     assert "estimate" not in str(rows)
     assert payload["subtitle"] == ""
     assert payload["footer"] == ""
+    assert payload["badge"] == "7% · 2.0K/28.7K"
+    assert payload["ring_percent"] == pytest.approx(2032 / 28672 * 100.0)
     usage = payload["usage_segments"]
     assert usage is not None
     assert usage["overflow"] is False
     assert sum(ratio for _key, ratio in usage["segments"]) == pytest.approx(1.0)
+    assert dict(usage["segments"])["free"] == pytest.approx(22544 / 28672)
     assert "отличается от лимита настройки" in payload["tooltip"]
 
 
@@ -1162,3 +1165,309 @@ def test_fullscreen_hides_bar_and_closes_open_popover(qapp):
         except Exception:
             pass
         qapp.processEvents()
+
+
+def test_cache_pending_unknown_reason_and_known_zero_are_distinguished(status_window):
+    _win, bar = status_window(width=1280)
+    base = bar.telemetry_store.snapshot()
+    unknown_session = SessionMetrics(
+        session_id="sess-1",
+        total_cached_tokens=0,
+        total_cached_tokens_known=False,
+        total_cached_tokens_source="unknown",
+        total_prompt_tokens=100,
+        total_completion_tokens=20,
+    )
+    pending = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+        pending=True,
+        process_generation=3,
+        runtime_context_source="server_props",
+    )
+    pending_snapshot = replace(
+        base,
+        session=unknown_session,
+        cache=pending,
+        revision=base.revision + 50,
+    )
+    payload = bar.metric_payload("tokens", pending_snapshot)
+    pending_rows = dict(payload["rows"])
+    assert payload["badge"] == "Кэш …"
+    assert "0%" not in payload["badge"]
+    assert pending_rows["Кэш последнего хода"] == "…"
+    assert pending_rows["Cached (сессия)"] == "—"
+    assert "pending" in payload["tooltip"]
+    assert "awaiting_response" in payload["tooltip"]
+
+    unknown = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+        prompt_tokens=100,
+    )
+    unknown_snapshot = replace(
+        pending_snapshot,
+        cache=unknown,
+        revision=pending_snapshot.revision + 1,
+    )
+    unknown_payload = bar.metric_payload("tokens", unknown_snapshot)
+    unknown_rows = dict(unknown_payload["rows"])
+    assert unknown_payload["badge"] == "Кэш —"
+    assert "0%" not in unknown_payload["badge"]
+    assert unknown_rows["Кэш последнего хода"] == "—"
+    assert unknown_rows["Cached (сессия)"] == "—"
+    assert "server_timings_not_reported" in unknown_payload["tooltip"]
+
+    known_cache = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+        cache_n=80,
+        prompt_n=20,
+        cache_n_known=True,
+        prompt_n_known=True,
+        prompt_tokens=100,
+    )
+    untrusted = replace(known_cache, known=False)
+    untrusted_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            unknown_snapshot,
+            cache=untrusted,
+            revision=unknown_snapshot.revision + 1,
+        ),
+    )
+    assert untrusted_payload["badge"] == "Кэш —"
+    assert dict(untrusted_payload["rows"])["Кэш последнего хода"] == "—"
+    assert "known=False" in untrusted_payload["tooltip"]
+
+    known_zero_session = replace(
+        unknown_session,
+        total_cached_tokens_known=True,
+        total_cached_tokens_source="server_usage",
+    )
+    zero_known_cache = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+        cache_n=0,
+        prompt_n=100,
+        cache_n_known=True,
+        prompt_n_known=True,
+        prompt_tokens=100,
+    )
+    known_zero_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            unknown_snapshot,
+            session=known_zero_session,
+            cache=zero_known_cache,
+            revision=unknown_snapshot.revision + 2,
+        ),
+    )
+    assert dict(known_zero_payload["rows"])["Cached (сессия)"] == "0"
+    assert known_zero_payload["badge"] == "Кэш 0%"
+
+    partial_session = replace(
+        unknown_session,
+        total_cached_tokens=120,
+        total_cached_tokens_source="partial",
+    )
+    partial_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            unknown_snapshot,
+            session=partial_session,
+            revision=unknown_snapshot.revision + 3,
+        ),
+    )
+    assert dict(partial_payload["rows"])["Cached (сессия)"] == "—"
+    assert "source=partial" in partial_payload["tooltip"]
+
+
+def test_cloud_prompt_cache_is_labeled_separately_from_local_kv_cache(status_window):
+    _win, bar = status_window(width=1280)
+    base = bar.telemetry_store.snapshot()
+    cloud = build_cache_state(
+        session_id="sess-1",
+        model_id="cloud-model",
+        backend_kind="cloud",
+        is_cloud=True,
+        prompt_tokens=100,
+        cached_tokens=40,
+    )
+    cloud_snapshot = replace(base, cache=cloud, revision=base.revision + 20)
+    cloud_payload = bar.metric_payload("tokens", cloud_snapshot)
+    cloud_rows = dict(cloud_payload["rows"])
+    assert cloud_payload["badge"] == "Prompt cache 40%"
+    assert cloud_payload["title"] == "Токены и prompt cache"
+    assert "KV" not in cloud_payload["title"]
+    assert cloud_rows["Prompt cache последнего хода"] == "40%"
+    assert "Кэш последнего хода" not in cloud_rows
+    assert "облачный prompt cache" in cloud_payload["tooltip"]
+    assert "не локальный KV-кэш" in cloud_payload["tooltip"]
+
+    local = build_cache_state(
+        session_id="sess-1",
+        model_id="local-model",
+        backend_kind="llama_server",
+        is_cloud=False,
+        cache_n=40,
+        prompt_n=60,
+        cache_n_known=True,
+        prompt_n_known=True,
+        prompt_tokens=100,
+    )
+    local_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            cloud_snapshot,
+            cache=local,
+            revision=cloud_snapshot.revision + 1,
+        ),
+    )
+    assert local_payload["badge"] == "Кэш 40%"
+    assert local_payload["title"] == "Токены и KV-кэш"
+    assert "Prompt cache" not in local_payload["badge"]
+    assert "Prompt cache" not in local_payload["title"]
+
+
+def test_context_runtime_above_configured_limit_avoids_false_zero_and_keeps_ring_consistent(
+    status_window,
+):
+    _win, bar = status_window(width=1280)
+    bar.telemetry_store.set_context(
+        ContextSnapshot(
+            session_id="sess-1",
+            turn_id="turn-runtime",
+            limit_tokens=8192,
+            limit_source="mode_config",
+            runtime_limit_tokens=16384,
+            used_tokens=7500,
+            reserved_output_tokens=1000,
+            source="server_usage",
+            breakdown_source="estimate",
+            system_tokens=1000,
+            history_tokens=2000,
+        )
+    )
+    payload = bar.metric_payload("context")
+    rows = dict(payload["rows"])
+    assert rows["Лимит"] == "8 192 ток. (8.2K)"
+    assert rows["Загружено у модели"] == "16 384 ток. (16.4K) ≠ лимит настройки"
+    assert rows["Свободно"] == "7 884 ток."
+    assert payload["badge"] == "46% · 7.5K/16.4K"
+    assert payload["ring_percent"] == pytest.approx(7500 / 16384 * 100.0)
+    assert payload["usage_overflow"] is False
+    usage = payload["usage_segments"]
+    assert usage is not None
+    assert dict(usage["segments"])["free"] == pytest.approx(7884 / 16384)
+    assert sum(ratio for _key, ratio in usage["segments"]) == pytest.approx(1.0)
+    assert "от загруженного лимита" in payload["tooltip"]
+
+
+def test_tokens_identity_falls_back_to_context_and_logs_model_mismatch(
+    status_window,
+    caplog,
+):
+    _win, bar = status_window(width=1280)
+    context = ContextSnapshot(
+        session_id="sess-1",
+        turn_id="turn-mismatch",
+        limit_tokens=8192,
+        limit_source="mode_config",
+        runtime_limit_tokens=8192,
+        used_tokens=100,
+        source="server_usage",
+        model_id="requested-model",
+        backend_kind="cloud",
+        requested_model_id="requested-model",
+        server_model_id="server-model",
+        model_mismatch=True,
+    )
+    base = bar.telemetry_store.snapshot()
+    snapshot = replace(
+        base,
+        session_id="sess-1",
+        cache=None,
+        context=context,
+        revision=base.revision + 1000,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="NeonRoute.BottomStatusBar"):
+        payload = bar.metric_payload("tokens", snapshot)
+    assert (
+        payload["subtitle"]
+        == "requested-model · cloud · запрошена requested-model · сервер server-model"
+    )
+    assert payload["title"] == "Токены и prompt cache"
+    assert "server-model" in payload["tooltip"]
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "NeonRoute.BottomStatusBar"
+        and record.levelno >= logging.INFO
+        and "[StatusMetricDetail]" in record.getMessage()
+    ]
+    assert messages
+    message = messages[-1]
+    assert "model=requested-model" in message
+    assert "backend=cloud" in message
+    assert "model_mismatch=True" in message
+    assert "requested_model=requested-model" in message
+    assert "server_model=server-model" in message
+
+
+def test_estimate_shares_normalization_is_explicit_in_details_and_tooltip(
+    status_window,
+    caplog,
+):
+    _win, bar = status_window(width=1280)
+    context = ContextSnapshot(
+        session_id="sess-1",
+        turn_id="turn-normalized",
+        limit_tokens=8192,
+        limit_source="mode_config",
+        runtime_limit_tokens=8192,
+        used_tokens=2000,
+        reserved_output_tokens=1000,
+        source="server_usage",
+        breakdown_source="estimate",
+        system_tokens=500,
+        history_tokens=500,
+        model_id="model-a",
+        backend_kind="llama_server",
+    )
+    base = bar.telemetry_store.snapshot()
+    snapshot = replace(
+        base,
+        session_id="sess-1",
+        cache=None,
+        context=context,
+        revision=base.revision + 1000,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="NeonRoute.BottomStatusBar"):
+        payload = bar._metric_payloads(snapshot)
+    assert (
+        "доли System/History нормализованы под серверный used_tokens"
+        in payload["context"]["tooltip"]
+    )
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "NeonRoute.BottomStatusBar"
+        and record.levelno >= logging.INFO
+        and "[StatusMetricDetail]" in record.getMessage()
+    ]
+    assert any(
+        "Доли System/History (estimate) нормализованы под серверный used_tokens"
+        in message
+        for message in messages
+    )

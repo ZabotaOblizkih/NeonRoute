@@ -1400,7 +1400,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "background_path": "",
     "background_dim_opacity": 140,
     "assistant_custom_prompt_template": "",
-    "assistant_tools_enabled": False,
+    "assistant_tools_enabled": True,
     "web_search": {
         "enabled": True,
         "provider_mode": "auto",
@@ -1548,14 +1548,29 @@ class ConfigManager:
         with cls._lock:
             config = copy.deepcopy(DEFAULT_SETTINGS)
             target_path = cls.get_config_path()
+            raw_data: Optional[Dict[str, Any]] = None
             if target_path.exists():
                 try:
                     with open(target_path, "r", encoding="utf-8") as f:
                         data = json.load(f)
                     if isinstance(data, dict):
+                        raw_data = data
                         config = _deep_merge_dicts(config, data)
                 except Exception as e:
                     logger.warning(f"Could not load {target_path.name}: {e}")
+            if raw_data is not None and not raw_data.get("assistant_tools_default_on_migrated"):
+                migrated_data = dict(raw_data)
+                if raw_data.get("assistant_tools_enabled") is False:
+                    migrated_data["assistant_tools_enabled"] = True
+                    config["assistant_tools_enabled"] = True
+                migrated_data["assistant_tools_default_on_migrated"] = True
+                config["assistant_tools_default_on_migrated"] = True
+                try:
+                    cls.save_config(migrated_data)
+                except Exception as e:
+                    logger.warning(
+                        f"Could not persist assistant_tools_enabled migration to {target_path.name}: {e}"
+                    )
             preserve_legacy_cloud_key(config.get("cloud_api"))
             preserve_legacy_cloud_key(config.get("cloud_image_api"))
             return config

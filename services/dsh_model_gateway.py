@@ -64,6 +64,32 @@ _NEONROUTE_OWNED_FIELDS = {
 _TOOL_FIELDS = {"tools", "tool_choice"}
 
 
+def _extract_gateway_delta_parts(chunk: Any) -> list[tuple[str, str]]:
+    """Вернуть текстовые/мыслительные дельты OpenAI-совместимого SSE-чанка."""
+    if not isinstance(chunk, dict):
+        return []
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return []
+    first = choices[0]
+    if not isinstance(first, dict):
+        return []
+    delta = first.get("delta")
+    if not isinstance(delta, dict):
+        return []
+
+    parts: list[tuple[str, str]] = []
+    reasoning = delta.get("reasoning_content")
+    if not isinstance(reasoning, str) or not reasoning:
+        reasoning = delta.get("reasoning")
+    if isinstance(reasoning, str) and reasoning:
+        parts.append(("reasoning-delta", reasoning))
+    content = delta.get("content")
+    if isinstance(content, str) and content:
+        parts.append(("text-delta", content))
+    return parts
+
+
 def _default_prepare_task() -> None:
     """Штатная проверка GPU/Forge перед обращением к LLM."""
     from services.vram_arbiter import VRAMArbiter
@@ -90,6 +116,7 @@ class DshModelGateway:
         enable_thinking: Optional[bool] = None,
         sampling_params: Optional[Dict[str, Any]] = None,
         on_call_metrics: Optional[Callable[[Dict[str, Any]], None]] = None,
+        delta_callback: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self._lm_client = lm_client
         self._mode = mode
@@ -102,6 +129,8 @@ class DshModelGateway:
         self._enable_thinking = enable_thinking
         self._sampling_params = dict(sampling_params) if isinstance(sampling_params, dict) else None
         self._on_call_metrics = on_call_metrics
+        self._delta_callback = delta_callback if callable(delta_callback) else None
+        self._delta_callback_lock = threading.Lock()
         self._active_streams_cond = threading.Condition()
         self._active_streams = 0
 
@@ -113,6 +142,29 @@ class DshModelGateway:
         self._start_lock = threading.Lock()
         self._active_aborts_lock = threading.Lock()
         self._active_aborts: Set[threading.Event] = set()
+
+    def set_delta_callback(
+        self,
+        callback: Optional[Callable[[str, str], None]],
+    ) -> None:
+        """Потокобезопасно заменить получателя живых text/reasoning-дельт."""
+        with self._delta_callback_lock:
+            self._delta_callback = callback if callable(callback) else None
+
+    def _notify_delta_parts(self, chunk: Any) -> None:
+        with self._delta_callback_lock:
+            callback = self._delta_callback
+        if callback is None:
+            return
+        for chunk_type, text in _extract_gateway_delta_parts(chunk):
+            try:
+                callback(chunk_type, text)
+            except Exception:
+                logger.debug(
+                    "[DSH-Gateway] Ошибка delta_callback для %s",
+                    chunk_type,
+                    exc_info=True,
+                )
 
     @property
     def token(self) -> str:
@@ -290,6 +342,7 @@ class DshModelGateway:
                     for chunk in upstream:
                         if abort_event.is_set():
                             break
+                        self._notify_delta_parts(chunk)
                         _put("chunk", chunk)
                 finally:
                     close_upstream = getattr(upstream, "close", None)

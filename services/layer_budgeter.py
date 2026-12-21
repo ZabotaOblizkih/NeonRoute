@@ -30,6 +30,7 @@ from config import (
     DEFAULT_LLAMA_UBATCH_SIZE,
     HARDWARE_MAX_CONTEXT_LENGTH,
 )
+from services.context_resolver import resolve_manual_context_ceiling
 from services.server_config import ServerConfigResolver, resolve_kv_cache_types
 
 logger = logging.getLogger("NeonRoute.LayerBudgeter")
@@ -2082,6 +2083,27 @@ class LayerBudgeter:
         return None
 
     @classmethod
+    def get_manual_context_ceiling(
+        cls,
+        model_path: Optional[Union[str, Path]],
+        manual_ctx: int,
+    ):
+        """Resolve a manual override against hardware and known native GGUF context."""
+        native_ctx = None
+        p = cls._resolve_model_path_safe(model_path)
+        if p is not None and p.is_file():
+            try:
+                meta = cls.parse_gguf_metadata(p)
+                native_ctx = int(meta.get("context_length") or 0) or None
+            except Exception:
+                native_ctx = None
+        return resolve_manual_context_ceiling(
+            manual_ctx,
+            native_ctx,
+            hardware_max=int(HARDWARE_MAX_CONTEXT_LENGTH),
+        )
+
+    @classmethod
     def get_effective_model_context(
         cls,
         model_path: Optional[Union[str, Path]],
@@ -2123,19 +2145,25 @@ class LayerBudgeter:
         p = cls._resolve_model_path_safe(model_path)
         manual_ctx = cls._get_manual_context_override(model_path, resolved_path=p)
         if manual_ctx is not None:
-            eff_override = manual_ctx
+            native_ctx = None
             rec_val: Any = "N/A"
             if p is not None and p.is_file():
                 meta = cls.parse_gguf_metadata(p)
-                native_ctx = int(meta.get("context_length") or 0)
-                if native_ctx > 0:
-                    eff_override = min(manual_ctx, native_ctx)
+                native_ctx = int(meta.get("context_length") or 0) or None
                 if meta.get("recommended_ctx"):
                     rec_val = int(meta["recommended_ctx"])
+            ceiling = resolve_manual_context_ceiling(
+                manual_ctx,
+                native_ctx,
+                hardware_max=int(HARDWARE_MAX_CONTEXT_LENGTH),
+            )
+            eff_override = ceiling.context_tokens
             model_lbl = p.name if p is not None else Path(str(model_path)).name
             logger.info(
                 f"[AdaptiveCtx] {model_lbl}: active_ctx={eff_override} "
-                f"(source=manual_override, recommended={rec_val})"
+                f"(source=manual_override, recommended={rec_val}, "
+                f"native_ctx_known={ceiling.native_ctx_known}, "
+                f"clamped_by_native={ceiling.clamped_by_native})"
             )
             return eff_override
 

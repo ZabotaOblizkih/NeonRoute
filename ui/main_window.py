@@ -41,8 +41,6 @@ from services.lm_studio import LMStudioClient
 from services.forge_client import ForgeClient
 from services.process_manager import ProcessManager
 from services.session_manager import SessionManager
-from services.tool_engine import ToolEngine
-from services.sandbox_manager import SandboxManager
 from utils.system_monitor import SystemMonitor
 from utils.health_checker import HealthCheckWorker
 from utils.config_manager import ConfigManager
@@ -53,6 +51,7 @@ if TYPE_CHECKING:
     from services.tavern_parser import TavernParser, CharacterCard
     from services.stt_service import AudioInputService
     from ui.log_console import LogConsoleDialog
+    from ui.components.workspace_inspector import WorkspaceInspectorWidget
 
 from ui.components.chat_bubble import (
     ChatMessageWidget,
@@ -60,17 +59,15 @@ from ui.components.chat_bubble import (
 )
 from ui.components.chat_list_item import ChatSessionItemWidget
 from ui.components.chat_stream_widget import ChatStreamWidget
-from ui.components.workspace_inspector import WorkspaceInspectorWidget
 from ui.components.typing_loader import TypingLoaderWidget, FloatingChatStatusWidget
 from ui.components.bottom_status_bar import BottomStatusBar
-from ui.components.emoji_picker import EmojiPickerMenu
 from ui.components.search_bar import SearchBarWidget
 from ui.components.sidebar_widget import SidebarWidget
 from ui.components.chat_header_widget import ChatHeaderWidget
 from ui.components.chat_input_panel import ChatInputPanel
 from ui.components.scroll_button import FloatingScrollDownButton
 from ui.controllers.reminder_controller import ReminderController
-from ui.builders.menu_builder import MenuBuilder, ClickOnlyMenuBar
+from ui.builders.menu_builder import MenuBuilder
 from ui.controllers.window_state_controller import WindowStateMixin
 from ui.controllers.dialog_controller import DialogControllerMixin
 from ui.controllers.task_lifecycle_controller import TaskLifecycleMixin
@@ -86,7 +83,6 @@ from ui.controllers.hardware_engine import HardwareEngineMixin, resolve_server_s
 from ui.controllers.engineer_controller import EngineerControllerMixin
 from ui.controllers.dsh_engineer_controller import DshEngineerControllerMixin
 from ui.controllers.header_controller import HeaderStateController
-from ui.workers.shutdown_worker import ShutdownWorker
 from ui.workers.tool_execution_worker import ToolExecutionWorker
 from ui.log_console import setup_global_log_handler
 from ui.common.ui_context import UIContext, ServiceReadiness
@@ -123,6 +119,7 @@ class MainWindow(
     _sig_engineer_thought = pyqtSignal(str, str, str)
     _sig_inspector_status = pyqtSignal(str, str, int, str)
     _sig_dsh_event = pyqtSignal(str, object)
+    _sig_dsh_live_delta = pyqtSignal(str, str, str)
     _sig_dsh_status = pyqtSignal(str, str)
     _sig_dsh_host_request = pyqtSignal(str, object)
     _sig_dsh_run_finished = pyqtSignal(str, object)
@@ -290,6 +287,7 @@ class MainWindow(
         self._sig_engineer_thought.connect(self._on_engineer_thought)
         self._sig_inspector_status.connect(self._on_inspector_status)
         self._sig_dsh_event.connect(self._on_dsh_event, Qt.ConnectionType.QueuedConnection)
+        self._sig_dsh_live_delta.connect(self._on_dsh_live_delta, Qt.ConnectionType.QueuedConnection)
         self._sig_dsh_status.connect(self._on_dsh_status, Qt.ConnectionType.QueuedConnection)
         self._sig_dsh_host_request.connect(self._on_dsh_host_request, Qt.ConnectionType.QueuedConnection)
         self._sig_dsh_run_finished.connect(self._on_dsh_run_finished, Qt.ConnectionType.QueuedConnection)
@@ -523,7 +521,7 @@ class MainWindow(
         self.main_splitter.addWidget(self.main_content)
 
         # Третий элемент: инспектор песочницы для режима Инженер (ленивая инициализация)
-        self._workspace_inspector: Optional[WorkspaceInspectorWidget] = None
+        self._workspace_inspector: Optional["WorkspaceInspectorWidget"] = None
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
         if self.main_splitter.count() >= 3:
@@ -1184,7 +1182,7 @@ class MainWindow(
             self._stt_service = val
 
     @property
-    def workspace_inspector(self) -> WorkspaceInspectorWidget:
+    def workspace_inspector(self) -> "WorkspaceInspectorWidget":
         """Ленивый геттер инспектора песочницы: инициализирует тяжелые виджеты только при реальной необходимости."""
         if getattr(self, "_workspace_inspector", None) is None:
             self._init_workspace_inspector()
@@ -1194,10 +1192,11 @@ class MainWindow(
     def workspace_inspector(self, val):
         self._workspace_inspector = val
 
-    def _init_workspace_inspector(self) -> WorkspaceInspectorWidget:
+    def _init_workspace_inspector(self) -> "WorkspaceInspectorWidget":
         if getattr(self, "_workspace_inspector", None) is not None:
             return self._workspace_inspector
 
+        from ui.components.workspace_inspector import WorkspaceInspectorWidget
         inspector = WorkspaceInspectorWidget(self)
         inspector.setVisible(False)
         inspector.rename_session_requested.connect(self._on_rename_session_requested)
@@ -1237,6 +1236,7 @@ class MainWindow(
         if is_eng:
             if hasattr(self, "btn_forge_toggle"):
                 self.btn_forge_toggle.setVisible(False)
+            from services.sandbox_manager import SandboxManager
             workspace_path = SandboxManager.get_workspace_dir() if hasattr(SandboxManager, "get_workspace_dir") else WORKSPACE_DIR
             self.statusBar().showMessage(f"Режим: Инженер (Песочница {workspace_path})")
         elif self.current_mode == "assistant":
@@ -1253,6 +1253,8 @@ class MainWindow(
         if hasattr(self, "btn_toggle_inspector"):
             self.btn_toggle_inspector.setVisible(is_eng)
 
+        if hasattr(self, "_dsh_refresh_todo_panel"):
+            self._dsh_refresh_todo_panel()
         self._update_header_for_current_state()
         # singleShot гарантирует, что sizeHint кнопок и visibility всех виджетов применились
         QTimer.singleShot(0, lambda: self._sync_splitter_layout(is_eng))
@@ -1321,6 +1323,7 @@ class MainWindow(
         return super().eventFilter(watched, event)
 
     def _show_emoji_picker(self):
+        from ui.components.emoji_picker import EmojiPickerMenu
         picker = EmojiPickerMenu(target_input=self.input_box, parent=self)
         anchor = self.btn_emoji
         if anchor is None or not anchor.isVisible():
@@ -1507,6 +1510,7 @@ class MainWindow(
             if isinstance(active_session, dict)
             else ""
         )
+        from ui.workers.shutdown_worker import ShutdownWorker
         self._shutdown_worker = ShutdownWorker(self, session_id=active_session_id or None)
         self._shutdown_worker.finished.connect(self._on_shutdown_finished)
         self._shutdown_worker.start()

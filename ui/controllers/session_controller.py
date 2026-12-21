@@ -764,6 +764,8 @@ class SessionControllerMixin:
             self.mode_coordinator.transition_to(target_app_mode, session_data=session_data)
 
             self.current_session = session_data
+            if hasattr(self, "_dsh_refresh_todo_panel"):
+                self._dsh_refresh_todo_panel()
             session_history = session_data.get("chat_history", [])
             if not session_history and session_data.get("messages"):
                 session_history = SessionManager.reconstruct_chat_history_from_messages(

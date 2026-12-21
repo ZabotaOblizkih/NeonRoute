@@ -40,6 +40,45 @@ class ThoughtStreamParser:
     CHANNEL_OPEN_TAGS = ("<|channel>thought", "<|channel>analysis")
     CHANNEL_CLOSE_TAGS = ("<channel|>", "<|channel>response", "<|channel>final")
     ALL_TAGS = OPEN_TAGS + CLOSE_TAGS + CHANNEL_OPEN_TAGS + CHANNEL_CLOSE_TAGS
+    _MAX_TAG_PREFIX_LEN = max(len(tag) for tag in ALL_TAGS) - 1
+
+    _RE_ANY_TAG = re.compile(
+        r"</?(?:think|thought|reasoning|analyze)>|<\|channel>(?:thought|analysis|response|final)|<channel\|>",
+        re.IGNORECASE,
+    )
+    _RE_DROP_CHANNEL = re.compile(
+        r"<channel\|>|<\|channel>(?:response|final)",
+        re.IGNORECASE,
+    )
+    _RE_OPEN_TAG = re.compile(
+        r"<(?:think|thought|reasoning|analyze)>|<\|channel>(?:thought|analysis)",
+        re.IGNORECASE,
+    )
+    _RE_CLOSE_TAG = re.compile(
+        r"</(?:think|thought|reasoning|analyze)>",
+        re.IGNORECASE,
+    )
+    _RE_CLOSE_OR_CHANNEL = re.compile(
+        r"</(?:think|thought|reasoning|analyze)>|<channel\|>|<\|channel>(?:response|final)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _find_tag_prefix_hold_len(cls, text: str) -> int:
+        """Возвращает длину суффикса, являющегося префиксом любого служебного тега."""
+        if not text:
+            return 0
+        start = max(0, len(text) - cls._MAX_TAG_PREFIX_LEN)
+        if "<" not in text[start:]:
+            return 0
+        lt_idx = text.rfind("<", start)
+        if lt_idx == -1:
+            return 0
+        tail_lower = text[lt_idx:].lower()
+        for tag in cls.ALL_TAGS:
+            if len(tail_lower) < len(tag) and tag.startswith(tail_lower):
+                return len(tail_lower)
+        return 0
 
     def __init__(self):
         self.state: ThinkParserState = ThinkParserState.NORMAL_TEXT
@@ -75,15 +114,20 @@ class ThoughtStreamParser:
             if self.state in (ThinkParserState.NORMAL_TEXT, ThinkParserState.THINK_FINISHED):
                 if self._failsafe_triggered:
                     # Если сработал предохранитель 16K, больше в IN_THINK не входим, вычищая шальные теги
-                    clean_c = re.sub(r"</?(think|thought|reasoning|analyze)>|<\|channel>(?:thought|analysis|response|final)|<channel\|>", "", combined, flags=re.IGNORECASE)
+                    clean_c = self._RE_ANY_TAG.sub("", combined) if "<" in combined else combined
                     if clean_c:
                         self.normal_text += clean_c
                         events.append(("normal_chunk", clean_c))
                     break
 
-                drop_match = re.search(r"<channel\|>|<\|channel>(?:response|final)", combined, re.IGNORECASE)
-                open_match = re.search(r"<(think|thought|reasoning|analyze)>|<\|channel>(?:thought|analysis)", combined, re.IGNORECASE)
-                close_match = re.search(r"</(think|thought|reasoning|analyze)>", combined, re.IGNORECASE)
+                if "<" not in combined:
+                    self.normal_text += combined
+                    events.append(("normal_chunk", combined))
+                    break
+
+                drop_match = self._RE_DROP_CHANNEL.search(combined)
+                open_match = self._RE_OPEN_TAG.search(combined)
+                close_match = self._RE_CLOSE_TAG.search(combined)
 
                 # Служебные теги закрытия каналов вне мыслей просто съедаются без попадания в normal_text
                 if (
@@ -155,42 +199,35 @@ class ThoughtStreamParser:
                     continue
                 else:
                     # Проверяем, не заканчивается ли combined префиксом любого открывающего или закрывающего тега
-                    held = False
-                    comb_lower = combined.lower()
-                    max_k = 0
-                    for tag in self.ALL_TAGS:
-                        for k in range(min(len(tag) - 1, len(combined)), 0, -1):
-                            tail = comb_lower[-k:]
-                            if tag.startswith(tail):
-                                if k > max_k:
-                                    max_k = k
+                    max_k = self._find_tag_prefix_hold_len(combined)
                     if max_k > 0:
                         self.buffer = combined[-max_k:]
                         to_emit = combined[:-max_k]
                         if to_emit:
                             self.normal_text += to_emit
                             events.append(("normal_chunk", to_emit))
-                        held = True
-
-                    if not held:
+                    else:
                         self.normal_text += combined
                         events.append(("normal_chunk", combined))
                     break
 
             elif self.state == ThinkParserState.IN_THINK:
-                # Игнорируем вложенные открывающие теги внутри уже открытого блока мыслей
-                combined = re.sub(r"<(think|thought|reasoning|analyze)>|<\|channel>(?:thought|analysis)", "", combined, flags=re.IGNORECASE)
-                if not combined:
-                    break
-
-                # Если блок открыт стандартным <think>, вырезаем внутренние канальные маркеры
-                if not self._opened_via_channel:
-                    combined = re.sub(r"<channel\|>|<\|channel>(?:response|final)", "", combined, flags=re.IGNORECASE)
+                if "<" in combined:
+                    # Игнорируем вложенные открывающие теги внутри уже открытого блока мыслей
+                    combined = self._RE_OPEN_TAG.sub("", combined)
                     if not combined:
                         break
-                    match = re.search(r"</(think|thought|reasoning|analyze)>", combined, re.IGNORECASE)
+
+                    # Если блок открыт стандартным <think>, вырезаем внутренние канальные маркеры
+                    if not self._opened_via_channel:
+                        combined = self._RE_DROP_CHANNEL.sub("", combined)
+                        if not combined:
+                            break
+                        match = self._RE_CLOSE_TAG.search(combined)
+                    else:
+                        match = self._RE_CLOSE_OR_CHANNEL.search(combined)
                 else:
-                    match = re.search(r"</(think|thought|reasoning|analyze)>|<channel\|>|<\|channel>(?:response|final)", combined, re.IGNORECASE)
+                    match = None
 
                 if match:
                     th_part = combined[:match.start()]
@@ -231,24 +268,14 @@ class ThoughtStreamParser:
                         break
 
                     # Проверяем, не заканчивается ли combined префиксом закрывающего или открывающего тега
-                    held = False
-                    comb_lower = combined.lower()
-                    max_k = 0
-                    for tag in self.ALL_TAGS:
-                        for k in range(min(len(tag) - 1, len(combined)), 0, -1):
-                            tail = comb_lower[-k:]
-                            if tag.startswith(tail):
-                                if k > max_k:
-                                    max_k = k
+                    max_k = self._find_tag_prefix_hold_len(combined)
                     if max_k > 0:
                         self.buffer = combined[-max_k:]
                         to_emit = combined[:-max_k]
                         if to_emit:
                             self.thought_text += to_emit
                             events.append(("thought_chunk", to_emit))
-                        held = True
-
-                    if not held:
+                    else:
                         self.thought_text += combined
                         events.append(("thought_chunk", combined))
                     break

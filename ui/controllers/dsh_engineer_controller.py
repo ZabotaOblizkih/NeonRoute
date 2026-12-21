@@ -7,6 +7,7 @@ import inspect
 import logging
 import re
 import threading
+import time
 import uuid
 
 from services.dsh_tool_event_normalizer import (
@@ -30,7 +31,7 @@ from services.tool_presentation import (
 )
 from services.thought_stream_parser import ThoughtStreamParser
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtWidgets import QDialog
@@ -92,6 +93,11 @@ class DshEngineerControllerMixin:
         self._dsh_started_sessions: set[str] = set()
         self._dsh_pending_host_requests: Dict[str, Dict[str, Any]] = {}
         self._dsh_pending_host_lock = threading.Lock()
+        self._dsh_worker_owner_session_id: Optional[str] = None
+        self._dsh_todo_snapshots_by_session: Dict[str, Optional[Dict[str, Any]]] = {}
+        self._dsh_todo_activity_by_session: Dict[str, bool] = {}
+        self._dsh_live_stream_received_text: bool = False
+        self._dsh_live_stream_received_reasoning: bool = False
 
     def _ensure_dsh_state(self) -> None:
         if not getattr(self, "_dsh_state_ready", False):
@@ -137,6 +143,7 @@ class DshEngineerControllerMixin:
             return False
 
         self._dsh_session_id = session_id
+        self._dsh_worker_owner_session_id = session_id
         self._dsh_session_snapshot = dict(current)
         self._dsh_workspace_dir = workspace_path
         # До старта нового worker-потока активный DSH-ID сбрасывается:
@@ -243,6 +250,9 @@ class DshEngineerControllerMixin:
                     status_callback=self._dsh_emit_status,
                     approval_handler=self._dsh_approval_handler,
                     question_handler=self._dsh_question_handler,
+                    delta_callback=lambda chunk_type, text, owner=session_id: self._dsh_emit_live_delta(
+                        owner, chunk_type, text
+                    ),
                 )
                 with self._dsh_runtime_lock:
                     self._dsh_runtime = runtime
@@ -254,6 +264,14 @@ class DshEngineerControllerMixin:
                 set_session_id = getattr(runtime, "set_neonroute_session_id", None)
                 if callable(set_session_id):
                     set_session_id(session_id)
+                gateway = getattr(runtime, "gateway", None)
+                set_delta_callback = getattr(gateway, "set_delta_callback", None)
+                if callable(set_delta_callback):
+                    set_delta_callback(
+                        lambda chunk_type, text, owner=session_id: self._dsh_emit_live_delta(
+                            owner, chunk_type, text
+                        )
+                    )
 
             self._dsh_runtime_session_id = dsh_session_id
 
@@ -372,6 +390,208 @@ class DshEngineerControllerMixin:
         except RuntimeError:
             pass
 
+    def _dsh_emit_live_delta(self, owner_session_id: str, chunk_type: str, text: str) -> None:
+        """Потокобезопасно поставить живой text/reasoning-фрагмент в GUI-поток."""
+        try:
+            self._sig_dsh_live_delta.emit(owner_session_id, chunk_type, text)
+        except (AttributeError, RuntimeError):
+            pass
+
+    # ── Per-session todo/write state ─────────────────────────────────────
+
+    @staticmethod
+    def _dsh_session_id_from(session: Any) -> Optional[str]:
+        if not isinstance(session, dict):
+            return None
+        value = str(session.get("id") or "").strip()
+        return value or None
+
+    def _dsh_owner_session_id(self) -> Optional[str]:
+        value = getattr(self, "_dsh_worker_owner_session_id", None)
+        if not value:
+            value = getattr(self, "_dsh_session_id", None)
+        value = str(value or "").strip()
+        return value or None
+
+    def _dsh_owner_matches_current_session(self, owner_session_id: Optional[str] = None) -> bool:
+        owner = str(owner_session_id or self._dsh_owner_session_id() or "").strip()
+        current_id = self._dsh_session_id_from(getattr(self, "current_session", None))
+        return bool(owner and current_id and owner == current_id)
+
+    @staticmethod
+    def _dsh_normalize_todos(raw: Any) -> Optional[List[Dict[str, str]]]:
+        """Строго принять канонический data.todos; невалидный снимок не заменяет старый."""
+        if not isinstance(raw, list):
+            return None
+        normalized: List[Dict[str, str]] = []
+        for item in raw[:100]:
+            if not isinstance(item, Mapping):
+                return None
+            content = item.get("content")
+            status = item.get("status")
+            if not isinstance(content, str) or not content.strip():
+                return None
+            if status not in ("pending", "in_progress", "completed"):
+                return None
+            normalized.append({"content": content.strip(), "status": str(status)})
+        return normalized
+
+    @classmethod
+    def _dsh_validate_todo_snapshot(
+        cls,
+        raw: Any,
+        owner_session_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        if not isinstance(raw, Mapping):
+            return None
+        if raw.get("schema_version") != 1:
+            return None
+        if str(raw.get("owner_session_id") or "").strip() != owner_session_id:
+            return None
+        todos = cls._dsh_normalize_todos(raw.get("todos"))
+        if todos is None:
+            return None
+        updated_at = raw.get("updated_at")
+        if not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool):
+            updated_at = 0.0
+        return {
+            "schema_version": 1,
+            "owner_session_id": owner_session_id,
+            "todos": todos,
+            "updated_at": float(updated_at),
+        }
+
+    def _dsh_store_todo_snapshot(
+        self,
+        owner_session_id: str,
+        todos: Optional[List[Dict[str, str]]],
+    ) -> Optional[Dict[str, Any]]:
+        owner = str(owner_session_id or "").strip()
+        if not owner:
+            return None
+        snapshot: Optional[Dict[str, Any]]
+        if todos is None:
+            snapshot = None
+        else:
+            snapshot = {
+                "schema_version": 1,
+                "owner_session_id": owner,
+                "todos": [dict(item) for item in todos[:100]],
+                "updated_at": time.time(),
+            }
+        self._dsh_todo_snapshots_by_session[owner] = snapshot
+        current = getattr(self, "current_session", None)
+        if isinstance(current, dict) and self._dsh_session_id_from(current) == owner:
+            current["dsh_todo_snapshot"] = snapshot
+        worker_snapshot = getattr(self, "_dsh_session_snapshot", None)
+        if isinstance(worker_snapshot, dict) and self._dsh_session_id_from(worker_snapshot) == owner:
+            worker_snapshot["dsh_todo_snapshot"] = snapshot
+        return snapshot
+
+    def _dsh_render_todo_panel(self) -> None:
+        """Показать панели строго снимок и активность текущей сессии NeonRoute."""
+        input_panel = getattr(self, "input_panel", None)
+        panel = getattr(input_panel, "todo_panel", None)
+        if panel is None:
+            return
+        session_id = self._dsh_session_id_from(getattr(self, "current_session", None))
+        is_engineer = True
+        checker = getattr(self, "is_engineer_mode_active", None)
+        if callable(checker):
+            try:
+                is_engineer = bool(checker())
+            except Exception:
+                is_engineer = False
+        if not session_id or not is_engineer:
+            panel.set_snapshot(None, active=False)
+            return
+
+        snapshots = getattr(self, "_dsh_todo_snapshots_by_session", None)
+        if not isinstance(snapshots, dict):
+            snapshots = {}
+            self._dsh_todo_snapshots_by_session = snapshots
+        if session_id in snapshots:
+            snapshot = snapshots[session_id]
+        else:
+            current = getattr(self, "current_session", None)
+            raw_snapshot = current.get("dsh_todo_snapshot") if isinstance(current, dict) else None
+            snapshot = None
+            if isinstance(raw_snapshot, Mapping):
+                snapshot = self._dsh_validate_todo_snapshot(raw_snapshot, session_id)
+            snapshots[session_id] = snapshot
+        current = getattr(self, "current_session", None)
+        if isinstance(current, dict):
+            current["dsh_todo_snapshot"] = snapshot
+
+        active_map = getattr(self, "_dsh_todo_activity_by_session", None)
+        if not isinstance(active_map, dict):
+            active_map = {}
+            self._dsh_todo_activity_by_session = active_map
+        active = bool(active_map.get(session_id, False))
+        if active and self._dsh_owner_session_id() != session_id:
+            active = False
+        panel.set_snapshot(snapshot, active=active)
+
+    def _dsh_handle_todo_write(self, data: Dict[str, Any], owner_session_id: str) -> bool:
+        raw_todos = data.get("todos") if isinstance(data, dict) else None
+        todos = self._dsh_normalize_todos(raw_todos)
+        if todos is None:
+            return False
+        self._dsh_store_todo_snapshot(owner_session_id, todos)
+        if self._dsh_owner_matches_current_session(owner_session_id):
+            self._dsh_render_todo_panel()
+        return True
+
+    def _dsh_clear_shown_todo_snapshot(self, owner_session_id: str) -> None:
+        self._dsh_store_todo_snapshot(owner_session_id, None)
+
+    def _dsh_set_todo_activity(self, owner_session_id: str, active: bool) -> None:
+        owner = str(owner_session_id or "").strip()
+        if not owner:
+            return
+        activity = getattr(self, "_dsh_todo_activity_by_session", None)
+        if not isinstance(activity, dict):
+            activity = {}
+            self._dsh_todo_activity_by_session = activity
+        activity[owner] = bool(active)
+        if self._dsh_owner_matches_current_session(owner):
+            self._dsh_render_todo_panel()
+
+    def _dsh_refresh_todo_panel(self) -> None:
+        """Хук смены/создания сессии и переключения режима."""
+        self._dsh_render_todo_panel()
+
+    def _dsh_stop_steps_activity(self) -> None:
+        bubble = getattr(self, "_dsh_bubble", None)
+        if bubble is None:
+            return
+        try:
+            stop = getattr(bubble, "stop_steps_activity", None)
+            if callable(stop):
+                stop()
+        except Exception:
+            logger.debug("[DSH-Controller] Не удалось остановить индикатор шагов.", exc_info=True)
+
+    def _dsh_start_steps_activity(self) -> None:
+        bubble = getattr(self, "_dsh_bubble", None)
+        if bubble is None:
+            return
+        try:
+            start = getattr(bubble, "start_steps_activity", None)
+            if callable(start):
+                start()
+        except Exception:
+            logger.debug("[DSH-Controller] Не удалось запустить индикатор шагов.", exc_info=True)
+
+    def _dsh_stop_stream_timer(self) -> None:
+        timer = getattr(self, "_dsh_stream_timer", None)
+        if timer is not None:
+            try:
+                if timer.isActive():
+                    timer.stop()
+            except Exception:
+                pass
+
     # ── Approval / user-question ─────────────────────────────────────────
 
     def _dsh_approval_handler(self, params: Dict[str, Any]) -> str:
@@ -471,7 +691,11 @@ class DshEngineerControllerMixin:
     # ── DSH event rendering ─────────────────────────────────────────────
 
     def _on_dsh_status(self, session_id: str, status: str) -> None:
-        if session_id != getattr(self, "_dsh_session_id", None):
+        expected_dsh_id = (
+            getattr(self, "_dsh_active_session_id", None)
+            or getattr(self, "_dsh_session_id", None)
+        )
+        if session_id != expected_dsh_id or not self._dsh_owner_matches_current_session():
             return
         try:
             if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
@@ -481,6 +705,37 @@ class DshEngineerControllerMixin:
                     self.statusBar().showMessage("DSH: готово.", 3000)
         except Exception:
             pass
+
+    def _on_dsh_live_delta(
+        self,
+        owner_session_id: str,
+        chunk_type: str,
+        text: str,
+    ) -> None:
+        """Принять живой фрагмент из loopback-шлюза, не дублируя его потом сообщением."""
+        self._ensure_dsh_state()
+        owner = str(owner_session_id or "").strip()
+        if chunk_type not in ("text-delta", "reasoning-delta"):
+            return
+        if not isinstance(text, str) or not text:
+            return
+        if owner != str(self._dsh_owner_session_id() or ""):
+            return
+        if not self._dsh_owner_matches_current_session(owner):
+            return
+        if getattr(self, "_dsh_cancel_requested", False) or getattr(self, "_dsh_ignore_events", False):
+            return
+        if getattr(self, "_dsh_active_turn", None) is None:
+            return
+        try:
+            if chunk_type == "reasoning-delta":
+                self._dsh_live_stream_received_reasoning = True
+                self._dsh_append_reasoning(text, is_delta=True)
+            else:
+                self._dsh_live_stream_received_text = True
+                self._dsh_append_text(text, is_stream=True)
+        except Exception as exc:
+            logger.error(f"[DSH-Controller] Ошибка живого фрагмента '{chunk_type}': {exc}", exc_info=True)
 
     @staticmethod
     def _dsh_event_turn(data: Dict[str, Any]) -> Optional[int]:
@@ -597,6 +852,41 @@ class DshEngineerControllerMixin:
         if getattr(self, "_dsh_ignore_events", False):
             return
 
+        owner = self._dsh_owner_session_id()
+        if owner and not self._dsh_owner_matches_current_session(owner):
+            # Старый worker продолжает жить в фоне, но не имеет права создавать
+            # карточку/шаги или менять виджеты уже открытой другой сессии.
+            try:
+                if event_type == "todo/write":
+                    self._dsh_handle_todo_write(data, owner)
+                elif event_type == "turn/start":
+                    self._dsh_active_turn = self._dsh_event_turn(data)
+                    self._dsh_closed_turn = None
+                    self._dsh_reset_turn_state()
+                    self._dsh_clear_shown_todo_snapshot(owner)
+                    self._dsh_set_todo_activity(owner, True)
+                elif event_type == "turn/end":
+                    closing_turn = self._dsh_event_turn(data)
+                    if closing_turn is None:
+                        closing_turn = getattr(self, "_dsh_active_turn", None)
+                    self._dsh_active_turn = None
+                    if closing_turn is not None:
+                        closed_turn = getattr(self, "_dsh_closed_turn", None)
+                        self._dsh_closed_turn = (
+                            closing_turn
+                            if closed_turn is None
+                            else max(closing_turn, closed_turn)
+                        )
+                    self._dsh_set_todo_activity(owner, False)
+                    self._dsh_stop_stream_timer()
+                    self._dsh_stop_steps_activity()
+            except Exception as exc:
+                logger.debug(
+                    f"[DSH-Controller] Ошибка фоновой обработки '{event_type}' "
+                    f"для неактивной сессии: {exc}"
+                )
+            return
+
         if self._dsh_event_is_stale(event_type, data):
             logger.debug(
                 f"[DSH-Controller] Игнорирую устаревшее событие '{event_type}' "
@@ -607,16 +897,34 @@ class DshEngineerControllerMixin:
             return
 
         try:
+            if event_type == "todo/write":
+                owner = self._dsh_owner_session_id()
+                if owner:
+                    self._dsh_handle_todo_write(data, owner)
+                return
+
             if event_type == "turn/start":
                 self._dsh_active_turn = self._dsh_event_turn(data)
                 self._dsh_closed_turn = None
                 self._dsh_reset_turn_state()
+                owner = self._dsh_owner_session_id()
+                if owner:
+                    self._dsh_clear_shown_todo_snapshot(owner)
+                    self._dsh_set_todo_activity(owner, True)
                 self._dsh_ensure_bubble()
+                self._dsh_start_steps_activity()
                 return
             if event_type == "assistant/message":
+                self._dsh_start_steps_activity()
                 message = data.get("message") if isinstance(data.get("message"), dict) else {}
                 content = message.get("content") if isinstance(message.get("content"), list) else []
-                is_stream = bool(data.get("stream"))
+                is_stream = data.get("stream") is True
+                live_text_received = bool(
+                    getattr(self, "_dsh_live_stream_received_text", False)
+                )
+                live_reasoning_received = bool(
+                    getattr(self, "_dsh_live_stream_received_reasoning", False)
+                )
                 b_types = [b.get("type") for b in content if isinstance(b, dict)]
                 logger.debug(
                     f"[DSH-Diag] assistant/message blocks={b_types} msg_keys={list(message.keys())} stream={is_stream!r}"
@@ -639,13 +947,19 @@ class DshEngineerControllerMixin:
                         if chunk.strip():
                             saw_reasoning = True
                             self._dsh_turn_stats["reasoning_blocks"] += 1
-                            self._dsh_append_reasoning(chunk)
+                            if not live_reasoning_received:
+                                self._dsh_append_reasoning(chunk)
                     elif block_type == "text":
                         chunk = str(block.get("text") or "")
                         if chunk.strip() or (is_stream and chunk):
                             saw_text = True
                             self._dsh_turn_stats["text_blocks"] += 1
-                            self._dsh_route_message_text(chunk, is_stream=is_stream, is_tool_step=has_tool_call)
+                            if not live_text_received:
+                                self._dsh_route_message_text(
+                                    chunk,
+                                    is_stream=is_stream,
+                                    is_tool_step=has_tool_call,
+                                )
                     elif block_type in ("tool-call", "tool_call", "toolCall"):
                         self._dsh_turn_stats["tool_call_blocks"] += 1
 
@@ -653,24 +967,33 @@ class DshEngineerControllerMixin:
                     fb_reasoning = str(message.get("reasoning") or message.get("reasoning_content") or "")
                     if fb_reasoning.strip():
                         self._dsh_turn_stats["reasoning_blocks"] += 1
-                        self._dsh_append_reasoning(fb_reasoning)
+                        if not live_reasoning_received:
+                            self._dsh_append_reasoning(fb_reasoning)
                 if not saw_text:
                     fb_text = str(message.get("text") or "")
                     if fb_text.strip() or (is_stream and fb_text):
                         self._dsh_turn_stats["text_blocks"] += 1
-                        self._dsh_route_message_text(fb_text, is_stream=is_stream, is_tool_step=has_tool_call)
+                        if not live_text_received:
+                            self._dsh_route_message_text(
+                                fb_text,
+                                is_stream=is_stream,
+                                is_tool_step=has_tool_call,
+                            )
 
                 delta = data.get("delta")
                 if isinstance(delta, dict):
                     d_type = delta.get("type")
                     d_reason = str(delta.get("reasoning") or delta.get("reasoning_content") or (delta.get("text") if d_type in ("reasoning", "thinking") else "") or "")
-                    if d_reason:
+                    if d_reason and not live_reasoning_received:
                         self._dsh_append_reasoning(d_reason)
                     d_text = str((delta.get("text") if d_type in (None, "text") else "") or delta.get("content") or "")
-                    if d_text:
+                    if d_text and not live_text_received:
                         self._dsh_route_message_text(d_text, is_stream=True, is_tool_step=has_tool_call)
                 elif isinstance(delta, str) and delta:
-                    self._dsh_route_message_text(delta, is_stream=True, is_tool_step=has_tool_call)
+                    if not live_text_received:
+                        self._dsh_route_message_text(delta, is_stream=True, is_tool_step=has_tool_call)
+                self._dsh_live_stream_received_text = False
+                self._dsh_live_stream_received_reasoning = False
                 return
 
             if event_type == "assistant/live-chunk":
@@ -682,11 +1005,17 @@ class DshEngineerControllerMixin:
                 return
 
             if event_type == "tool/call":
+                self._dsh_start_steps_activity()
                 self._dsh_handle_tool_call(event, session_id=session_id)
                 return
 
             if event_type == "tool/result":
+                self._dsh_start_steps_activity()
                 self._dsh_handle_tool_result(event, session_id=session_id)
+                return
+
+            if event_type == "step/start":
+                self._dsh_start_steps_activity()
                 return
 
             if event_type == "step/end":
@@ -728,14 +1057,10 @@ class DshEngineerControllerMixin:
         self._dsh_stream_logged_start = False
         self._dsh_stream_target_text = ""
         self._dsh_stream_rendered_len = 0
+        self._dsh_live_stream_received_text = False
+        self._dsh_live_stream_received_reasoning = False
         self._dsh_thought_parser = ThoughtStreamParser()
-        timer = getattr(self, "_dsh_stream_timer", None)
-        if timer is not None:
-            try:
-                if timer.isActive():
-                    timer.stop()
-            except Exception:
-                pass
+        self._dsh_stop_stream_timer()
 
     def _dsh_handle_live_chunk(self, data: Dict[str, Any]) -> None:
         chunk = data.get("chunk") if isinstance(data.get("chunk"), dict) else {}
@@ -749,6 +1074,7 @@ class DshEngineerControllerMixin:
         if ctype == "reasoning-delta":
             delta = str(chunk.get("text") or "")
             if delta:
+                self._dsh_live_stream_received_reasoning = True
                 self._dsh_append_reasoning(delta, is_delta=True)
             return
 
@@ -765,6 +1091,7 @@ class DshEngineerControllerMixin:
                 prev = getattr(self, "_dsh_stream_target_text", "") or ""
                 if prev and not prev.endswith("\n") and not delta.startswith("\n") and delta.strip():
                     payload = f"\n{delta}"
+            self._dsh_live_stream_received_text = True
             self._dsh_append_text(payload, is_stream=True)
             return
 
@@ -820,22 +1147,31 @@ class DshEngineerControllerMixin:
         if timer is None:
             parent_obj = self if hasattr(self, "blockSignals") else None
             timer = QTimer(parent_obj)
-            timer.setInterval(35)
+            timer.setInterval(30)
             timer.timeout.connect(self._dsh_flush_stream_step)
             self._dsh_stream_timer = timer
         return timer
 
     @staticmethod
-    def _dsh_next_phrase_end(text: str, start: int, max_step: int = 24) -> int:
+    def _dsh_next_phrase_end(text: str, start: int, max_step: int = 18) -> int:
         n = len(text)
         if start >= n:
             return n
-        limit = min(n, start + max_step)
-        for sep in ("\n", ". ", "! ", "? ", "; ", ", ", " "):
-            pos = text.rfind(sep, start + 1, limit + 1)
-            if pos != -1:
-                return pos + len(sep)
-        return limit
+        pos = start
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos >= n:
+            return n
+        end = pos
+        while end < n and not text[end].isspace() and end - start < max_step:
+            end += 1
+        if end == pos:
+            return min(n, start + max(1, max_step))
+        # Забираем один следующий пробел вместе со словом, чтобы не отдавать
+        # отдельный пустой тик; длинное слово режется по max_step.
+        if end < n and text[end].isspace():
+            end += 1
+        return min(n, end)
 
     def _dsh_flush_stream_step(self, force: bool = False) -> None:
         target = getattr(self, "_dsh_stream_target_text", "") or ""
@@ -848,7 +1184,7 @@ class DshEngineerControllerMixin:
         bubble = getattr(self, "_dsh_bubble", None) or self._dsh_ensure_bubble()
         if bubble is None:
             return
-        next_end = len(target) if force else self._dsh_next_phrase_end(target, rendered, max_step=24)
+        next_end = len(target) if force else self._dsh_next_phrase_end(target, rendered, max_step=18)
         self._dsh_stream_rendered_len = next_end
         partial = target[:next_end]
         try:
@@ -1976,13 +2312,10 @@ class DshEngineerControllerMixin:
             self._dsh_apply_bubble_summary(bubble, summary_text)
 
     def _dsh_handle_turn_end(self, data: Dict[str, Any]) -> None:
-        timer = getattr(self, "_dsh_stream_timer", None)
-        if timer is not None:
-            try:
-                if timer.isActive():
-                    timer.stop()
-            except Exception:
-                pass
+        self._dsh_stop_steps_activity()
+        owner = self._dsh_owner_session_id()
+        if owner:
+            self._dsh_set_todo_activity(owner, False)
         self._dsh_finalize_thought()
         reason = data.get("reason") if isinstance(data.get("reason"), dict) else {}
         reason_kind = str(reason.get("kind") or data.get("stopReason") or "completed")
@@ -2012,6 +2345,7 @@ class DshEngineerControllerMixin:
                 f"usage={usage} blocks={stats} steps={len(self._dsh_recorded_steps)}"
             )
             self._dsh_mark_bubble_failed(bubble, f"DSH: {reason_kind}", failure_text)
+            self._dsh_stop_stream_timer()
             return
         parser = getattr(self, "_dsh_thought_parser", None)
         if parser is not None and getattr(parser, "buffer", ""):
@@ -2024,6 +2358,7 @@ class DshEngineerControllerMixin:
                 self._dsh_final_text = self._dsh_stream_target_text
         if hasattr(self, "_dsh_flush_stream_step"):
             self._dsh_flush_stream_step(force=True)
+        self._dsh_stop_stream_timer()
 
         final_text = (self._dsh_final_text or "").strip()
         used_fallback = False
@@ -2070,8 +2405,27 @@ class DshEngineerControllerMixin:
             return
         cancelled = bool(result.get("cancelled")) or self._dsh_cancel_requested
         error = str(result.get("error") or "").strip()
+        owner = self._dsh_owner_session_id() or str(session_id or "")
+        if owner:
+            self._dsh_set_todo_activity(owner, False)
+        owner_is_current = self._dsh_owner_matches_current_session(owner)
+        self._dsh_stop_steps_activity()
+        if cancelled or error:
+            self._dsh_stop_stream_timer()
+            self._dsh_finalize_thought()
         if cancelled or error:
             self._dsh_ignore_events = True
+        if not owner_is_current:
+            # Финал фонового worker-а: только погасить его анимации и снять
+            # занятость, не создавая карточку в уже открытой другой сессии.
+            self._dsh_worker_thread = None
+            self._dsh_busy = False
+            self._dsh_cancel_requested = False
+            if hasattr(self, "_force_reset_busy_state"):
+                self._force_reset_busy_state()
+            else:
+                self._set_dsh_busy(False)
+            return
         if cancelled:
             self._dsh_finalize_pending_steps("cancelled")
         elif error:
@@ -2123,6 +2477,12 @@ class DshEngineerControllerMixin:
         self._ensure_dsh_state()
         self._dsh_cancel_requested = True
         self._dsh_ignore_events = True
+        owner = self._dsh_owner_session_id()
+        if owner:
+            self._dsh_set_todo_activity(owner, False)
+        self._dsh_stop_steps_activity()
+        self._dsh_stop_stream_timer()
+        self._dsh_finalize_thought()
         self._dsh_close_active_turn()
         self._dsh_finalize_pending_steps("cancelled")
         self._dsh_cancel_pending_host_requests()
@@ -2157,6 +2517,12 @@ class DshEngineerControllerMixin:
         self._ensure_dsh_state()
         self._dsh_cancel_requested = True
         self._dsh_ignore_events = True
+        owner = self._dsh_owner_session_id()
+        if owner:
+            self._dsh_set_todo_activity(owner, False)
+        self._dsh_stop_steps_activity()
+        self._dsh_stop_stream_timer()
+        self._dsh_finalize_thought()
         self._dsh_close_active_turn()
         self._dsh_finalize_pending_steps("cancelled")
         self._dsh_cancel_pending_host_requests()

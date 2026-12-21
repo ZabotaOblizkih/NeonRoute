@@ -40,6 +40,7 @@ from qfluentwidgets import (
     TransparentPushButton,
     PillPushButton,
     IconWidget,
+    IndeterminateProgressBar,
     FluentIcon as FIF,
     isDarkTheme,
     ToolTipFilter,
@@ -687,6 +688,19 @@ class EngineerTaskCardWidget(QWidget):
         self.card_layout.addLayout(header_row)
         self._set_phase("running")
 
+        # Тонкая Fluent-анимация активного хода: создаётся всегда, независимо
+        # от наличия tool/call, todo-списка или раскрытых мыслей.
+        self.steps_activity_bar = IndeterminateProgressBar(self.card, start=False)
+        self.steps_activity_bar.setObjectName("EngineerStepsActivityBar")
+        self.steps_activity_bar.setFixedHeight(3)
+        self.steps_activity_bar.setCustomBarColor(
+            QColor(105, 105, 105),
+            QColor(170, 170, 170),
+        )
+        self.steps_activity_bar.hide()
+        self.card_layout.addWidget(self.steps_activity_bar)
+        self.destroyed.connect(self.stop_steps_activity)
+
         # ---------------------------------------------------------------------
         # 2. Спойлер мыслей/плана (SmoothSpoiler)
         # ---------------------------------------------------------------------
@@ -820,6 +834,37 @@ class EngineerTaskCardWidget(QWidget):
             self.phase_indicator.setTextColor(QColor(135, 40, 40), QColor(230, 145, 145))
         else:
             self.phase_indicator.setTextColor(QColor(45, 45, 45), QColor(235, 235, 235))
+
+    def start_steps_activity(self) -> None:
+        """Запустить тонкий Fluent-индикатор хода; повторный вызов идемпотентен."""
+        if sip.isdeleted(self):
+            return
+        bar = getattr(self, "steps_activity_bar", None)
+        if bar is None or sip.isdeleted(bar):
+            return
+        try:
+            bar.show()
+            if not bar.isStarted():
+                bar.start()
+        except (RuntimeError, AttributeError):
+            pass
+
+    def stop_steps_activity(self) -> None:
+        """Явно остановить и скрыть Fluent-индикатор; безопасно при удалении."""
+        bar = getattr(self, "steps_activity_bar", None)
+        if bar is None:
+            return
+        try:
+            if not sip.isdeleted(bar):
+                bar.stop()
+        except (RuntimeError, AttributeError):
+            pass
+        finally:
+            try:
+                if not sip.isdeleted(bar):
+                    bar.hide()
+            except (RuntimeError, AttributeError):
+                pass
 
     def set_skill(self, skill_name: str):
         """Устанавливает отображение активного скилла в бейдже заголовка."""
@@ -1315,6 +1360,7 @@ class EngineerTaskCardWidget(QWidget):
         """Переводит карточку задачи в статус успешного завершения."""
         if sip.isdeleted(self):
             return
+        self.stop_steps_activity()
         self._is_active_task = False
         if self._timer.isActive():
             self._timer.stop()
@@ -1326,6 +1372,7 @@ class EngineerTaskCardWidget(QWidget):
         """Переводит карточку задачи в статус сбоя."""
         if sip.isdeleted(self):
             return
+        self.stop_steps_activity()
         self._is_active_task = False
         if self._timer.isActive():
             self._timer.stop()
