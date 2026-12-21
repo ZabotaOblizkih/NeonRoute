@@ -89,9 +89,7 @@ INTEGRITY_DATA_FILES: Tuple[str, ...] = (
     "data/lora_registry.json",
 )
 
-INTEGRITY_DATA_DIRS: Tuple[str, ...] = (
-    "data/skill_icons",
-)
+INTEGRITY_DATA_DIRS: Tuple[str, ...] = ()
 
 INTEGRITY_AVATAR_FILES: Tuple[str, ...] = (
     "avatars/assistant.jpg",

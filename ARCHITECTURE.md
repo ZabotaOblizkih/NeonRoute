@@ -253,7 +253,6 @@ NeonRoute/
 │   ├── engineer_planner.py              # [Legacy] Фаза «Архитектор» SubagentEngineer: AST-локализация и interface_spec
 │   ├── engineer_prompts.py              # [Legacy/общий] Мета-промпты Архитектора, Инженера и RCA; get_engineer_system_prompt востребован legacy-совместимостью и мобильным контекстом
 │   ├── engineer_review.py               # [Legacy] Ветка статического аудита, Git Diff и чекпоинтов SubagentEngineer
-│   ├── engineer_skill_router.py         # [Legacy] Векторный роутер скиллов SubagentEngineer; DSH использует собственные скиллы и инструменты
 │   ├── engineer_stream.py               # [Legacy] Потоковый парсинг токенов LLM (CodeStreamExtractor) для SubagentEngineer
 │   ├── engineer_tdd.py                  # [Legacy] Code-First TDD пайплайн SubagentEngineer (не используется DSH-рантаймом)
 │   ├── entity_mapper.py                 # Детерминированный конвертер кириллических сущностей в теги SD 1.5
@@ -337,7 +336,6 @@ NeonRoute/
 │   ├── __init__.py                      # Инициализация пакета ui
 │   ├── main_window.py                   # Главное окно MainWindow (3-колоночный сплиттер, UIContext)
 │   ├── models_manager_dialog.py         # Модульный пульт управления моделями Forge, Civitai AutoFill, FP8
-│   ├── engineer_skills_dialog.py        # [Legacy] Skills Hub EngineerSkillRouter (SubagentEngineer); DSH-рантайм его скиллы не использует
 │   ├── log_console.py                   # Live-консоль логов (QtLogHandler, кольцевой буфер на 2000 записей)
 │   ├── styles.py                        # Глобальная таблица стилей NEON_THEME_QSS
 │   │
@@ -1140,7 +1138,6 @@ classDiagram
         +_open_model_sampling_dialog()
         +_open_clean_cache_dialog()
         +_open_knowledge_manager_dialog()
-        +_open_engineer_skills_dialog()
     }
     class TaskLifecycleMixin {
         +_enqueue_translation_task()
@@ -1159,7 +1156,6 @@ classDiagram
     class AvatarControllerMixin {
         +_get_current_avatar_path()
         +_update_expression_avatar()
-        +_on_select_engineer_skill()
         +_on_select_assistant_skill()
         +_open_anchor_dialog()
         +_open_prompts_dialog()
@@ -2160,7 +2156,7 @@ flowchart LR
 
 ### 8.7. Legacy-конвейер и совместимость
 
-`SubagentEngineer`, `CodeFirstTDDPipeline`, `EngineerPlanner`, `EngineerResponseParser`, `CodeValidator`, `EngineerSkillRouter` и остальные `engineer_*`-сервисы остаются в кодовой базе и покрыты тестами (`test_engineer_*`, `test_engineer_tdd_pipeline.py`); `SessionManager.run_ephemeral_engineer_worker()` по-прежнему делегирует в `SubagentEngineer.run_worker()`, а `SandboxManager`/`GitSandboxManager` используются как общий слой песочницы. Однако десктопный UI больше не запускает legacy-инженера: `_dispatch_ephemeral_doc_worker()` перенаправляет в DSH, а `ChatFlowControllerMixin`/`TaskLifecycleMixin` при активном инженерном режиме вызывают только `_dispatch_dsh_engineer_worker()`. При отсутствии DSH-диспетчера/рантайма пользователю показывается явная ошибка, а не тихий откат на устаревший конвейер.
+`SubagentEngineer`, `CodeFirstTDDPipeline`, `EngineerPlanner`, `EngineerResponseParser`, `CodeValidator` и остальные `engineer_*`-сервисы остаются в кодовой базе и покрыты тестами (`test_engineer_*`, `test_engineer_tdd_pipeline.py`); `SessionManager.run_ephemeral_engineer_worker()` по-прежнему делегирует в `SubagentEngineer.run_worker()`, а `SandboxManager`/`GitSandboxManager` используются как общий слой песочницы. Редактор «Знания инженера», `EngineerSkillRouter`, пользовательские скиллы и выбор скилла в UI удалены. Однако десктопный UI больше не запускает legacy-инженера: `_dispatch_ephemeral_doc_worker()` перенаправляет в DSH, а `ChatFlowControllerMixin`/`TaskLifecycleMixin` при активном инженерном режиме вызывают только `_dispatch_dsh_engineer_worker()`. При отсутствии DSH-диспетчера/рантайма пользователю показывается явная ошибка, а не тихий откат на устаревший конвейер.
 
 ---
 
@@ -2169,7 +2165,7 @@ flowchart LR
 Подсистема контроля целостности и доставки обновлений спроектирована вокруг единого источника правды (SSOT) в `services/integrity_service.py`, связывающего сборочный конвейер и клиентский рантайм:
 
 1. **Единый периметр целостности и защита от самохэширования**:
-   - Периметр включает штатные корневые файлы сборки (за исключением пользовательского `server_config.ini`), директории кода/ассетов (`core/`, `services/`, `ui/`, `mobile_server/`, `utils/`, `scripts/`, `audio/`, `assets/`), эталонные каталоги `data/` (`model_presets_catalog.json`, `lora_registry.json`, `skill_icons/`) и штатные аватары.
+   - Периметр включает штатные корневые файлы сборки (за исключением пользовательского `server_config.ini`), директории кода/ассетов (`core/`, `services/`, `ui/`, `mobile_server/`, `utils/`, `scripts/`, `audio/`, `assets/`), эталонные файлы `data/` (`model_presets_catalog.json`, `lora_registry.json`) и штатные аватары.
    - Пользовательские настройки, БД, кэши, буферы апдейтера и рантайм (`config.json`, `server_config.ini`, `data/memory.db*`, `data/user_personas.json`, `data/cache/`, `data/update_staging/`, `data/update_rollback/`, `history/`, `logs/`, `models/`, `bin/`, `runtime/`, `*.pyc`, `*.log`, `*.bak`, `hotfix_*`, а также сам `release_manifest.json`) строго исключены из периметра и расчёта `aggregate_hash`.
    - Пофайловый SHA-256 считается в бинарном режиме (`rb`) чанками по 128 КБ (hex в нижнем регистре), а `aggregate_hash` — от канонической UTF-8 строки `f"{rel_path}:{sha256}:{size}\n"` по отсортированным POSIX-путям.
 

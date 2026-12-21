@@ -115,7 +115,6 @@ class EngineerContext:
         raw_val: str,
         task_text: str = "",
         has_verification_script: bool = False,
-        skill_id: Optional[str] = None
     ) -> str:
         """Нормализует формат задачи по фиксированной матрице форматов NeonRoute."""
         val = (raw_val or "").strip().lower()
@@ -124,18 +123,18 @@ class EngineerContext:
         t = (task_text or "").lower()
 
         # 1. Интерактивные циклы (игры и GUI): точные форматы Архитектора и синонимы
-        if val in ("interactive_loop", "gui_app", "gui", "game", "2d_game") or skill_id == "interactive_loop":
+        if val in ("interactive_loop", "gui_app", "gui", "game", "2d_game"):
             loop_fmt = EngineerContext._resolve_interactive_loop_format(t)
             return loop_fmt if loop_fmt else "pygame"
 
         # 2. Документы и таблицы (batch_artifact)
-        if val in ("batch_artifact", "document", "docs", "doc", "spreadsheet", "table") or skill_id == "batch_artifact":
+        if val in ("batch_artifact", "document", "docs", "doc", "spreadsheet", "table"):
             if EngineerContext._is_word_text(t):
                 return "word"
             return "excel"
 
         # 3. Чистая логика и TDD
-        if val == "pure_logic_tdd" or skill_id == "pure_logic_tdd":
+        if val == "pure_logic_tdd":
             return "module"
 
         # 4. Автоматизация CLI и фоновые сервисы

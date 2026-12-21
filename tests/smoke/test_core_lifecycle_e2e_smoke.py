@@ -172,7 +172,7 @@ def test_three_modes_sqlite_wal_recording_and_fidelity(smoke_isolation_guard):
         },
     ])
 
-    # 3. Чат режима ИНЖЕНЕР (с привязкой артефактов песочницы и скиллом TDD)
+    # 3. Чат режима ИНЖЕНЕР (с привязкой артефактов песочницы и флагом TDD)
     sess_engineer = SessionManager.create_session(
         mode="engineer",
         title="Инженер: Разработка Парсера",
@@ -180,7 +180,6 @@ def test_three_modes_sqlite_wal_recording_and_fidelity(smoke_isolation_guard):
         is_model_locked=True,
     )
     sess_engineer["type"] = "engineering"
-    sess_engineer["metadata"] = {"active_engineer_skill": "pure_logic_tdd"}
     sess_engineer["messages"].extend([
         {
             "id": "msg_eng_u1",
@@ -196,7 +195,7 @@ def test_three_modes_sqlite_wal_recording_and_fidelity(smoke_isolation_guard):
             "text": "Модуль parser.py создан и прошел 4 теста (exit_code == 0).",
             "is_user": False,
             "file_paths": ["workspace/projects/parser.py", "workspace/projects/test_parser.py"],
-            "generation_params": {"archetype": "pure_logic_tdd", "passed_tdd": True},
+            "generation_params": {"passed_tdd": True},
         },
     ])
 

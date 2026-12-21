@@ -44,7 +44,6 @@ class DummyMainWindow(QMainWindow):
         # Моки действий системы
         self._open_user_settings_dialog = MagicMock()
         self._open_knowledge_manager_dialog = MagicMock()
-        self._open_engineer_skills_dialog = MagicMock()
         self._open_characters_gallery_dialog = MagicMock()
         self._open_mode_model_settings_dialog = MagicMock()
         self._open_llm_engine_settings_dialog = MagicMock()
@@ -152,32 +151,27 @@ def test_system_page_actions_delegation(qapp, dummy_window):
     dialog.card_knowledge.clicked.emit()
     dummy_window._open_knowledge_manager_dialog.assert_called_once()
 
-    # 3. Знания инженера
-    assert hasattr(dialog, "card_engineer_skills")
-    dialog.card_engineer_skills.clicked.emit()
-    dummy_window._open_engineer_skills_dialog.assert_called_once()
-
-    # 4. Галерея персонажей
+    # 3. Галерея персонажей
     assert hasattr(dialog, "card_gallery")
     dialog.card_gallery.clicked.emit()
     dummy_window._open_characters_gallery_dialog.assert_called_once()
 
-    # 5. Выбор моделей по режимам
+    # 4. Выбор моделей по режимам
     assert hasattr(dialog, "card_engineer_settings")
     dialog.card_engineer_settings.clicked.emit()
     dummy_window._open_mode_model_settings_dialog.assert_called_once()
 
-    # 6. Настройки движка LLM
+    # 5. Настройки движка LLM
     assert hasattr(dialog, "card_llm_engine")
     dialog.card_llm_engine.clicked.emit()
     dummy_window._open_llm_engine_settings_dialog.assert_called_once()
 
-    # 7. Модели генерации
+    # 6. Модели генерации
     assert hasattr(dialog, "card_models_manager")
     dialog.card_models_manager.clicked.emit()
     dummy_window._open_models_manager_dialog.assert_called_once()
 
-    # 8. Очистка кэша
+    # 7. Очистка кэша
     assert hasattr(dialog, "card_clean_cache")
     dialog.card_clean_cache.clicked.emit()
     dummy_window._open_clean_cache_dialog.assert_called_once()
@@ -519,5 +513,4 @@ def test_open_log_console_from_active_modal_dialog(qapp, monkeypatch):
 
     dialog.deleteLater()
     win.deleteLater()
-
 

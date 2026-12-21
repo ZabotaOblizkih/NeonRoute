@@ -1997,18 +1997,6 @@ class SettingsDialog(FramelessDialog):
         )
         group_knowledge.addSettingCard(self.card_knowledge)
 
-        self.card_engineer_skills = PushSettingCard(
-            text="Открыть",
-            icon=FIF.CODE,
-            title="Знания инженера...",
-            content="Управление архитектурными скиллами (Skills Hub), TDD и тест-роутером",
-            parent=group_knowledge
-        )
-        self.card_engineer_skills.clicked.connect(
-            lambda: self.window._open_engineer_skills_dialog() if hasattr(self.window, "_open_engineer_skills_dialog") else None
-        )
-        group_knowledge.addSettingCard(self.card_engineer_skills)
-
         self.card_gallery = PushSettingCard(
             text="Открыть",
             icon=FIF.PEOPLE,

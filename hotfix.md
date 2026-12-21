@@ -1,5 +1,23 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: удаление устаревшего Skills Hub «Знания инженера» (2026-12-22)
+
+> **Ключевое обновление:** из интерфейса и кодовой базы удалён редактор «Знания инженера» и его FastEmbed-роутер. Активный инженерный путь DSH использует собственные навыки; legacy-конвейер больше не зависит от пользовательских архетипов и их правил.
+
+### Что изменилось
+
+- Удалены пункт верхнего меню и карточка настроек, открывавшие `EngineerSkillsDialog`; удалены сам диалог, его контроллер открытия, `services/engineer_skill_router.py` и пять PNG-иконок из `data/skill_icons/`.
+- Удалены связанные с роутером UI-состояния и меню: подменю «Скиллы разработки» в контекстном меню аватара, сохранение/чтение `active_engineer_skill`, автоматический бейдж архетипа в карточке задачи Инженера.
+- Из legacy-конвейера (`EngineerPlanner`, `SubagentEngineer`, `EngineerContext`, `EngineerPrompts`, `ContextWindowBuilder`) удалены выбор и инъекция пользовательских правил Архитектора/Работяги и метаданные `skill_id`; TDD-ветка по-прежнему определяется форматом артефакта `module`.
+- Из периметра целостности и документации удалены ссылки на `data/skill_icons/`, меню и редактор; актуализированы описание legacy-слоя, навигация и контрактные тесты.
+
+### Тесты
+
+- `pytest -q -n 0 tests/smoke/test_engineer_e2e_smoke.py tests/integration/test_engineer_tdd_pipeline.py tests/unit/test_engineer_audit_routing.py tests/ui/test_engineer_task_card.py tests/ui/test_dsh_engineer_controller.py tests/unit/test_engineer_mixed_cycle.py tests/unit/test_engineer_tool_specs.py tests/unit/test_thinking_tokens_and_anti_loop.py tests/smoke/test_core_lifecycle_e2e_smoke.py tests/ui/test_settings_dialog.py tests/ui/test_dsh_history_persistence.py tests/ui/test_dsh_user_question_dialog.py tests/unit/test_dsh_tool_event_normalizer.py tests/unit/test_dsh_compaction_profile.py tests/integration/test_dsh_agent_runtime.py tests/integration/test_dsh_model_gateway.py tests/ui/test_dsh_todo_panel.py tests/unit/test_integrity_and_updates.py tests/ui/test_controllers_contracts.py` → **196 passed**, 1 warning.
+- Полный прогон `pytest -q` → **1898 passed, 6 skipped, 16 warnings in 83.94s**.
+
+---
+
 ## Патчлог: фоновый пайплайн накопления веб-опыта (`web_cache`) (2026-12-21)
 
 > **Ключевое обновление:** добавлен фоновый конвейер дистилляции долгоживущих результатов `web_search` / `fetch_webpage` в локальную базу знаний `knowledge_base/web_cache/<topic_slug>.md` с устойчивой очередью `data/web_research_queue/`, 3-ступенчатым фильтром одноразовых запросов, переиспользованием существующих `topic_slug`, оптимизатором сжатия и безопасным восстановлением/завершением.

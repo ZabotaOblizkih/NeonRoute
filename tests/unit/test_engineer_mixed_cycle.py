@@ -7,7 +7,6 @@ import services.sandbox_manager as sbm
 from services.engineer_parser import EngineerResponseParser
 from services.engineer_planner import EngineerPlanner
 from services.engineer_prompts import get_engineer_system_prompt
-from services.engineer_skill_router import ENGINEER_SKILLS
 from services.sandbox_manager import SandboxManager
 from services.subagent_engineer import SubagentEngineer
 
@@ -30,9 +29,8 @@ def isolated_ws(tmp_path, monkeypatch):
 
 def test_engineer_prompt_exposes_all_ro_tools_within_budget():
     """Режим engineer видит полный read-only пул (включая read_document/summarize_folder) и укладывается в <= 3500 символов."""
-    max_rules = max((s.get("worker_rules", "") for s in ENGINEER_SKILLS.values()), key=len)
-    prompt_eng = get_engineer_system_prompt(is_analysis=False, injected_worker_rules=max_rules)
-    prompt_ana = get_engineer_system_prompt(is_analysis=True, injected_worker_rules=max_rules)
+    prompt_eng = get_engineer_system_prompt(is_analysis=False)
+    prompt_ana = get_engineer_system_prompt(is_analysis=True)
 
     assert len(prompt_eng) <= 3500
     assert len(prompt_ana) <= 3500

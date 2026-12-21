@@ -8,7 +8,6 @@ import services.sandbox_manager as sbm
 from services.context_window_builder import ContextWindowBuilder
 from services.engineer_parser import EngineerResponseParser
 from services.engineer_prompts import get_engineer_system_prompt, get_architect_prompt
-from services.engineer_skill_router import ENGINEER_SKILLS
 from services.sandbox_manager import SandboxManager
 from services.subagent_engineer import SubagentEngineer
 from services.tool_engine import ToolEngine, ToolCall, TOOL_SPECS, render_tools_prompt
@@ -31,10 +30,9 @@ def isolated_ws(tmp_path, monkeypatch):
 
 
 def test_prompt_budget_under_3500_chars():
-    """1. Длина get_engineer_system_prompt не превышает 3500 символов даже с максимальными worker_rules."""
-    max_rules = max((s.get("worker_rules", "") for s in ENGINEER_SKILLS.values()), key=len)
-    prompt_eng = get_engineer_system_prompt(is_analysis=False, injected_worker_rules=max_rules)
-    prompt_ana = get_engineer_system_prompt(is_analysis=True, injected_worker_rules=max_rules)
+    """1. Длина get_engineer_system_prompt не превышает 3500 символов."""
+    prompt_eng = get_engineer_system_prompt(is_analysis=False)
+    prompt_ana = get_engineer_system_prompt(is_analysis=True)
 
     assert len(prompt_eng) <= 3500, f"Engineer prompt exceeded budget: {len(prompt_eng)}"
     assert len(prompt_ana) <= 3500, f"Analysis prompt exceeded budget: {len(prompt_ana)}"
@@ -153,7 +151,8 @@ def test_mobile_server_mode_guard_session_scope_and_context_builder(isolated_ws)
         is_engineer=True,
         task_text="Напиши REST API сервис на FastAPI с эндпоинтами",
     )
-    assert "СТАНДАРТЫ АРХЕТИПА" in eng_prompt
+    assert "ведущий инженер NeonRoute" in eng_prompt
+    assert "СТАНДАРТЫ АРХЕТИПА" not in eng_prompt
     assert len(eng_prompt) <= 3500
 
 

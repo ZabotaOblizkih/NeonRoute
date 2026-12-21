@@ -223,7 +223,6 @@ class MainWindow(
         self.is_busy = False
         self.current_mode_is_art = False
         self._active_assistant_skill: str = "auto"
-        self._active_engineer_skill: str = "auto"
         self._forge_launching = False
         self._is_refreshing_models = False
 

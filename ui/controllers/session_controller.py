@@ -670,7 +670,6 @@ class SessionControllerMixin:
         """Считывает метаданные и настройки сессии при загрузке диалога."""
         sess_meta = session_data.get("metadata", {}) if isinstance(session_data, dict) else {}
         self._active_assistant_skill = sess_meta.get("active_assistant_skill", "auto")
-        self._active_engineer_skill = sess_meta.get("active_engineer_skill", "auto")
 
     def _switch_to_session(
         self,

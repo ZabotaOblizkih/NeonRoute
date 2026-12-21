@@ -28,7 +28,6 @@ from services.engineer_prompts import (
     get_rca_prompt,
 )
 from services.engineer_planner import ArchitectPlan, EngineerPlanner
-from services.engineer_skill_router import EngineerSkillRouter
 from services.engineer_diagnostics import (
     extract_error_fingerprint,
     diagnose_runtime_error,
@@ -437,7 +436,6 @@ class SubagentEngineer:
                 available_libs=scan_installed_libraries(),
                 temperature=architect_temp,
                 max_tokens=1800,
-                session_metadata=sess.get("metadata") if sess else None,
                 enable_thinking=effective_thinking,
                 thought_chunk_callback=arch_th_handler,
             )
@@ -504,19 +502,10 @@ class SubagentEngineer:
         effective_is_analysis = bool(is_analysis or getattr(plan, "intent", None) in ("review", "analysis"))
         is_analysis = effective_is_analysis
 
-        # При подготовке системного промпта рабочего:
-        skill_id = getattr(plan, "skill_id", "pure_logic_tdd")
-        if getattr(plan, "artifact_format", None) in ("module", "pure_logic_tdd"):
-            skill_id = "pure_logic_tdd"
-        router = EngineerSkillRouter.get_instance()
-        skill_meta = router.skills.get(skill_id, {})
-        worker_rules = skill_meta.get("worker_rules", "")
-
-        # Формируем системный промпт инженера с правилами архетипа (или Read-Only аудитора)
+        # Формируем системный промпт инженера (или Read-Only аудитора)
         system_prompt = get_engineer_system_prompt(
             artifact_format=plan.artifact_format,
             is_analysis=effective_is_analysis,
-            injected_worker_rules="" if effective_is_analysis else worker_rules,
         )
         collected_analysis_outputs: List[str] = []
         messages[0]["content"] = system_prompt
@@ -614,7 +603,7 @@ class SubagentEngineer:
             )
 
         # === ДВУХФАЗНЫЙ CODE-FIRST TDD ПАЙПЛАЙН (NEW_MODULE / INCREMENTAL_FEATURE) ===
-        # Управление режимом TDD через архетип (вместо старого блэклиста):
+        # Управление режимом TDD по формату артефакта:
         is_tdd_mode = (
             not is_analysis
             and getattr(plan, "intent", None) not in ("review", "analysis")
@@ -622,9 +611,7 @@ class SubagentEngineer:
                 (
                     getattr(plan, "task_type", None) in ("NEW_MODULE", "INCREMENTAL_FEATURE")
                     and getattr(plan, "interface_spec", None)
-                    and skill_id == "pure_logic_tdd"
-                    and getattr(plan, "artifact_format", None) in ("module", "pure_logic_tdd")
-                    and getattr(plan, "artifact_format", None) not in ("pygame", "tkinter", "excel", "word", "cli")
+                    and getattr(plan, "artifact_format", None) == "module"
                 )
                 or bool(kwargs.get("enable_tdd", False))
             )

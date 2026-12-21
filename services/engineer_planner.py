@@ -15,7 +15,6 @@ from services.regex_filter import TextRegexFilter
 from services.sandbox_manager import SandboxManager
 from services.git_sandbox import GitSandboxManager
 from services.engineer_context import EngineerContext
-from services.engineer_skill_router import EngineerSkillRouter
 from services.engineer_prompts import (
     scan_installed_libraries,
     get_architect_prompt,
@@ -44,7 +43,6 @@ class ArchitectPlan:
     task_type: str = "NEW_MODULE"
     target_file: str = "main.py"
     interface_spec: Any = field(default_factory=dict)
-    skill_id: str = "pure_logic_tdd"
 
 
 class EngineerPlanner:
@@ -64,8 +62,6 @@ class EngineerPlanner:
         available_libs: Optional[List[str]] = None,
         temperature: float = 0.70,
         max_tokens: int = 1800,
-        session_metadata: Optional[Dict[str, Any]] = None,
-        active_engineer_skill: Optional[str] = None,
         enable_thinking: Optional[bool] = None,
         thought_chunk_callback: Optional[Any] = None,
         **kwargs: Any,
@@ -126,42 +122,11 @@ class EngineerPlanner:
         if available_libs is None:
             available_libs = scan_installed_libraries()
 
-        # 1. Определение активного скилла (с приоритетом ручного выбора пользователя)
-        manual_skill = active_engineer_skill or kwargs.get("active_engineer_skill")
-        if not manual_skill and (session_metadata or kwargs.get("session_metadata")):
-            s_meta = session_metadata or kwargs.get("session_metadata")
-            if isinstance(s_meta, dict):
-                manual_skill = s_meta.get("active_engineer_skill")
-        if not manual_skill:
-            try:
-                active_sid = SandboxManager.get_active_session_id()
-                if active_sid:
-                    from services.session_manager import SessionManager
-                    cur_s = SessionManager.load_session(active_sid)
-                    if cur_s and isinstance(cur_s.get("metadata"), dict):
-                        manual_skill = cur_s["metadata"].get("active_engineer_skill")
-            except Exception:
-                pass
-
-        router = EngineerSkillRouter.get_instance()
-
-        is_manual_skill = bool(manual_skill and manual_skill != "auto" and manual_skill in router.skills)
-        if is_manual_skill:
-            skill_id = manual_skill
-            score = 1.0
-            skill_meta = router.skills[skill_id]
-            logger.info(f"📐 [Архитектор] Использован ПРИНУДИТЕЛЬНЫЙ скилл из сессии: '{skill_id}'")
-        else:
-            skill_id, score, skill_meta = router.route(task_prompt)
-            logger.info(f"📐 [Архитектор] Векторно активирован скилл: '{skill_id}' (уверенность: {score:.3f})")
-
-        # 2. Формирование промпта с инъекцией правил скилла
+        # 1. Формирование промпта Архитектора
         ws_file_names = list(ws_files.keys()) if isinstance(ws_files, dict) else list(ws_files)
         architect_sys_prompt = get_architect_prompt(
             available_libs=available_libs,
             ws_files=ws_file_names,
-            injected_architect_rules=skill_meta.get("architect_rules", ""),
-            default_artifact=skill_meta.get("default_artifact", "app.py")
         )
 
         arch_messages = [
@@ -302,29 +267,7 @@ class EngineerPlanner:
                 raw_format,
                 f"{task_prompt} {context_hint}",
                 has_verification_script=bool(verification_script),
-                skill_id=skill_id
             )
-
-            # Выставляем архетип с учетом реального формата артефакта, а не поверхностной метки "module"
-            if is_manual_skill:
-                if parsed_format in ("pygame", "tkinter"):
-                    skill_id = "interactive_loop"
-                elif parsed_format in ("excel", "word"):
-                    skill_id = "batch_artifact"
-                # Запрещено перезаписывать принудительный скилл на cli_automation или pure_logic_tdd
-            else:
-                if parsed_format in ("pygame", "tkinter") or raw_format == "interactive_loop":
-                    skill_id = "interactive_loop"
-                elif parsed_format in ("excel", "word"):
-                    skill_id = "batch_artifact"
-                elif parsed_format == "cli":
-                    skill_id = "cli_automation"
-                elif parsed_format == "module":
-                    skill_id = "pure_logic_tdd"
-                elif raw_format in ("pure_logic_tdd", "interactive_loop", "batch_artifact", "service_backend", "cli_automation"):
-                    skill_id = raw_format
-                else:
-                    skill_id = "pure_logic_tdd"
             intent = str(data.get("intent") or "new").strip().lower()
             if intent not in ("review", "analysis"):
                 if raw_task_type == "INCREMENTAL_FEATURE":
@@ -357,7 +300,6 @@ class EngineerPlanner:
                 "",
                 f"{task_prompt} {context_hint}",
                 has_verification_script=has_vs,
-                skill_id=skill_id
             )
             intent = "maintenance" if (ws_files and any(k in task_prompt.lower() for k in ("добавь", "исправь", "почини", "почему", "не работает", "чтобы"))) else "new"
             if parsed_format in ("excel", "word"):
@@ -403,7 +345,6 @@ class EngineerPlanner:
         system_prompt = get_engineer_system_prompt(
             artifact_format=artifact_format,
             is_analysis=is_analysis,
-            injected_worker_rules=router.skills.get(skill_id, {}).get("worker_rules", "")
         )
 
         if intent in ("review", "analysis"):
@@ -590,9 +531,7 @@ class EngineerPlanner:
             task_type=task_type,
             target_file=target_file,
             interface_spec=interface_spec,
-            skill_id=skill_id
         )
-        plan.skill_id = skill_id
 
         # 4. IntentOverrideGuard: защита от ложного maintenance на чистом каталоге (не трогает review/analysis)
         target_name = getattr(plan, "target_artifact", None) or getattr(plan, "target_file", None)

@@ -1,6 +1,6 @@
 """
 services/engineer_prompts.py
-System prompts, knowledge bases, and package resolution metadata for SubagentEngineer.
+System prompts and package resolution metadata for the legacy SubagentEngineer.
 """
 
 import importlib.util
@@ -72,13 +72,9 @@ _ENGINEER_INVARIANTS = (
 def get_engineer_system_prompt(
     artifact_format: str = "cli",
     is_analysis: bool = False,
-    injected_worker_rules: str = "",
     **kwargs
 ) -> str:
     """Компактный мета-промпт Инженера или Read-Only аудитора с едиными инструментами из TOOL_SPECS."""
-    rules_clean = (injected_worker_rules or "").strip()
-    rules_block = f"### СТАНДАРТЫ АРХЕТИПА\n{rules_clean}" if rules_clean else ""
-
     if is_analysis:
         role_block = (
             "### РОЛЬ И ОГРАНИЧЕНИЯ (READ-ONLY АУДИТ)\n"
@@ -90,8 +86,6 @@ def get_engineer_system_prompt(
         )
         tools_block = f"### ИНСТРУМЕНТЫ\n{render_tools_prompt('analysis')}"
         parts = [role_block, _ENGINEER_INVARIANTS]
-        if rules_block:
-            parts.append(rules_block)
         parts.append(tools_block)
         return "\n\n".join(parts)
 
@@ -112,8 +106,6 @@ def get_engineer_system_prompt(
     )
     tools_block = f"### ИНСТРУМЕНТЫ\n{render_tools_prompt('engineer')}"
     parts = [role_block, _ENGINEER_INVARIANTS, tool_strategy]
-    if rules_block:
-        parts.append(rules_block)
     parts.extend([code_rules, tools_block])
     return "\n\n".join(parts)
 
@@ -127,18 +119,14 @@ def __getattr__(name: str) -> str:
 def get_architect_prompt(
     available_libs: Optional[List[str]] = None,
     ws_files: Optional[List[str]] = None,
-    injected_architect_rules: str = "",
-    default_artifact: str = "app.py"
 ) -> str:
-    """Компактный мета-промпт Архитектора с динамической инъекцией правил скилла."""
+    """Компактный мета-промпт Архитектора legacy-конвейера."""
     base = (
         "### РОЛЬ И ОГРАНИЧЕНИЯ\n"
         "Ты — главный системный архитектор среды NeonRoute.\n"
         "ЗАПРЕТ НА ГЕНЕРАЦИЮ ТЕСТОВ: Архитектор категорически не пишет код на Python, ассерты и фикстуры! "
         "Только концептуальное проектирование и спецификация контрактов в формате JSON.\n\n"
         f"{_ENGINEER_INVARIANTS}\n\n"
-        "### ПРАВИЛА АРХЕТИПА\n"
-        f"{injected_architect_rules}\n\n"
         "### ПРАВИЛА INTENT\n"
         "- \"new\": создание новой программы, модуля или игры с нуля (выбирай ВСЕГДА, если создается новая сущность);\n"
         "- \"maintenance\": доработка или исправление существующего файла, прямо названного пользователем;\n"
@@ -148,8 +136,7 @@ def get_architect_prompt(
         "{\n"
         '  "task_type": "NEW_MODULE" | "INCREMENTAL_FEATURE",\n'
         '  "target_file": "целевой_файл_логики_или_ядра.py",\n'
-        f'  "target_artifact": "{default_artifact}",\n'
-        '  "format": "interactive_loop" | "pure_logic_tdd" | "batch_artifact" | "service_backend" | "cli_automation",\n'
+        '  "format": "excel" | "word" | "pygame" | "tkinter" | "cli" | "module",\n'
         '  "intent": "new" | "maintenance" | "review",\n'
         '  "interface_spec": {\n'
         '    "classes": [{"name": "ИмяКласса", "methods": [{"name": "метод", "args": ["self"], "return_type": "None", "exceptions": [], "description": "..."}]}],\n'
@@ -157,7 +144,7 @@ def get_architect_prompt(
         '  },\n'
         '  "plan": "краткое описание архитектуры на русском языке (до 80 слов, включая основные игровые механики, физику и взаимодействие объектов)"\n'
         "}\n"
-        "Примечание для interface_spec: если в файле используются классы (ООП: Player, Level, Enemy и т.д.), проектируй поведение строго через методы этих классов в 'classes' и НЕ выдумывай свободные процедурные функции вида player_move_left(player) в 'functions'. Для процедурных скриптов (batch_artifact, cli_automation) допускается 'classes': [] с ключевыми функциями в 'functions'."
+        "Примечание для interface_spec: если в файле используются классы (ООП: Player, Level, Enemy и т.д.), проектируй поведение строго через методы этих классов в 'classes' и НЕ выдумывай свободные процедурные функции вида player_move_left(player) в 'functions'. Для процедурных скриптов (excel, word, cli) допускается 'classes': [] с ключевыми функциями в 'functions'."
     )
     addons = []
     if available_libs:

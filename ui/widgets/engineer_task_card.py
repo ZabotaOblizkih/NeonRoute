@@ -584,13 +584,6 @@ class EngineerTaskCardWidget(QWidget):
 
         self._init_ui()
 
-        # Настройка активного скилла
-        skill_cand = kwargs.get("skill_name") or kwargs.get("active_skill")
-        if skill_cand:
-            self.set_skill(str(skill_cand))
-        elif self.raw_text:
-            self._detect_skill_from_text(self.raw_text)
-
         if self.raw_text:
             self.set_text(self.raw_text)
 
@@ -656,13 +649,13 @@ class EngineerTaskCardWidget(QWidget):
 
         header_row.addStretch()
 
-        # Бейдж активного скилла
-        self.skill_badge = PillPushButton("Инженер", self.card)
-        self.skill_badge.setIcon(get_tool_qicon("DEVELOPER_TOOLS", alpha=155))
-        self.skill_badge.setIconSize(QSize(13, 13))
-        self.skill_badge.setFixedHeight(22)
-        self.skill_badge.setEnabled(False)
-        header_row.addWidget(self.skill_badge)
+        # Бейдж роли
+        self.role_badge = PillPushButton("Инженер", self.card)
+        self.role_badge.setIcon(get_tool_qicon("DEVELOPER_TOOLS", alpha=155))
+        self.role_badge.setIconSize(QSize(13, 13))
+        self.role_badge.setFixedHeight(22)
+        self.role_badge.setEnabled(False)
+        header_row.addWidget(self.role_badge)
 
         # Кнопка копирования
         self.copy_btn = TransparentToolButton(FIF.COPY, self.card)
@@ -821,30 +814,6 @@ class EngineerTaskCardWidget(QWidget):
         else:
             self.phase_indicator.setTextColor(QColor(45, 45, 45), QColor(235, 235, 235))
 
-    def set_skill(self, skill_name: str):
-        """Устанавливает отображение активного скилла в бейдже заголовка."""
-        if sip.isdeleted(self):
-            return
-        if not skill_name:
-            return
-        clean_name = skill_name.strip().strip("[]").strip()
-        self.skill_badge.setText(clean_name or "Инженер")
-
-    def _detect_skill_from_text(self, text: str):
-        low = text.lower()
-        if any(k in low for k in ("pygame", "gui", "игра", "интерфейс", "окно", "тетрис", "змейка")):
-            self.set_skill("Игры и GUI")
-        elif any(k in low for k in ("test", "pytest", "тест", "tdd", "assert")):
-            self.set_skill("TDD и тесты")
-        elif any(k in low for k in ("excel", "xlsx", "docx", "word", "таблиц", "отчет")):
-            self.set_skill("Документы и анализ")
-        elif any(k in low for k in ("fastapi", "flask", "web", "веб", "api", "сервер")):
-            self.set_skill("Web и API")
-        elif any(k in low for k in ("refactor", "рефакторинг", "архитектур")):
-            self.set_skill("Архитектура")
-        else:
-            self.set_skill("Инженер")
-
     # -------------------------------------------------------------------------
     # Публичные методы со строгой защитой от Use-After-Free (sip.isdeleted)
     # -------------------------------------------------------------------------
@@ -859,8 +828,6 @@ class EngineerTaskCardWidget(QWidget):
         raw_in = text or ""
         self.raw_text = raw_in
         self.original_text = raw_in
-
-        self._detect_skill_from_text(raw_in)
 
         # Сценарий 0: Архитектурный план инженера
         if re.search(r"###\s*\W*Архитектурный план", raw_in) or re.search(

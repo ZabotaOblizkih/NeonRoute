@@ -11,14 +11,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Dict, Any, Union
 
 from PyQt6.QtCore import Qt, QPoint, QRect, QSize, QTimer
-from PyQt6.QtGui import QPixmap, QIcon, QAction, QCursor
+from PyQt6.QtGui import QPixmap, QAction, QCursor
 from PyQt6.QtWidgets import QMenu, QFileDialog, QMessageBox, QApplication, QLabel
 
 import config
 from config import CHARACTERS_DIR
 ASSETS_DIR = getattr(config, "ASSETS_DIR", getattr(config, "BASE_DIR", Path(".")) / "assets")
 from services.session_manager import SessionManager
-from services.engineer_skill_router import EngineerSkillRouter
 from services.roleplay_prompt_builder import RoleplayPromptBuilder
 from qfluentwidgets import RoundMenu, Action, InfoBar, InfoBarPosition
 from ui.common.toast_helper import toast_success, toast_warning, toast_error, toast_info
@@ -444,66 +443,6 @@ class AvatarControllerMixin:
             if not is_engineer:
                 is_engineer = bool(getattr(self, "_engineering_mode_active", False))
 
-            if is_engineer:
-                menu.addSeparator()
-
-                skills_menu = RoundMenu("⚡ Скиллы разработки", parent=menu)
-                skills_menu.setToolTipsVisible(True)  # Обязательно для отображения триггеров по ховеру
-
-                active_skill = getattr(self, "_active_engineer_skill", None)
-                if not active_skill:
-                    cur_sess = getattr(self, "current_session", {}) or {}
-                    sess_meta = cur_sess.get("metadata", {}) if isinstance(cur_sess, dict) else {}
-                    active_skill = sess_meta.get("active_engineer_skill", "auto")
-
-                # Пункт "Автоопределение"
-                is_auto_selected = (active_skill == "auto")
-                auto_label = "🤖 Автоопределение"
-                auto_display = f"✓ {auto_label}" if is_auto_selected else f"   {auto_label}"
-                act_auto = Action(auto_display, parent=skills_menu)
-                act_auto.setToolTip(
-                    "Автоматический выбор подходящего архетипа\n"
-                    "Триггер: Векторный подбор архетипа по смыслу задачи"
-                )
-                act_auto.triggered.connect(
-                    lambda checked=False: self._on_select_engineer_skill("auto", auto_label)
-                )
-                skills_menu.addAction(act_auto)
-
-                # Считывать список скиллов динамически из роутера
-                router = EngineerSkillRouter.get_instance()
-                all_skills = router.get_all_skills()
-
-                for skill_id, skill in all_skills.items():
-                    label = skill.get("title", skill_id)
-                    is_selected = (active_skill == skill_id)
-                    display_text = f"✓ {label}" if is_selected else f"   {label}"
-
-                    act = Action(display_text, parent=skills_menu)
-
-                    # Если есть иконка на диске, подставлять её через QIcon
-                    icon_path = skill.get("icon_path", "")
-                    if icon_path and Path(icon_path).exists():
-                        act.setIcon(QIcon(str(icon_path)))
-
-                    # Человеческое описание + строка триггеров
-                    desc = skill.get("human_description", "")
-                    triggers = skill.get("triggers", "")
-                    tooltip_lines = []
-                    if desc:
-                        tooltip_lines.append(desc)
-                    if triggers:
-                        tooltip_lines.append(f"Триггеры: {triggers}")
-                    if tooltip_lines:
-                        act.setToolTip("\n".join(tooltip_lines))
-
-                    act.triggered.connect(
-                        lambda checked=False, s_id=skill_id, s_lbl=label: self._on_select_engineer_skill(s_id, s_lbl)
-                    )
-                    skills_menu.addAction(act)
-
-                menu.addMenu(skills_menu)
-
             cur_mode = "assistant"
             if hasattr(self, "current_session") and isinstance(self.current_session, dict):
                 cur_mode = str(self.current_session.get("mode") or "assistant").lower()
@@ -582,44 +521,6 @@ class AvatarControllerMixin:
             menu.exec(global_pos)
         except Exception as e:
             logger.error(f"[AvatarController] Ошибка контекстного меню аватара: {e}", exc_info=True)
-
-    def _on_select_engineer_skill(self, skill_id: str, skill_label: str):
-        """Сохраняет выбранный скилл разработки в оперативную память окна и сессию."""
-        try:
-            self._active_engineer_skill = skill_id
-
-            if hasattr(self, "current_session") and isinstance(self.current_session, dict):
-                if "metadata" not in self.current_session:
-                    self.current_session["metadata"] = {}
-
-                self.current_session["metadata"]["active_engineer_skill"] = skill_id
-
-                # Сохраняем сессию через SessionManager.save_session(self.current_session)
-                SessionManager.save_session(self.current_session)
-                if hasattr(self, "session_manager") and hasattr(self.session_manager, "save_session"):
-                    try:
-                        self.session_manager.save_session(self.current_session)
-                    except Exception:
-                        pass
-
-            clean_label = (
-                skill_label.replace("🤖 ", "")
-                .replace("🎮 ", "")
-                .replace("⚙️ ", "")
-                .replace("📊 ", "")
-                .replace("🌐 ", "")
-                .replace("💻 ", "")
-                .replace("✓ ", "")
-                .strip()
-            )
-            toast_success(
-                self,
-                title="Скилл инженера обновлен",
-                content=f"Установлен режим: {clean_label}",
-            )
-            logger.info(f"[AvatarController] Установлен скилл инженера: {skill_id} ({skill_label})")
-        except Exception as e:
-            logger.error(f"[AvatarController] Ошибка смены скилла инженера: {e}", exc_info=True)
 
     def _on_select_assistant_skill(self, skill_id: str, skill_label: str):
         """Сохраняет выбранный скилл ассистента в состояние окна и метаданные сессии."""
