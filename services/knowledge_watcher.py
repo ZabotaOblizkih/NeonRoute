@@ -99,14 +99,20 @@ class KnowledgeWatcher(QObject):
         logger.info("[KnowledgeWatcher] Наблюдение остановлено.")
 
     def _scan_files(self) -> Dict[str, Tuple[float, int]]:
-        """Сканирует поддерживаемые документы и возвращает {filename: (mtime, size)}."""
+        """Сканирует поддерживаемые документы рекурсивно и возвращает {relative_posix_path: (mtime, size)}."""
         snapshots: Dict[str, Tuple[float, int]] = {}
         if not self.knowledge_dir.exists():
             return snapshots
 
         try:
-            for item in self.knowledge_dir.iterdir():
+            for item in self.knowledge_dir.rglob("*"):
                 if not item.is_file():
+                    continue
+                try:
+                    rel = item.relative_to(self.knowledge_dir)
+                except ValueError:
+                    continue
+                if any(part.startswith(".") for part in rel.parts):
                     continue
                 if item.name in IGNORED_FILENAMES or item.name.startswith("."):
                     continue
@@ -114,7 +120,7 @@ class KnowledgeWatcher(QObject):
                     continue
                 try:
                     stat = item.stat()
-                    snapshots[item.name] = (stat.st_mtime, stat.st_size)
+                    snapshots[rel.as_posix()] = (stat.st_mtime, stat.st_size)
                 except OSError:
                     continue
         except Exception as e:
@@ -123,10 +129,35 @@ class KnowledgeWatcher(QObject):
         return snapshots
 
     def _refresh_watched_files(self) -> None:
-        """Обновляет список отслеживаемых путей файлов в QFileSystemWatcher."""
+        """Обновляет список отслеживаемых директорий и файлов в QFileSystemWatcher (рекурсивно)."""
         if not self.knowledge_dir.exists():
             return
 
+        # 1. Директории (корень + нескрытые подкаталоги, например web_cache/)
+        currently_watched_dirs = set(self._watcher.directories())
+        desired_dirs: Set[str] = {str(self.knowledge_dir.resolve())}
+        try:
+            for item in self.knowledge_dir.rglob("*"):
+                if not item.is_dir():
+                    continue
+                try:
+                    rel = item.relative_to(self.knowledge_dir)
+                except ValueError:
+                    continue
+                if any(part.startswith(".") for part in rel.parts):
+                    continue
+                desired_dirs.add(str(item.resolve()))
+        except Exception as e:
+            logger.debug(f"[KnowledgeWatcher] Ошибка обхода подкаталогов {self.knowledge_dir}: {e}")
+
+        dirs_to_add = desired_dirs - currently_watched_dirs
+        if dirs_to_add:
+            self._watcher.addPaths(list(dirs_to_add))
+        dirs_to_remove = currently_watched_dirs - desired_dirs
+        if dirs_to_remove:
+            self._watcher.removePaths(list(dirs_to_remove))
+
+        # 2. Файлы
         currently_watched = set(self._watcher.files())
         desired_files: Set[str] = set()
 

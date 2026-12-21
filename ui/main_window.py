@@ -944,6 +944,12 @@ class MainWindow(
         except Exception as e:
             logger.debug(f"[MemoryConsolidator] Ошибка отложенного запуска при старте: {e}")
 
+        try:
+            from services.web_research_cache import cleanup_and_resume_on_startup
+            cleanup_and_resume_on_startup()
+        except Exception as e:
+            logger.debug(f"[WebResearchCache] Ошибка восстановления очереди при старте: {e}")
+
         # Run deferred startup dialogs once MainWindow is visible
         from utils.config_manager import ConfigManager
         cfg = ConfigManager.load_config()

@@ -1,5 +1,44 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: фоновый пайплайн накопления веб-опыта (`web_cache`) (2026-12-21)
+
+> **Ключевое обновление:** добавлен фоновый конвейер дистилляции долгоживущих результатов `web_search` / `fetch_webpage` в локальную базу знаний `knowledge_base/web_cache/<topic_slug>.md` с устойчивой очередью `data/web_research_queue/`, 3-ступенчатым фильтром одноразовых запросов, переиспользованием существующих `topic_slug`, оптимизатором сжатия и безопасным восстановлением/завершением.
+
+### Что изменилось
+
+#### Новый модуль `services/web_research_cache.py`
+
+- **Очередь и атомарное хранилище:** сырые результаты `web_search` / `fetch_webpage` сохраняются в `data/web_research_queue/pending_<ts>_<short_id>.json`, а дистиллированные заметки — в `knowledge_base/web_cache/<topic_slug>.md` с YAML frontmatter (`source: web_research`, `topic`, `updated_at`, `urls`). Все записи выполняются атомарно через `.tmp` → `os.replace()`; исходный `pending_*.json` удаляется только после успешного сохранения или `SKIP`.
+- **3-ступенчатый фильтр:**
+  1. Проверка инструментов: пропуск ходов без валидных `web_search` / `fetch_webpage`, `get_weather`-only и завершённых с ошибкой или отменой.
+  2. Категорийные эвристики (`temporal`, `finance_prices`, `logistics_travel`, `weather_nature`, `navigation`) с нормализацией `ё -> е`, порогом длины `< 200` символов, allowlist-исключениями для долгоживущего контекста (`механика`, `гайд`, `как работает`, `обзор`, `сравнение`, `в игре`, `крафт`, `лор`, `сюжет`, `билд`, `характеристики`, `оптимизация`, `настройка`, `архитектура`) и жёстким отсевом `погода` / `прогноз` / `пробки` / `курс`.
+  3. Один вызов LLM (`enable_thinking=False`, `id_slot=None`, `abort_event=task.is_aborted`): явный `SKIP` для цен на билеты/авиабилеты/отели/товары/услуги, расписаний, маршрутов, часов работы, новостей дня, погоды и курсов/котировок, либо JSON `{topic_slug, title, summary}` с санитизацией `topic_slug` в безопасный lowercase `[a-z0-9_]` без path traversal.
+- **Переиспользование тем и оптимизатор:** `_list_existing_topic_slugs()` (до 80 `*.md` в `web_cache/`, новые первыми, без скрытых/временных файлов) передаёт список существующих `topic_slug` в user-промпт дистиллятора, чтобы уточняющие вопросы дополняли существующую заметку вместо создания узких дублей. Если тело заметки превышает `3000` символов, запускается сжатие до `~2000` символов с удалением `<think>`-тегов и проверкой реального уменьшения размера.
+- **Фоновый запуск и отказоустойчивость:** обработка выполняется через глобальный `TaskQueueWorker` с `PRIORITY_LOW`. Реализованы `cleanup_and_resume_on_startup()` (удаление осиротевших `*.tmp` и повторная постановка оставшихся `pending_*.json`) и `wait_for_active_tasks(timeout=3.5)`.
+- **Логирование:** однострочный структурированный формат `[WebResearchCache]` с полями `decision`, `reason` (`ephemeral_keyword:<category>`), `status`, `topic_slug`, `existing_topics`, `action`, `chars_before`/`chars_after`, `duration_ms` без дампа сырого HTML.
+
+#### Рекурсивная индексация, frontmatter и приоритет (`services/markdown_chunker.py`, `services/knowledge_watcher.py`, `services/knowledge_manager.py`, `services/assistant_prompt_builder.py`)
+
+- В `services/markdown_chunker.py` добавлена функция `strip_frontmatter(text) -> tuple[dict, str]`, вызываемая перед нарезкой на чанки и в `KnowledgeManager.extract_triggers()`, чтобы YAML-метаданные не попадали в BM25/dense-индекс и триггеры.
+- `KnowledgeWatcher` переведён на рекурсивный обход подкаталогов (`_scan_files`) с POSIX `relative_path` и динамическим добавлением нескрытых подкаталогов (`web_cache/`) в `QFileSystemWatcher` (игнор `*.tmp`, скрытых файлов и debounce `2000 мс` сохранены).
+- `KnowledgeManager.scan_and_sync()` выполняет рекурсивный обход с фильтром скрытых файлов/папок, хранит POSIX `relative_path` (формируя `chunk_id` вида `web_cache/<slug>.md#c0`), пробрасывает `source` и `frontmatter_updated_at` в `registry.json`. В `delete_file()` и `get_document_knowledge_snippet()` сохраняется подпапка с проверкой `is_relative_to`.
+- В `KnowledgeManager.find_relevant_documents()` добавлен множитель приоритета `0.85` для документов `web_cache/` (после clamping к `1.0`), чтобы ручные документы из корня ранжировались выше.
+- В `AssistantPromptBuilder.build_knowledge_context()` для файлов из `web_cache/` в тег `<Document ...>` добавляются атрибуты `source="web_cache"` и `updated="YYYY-MM-DD"`.
+
+#### Точки интеграции в жизненном цикле (`ui/controllers/assistant_flow_controller.py`, `ui/main_window.py`, `ui/workers/shutdown_worker.py`)
+
+- `AssistantFlowControllerMixin`: постановка задачи в `web_research_cache` после чтения `pending_tool_trace` и до его очистки (`_pending_assistant_tool_trace = None`).
+- `MainWindow._release_startup_barrier()`: вызов `cleanup_and_resume_on_startup()`.
+- `ShutdownWorker.run()`: вызов `wait_for_active_tasks(timeout=3.5)` перед `task_queue.stop()` (в пределах watchdog `8.0` с).
+
+### Тесты
+
+- Добавлен [tests/unit/test_web_research_cache.py](file:///c:/NeonRoute/tests/unit/test_web_research_cache.py) (строго на `tmp_path`, без обращения к рабочим `knowledge_base/` и `data/`):
+  - `pytest tests/unit/test_web_research_cache.py -q` → `7 passed in 2.41s`.
+  - Регрессия по `*knowledge*`, `*chunker*`, `*prompt_builder*`, `*shutdown*` → `2 passed, 8 warnings in 6.33s`.
+
+---
+
 ## Патчлог: устранение зависания UI при загрузке модели `llama-server` (2026-12-21)
 
 > **Ключевое обновление:** главный поток PyQt6 больше не блокируется на `ProcessManager._process_lock` во время загрузки модели, а `ServerState.READY` публикуется только после завершения post-ready инициализации.

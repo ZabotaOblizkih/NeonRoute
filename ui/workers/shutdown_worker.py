@@ -64,6 +64,12 @@ class ShutdownWorker(QThread):
                     VRAMArbiter.get_instance().cancel_llm_reload(reason="app_shutdown")
                 except Exception:
                     pass
+                try:
+                    from services.web_research_cache import wait_for_active_tasks
+                    wait_for_active_tasks(timeout=3.5)
+                except Exception as wrc_err:
+                    logger.debug(f"Error waiting for WebResearchCache on shutdown: {wrc_err}")
+
                 self.main_window.health_worker.stop()
                 self.main_window.system_monitor.stop()
                 self.main_window.task_queue.stop()

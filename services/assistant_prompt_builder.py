@@ -874,6 +874,7 @@ class AssistantPromptBuilder:
             filename = ""
             chunk_id = None
             triggers = None
+            doc_updated = None
 
             if isinstance(doc, str):
                 raw_text = doc
@@ -888,6 +889,7 @@ class AssistantPromptBuilder:
                 filename = doc.get("filename") or doc.get("name") or doc.get("source") or ""
                 chunk_id = doc.get("chunk_id")
                 triggers = doc.get("triggers")
+                doc_updated = doc.get("frontmatter_updated_at") or doc.get("updated")
             else:
                 raw_text = (
                     getattr(doc, "page_content", None)
@@ -905,6 +907,7 @@ class AssistantPromptBuilder:
                 )
                 chunk_id = metadata.get("chunk_id") or getattr(doc, "chunk_id", None)
                 triggers = metadata.get("triggers") or getattr(doc, "triggers", None)
+                doc_updated = metadata.get("frontmatter_updated_at") or metadata.get("updated")
 
             if not raw_text and filename:
                 try:
@@ -927,20 +930,26 @@ class AssistantPromptBuilder:
                 else:
                     triggers_str = str(triggers)
 
+            extra_attrs = ""
+            if str(filename).startswith("web_cache/"):
+                extra_attrs += ' source="web_cache"'
+                if doc_updated:
+                    extra_attrs += f' updated="{doc_updated}"'
+
             if chunk_id and not triggers_str:
                 if filename:
-                    header = f'<Document chunk_id="{chunk_id}" name="{filename}">'
+                    header = f'<Document chunk_id="{chunk_id}" name="{filename}"{extra_attrs}>'
                 else:
-                    header = f'<Document chunk_id="{chunk_id}">'
+                    header = f'<Document chunk_id="{chunk_id}"{extra_attrs}>'
             elif triggers_str:
                 if filename:
-                    header = f'<Document name="{filename}" triggers="{triggers_str}">'
+                    header = f'<Document name="{filename}" triggers="{triggers_str}"{extra_attrs}>'
                 else:
-                    header = f'<Document triggers="{triggers_str}">'
+                    header = f'<Document triggers="{triggers_str}"{extra_attrs}>'
             elif filename:
-                header = f'<Document name="{filename}">'
+                header = f'<Document name="{filename}"{extra_attrs}>'
             else:
-                header = '<Document>'
+                header = f'<Document{extra_attrs}>'
 
             footer = '</Document>'
             block = f"{header}\n{text}\n{footer}"

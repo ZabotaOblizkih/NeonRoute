@@ -1240,6 +1240,16 @@ class AssistantFlowControllerMixin:
         print(f"[DIAG_THINK][3. FINALIZE] memory text preview (LLM): {repr(memory_content)[:120]}")
         if pending_tool_trace and hasattr(self, "_append_assistant_tool_trace"):
             self._append_assistant_tool_trace(pending_tool_trace)
+        if pending_tool_trace:
+            try:
+                from services.web_research_cache import enqueue_web_research, has_web_research_tools
+                if has_web_research_tools(pending_tool_trace):
+                    enqueue_web_research(
+                        getattr(self, "_current_user_request", ""),
+                        pending_tool_trace,
+                    )
+            except Exception as _wrc_err:
+                logger.debug(f"[AssistantFlow] WebResearchCache enqueue failed: {_wrc_err}")
         if hasattr(self, "_pending_assistant_tool_trace"):
             self._pending_assistant_tool_trace = None
         self._sync_turn(

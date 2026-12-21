@@ -19,6 +19,7 @@ from config import KNOWLEDGE_BASE_DIR, KNOWLEDGE_REGISTRY_PATH
 from utils.file_utils import atomic_write_json
 from services.document_parser import DocumentParser, ParsedDocument
 from services.hybrid_search import is_conversational_query
+from services.markdown_chunker import strip_frontmatter
 from PyQt6.QtCore import QThread, pyqtSignal
 
 logger = logging.getLogger("NeonRoute.KnowledgeManager")
@@ -227,6 +228,10 @@ class KnowledgeManager:
         if not text or not text.strip():
             return []
 
+        _meta, text = strip_frontmatter(text)
+        if not text or not text.strip():
+            return []
+
         # 1. Извлечение заголовков Markdown (#, ##, ###)
         headings = set()
         for line in text.splitlines():
@@ -367,12 +372,21 @@ class KnowledgeManager:
         registry_data = cls.load_registry(reg_path, k_dir)
         current_docs: Dict[str, Any] = registry_data.get("documents", {})
 
-        # Поиск всех поддерживаемых файлов в папке знаний
+        # Поиск всех поддерживаемых файлов в папке знаний (включая подпапки, например web_cache/)
         found_files: Dict[str, Path] = {}
-        for item in k_dir.iterdir():
-            if item.is_file() and item.name not in ("registry.json", "search_index.json"):
-                if item.suffix.lower() in cls.SUPPORTED_EXTENSIONS:
-                    found_files[item.name] = item
+        for item in k_dir.rglob("*"):
+            if not item.is_file():
+                continue
+            try:
+                rel = item.relative_to(k_dir)
+            except ValueError:
+                continue
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if item.name in ("registry.json", "search_index.json"):
+                continue
+            if item.suffix.lower() in cls.SUPPORTED_EXTENSIONS:
+                found_files[rel.as_posix()] = item
 
         # 1. Проверяем новые или изменившиеся файлы
         newly_indexed_files: Set[str] = set()
@@ -405,8 +419,9 @@ class KnowledgeManager:
                     parsed: Optional[ParsedDocument] = DocumentParser.parse_file(file_path)
 
                     if parsed:
-                        triggers = cls.extract_triggers(parsed.content, max_triggers=10)
-                        current_docs[filename] = {
+                        fm_meta, fm_body = strip_frontmatter(parsed.content)
+                        triggers = cls.extract_triggers(fm_body, max_triggers=10)
+                        doc_record: Dict[str, Any] = {
                             "filename": filename,
                             "relative_path": filename,
                             "path": str(file_path.resolve()),
@@ -420,6 +435,11 @@ class KnowledgeManager:
                             "triggers": triggers,
                             "status": "parsed"
                         }
+                        if fm_meta.get("source"):
+                            doc_record["source"] = str(fm_meta["source"]).strip()
+                        if fm_meta.get("updated_at"):
+                            doc_record["frontmatter_updated_at"] = str(fm_meta["updated_at"]).strip()
+                        current_docs[filename] = doc_record
                         newly_indexed_files.add(filename)
                     else:
                         current_docs[filename] = {
@@ -576,7 +596,13 @@ class KnowledgeManager:
         try:
             k_dir = cls.get_knowledge_dir(custom_dir)
             reg_path = cls.get_registry_path(custom_registry, custom_dir)
-            target = k_dir / Path(filename).name
+            name_key = Path(str(filename).replace("\\", "/")).as_posix().lstrip("/")
+            if name_key.startswith("./"):
+                name_key = name_key[2:]
+            target = (k_dir / name_key).resolve()
+            if not target.is_relative_to(k_dir.resolve()):
+                logger.warning(f"[KnowledgeManager] Небезопасный путь удаления: {filename}")
+                return False
 
             if target.exists():
                 try:
@@ -586,7 +612,6 @@ class KnowledgeManager:
 
             registry_data = cls.load_registry(reg_path, k_dir)
             docs = registry_data.get("documents", {})
-            name_key = Path(filename).name
 
             if name_key in docs:
                 del docs[name_key]
@@ -999,10 +1024,13 @@ class KnowledgeManager:
             # Синтез скоров гибридного поиска, семантической близости и триггерного фильтра
             semantic_boost = round(b_dense * 0.6, 3) if b_dense >= dense_gate else 0.0
             combined_score = max(norm_score, chunk_score, semantic_boost)
+            relevance_score = min(1.0, combined_score)
+            if filename.startswith("web_cache/"):
+                relevance_score = round(relevance_score * 0.85, 3)
 
             if combined_score >= threshold or (score_points >= 1.0 and norm_score >= 0.2) or chunk_score >= threshold:
                 doc_entry = dict(doc)
-                doc_entry["relevance_score"] = min(1.0, round(combined_score, 3))
+                doc_entry["relevance_score"] = round(relevance_score, 3)
                 doc_entry["matched_triggers"] = list(dict.fromkeys(matched_trigs))
                 if best_chunk:
                     snippet, selected_chunks = cls._assemble_chunks_and_snippet(
@@ -1020,7 +1048,10 @@ class KnowledgeManager:
                 doc = documents[fn]
                 best_ch = f_chunks[0]
                 doc_entry = dict(doc)
-                doc_entry["relevance_score"] = min(1.0, round(best_ch.get("score", 0.0), 3))
+                raw_sc = min(1.0, float(best_ch.get("score", 0.0)))
+                if fn.startswith("web_cache/"):
+                    raw_sc *= 0.85
+                doc_entry["relevance_score"] = round(raw_sc, 3)
                 doc_entry["matched_triggers"] = []
                 snippet, selected_chunks = cls._assemble_chunks_and_snippet(
                     f_chunks, fn, engine, exclude_set
@@ -1112,7 +1143,13 @@ class KnowledgeManager:
 
         try:
             k_dir = cls.get_knowledge_dir(custom_dir)
-            target = k_dir / Path(filename).name
+            rel_key = Path(str(filename).replace("\\", "/")).as_posix().lstrip("/")
+            if rel_key.startswith("./"):
+                rel_key = rel_key[2:]
+            target = (k_dir / rel_key).resolve()
+            if not target.is_relative_to(k_dir.resolve()):
+                logger.warning(f"[KnowledgeManager] Небезопасный путь сниппета: {filename}")
+                return None
             if not target.exists() or not target.is_file():
                 logger.warning(f"[KnowledgeManager] Файл для сниппета не найден: {target}")
                 return None
@@ -1122,7 +1159,7 @@ class KnowledgeManager:
                 try:
                     engine = cls.get_search_engine(custom_dir, custom_index_path)
                     hits = engine.search(query, top_k=10, threshold=0.05)
-                    file_chunks = [h for h in hits if h.get("filename") == Path(filename).name]
+                    file_chunks = [h for h in hits if h.get("filename") == rel_key]
                     if file_chunks:
                         combined_texts = []
                         total_len = 0

@@ -266,13 +266,14 @@ NeonRoute/
 │   ├── git_sandbox.py                   # GitSandboxManager: локальный Git репозиторий песочницы
 │   ├── hybrid_search.py                 # Гибридный поиск: BM25 (TF + stopwords) + FastEmbed ONNX + Weighted Normalized RRF (v3)
 │   ├── integrity_service.py             # SSOT периметра целостности, SHA-256/aggregate_hash, Stage+Restart обновления, откат в 1 клик
-│   ├── knowledge_manager.py             # Менеджер базы знаний: [RAG-Trace], Context Stitching, has_document_anaphora, registry.json
-│   ├── knowledge_watcher.py             # QFileSystemWatcher сателлит с дебаунсом 2.0 с
+│   ├── knowledge_manager.py             # Менеджер базы знаний: рекурсивный обход, [RAG-Trace], Context Stitching, приоритет web_cache (0.85), registry.json
+│   ├── knowledge_watcher.py             # QFileSystemWatcher сателлит (рекурсивное отслеживание подкаталогов) с дебаунсом 2.0 с
 │   ├── layer_budgeter.py                # Топологический аудитор GPU, парсер GGUF и калькулятор слоев NGL (thread-safe кэш)
 │   ├── llm_catalog_service.py           # Каскадный резолвер сэмплинга LLM (HF BFS, fallback-профили, Quant Guard, санитайзер)
 │   ├── lm_studio.py                     # Клиент LLM (Keep-Alive, SSE, reasoning_content, default filter, HTTP 400 guard)
 │   ├── macro_engine.py                  # Парсер макросов {{user}}, {{char}}, {{random: ...}}, {{roll: XdY+Z}}
-│   ├── markdown_chunker.py              # Структурный нарезчик Markdown с защитой целостности кодовых блоков
+│   ├── markdown_chunker.py              # Структурный нарезчик Markdown с strip_frontmatter() и защитой целостности кодовых блоков
+│   ├── web_research_cache.py            # Фоновый пайплайн дистилляции web_search/fetch_webpage в knowledge_base/web_cache/ с очередью data/web_research_queue/
 │   ├── memory_consolidator.py           # Фоновый консолидатор портрета пользователя в простое (MemoryConsolidator)
 │   ├── memory_db.py                     # Хранилище памяти: SQLite WAL (версионирование слотов + user_dossier) + LanceDB + BM25 RRF; manage_reminders/delete_reminder и Smart Forget guard
 │   ├── memory_extractor.py              # Асинхронный экстрактор фактов (id_slot=None, stream=True) и CPU-трекер стиля речи
@@ -2032,6 +2033,22 @@ sequenceDiagram
 - **Безопасные коды ошибок**: `_tool_result_meta()` извлекает из JSON-ответа инструмента `status`, `truncated` и `error`; в аудит передаётся только код, соответствующий `^[A-Za-z0-9_.:-]{1,64}$`, иначе `ERROR_DETAIL_REDACTED`.
 - **Smart Forget guard**: в `MemoryDB.handle_memory_command()` добавлены регулярные защиты, чтобы команды удаления напоминаний/файлов/папок и голые местоимения (*«Удали эти напоминания»*, *«Удали его»*, *«Удали файл …»*) без явного указания *«из памяти»*/*«факт»* не перехватывались логикой удаления фактов и доходили до модели.
 - **Тесты и контракты**: `tests/unit/test_assistant_tool_loop.py` (bounded loop, лимит шагов, дубли, битые аргументы, abort, кэш, HUD, аудит), `test_tool_history_groups.py` (атомарность tool-групп), `test_inspect_pc.py`, `test_web_search.py` (DDG/Tavily fallback, кэш, пост-фильтрация, vault, маскирование, env/vault), `test_web_search_tool_gate.py` (гейт отключения инструмента и сети), `test_weather_service.py`, `test_search_in_files.py`, `test_manage_reminders.py`, `test_fetch_webpage.py`, `test_tool_audit.py`, `test_lm_studio.py`, `tests/ui/test_web_search_ui.py` (кнопка/меню/панель ключа) и `tests/ui/test_memory_hud_chip.py`.
+
+#### 6.8.6. Фоновый пайплайн накопления веб-опыта (`services/web_research_cache.py`)
+
+После завершения хода Ассистента с валидными результатами `web_search` / `fetch_webpage` `AssistantFlowControllerMixin` ставит сырые результаты инструментов в устойчивую фоновую очередь до очистки `_pending_assistant_tool_trace`:
+
+- **Хранилище и атомарность**: очередь необработанных задач хранится вне `knowledge_base/` в `data/web_research_queue/pending_<ts>_<short_id>.json`, а дистиллированные заметки — в `knowledge_base/web_cache/<topic_slug>.md` с YAML frontmatter (`source: web_research`, `topic`, `updated_at`, `urls`). Все записи выполняются атомарно через временный `.tmp` и `os.replace()`. Исходный `pending_*.json` удаляется строго после `ok` или `SKIP`.
+- **3-ступенчатый фильтр**:
+  1. *Инструменты (CPU)*: отсеиваются ходы без валидных `web_search` / `fetch_webpage`, `get_weather`-only и завершившиеся ошибкой/отменой.
+  2. *Эвристики (CPU)*: отсеиваются ответы короче `200` символов и категорийные одноразовые маркеры (`temporal`, `finance_prices`, `logistics_travel`, `weather_nature`, `navigation` с нормализацией `ё -> е`). Для защиты долгоживущих тем действует allowlist (`механика`, `гайд`, `как работает`, `обзор`, `сравнение`, `в игре`, `крафт`, `лор`, `сюжет`, `билд`, `характеристики`, `оптимизация`, `настройка`, `архитектура`), но жёсткие маркеры (`погода`, `прогноз`, `пробки`, `курс`) отсеиваются всегда.
+  3. *LLM-фильтр и дистилляция (`TaskQueueWorker`, `PRIORITY_LOW`, `enable_thinking=False`, `id_slot=None`, `abort_event=task.is_aborted`)*: возвращает либо `SKIP` (включая цены на билеты/отели/товары/услуги, расписания, маршруты, часы работы, новости дня, погоду и курсы/котировки), либо JSON `{topic_slug, title, summary}` с санитизацией `topic_slug` в `[a-z0-9_]` без path traversal.
+- **Переиспользование тем и сжатие**: `_list_existing_topic_slugs(cache_dir, limit=80)` передаёт существующие слаги (от новых к старым, без скрытых/временных файлов) в user-промпт, чтобы уточнения дополняли существующую заметку. Если тело файла превышает `3000` символов, оптимизатор сжимает его той же LLM до `~2000` символов (с удалением `<think>`-тегов и проверкой реального уменьшения размера).
+- **Интеграция с RAG и жизненным циклом**:
+  - `strip_frontmatter()` в `services/markdown_chunker.py` отделяет YAML-шапку перед нарезкой на чанки и в `KnowledgeManager.extract_triggers()`; `KnowledgeManager` и `KnowledgeWatcher` обходят подкаталоги рекурсивно с POSIX `relative_path` (формируя `chunk_id` вида `web_cache/<slug>.md#c0`), пробрасывают `source` и `frontmatter_updated_at` в `registry.json` и применяют множитель приоритета `0.85` для `web_cache/` после clamping скора к `1.0`.
+  - `AssistantPromptBuilder.build_knowledge_context()` добавляет к тегу `<Document ...>` для файлов из `web_cache/` атрибуты `source="web_cache"` и `updated="YYYY-MM-DD"`.
+  - `MainWindow._release_startup_barrier()` вызывает `cleanup_and_resume_on_startup()` (чистка осиротевших `*.tmp` и дообработка `pending_*.json`); `ShutdownWorker.run()` вызывает `wait_for_active_tasks(timeout=3.5)` перед `task_queue.stop()` в рамках watchdog `8.0` с.
+- **Тесты**: `tests/unit/test_web_research_cache.py` (строго на `tmp_path`, 7 кейсов).
 
 ---
 

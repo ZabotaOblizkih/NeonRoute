@@ -10,6 +10,60 @@ import re
 from typing import Any, Dict, List, Tuple, Union
 
 
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|\Z)")
+
+
+def strip_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
+    """
+    Separates leading YAML frontmatter (`--- ... ---`) from a Markdown document.
+    Returns `(metadata, body_text)`. If no valid frontmatter block is present,
+    returns `({}, text)`.
+    """
+    if not text:
+        return {}, ""
+
+    normalized = text.lstrip("\ufeff")
+    match = _FRONTMATTER_RE.match(normalized)
+    if not match:
+        return {}, text
+
+    raw_yaml = match.group(1)
+    body = normalized[match.end():]
+    meta: Dict[str, Any] = {}
+    current_list_key: Union[str, None] = None
+
+    for raw_line in raw_yaml.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("- ") and current_list_key is not None:
+            item = line[2:].strip().strip("\"'")
+            if item:
+                meta.setdefault(current_list_key, []).append(item)
+            continue
+        current_list_key = None
+        if ":" not in raw_line:
+            continue
+        key, value = raw_line.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if not value:
+            meta[key] = []
+            current_list_key = key
+        elif value.startswith("[") and value.endswith("]"):
+            inner = value[1:-1].strip()
+            if inner:
+                meta[key] = [p.strip().strip("\"'") for p in inner.split(",") if p.strip().strip("\"'")]
+            else:
+                meta[key] = []
+        else:
+            meta[key] = value.strip("\"'")
+
+    return meta, body.lstrip("\r\n")
+
+
 class MarkdownChunker:
     """Интеллектуальная нарезка Markdown на смысловые фрагменты."""
 
@@ -289,7 +343,10 @@ class MarkdownChunker:
         if not text or not text.strip():
             return []
 
-        raw_text = text.strip()
+        _meta, stripped_body = strip_frontmatter(text)
+        raw_text = stripped_body.strip()
+        if not raw_text:
+            return []
         if len(raw_text) <= max_chunk:
             return [{
                 "chunk_id": f"{filename}#c0",
