@@ -653,6 +653,24 @@ class ThoughtSpoilerWidget(QFrame):
         self.setVisible(True)
         self.show()
 
+    def restore_thought_text(self, text: str) -> None:
+        """Точечно вернуть текст мыслей к состоянию до незавершённой live-попытки."""
+        clean_text = clean_thought_chunk(str(text or ""))
+        self._thought_text = clean_text
+        self.text_browser.setPlainText(clean_text)
+        stripped = clean_text.strip()
+        self._token_count = max(1, len(stripped) // 4) if stripped else 0
+        sb = self.text_browser.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+        if not stripped:
+            self._is_streaming = False
+            self._thinking_started_monotonic = None
+            if hasattr(self, "_elapsed_timer"):
+                self._elapsed_timer.stop()
+            if hasattr(self, "icon_widget") and hasattr(self.icon_widget, "stop_immediately"):
+                self.icon_widget.stop_immediately()
+
     def toggle_collapsed(self):
         """Переключение состояния спойлера (развернуть/свернуть)."""
         self.set_collapsed(not self._is_collapsed)

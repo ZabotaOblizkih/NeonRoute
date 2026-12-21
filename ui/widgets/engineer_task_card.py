@@ -1109,6 +1109,24 @@ class EngineerTaskCardWidget(QWidget):
         self.mark_completed()
         self._update_bubble_geometry()
 
+    def restore_thought_text(self, text: str, phase: str = "worker") -> None:
+        """Откатить только текст live-мыслей, сохранив состояние спойлера/таймеров."""
+        if sip.isdeleted(self):
+            return
+        key = str(phase or "worker").lower().strip()
+        spoiler = (getattr(self, "_thought_spoilers", {}) or {}).get(key)
+        clean_t = str(text or "")
+        if spoiler is None:
+            if clean_t.strip():
+                spoiler = self.get_or_create_thought_spoiler(phase=key)
+            if spoiler is None:
+                return
+        if hasattr(spoiler, "restore_thought_text"):
+            spoiler.restore_thought_text(clean_t)
+        if not clean_t.strip():
+            spoiler.setVisible(False)
+        self._update_bubble_geometry()
+
     def add_workspace_file_card(self, file_path: Path | str, on_run: Optional[Callable] = None) -> CompactWorkspaceFileBadge:
         """Add a completed file result to the legacy file-card area."""
         if sip.isdeleted(self):

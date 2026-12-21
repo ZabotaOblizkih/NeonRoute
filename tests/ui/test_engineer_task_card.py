@@ -473,3 +473,30 @@ def test_thought_append_uses_incremental_cursor_insertion(qapp, monkeypatch):
     finally:
         widget._stop_timers()
         widget.deleteLater()
+
+
+def test_engineer_card_restore_thought_text_rolls_back_live_preview(qapp):
+    widget = EngineerTaskCardWidget(sender="Элария", text="Задача", is_active=True)
+    try:
+        widget.append_thought_chunk("Незакоммиченная мысль", phase="worker")
+        spoiler = widget._thought_spoilers["worker"]
+        assert not widget.get_or_create_thought_spoiler("worker").isHidden()
+        assert spoiler.get_thought_text() == "Незакоммиченная мысль"
+
+        widget.restore_thought_text("", phase="worker")
+        assert spoiler.get_thought_text() == ""
+        assert spoiler.isHidden()
+        assert spoiler.icon_widget.is_animating is False
+
+        widget.append_thought_chunk("Рабочая мысль", phase="worker")
+        assert spoiler.get_thought_text() == "Рабочая мысль"
+        assert not spoiler.isHidden()
+        widget.restore_thought_text("Рабочая мысль", phase="worker")
+        assert spoiler.get_thought_text() == "Рабочая мысль"
+    finally:
+        for spoiler in (getattr(widget, "_thought_spoilers", {}) or {}).values():
+            try:
+                spoiler._stop_timers()
+            except Exception:
+                pass
+        widget.deleteLater()

@@ -48,6 +48,8 @@ class _FakeBubble:
     def __init__(self):
         self.reasoning_created = False
         self.reasoning_chunks = []
+        self.thought_text = ""
+        self.restored_thoughts = []
         self.thought_finalized = False
         self.step_calls = []
         self.step_updates = []
@@ -77,6 +79,11 @@ class _FakeBubble:
 
     def append_thought_chunk(self, chunk, phase="architect"):
         self.reasoning_chunks.append((phase, chunk))
+        self.thought_text += chunk
+
+    def restore_thought_text(self, text, phase="worker"):
+        self.restored_thoughts.append((phase, text))
+        self.thought_text = text
 
     def finalize_thought(self, duration_sec=0.0, token_count=0, phase="architect"):
         self.thought_finalized = True
@@ -1682,10 +1689,12 @@ def test_dsh_live_deltas_deduplicate_following_assistant_message():
     window = _FakeWindow()
     bubble = window._dsh_bubble
     window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
     window._dsh_emit_live_delta("session-1", "reasoning-delta", "План")
     window._dsh_emit_live_delta("session-1", "text-delta", "Привет")
-    assert window._dsh_live_stream_received_reasoning is True
-    assert window._dsh_live_stream_received_text is True
+    assert window._dsh_live_attempt_open is True
+    assert window._dsh_live_attempt_reasoning == "План"
+    assert window._dsh_live_attempt_text == "Привет"
     assert window._dsh_stream_timer.interval() == 30
 
     window._on_dsh_event(
@@ -1705,6 +1714,9 @@ def test_dsh_live_deltas_deduplicate_following_assistant_message():
     )
     assert bubble.reasoning_chunks == [("worker", "План")]
     assert window._dsh_final_text == "Привет"
+    assert window._dsh_live_attempt_open is False
+    assert window._dsh_live_attempt_text == ""
+    assert window._dsh_live_attempt_reasoning == ""
     assert window._dsh_live_stream_received_text is False
     assert window._dsh_live_stream_received_reasoning is False
 
@@ -1750,3 +1762,216 @@ def test_dsh_assistant_message_stream_array_is_not_boolean_stream_flag(monkeypat
         },
     )
     assert recorded == [("Целый", False, False)]
+
+
+def _dsh_assistant_message(content):
+    return {
+        "type": "assistant/message",
+        "data": {
+            "message": {
+                "role": "assistant",
+                "content": content,
+            }
+        },
+    }
+
+
+def test_dsh_gateway_deltas_outside_step_are_ignored():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "Служебная мысль")
+    window._dsh_emit_live_delta("session-1", "text-delta", "# Context Checkpoint")
+    assert window._dsh_live_attempt_text == ""
+    assert window._dsh_live_attempt_reasoning == ""
+    assert window._dsh_final_text == ""
+    assert bubble.thought_text == ""
+
+    window._on_dsh_event(
+        "session-1",
+        _dsh_assistant_message([{"type": "text", "text": "Настоящий ответ"}]),
+    )
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert bubble.summary == "Настоящий ответ"
+    assert "Context Checkpoint" not in bubble.thought_text
+
+
+def test_dsh_compaction_output_between_steps_does_not_leak_into_preview_or_history():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "Мысль шага")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Промежуточный черновик")
+    window._on_dsh_event(
+        "session-1",
+        _dsh_assistant_message(
+            [
+                {"type": "reasoning", "text": "Мысль шага"},
+                {"type": "text", "text": "Промежуточный черновик"},
+                {"type": "tool-call", "toolName": "read"},
+            ]
+        ),
+    )
+    window._on_dsh_event("session-1", {"type": "step/end", "data": {"turn": 1, "step": 1}})
+    assert window._dsh_live_attempt_open is False
+
+    window._on_dsh_event(
+        "session-1",
+        {"type": "compaction/start", "data": {"turn": 1, "compactionId": "compact-1"}},
+    )
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "I need to summarize")
+    window._dsh_emit_live_delta(
+        "session-1",
+        "text-delta",
+        "# Context Checkpoint - Space Shooter Game Documentation",
+    )
+    assert window._dsh_live_attempt_text == ""
+    assert window._dsh_live_attempt_reasoning == ""
+    assert window._dsh_final_text == ""
+    assert "Context Checkpoint" not in bubble.thought_text
+    window._on_dsh_event(
+        "session-1",
+        {
+            "type": "compaction/end",
+            "data": {
+                "turn": 1,
+                "compactionId": "compact-1",
+                "error": "summary is not smaller than the shadowed content",
+            },
+        },
+    )
+
+    window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 2}})
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "Финальная мысль")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Готово")
+    assert window._dsh_stream_target_text == "Готово"
+    assert "Context Checkpoint" not in window._dsh_stream_target_text
+    window._on_dsh_event(
+        "session-1",
+        _dsh_assistant_message(
+            [
+                {"type": "reasoning", "text": "Финальная мысль"},
+                {"type": "text", "text": "Готово"},
+            ]
+        ),
+    )
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert bubble.summary == "Готово"
+    assert window.synced[-1]["content"] == "Готово"
+    assert "Context Checkpoint" not in window.synced[-1]["content"]
+    assert "Context Checkpoint" not in bubble.thought_text
+    assert "I need to summarize" not in bubble.thought_text
+
+
+def test_dsh_compaction_start_rolls_back_open_attempt_and_closes_gate():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "Служебное")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Незавершённый ответ")
+    assert window._dsh_final_text == "Незавершённый ответ"
+
+    window._on_dsh_event("session-1", {"type": "compaction/start", "data": {"turn": 1}})
+    assert window._dsh_live_attempt_open is False
+    assert window._dsh_final_text == ""
+    assert window._dsh_reasoning_text == ""
+    assert bubble.thought_text == ""
+    assert bubble.restored_thoughts[-1] == ("worker", "")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Ещё утечка")
+    assert window._dsh_final_text == ""
+
+
+def test_dsh_canonical_message_replaces_mismatched_live_preview():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "Черновая мысль")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Черновой ответ")
+    window._on_dsh_event(
+        "session-1",
+        _dsh_assistant_message(
+            [
+                {"type": "reasoning", "text": "Каноническая мысль"},
+                {"type": "text", "text": "Канонический ответ"},
+            ]
+        ),
+    )
+    assert bubble.restored_thoughts
+    assert window._dsh_reasoning_text == "Каноническая мысль"
+    assert bubble.thought_text == "Каноническая мысль"
+    assert window._dsh_final_text == "Канонический ответ"
+    assert "Черновой" not in window._dsh_final_text
+    assert "Черновой" not in bubble.thought_text
+
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert bubble.summary == "Канонический ответ"
+    assert window.synced[-1]["content"] == "Канонический ответ"
+
+
+def test_dsh_failed_attempt_rolls_back_preview_and_allows_retry_in_same_step():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "Бракованная мысль")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Черновик неудачной попытки")
+    window._on_dsh_event("session-1", {"type": "assistant/attempt", "data": {"step": 1}})
+
+    assert window._dsh_live_attempt_open is True
+    assert window._dsh_live_attempt_text == ""
+    assert window._dsh_live_attempt_reasoning == ""
+    assert window._dsh_final_text == ""
+    assert window._dsh_reasoning_text == ""
+    assert bubble.thought_text == ""
+    assert bubble.restored_thoughts[-1] == ("worker", "")
+
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "Рабочая мысль")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Рабочий ответ")
+    window._on_dsh_event(
+        "session-1",
+        _dsh_assistant_message(
+            [
+                {"type": "reasoning", "text": "Рабочая мысль"},
+                {"type": "text", "text": "Рабочий ответ"},
+            ]
+        ),
+    )
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert bubble.summary == "Рабочий ответ"
+    assert bubble.thought_text == "Рабочая мысль"
+    assert window.synced[-1]["content"] == "Рабочий ответ"
+
+
+def test_dsh_turn_end_discards_uncommitted_live_preview_before_persistence():
+    window = _FakeWindow()
+    bubble = window._dsh_bubble
+    window._on_dsh_event("session-1", {"type": "turn/start", "data": {"turn": 1}})
+    window._on_dsh_event("session-1", {"type": "step/start", "data": {"turn": 1, "step": 1}})
+    window._dsh_emit_live_delta("session-1", "reasoning-delta", "Незакоммиченная мысль")
+    window._dsh_emit_live_delta("session-1", "text-delta", "Незакоммиченный черновик")
+    assert window._dsh_final_text == "Незакоммиченный черновик"
+
+    window._on_dsh_event(
+        "session-1",
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}},
+    )
+    assert window._dsh_live_attempt_open is False
+    assert window.synced
+    assert "Незакоммиченный" not in window.synced[-1]["content"]
+    assert "Незакоммиченный" not in bubble.summary
+    assert "Незакоммиченная" not in bubble.thought_text

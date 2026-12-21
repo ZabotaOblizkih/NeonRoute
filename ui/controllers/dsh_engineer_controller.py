@@ -98,6 +98,11 @@ class DshEngineerControllerMixin:
         self._dsh_todo_activity_by_session: Dict[str, bool] = {}
         self._dsh_live_stream_received_text: bool = False
         self._dsh_live_stream_received_reasoning: bool = False
+        self._dsh_live_attempt_open: bool = False
+        self._dsh_live_attempt_text: str = ""
+        self._dsh_live_attempt_reasoning: str = ""
+        self._dsh_live_attempt_baseline_text: str = ""
+        self._dsh_live_attempt_baseline_reasoning: str = ""
 
     def _ensure_dsh_state(self) -> None:
         if not getattr(self, "_dsh_state_ready", False):
@@ -592,6 +597,77 @@ class DshEngineerControllerMixin:
             except Exception:
                 pass
 
+    # ── Attempt-scoped live stream gate ──────────────────────────────────
+
+    def _dsh_open_live_attempt(self) -> None:
+        """Открыть приём дельт только для агентной попытки текущего step."""
+        self._dsh_live_attempt_open = True
+        self._dsh_live_attempt_text = ""
+        self._dsh_live_attempt_reasoning = ""
+        self._dsh_live_attempt_baseline_text = (
+            getattr(self, "_dsh_stream_target_text", "") or ""
+        )
+        self._dsh_live_attempt_baseline_reasoning = (
+            getattr(self, "_dsh_reasoning_text", "") or ""
+        )
+
+    def _dsh_clear_live_attempt(self) -> None:
+        self._dsh_live_attempt_open = False
+        self._dsh_live_attempt_text = ""
+        self._dsh_live_attempt_reasoning = ""
+        self._dsh_live_attempt_baseline_text = ""
+        self._dsh_live_attempt_baseline_reasoning = ""
+        self._dsh_live_stream_received_text = False
+        self._dsh_live_stream_received_reasoning = False
+
+    def _dsh_rewind_live_attempt_preview(self) -> None:
+        """Вернуть UI/буферы к состоянию до начала незакоммиченной попытки."""
+        baseline_text = getattr(self, "_dsh_live_attempt_baseline_text", "") or ""
+        baseline_reasoning = (
+            getattr(self, "_dsh_live_attempt_baseline_reasoning", "") or ""
+        )
+        self._dsh_stream_target_text = baseline_text
+        self._dsh_final_text = baseline_text
+        self._dsh_stream_rendered_len = len(baseline_text)
+        self._dsh_reasoning_text = baseline_reasoning
+        self._dsh_thought_parser = ThoughtStreamParser()
+
+        bubble = getattr(self, "_dsh_bubble", None)
+        if bubble is not None:
+            try:
+                self._dsh_apply_bubble_summary(bubble, baseline_text)
+            except Exception:
+                logger.debug(
+                    "[DSH-Controller] Не удалось откатить текстовый предпросмотр.",
+                    exc_info=True,
+                )
+            try:
+                restore_thought = getattr(bubble, "restore_thought_text", None)
+                if callable(restore_thought):
+                    restore_thought(baseline_reasoning, phase="worker")
+            except Exception:
+                logger.debug(
+                    "[DSH-Controller] Не удалось откатить мысли предпросмотра.",
+                    exc_info=True,
+                )
+        self._dsh_live_stream_received_text = False
+        self._dsh_live_stream_received_reasoning = False
+
+    def _dsh_abort_live_attempt(self, *, rollback: bool = True) -> None:
+        was_open = bool(getattr(self, "_dsh_live_attempt_open", False))
+        if was_open and rollback:
+            self._dsh_rewind_live_attempt_preview()
+        self._dsh_clear_live_attempt()
+
+    def _dsh_handle_assistant_attempt(self) -> None:
+        """Неудачная попытка: убрать её предпросмотр, оставить step открытым для retry."""
+        if not getattr(self, "_dsh_live_attempt_open", False):
+            return
+        self._dsh_rewind_live_attempt_preview()
+        self._dsh_live_attempt_open = True
+        self._dsh_live_attempt_text = ""
+        self._dsh_live_attempt_reasoning = ""
+
     # ── Approval / user-question ─────────────────────────────────────────
 
     def _dsh_approval_handler(self, params: Dict[str, Any]) -> str:
@@ -722,17 +798,23 @@ class DshEngineerControllerMixin:
         if owner != str(self._dsh_owner_session_id() or ""):
             return
         if not self._dsh_owner_matches_current_session(owner):
+            self._dsh_abort_live_attempt(rollback=False)
             return
         if getattr(self, "_dsh_cancel_requested", False) or getattr(self, "_dsh_ignore_events", False):
             return
         if getattr(self, "_dsh_active_turn", None) is None:
             return
+        # Живые дельты допустимы только внутри одной агентной попытки:
+        # step/start … assistant/message|assistant/attempt|step/end.
+        # Compaction и дочерние LLM-вызовы происходят при закрытом gate.
+        if not getattr(self, "_dsh_live_attempt_open", False):
+            return
         try:
             if chunk_type == "reasoning-delta":
-                self._dsh_live_stream_received_reasoning = True
+                self._dsh_live_attempt_reasoning += text
                 self._dsh_append_reasoning(text, is_delta=True)
             else:
-                self._dsh_live_stream_received_text = True
+                self._dsh_live_attempt_text += text
                 self._dsh_append_text(text, is_stream=True)
         except Exception as exc:
             logger.error(f"[DSH-Controller] Ошибка живого фрагмента '{chunk_type}': {exc}", exc_info=True)
@@ -857,6 +939,7 @@ class DshEngineerControllerMixin:
             # Старый worker продолжает жить в фоне, но не имеет права создавать
             # карточку/шаги или менять виджеты уже открытой другой сессии.
             try:
+                self._dsh_abort_live_attempt(rollback=False)
                 if event_type == "todo/write":
                     self._dsh_handle_todo_write(data, owner)
                 elif event_type == "turn/start":
@@ -914,17 +997,34 @@ class DshEngineerControllerMixin:
                 self._dsh_ensure_bubble()
                 self._dsh_start_steps_activity()
                 return
+            if event_type == "assistant/attempt":
+                self._dsh_handle_assistant_attempt()
+                return
             if event_type == "assistant/message":
                 self._dsh_start_steps_activity()
                 message = data.get("message") if isinstance(data.get("message"), dict) else {}
                 content = message.get("content") if isinstance(message.get("content"), list) else []
                 is_stream = data.get("stream") is True
-                live_text_received = bool(
+                legacy_live_text = bool(
                     getattr(self, "_dsh_live_stream_received_text", False)
                 )
-                live_reasoning_received = bool(
+                legacy_live_reasoning = bool(
                     getattr(self, "_dsh_live_stream_received_reasoning", False)
                 )
+                gateway_attempt_open = bool(
+                    getattr(self, "_dsh_live_attempt_open", False)
+                )
+                gateway_live_text = (
+                    getattr(self, "_dsh_live_attempt_text", "") or ""
+                    if gateway_attempt_open
+                    else ""
+                )
+                gateway_live_reasoning = (
+                    getattr(self, "_dsh_live_attempt_reasoning", "") or ""
+                    if gateway_attempt_open
+                    else ""
+                )
+                self._dsh_live_attempt_open = False
                 b_types = [b.get("type") for b in content if isinstance(b, dict)]
                 logger.debug(
                     f"[DSH-Diag] assistant/message blocks={b_types} msg_keys={list(message.keys())} stream={is_stream!r}"
@@ -933,11 +1033,11 @@ class DshEngineerControllerMixin:
                     isinstance(b, dict) and b.get("type") in ("tool-call", "tool_call", "toolCall")
                     for b in content
                 ) or bool(message.get("tool_calls"))
-                if has_tool_call:
-                    self._dsh_promote_pending_text_to_thought()
 
                 saw_reasoning = False
                 saw_text = False
+                reasoning_parts: List[str] = []
+                text_parts: List[str] = []
                 for block in content:
                     if not isinstance(block, dict):
                         continue
@@ -947,19 +1047,13 @@ class DshEngineerControllerMixin:
                         if chunk.strip():
                             saw_reasoning = True
                             self._dsh_turn_stats["reasoning_blocks"] += 1
-                            if not live_reasoning_received:
-                                self._dsh_append_reasoning(chunk)
+                            reasoning_parts.append(chunk)
                     elif block_type == "text":
                         chunk = str(block.get("text") or "")
                         if chunk.strip() or (is_stream and chunk):
                             saw_text = True
                             self._dsh_turn_stats["text_blocks"] += 1
-                            if not live_text_received:
-                                self._dsh_route_message_text(
-                                    chunk,
-                                    is_stream=is_stream,
-                                    is_tool_step=has_tool_call,
-                                )
+                            text_parts.append(chunk)
                     elif block_type in ("tool-call", "tool_call", "toolCall"):
                         self._dsh_turn_stats["tool_call_blocks"] += 1
 
@@ -967,18 +1061,42 @@ class DshEngineerControllerMixin:
                     fb_reasoning = str(message.get("reasoning") or message.get("reasoning_content") or "")
                     if fb_reasoning.strip():
                         self._dsh_turn_stats["reasoning_blocks"] += 1
-                        if not live_reasoning_received:
-                            self._dsh_append_reasoning(fb_reasoning)
+                        reasoning_parts.append(fb_reasoning)
                 if not saw_text:
                     fb_text = str(message.get("text") or "")
                     if fb_text.strip() or (is_stream and fb_text):
                         self._dsh_turn_stats["text_blocks"] += 1
-                        if not live_text_received:
-                            self._dsh_route_message_text(
-                                fb_text,
-                                is_stream=is_stream,
-                                is_tool_step=has_tool_call,
-                            )
+                        text_parts.append(fb_text)
+
+                canonical_reasoning = "".join(reasoning_parts)
+                canonical_text = "".join(text_parts)
+                live_text_received = legacy_live_text
+                live_reasoning_received = legacy_live_reasoning
+                if gateway_attempt_open:
+                    # canonical assistant/message всегда авторитетнее предпросмотра:
+                    # при любом расхождении откатываем attempt целиком и рендерим его заново.
+                    gateway_matches = (
+                        gateway_live_text == canonical_text
+                        and gateway_live_reasoning == canonical_reasoning
+                    )
+                    if not gateway_matches:
+                        self._dsh_rewind_live_attempt_preview()
+                        live_text_received = False
+                        live_reasoning_received = False
+                    else:
+                        live_text_received = True
+                        live_reasoning_received = True
+
+                if has_tool_call:
+                    self._dsh_promote_pending_text_to_thought()
+                if not live_reasoning_received and canonical_reasoning:
+                    self._dsh_append_reasoning(canonical_reasoning)
+                if not live_text_received and canonical_text:
+                    self._dsh_route_message_text(
+                        canonical_text,
+                        is_stream=is_stream,
+                        is_tool_step=has_tool_call,
+                    )
 
                 delta = data.get("delta")
                 if isinstance(delta, dict):
@@ -992,8 +1110,7 @@ class DshEngineerControllerMixin:
                 elif isinstance(delta, str) and delta:
                     if not live_text_received:
                         self._dsh_route_message_text(delta, is_stream=True, is_tool_step=has_tool_call)
-                self._dsh_live_stream_received_text = False
-                self._dsh_live_stream_received_reasoning = False
+                self._dsh_clear_live_attempt()
                 return
 
             if event_type == "assistant/live-chunk":
@@ -1015,11 +1132,17 @@ class DshEngineerControllerMixin:
                 return
 
             if event_type == "step/start":
+                self._dsh_open_live_attempt()
                 self._dsh_start_steps_activity()
                 return
 
             if event_type == "step/end":
+                self._dsh_abort_live_attempt(rollback=True)
                 self._dsh_finalize_thought()
+                return
+
+            if event_type == "compaction/start":
+                self._dsh_abort_live_attempt(rollback=True)
                 return
 
             if event_type == "turn/end":
@@ -1057,8 +1180,7 @@ class DshEngineerControllerMixin:
         self._dsh_stream_logged_start = False
         self._dsh_stream_target_text = ""
         self._dsh_stream_rendered_len = 0
-        self._dsh_live_stream_received_text = False
-        self._dsh_live_stream_received_reasoning = False
+        self._dsh_clear_live_attempt()
         self._dsh_thought_parser = ThoughtStreamParser()
         self._dsh_stop_stream_timer()
 
@@ -2312,6 +2434,7 @@ class DshEngineerControllerMixin:
             self._dsh_apply_bubble_summary(bubble, summary_text)
 
     def _dsh_handle_turn_end(self, data: Dict[str, Any]) -> None:
+        self._dsh_abort_live_attempt(rollback=True)
         self._dsh_stop_steps_activity()
         owner = self._dsh_owner_session_id()
         if owner:
@@ -2418,6 +2541,7 @@ class DshEngineerControllerMixin:
         if not owner_is_current:
             # Финал фонового worker-а: только погасить его анимации и снять
             # занятость, не создавая карточку в уже открытой другой сессии.
+            self._dsh_abort_live_attempt(rollback=False)
             self._dsh_worker_thread = None
             self._dsh_busy = False
             self._dsh_cancel_requested = False
@@ -2426,6 +2550,7 @@ class DshEngineerControllerMixin:
             else:
                 self._set_dsh_busy(False)
             return
+        self._dsh_abort_live_attempt(rollback=True)
         if cancelled:
             self._dsh_finalize_pending_steps("cancelled")
         elif error:
@@ -2477,6 +2602,7 @@ class DshEngineerControllerMixin:
         self._ensure_dsh_state()
         self._dsh_cancel_requested = True
         self._dsh_ignore_events = True
+        self._dsh_abort_live_attempt(rollback=True)
         owner = self._dsh_owner_session_id()
         if owner:
             self._dsh_set_todo_activity(owner, False)
@@ -2517,6 +2643,7 @@ class DshEngineerControllerMixin:
         self._ensure_dsh_state()
         self._dsh_cancel_requested = True
         self._dsh_ignore_events = True
+        self._dsh_abort_live_attempt(rollback=True)
         owner = self._dsh_owner_session_id()
         if owner:
             self._dsh_set_todo_activity(owner, False)
