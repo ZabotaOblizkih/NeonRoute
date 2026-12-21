@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Union
 
 from config import (
-    HISTORY_DIR, OUTPUTS_DIR, CHARACTERS_DIR, DATA_DIR, MODE_PROFILES
+    HISTORY_DIR, OUTPUTS_DIR, CHARACTERS_DIR, MODE_PROFILES
 )
 
 from services.user_profile_manager import (

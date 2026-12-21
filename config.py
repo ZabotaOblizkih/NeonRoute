@@ -253,8 +253,8 @@ MODE_PROFILES = {
             "min_p": 0.05,
             "top_p": 0.95,
             "repeat_penalty": 1.05,
-            "dry_multiplier": 0.80,
-            "xtc_probability": 0.20,
+            "dry_multiplier": 0.20,
+            "xtc_probability": 0.00,
             "xtc_threshold": 0.10,
             "max_tokens": 1024,
         }

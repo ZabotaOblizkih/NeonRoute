@@ -1,0 +1,6 @@
+# Development and QA tooling (Python 3.10.11).
+# Install in the development environment in addition to requirements.txt.
+pytest==9.1.1
+pytest-xdist==3.8.0
+pytest-qt==4.5.0
+ruff==0.17.3

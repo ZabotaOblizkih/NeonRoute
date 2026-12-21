@@ -2959,8 +2959,6 @@ class SettingsDialog(FramelessDialog):
             if lbl is not None:
                 lbl.setText("✅ Ключ сохранён" if has_k else "Нужен ключ")
                 lbl.setStyleSheet(
-                    f"color: {'#10B981' if has_q_key else '#F59E0B'}; font-size: 11px; font-weight: 600;"
-                    if False else
                     f"color: {'#10B981' if has_k else '#F59E0B'}; font-size: 11px; font-weight: 600;"
                 )
             ed = widgets.get("edit")

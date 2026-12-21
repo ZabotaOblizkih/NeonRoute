@@ -1487,17 +1487,6 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     "enable_thinking": bool(enable_thinking),
                     "thinking": bool(enable_thinking),
                 }
-                if enable_thinking is False and not kwargs.get("response_format"):
-                    from config import THINKING_MODEL_KEYWORDS
-                    _target_lower = str(active_model_id or "").lower()
-                    if any(k in _target_lower for k in THINKING_MODEL_KEYWORDS):
-                        has_last_assistant = bool(req_messages and req_messages[-1].get("role") == "assistant")
-                        if (
-                            not has_last_assistant
-                            and not self._model_uses_native_thinking_control(active_model_id)
-                        ):
-                            req_messages.append({"role": "assistant", "content": "<think>\n\n</think>\n\n"})
-                            payload["messages"] = req_messages
             if stop:
                 payload["stop"] = stop
             if safe_max_tokens > 0:
@@ -1505,7 +1494,9 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                 payload["max_completion_tokens"] = safe_max_tokens
 
             # Поддержка синтаксиса LM Studio / llama.cpp REST
-            rep_val = kwargs.get("repetition_penalty") or kwargs.get("repeat_penalty")
+            rep_val = kwargs.get("repetition_penalty")
+            if rep_val is None:
+                rep_val = kwargs.get("repeat_penalty")
             if rep_val is not None:
                 payload["repetition_penalty"] = float(rep_val)
                 payload["repeat_penalty"] = float(rep_val)

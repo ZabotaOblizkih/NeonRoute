@@ -2084,6 +2084,10 @@ class ProcessManager(QObject):
                     "--host", str(host),
                 ]
 
+                chat_reasoning_args = ServerConfigResolver.resolve_chat_reasoning_args(server_exe, cuda_dir)
+                if chat_reasoning_args:
+                    cmd.extend(chat_reasoning_args)
+
                 is_hybrid = effective_ngl < audit_data.get("total_layers", 99)
                 if ini_cfg.get("no_mmap", True) or is_hybrid:
                     has_mmap_flag = any(

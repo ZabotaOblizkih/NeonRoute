@@ -419,7 +419,6 @@ class EngineerControllerMixin:
         abort_cb = getattr(self.lm_client, "abort", None) if hasattr(self, "lm_client") and self.lm_client else None
 
         from utils.config_manager import (
-            ConfigManager,
             is_cloud_model_ref,
             resolve_session_model,
             resolve_session_thinking_override,

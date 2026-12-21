@@ -8,13 +8,12 @@ import re
 import json
 import sys
 import ast
-import time
 import shutil
 import logging
 import subprocess
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional, Set, Tuple, Union
 from services.sandbox_manager import SandboxManager, ScriptExecutionResult
 from services.code_engine import ASTSkeletonizer, PatchApplier, SelfHealingEngine
 from services.tool_parser import ToolCall, ToolResult, ToolParser

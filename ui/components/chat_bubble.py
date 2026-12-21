@@ -16,7 +16,7 @@ import subprocess
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Union, Any, Dict, Tuple
+from typing import TYPE_CHECKING, Optional, List, Union, Any, Dict, Tuple
 
 from config import WORKSPACE_DIR
 from PyQt6 import sip
@@ -45,6 +45,10 @@ from ui.components.audio_player import AudioPlayerWidget
 from ui.components.file_card import FileCardWidget
 from ui.components.code_block_widget import CodeBlockWidget, split_markdown_code_segments
 from utils.markdown_table_parser import contains_markdown_table
+
+if TYPE_CHECKING:
+    from ui.components.assistant_chat_bubble import CyberpunkArtPlaceholderWidget
+
 
 class SelectableTextBrowser(QTextBrowser):
     """

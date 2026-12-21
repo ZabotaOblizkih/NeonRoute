@@ -904,7 +904,6 @@ class ChatFlowControllerMixin:
         active_mode = "engineer" if is_eng else ("roleplay" if is_roleplay else "assistant")
 
         from utils.config_manager import (
-            ConfigManager,
             resolve_session_model,
             resolve_session_thinking_override,
         )

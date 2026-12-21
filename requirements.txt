@@ -37,9 +37,6 @@ anyio>=3.7.0
 sse-starlette>=2.0.0
 pydantic>=2.0.0
 
-# 5. Testing & Quality Assurance
-pytest>=8.0.0
-
-# 6. Optional Services (uncomment if local weights conversion or offline STT is required):
+# 5. Optional Services (uncomment if local weights conversion or offline STT is required):
 # torch>=2.1.0
 # faster-whisper>=1.0.0

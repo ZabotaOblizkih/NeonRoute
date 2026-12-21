@@ -252,14 +252,12 @@ def test_hotfix_excluded_from_release():
         "hotfix_v098 не должен присутствовать в списке копируемых в релиз каталогов!"
     )
     # Проверяем, что в assemble_release явно не добавлены hotfix-директории
-    from scripts.build_release import assemble_release
     # Проверяем список source_dirs в коде
     assert 'item.startswith("hotfix_")' in build_script
 
 
 def test_exports_excluded_from_release(tmp_path):
     """Проверяет, что папка exports/ исключена из релиза и очищается до .gitkeep."""
-    from scripts.build_release import assemble_release
     from services.integrity_service import (
         EXCLUDED_TOP_DIRS,
         RELEASE_EXTRA_DIRS,

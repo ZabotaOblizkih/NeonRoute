@@ -1,0 +1,24 @@
+target-version = "py310"
+
+extend-exclude = [
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".cache",
+    "build",
+    "dist",
+    "pytest_airgap_sandbox",
+    "bin",
+    "wheels",
+    "node_modules",
+]
+
+builtins = ["assert_diag"]
+
+[lint]
+select = ["E9", "F821", "F811"]

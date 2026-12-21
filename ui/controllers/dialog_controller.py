@@ -292,11 +292,6 @@ class DialogControllerMixin:
         except Exception as e:
             logger.error(f"[NeonRoute] Ошибка открытия окна Знания инженера: {e}", exc_info=True)
 
-    def open_dependency_dialog(self):
-        from ui.dialogs.dependency_dialog import DependencyDialog
-        dlg = DependencyDialog(parent=self)
-        dlg.exec()
-
     def _resolve_model_for_sampling_dialog(self, active_mode: str) -> str:
         """Определяет имя GGUF-модели для активного режима / сессии."""
         cfg = getattr(self, "app_config", None) or {}

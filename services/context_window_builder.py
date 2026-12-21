@@ -633,11 +633,11 @@ class ContextWindowBuilder:
                         had_thought = True
 
                     if isinstance(content_val, str):
-                        if re.search(r'</?(think|analyze|thought|reasoning)>', content_val, re.IGNORECASE):
+                        masked_val, md_placeholders = TextRegexFilter.mask_markdown_code(content_val)
+                        if re.search(r'</?(think|analyze|thought|reasoning)>', masked_val, re.IGNORECASE) or "<|channel>thought" in masked_val.lower():
                             had_thought = True
-                        content_val = re.sub(r'<(think|analyze|thought|reasoning)>[\s\S]*?(?:</\1>|$)', '', content_val, flags=re.IGNORECASE)
-                        content_val = re.sub(r'^[\s\S]*?</(think|analyze|thought|reasoning)>', '', content_val, flags=re.IGNORECASE)
-                        content_val = re.sub(r'</?(?:think|analyze|thought|reasoning)>', '', content_val, flags=re.IGNORECASE).strip()
+                        cleaned_masked = TextRegexFilter.strip_thought_blocks(masked_val, mask_code=False)
+                        content_val = TextRegexFilter.restore_markdown_code(cleaned_masked, md_placeholders).strip()
                         if "🔔" in content_val:
                             content_val = re.sub(r'(?:\n|\s)*🔔\s*Напоминаю:[^\n]*', '', content_val).strip()
                     elif isinstance(content_val, list):
@@ -645,11 +645,11 @@ class ContextWindowBuilder:
                         for part in content_val:
                             if isinstance(part, dict) and part.get("type") == "text":
                                 p_txt = str(part.get("text", ""))
-                                if re.search(r'</?(think|analyze|thought|reasoning)>', p_txt, re.IGNORECASE):
+                                masked_p, p_placeholders = TextRegexFilter.mask_markdown_code(p_txt)
+                                if re.search(r'</?(think|analyze|thought|reasoning)>', masked_p, re.IGNORECASE) or "<|channel>thought" in masked_p.lower():
                                     had_thought = True
-                                p_clean = re.sub(r'<(think|analyze|thought|reasoning)>[\s\S]*?(?:</\1>|$)', '', p_txt, flags=re.IGNORECASE)
-                                p_clean = re.sub(r'^[\s\S]*?</(think|analyze|thought|reasoning)>', '', p_clean, flags=re.IGNORECASE)
-                                p_clean = re.sub(r'</?(?:think|analyze|thought|reasoning)>', '', p_clean, flags=re.IGNORECASE).strip()
+                                p_clean_masked = TextRegexFilter.strip_thought_blocks(masked_p, mask_code=False)
+                                p_clean = TextRegexFilter.restore_markdown_code(p_clean_masked, p_placeholders).strip()
                                 if p_clean:
                                     part_copy = dict(part)
                                     part_copy["text"] = p_clean

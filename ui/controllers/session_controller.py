@@ -485,7 +485,6 @@ class SessionControllerMixin:
             if chosen_idx is not None and 0 <= chosen_idx < total_greetings:
                 active_greet_idx = chosen_idx
             elif total_greetings > 0:
-                import random
                 active_greet_idx = random.randint(0, total_greetings - 1)
             else:
                 active_greet_idx = 0
@@ -1434,7 +1433,6 @@ class SessionControllerMixin:
 
     def _add_assistant_welcome(self):
         """Формирует естественное стартовое приветствие Эларии при открытии нового диалога."""
-        import random
         user_name = self._get_active_user_name()
 
         if user_name:

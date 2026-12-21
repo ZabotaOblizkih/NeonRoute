@@ -509,7 +509,7 @@ class GalleryDnaPartyMixin:
             QMessageBox.warning(self, "Сервис недоступен", "Сервис генерации артов недоступен.")
             return
 
-        from services.art_director import VisualIntent, TargetSubject
+        from services.art_director import TargetSubject
 
         comp_name = card.name
         if 0 <= self.active_companion_idx < len(getattr(card, "companions", [])):

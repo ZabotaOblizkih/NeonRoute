@@ -655,8 +655,13 @@ class TestChatCompletion:
 
         assert len(captured_payloads) == 1
         sent_messages = captured_payloads[0]["messages"]
-        # Проверяем, что в payload добавлен assistant prefill
-        assert sent_messages[-1] == {"role": "assistant", "content": "<think>\n\n</think>\n\n"}
+        # При enable_thinking=False prefill НЕ добавляется — режимом управляет сервер (--jinja + chat_template_kwargs)
+        assert captured_payloads[0]["chat_template_kwargs"] == {
+            "enable_thinking": False,
+            "thinking": False,
+        }
+        assert sent_messages[-1] == input_messages[-1]
+        assert not any(m.get("content") == "<think>\n\n</think>\n\n" for m in sent_messages)
         # Проверяем, что исходный список messages НЕ был мутирован
         assert input_messages == original_copy
         assert len(input_messages) == 1
@@ -729,9 +734,13 @@ class TestChatCompletion:
         )
 
         assert len(captured_payloads) == 1
+        assert captured_payloads[0]["chat_template_kwargs"] == {
+            "enable_thinking": False,
+            "thinking": False,
+        }
         assert captured_payloads[0]["messages"][-1] == {
-            "role": "assistant",
-            "content": "<think>\n\n</think>\n\n",
+            "role": "user",
+            "content": "Привет",
         }
 
     def test_chat_completion_gemma4_family_fallback_skips_prefill_without_gguf(self, lms_client, monkeypatch):

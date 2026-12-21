@@ -778,7 +778,6 @@ def test_scenario_6_rp_memory_hybrid_priority_eviction_and_persona_isolation(tmp
     """
     from services.memory_db import MemoryDB
     from services.rp_cast_extractor import RPCastExtractor
-    from services.rp_cast_manager import RPCastManager
 
     mdb = MemoryDB(db_path=tmp_path / "rp_mem.db")
     with patch("services.memory_db._get_embedding_engine", return_value=(None, None, None)):

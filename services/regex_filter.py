@@ -46,9 +46,6 @@ class TextRegexFilter:
 
         def _replace(match: re.Match) -> str:
             snippet = match.group(0)
-            # Не маскируем участок, если он случайно пересекает границу реального блока мыслей
-            if cls._RE_CLOSING_THINK_TAG.search(snippet) and not cls._RE_OPENING_THINK_TAG.search(snippet):
-                return snippet
             token = f"{prefix}{len(placeholders)}__"
             placeholders.append((token, snippet))
             return token

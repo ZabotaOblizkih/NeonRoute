@@ -429,6 +429,7 @@ class CharacterCard:
             for e in raw_lore
         ]
         if not lore_entries and ("character_book" in data or "world_info" in data or "entries" in data or (isinstance(data.get("data"), dict) and any(k in data["data"] for k in ("character_book", "world_info", "entries")))):
+            from services.tavern_parser import TavernParser
             lore_entries = TavernParser.extract_lore_entries(data)
 
         ext_data = data.get("extensions")

@@ -22,6 +22,7 @@ from modules.api import models
 from modules.shared import opts
 from modules.processing import StableDiffusionProcessingTxt2Img, StableDiffusionProcessingImg2Img, process_images, process_extra_images
 import modules.textual_inversion.textual_inversion
+from modules.hypernetworks.hypernetwork import create_hypernetwork
 from modules.shared import cmd_opts
 
 from PIL import PngImagePlugin

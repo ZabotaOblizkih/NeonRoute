@@ -338,10 +338,6 @@ class LLMEngineSettingsDialog(FramelessDialog):
         """Fluent Dark / Adaptive Palette стилизация (обратная совместимость)."""
         self.update_adaptive_palette()
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.update_adaptive_palette()
-
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.reject()
@@ -1072,6 +1068,7 @@ class LLMEngineSettingsDialog(FramelessDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.update_adaptive_palette()
         if not getattr(self, "_shown_once", False):
             self._shown_once = True
             ref = getattr(self, "_parent_ref", None)

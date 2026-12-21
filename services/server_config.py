@@ -26,6 +26,7 @@ _MMAP_ARGS_CACHE: Dict[str, List[str]] = {}
 _MTP_SUPPORT_CACHE: Dict[str, bool] = {}
 _MTP_DRAFT_MODEL_SUPPORT_CACHE: Dict[str, bool] = {}
 _CHECKPOINT_MIN_STEP_SUPPORT_CACHE: Dict[str, bool] = {}
+_CHAT_REASONING_ARGS_CACHE: Dict[str, List[str]] = {}
 
 
 def is_external_mtp_filename(filename: str) -> bool:
@@ -954,6 +955,42 @@ class ServerConfigResolver:
 
         step = ServerConfigResolver.compute_swa_checkpoint_min_step(active_ctx)
         return ["--checkpoint-min-step", str(step)]
+
+    @staticmethod
+    def resolve_chat_reasoning_args(
+        server_exe: Optional[Path | str] = None,
+        cuda_dir: Optional[Path | str] = None,
+    ) -> List[str]:
+        """
+        Probes llama-server --help for --jinja and --reasoning-format support.
+        Always passes --jinja when supported (or when help probe is unavailable),
+        and adds --reasoning-format deepseek only when the binary advertises it.
+        """
+        if not server_exe:
+            return ["--jinja"]
+
+        exe_path = Path(server_exe)
+        try:
+            norm_key = str(exe_path.resolve()).lower()
+        except Exception:
+            norm_key = str(exe_path).lower()
+
+        cached = _CHAT_REASONING_ARGS_CACHE.get(norm_key)
+        if cached is not None:
+            return list(cached)
+
+        norm_key, help_text = ServerConfigResolver._probe_server_help(server_exe, cuda_dir)
+        if not help_text.strip():
+            return ["--jinja"]
+
+        args: List[str] = []
+        if "--jinja" in help_text:
+            args.append("--jinja")
+        if "--reasoning-format" in help_text and "deepseek" in help_text:
+            args.extend(["--reasoning-format", "deepseek"])
+
+        _CHAT_REASONING_ARGS_CACHE[norm_key] = args
+        return list(args)
 
 
 if __name__ == "__main__":
