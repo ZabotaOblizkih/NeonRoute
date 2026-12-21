@@ -19,6 +19,7 @@ Covers:
 
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -659,6 +660,101 @@ class TestChatCompletion:
         # Проверяем, что исходный список messages НЕ был мутирован
         assert input_messages == original_copy
         assert len(input_messages) == 1
+
+    def test_chat_completion_gemma4_native_template_skips_assistant_prefill(self, lms_client, monkeypatch):
+        """Нативный enable_thinking Gemma-шаблона заменяет legacy <think>-prefill."""
+        captured_payloads = []
+
+        def mock_post(url, *args, **kwargs):
+            captured_payloads.append(kwargs.get("json", {}))
+            mock_resp = MagicMock(status_code=200)
+            mock_resp.iter_lines.return_value = [b'data: {"choices": [{"delta": {"content": "ok"}}]}', b"data: [DONE]"]
+            return mock_resp
+
+        monkeypatch.setattr(lms_client, "is_model_loaded", lambda m: True)
+        self._patch_session_post(monkeypatch, lms_client, mock_post)
+        monkeypatch.setattr(
+            "services.lm_studio._read_gguf_chat_template",
+            lambda path: "{%- if enable_thinking -%}<|think|>{%- endif -%}"
+                        "<|channel>thought\n<channel|>",
+        )
+        lms_client.process_manager = SimpleNamespace(
+            current_model_path="C:/models/gemma-4-12b-it.Q4_K_M.gguf"
+        )
+
+        lms_client.chat_completion(
+            messages=[{"role": "user", "content": "Какие фильмы выйдут в 2027 году?"}],
+            model="gemma-4-12b-it-uncensored/gemma-4-12B-it-uncensored-heretic.IQ4_XS.gguf",
+            enable_thinking=False,
+        )
+
+        assert len(captured_payloads) == 1
+        payload = captured_payloads[0]
+        assert payload["chat_template_kwargs"] == {
+            "enable_thinking": False,
+            "thinking": False,
+        }
+        assert payload["messages"][-1] == {
+            "role": "user",
+            "content": "Какие фильмы выйдут в 2027 году?",
+        }
+        assert not any(
+            m.get("content") == "<think>\n\n</think>\n\n" for m in payload["messages"]
+        )
+
+    def test_chat_completion_gemma4_template_without_native_thinking_keeps_prefill(self, lms_client, monkeypatch):
+        """Если в GGUF-шаблоне нет нативного канального thinking, prefill остаётся."""
+        captured_payloads = []
+
+        def mock_post(url, *args, **kwargs):
+            captured_payloads.append(kwargs.get("json", {}))
+            mock_resp = MagicMock(status_code=200)
+            mock_resp.iter_lines.return_value = [b'data: {"choices": [{"delta": {"content": "ok"}}]}', b"data: [DONE]"]
+            return mock_resp
+
+        monkeypatch.setattr(lms_client, "is_model_loaded", lambda m: True)
+        self._patch_session_post(monkeypatch, lms_client, mock_post)
+        monkeypatch.setattr(
+            "services.lm_studio._read_gguf_chat_template",
+            lambda path: "{%- if enable_thinking -%}{{- '<think>' }}{%- endif -%}",
+        )
+        lms_client.process_manager = SimpleNamespace(
+            current_model_path="C:/models/gemma-4-12b-it-legacy.gguf"
+        )
+
+        lms_client.chat_completion(
+            messages=[{"role": "user", "content": "Привет"}],
+            model="gemma-4-12b-it-legacy.gguf",
+            enable_thinking=False,
+        )
+
+        assert len(captured_payloads) == 1
+        assert captured_payloads[0]["messages"][-1] == {
+            "role": "assistant",
+            "content": "<think>\n\n</think>\n\n",
+        }
+
+    def test_chat_completion_gemma4_family_fallback_skips_prefill_without_gguf(self, lms_client, monkeypatch):
+        """Если метаданные GGUF недоступны, известное семейство Gemma 4 использует fallback."""
+        captured_payloads = []
+
+        def mock_post(url, *args, **kwargs):
+            captured_payloads.append(kwargs.get("json", {}))
+            mock_resp = MagicMock(status_code=200)
+            mock_resp.iter_lines.return_value = [b'data: {"choices": [{"delta": {"content": "ok"}}]}', b"data: [DONE]"]
+            return mock_resp
+
+        monkeypatch.setattr(lms_client, "is_model_loaded", lambda m: True)
+        self._patch_session_post(monkeypatch, lms_client, mock_post)
+
+        lms_client.chat_completion(
+            messages=[{"role": "user", "content": "Привет"}],
+            model="gemma-4-12b-it.Q4_K_M.gguf",
+            enable_thinking=False,
+        )
+
+        assert len(captured_payloads) == 1
+        assert captured_payloads[0]["messages"][-1]["role"] == "user"
 
     def test_chat_completion_no_prefill_when_response_format_present(self, lms_client, monkeypatch):
         """Проверяет, что при enable_thinking=False и response_format prefill НЕ добавляется."""

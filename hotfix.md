@@ -1,206 +1,53 @@
 # История изменений и релизов NeonRoute
 
-## Патчлог: учёт SWA context checkpoint'ов в проверке размера KV-дампа (2026-12-21)
+## v1.0.1.4-beta (2026-12-21)
 
-> **Ключевое обновление:** устранён ложный отказ восстановления KV-слота для SWA-моделей (Gemma 4): защитный порог размера дампа теперь учитывает цепочку context checkpoint'ов llama-server, а не только один KV-кэш на полный контекст.
-
-### Что изменилось
-
-- **Причина ложного предупреждения:** для SWA/hybrid-моделей `llama-server` сохраняет слот как базовое состояние плюс несколько context checkpoint'ов; каждый checkpoint является снимком KV-кэша SWA-слоёв на окне `sliding_window`. Для Gemma-4 12B один checkpoint занимает ~170 MiB, поэтому суммарный дамп на длинной сессии (например, 1413.7 МБ при 7 checkpoint'ах) закономерно превышал прежний порог `1.5 × 567 МБ`.
-- **Оценка SWA-checkpoint'ов (`services/layer_budgeter.py`):** добавлен `estimate_swa_checkpoint_max_mb(...)` — расчёт максимального суммарного объёма checkpoint'ов по метаданным GGUF (`sliding_window`, `sliding_window_pattern`, `head_count_kv`, размерности K/V и типы квантования) с числом `ceil(ctx / checkpoint_min_step) + 1`; для не-SWA моделей возвращает `0.0`.
-- **Единый расчёт шага (`services/server_config.py`):** вычисление `--checkpoint-min-step` вынесено в `ServerConfigResolver.compute_swa_checkpoint_min_step(active_ctx)` (`max(512, min(2048, active_ctx // 16))`) и переиспользуется при запуске `llama-server` и при оценке размера дампа.
-- **Проверка восстановления (`services/process_manager.py`):** допустимый максимум дампа теперь равен `1.5 × estimate_kv_cache_mb(...) + estimate_swa_checkpoint_max_mb(...)`; для не-SWA моделей второе слагаемое равно нулю, поэтому прежний порог `1.5x` сохранён. Порог `40% доступной RAM` и штатное поведение при превышении (пропуск restore, `action=erase` слота, удаление `.bin` и `slot_metadata.json`) не изменены. Текст предупреждения уточнён и показывает рассчитанный предел и вклад SWA-checkpoint'ов.
-
-### Тесты
-
-- `tests/unit/test_kv_slots.py`: проверены восстановление checkpointed SWA-дампа объёмом 1413.7 МБ в пределах нового лимита (без `erase`) и отклонение SWA-дампа, превышающего рассчитанный максимум.
-- `tests/unit/test_layer_budgeter.py`: проверен расчёт для Gemma-4 (170 MiB на checkpoint, 2890 MiB максимум при `ctx=28672`) и возврат `0.0` для моделей без SWA-слоёв или скользящего окна.
-- Целевой прогон `test_kv_slots.py`, `test_layer_budgeter.py`, `test_server_config_fallback_logging.py`: **75 passed**.
-
----
-
-## Патчлог: штатное сжатие контекста DSH в режиме «Инженер» (2026-12-20)
-
-> **Ключевое обновление:** в профиль DSH для режима «Инженер» добавлена политика штатного `compaction-basic`, рассчитываемая под уже выбранное контекстное окно; ручное окно не изменяется и остаётся приоритетным.
+> **Ключевое обновление:** нативный tool loop в режиме «Ассистент» (7 инструментов: погода `get_weather`, поиск по файлам `search_in_files`, управление напоминаниями `manage_reminders`, чтение веб-страниц `fetch_webpage` с SSRF-защитой, `web_search`, `inspect_pc`, `set_reminder`) с русскоязычными Fluent-плашками источников, штатное сжатие контекста DSH (`compaction-basic`) в режиме «Инженер», сохранение `ContextSnapshot` и KV-слота между перезапусками приложения с учётом SWA context checkpoint'ов для Gemma 4, а также телеметрия статус-бара для DSH, составная полоска заполнения контекста и полный перевод интерфейса «Инженера» на Fluent UI без эмодзи.
 
 ### Что изменилось
 
-- **Политика сжатия (`services/dsh_agent_runtime.py`):** добавлены `_build_dsh_compaction_policy()` и `_render_dsh_compaction_patch()`. Для `neonroute/neonroute-engineer` в `cordis.patch.yml` записываются `thresholdRatio`, `headroomTokens`, `maxTokens` и `retainTokens`; при малом бюджете сообщений автосжатие отключается (`auto: false`), окно не подменяется.
-- **Ручное окно:** в `_resolve_generation_profile()` явно переданный рантайму `context_limit` получил высший приоритет; существующий порядок сессионных, модельных и глобальных ручных настроек не изменён. `_write_profile()` по-прежнему пишет в DSH точное `contextWindow` из резолвера.
-- **Диагностика:** при старте DSH в лог пишутся итоговые параметры compaction или причина его отключения.
+#### Режим «Ассистент»: нативный tool loop, 4 новых инструмента и Fluent-плашки
 
-### Тесты
+- **Опциональный нативный tool loop (`assistant_tools_enabled`):** добавлена поддержка нативных вызовов инструментов с сохранением атомарных tool-групп `assistant(tool_calls) + tool`, учётом размера tool-схем в контекстном бюджете и фоновым исполнением с `abort_event`. Исправлен залипший флаг `LMStudioClient._is_aborted`, из-за которого новый запрос мог прерываться до отправки в `llama-server`.
+- **7 инструментов Ассистента (добавлены 4 новых):**
+  - `get_weather` — погода и прогноз на 1–3 дня через Open-Meteo (без API-ключа, с per-turn кэшем).
+  - `search_in_files` — read-only поиск подстроки внутри фиксированных областей `workspace`, `docs`, `downloads`, `desktop` с пропуском бинарных и чувствительных файлов.
+  - `manage_reminders` — просмотр, завершение и удаление напоминаний (`list` / `complete` / `delete`).
+  - `fetch_webpage` — загрузка и очистка HTML→текст с жёсткой SSRF-защитой на каждом шаге редиректа.
+  - Также доступны `web_search` (DuckDuckGo с явным офлайн-статусом и дедупликацией), read-only `inspect_pc` и `set_reminder`.
+- **Русскоязычные Fluent-плашки источников:** в бабле Ассистента появились плашки с Fluent-иконками (`GLOBE`, `FOLDER`, `CLOUD`, `CALENDAR`) и мягким затуханием краёв (`Edge Feathering`) — кликабельные домены веб-поиска, `ПК: <область>`, `Поиск: <область>`, `Погода: <город>`, `Напоминания` и статусы сети. Исправлен перехват команд удаления напоминаний/файлов и голых местоимений в Smart Forget.
 
-- Добавлен `tests/unit/test_dsh_compaction_profile.py`: проверка валидности политики для окон 4096–32000, отсутствие заводского запаса 65536, сохранение ручного окна в профиле, приоритет явного `context_limit`, отключение автосжатия при нехватке бюджета.
-- Обновлён `tests/integration/test_dsh_agent_runtime.py`: фейковый upstream корректно отвечает на служебный запрос DSH о пересказе, проверяется наличие `compaction-basic` в профиле и факт штатного сжатия в цикле с инструментом.
+#### Режим «Инженер» (DSH): сжатие контекста, телеметрия и Fluent UI
 
----
+- **Штатное сжатие контекста DSH (`compaction-basic`):** в профиль `cordis.patch.yml` автоматически записывается политика сжатия под выбранное контекстное окно (`thresholdRatio`, `headroomTokens`, `maxTokens`, `retainTokens`); ручное окно остаётся приоритетным, а при нехватке бюджета автосжатие отключается.
+- **Телеметрия статус-бара для DSH и полоска заполнения контекста:** DSH-пайплайн подключён к `TelemetryStore` с агрегацией всех вызовов хода в один `TurnMetrics` (реальные `tokens_per_second`, кэш и `ContextSnapshot`). В попапе «Контекст» добавлена составная полоска `ContextUsageBar` («Системный промт» / «История / ход» / «Резерв ответа» / «Свободно»), а подпись `System` переименована в «Системный промт».
+- **Единый Fluent UI без эмодзи:** карточка задачи Инженера, консоль вывода, спойлеры мыслей, инспектор песочницы и компактные статусы переведены на единый реестр `services/tool_presentation.py` (35 активных и 8 условных инструментов с русскими заголовками), Fluent-иконки, theme-aware цвета и `Elided*`-подписи; исправлено наложение иконки на текст в `AdaptiveActionButton`.
 
-## Патчлог: расширение инструментов Ассистента, Fluent-плашки и фиксы (2026-12-20)
+#### KV-слоты, стабильность системного промпта и SWA checkpoint'ы (Gemma 4)
 
-> **Ключевое обновление:** исправлено мгновенное прерывание `LLM call aborted (assistant-tools)` из-за залипшего `LMStudioClient._is_aborted`, добавлены русские Fluent-плашки источников инструментов без эмодзи, подключены 4 новых инструмента Ассистента (`get_weather`, `search_in_files`, `manage_reminders`, `fetch_webpage`), улучшен `ToolAudit` и устранены ложные перехваты команд удаления напоминаний/файлов в Smart Forget.
-
-### Что изменилось
-
-#### Надёжность tool loop и диагностика
-- **Фикс залипшего `_is_aborted` (`services/assistant_flow.py`, `ui/controllers/assistant_flow_controller.py`):** на первом входе в `run_assistant_tool_loop()` (`steps == 0`, до первого `chat_completion()`) проверяется только `abort_event.is_set()` новой задачи, чтобы устаревший `client._is_aborted` от прошлой отмены/переключения режима не прерывал запрос до отправки в `llama-server`. На последующих шагах проверяются оба флага.
-- **Безопасная диагностика:** добавлен `_estimate_tool_loop_tokens()` и логирование `abort_event_set`, `client_aborted`, `task_id`, `caller`, `tools`, `est_tokens`, `messages_count` без утечки текста, путей и секретов.
-- **Прозрачный `ToolAudit`:** добавлен `_tool_result_meta()` с безопасной фильтрацией кодов ошибок (`_SAFE_ERROR_CODE_RE`, fallback `ERROR_DETAIL_REDACTED`), передачей `error=` при `status=error` от read-only/инструментальных вызовов.
-- **Табличная диспетчеризация:** ручные ветвления `if name in (...)` в `_execute_assistant_tool_call()` заменены на словарь `_ASSISTANT_TOOL_DISPATCH` (`parser`, `cache_key`, `is_readonly`).
-- **Разводка legacy `<<TOOL:set_reminder>>`:** в `ui/controllers/assistant_flow_controller.py` текстовый fallback-парсинг выполняется только при `assistant_tools_enabled=False`. Удалён неиспользуемый импорт `render_tools_prompt` из `services/assistant_prompt_builder.py`.
-
-#### Русскоязычные Fluent-плашки источников в бабле Ассистента
-- **Единый контейнер (`ui/components/chat_message_widget.py`, `services/assistant_flow.py`, `ui/controllers/assistant_flow_controller.py`):** расширен `KnowledgeSourceChip` / `KnowledgeHUDWidget` необязательными полями `kind`, `label`, `url`, `title` (без эмодзи для новых чипов, с Fluent-иконками `GLOBE`, `FOLDER`, `CLOUD`, `CALENDAR` и эффектом `Edge Feathering`).
-- **Поддерживаемые плашки:** домены `web_search`/`fetch_webpage` (до 3 уникальных доменов + `Ещё +N`, кликабельные только валидные `http`/`https` URL), статусы `Интернет недоступен`/`Ошибка поиска`, `ПК: <область>` (исправлен ключ `docs` → `ПК: Документы`), `Поиск: <область>`, `Погода: <город>`, `Напоминания`/`Напоминание выполнено`/`Напоминание удалено`.
-- **Персистентность:** `pending_tool_trace` объединяется с `_pending_knowledge_sources` до вызова `set_knowledge_sources()` и сохраняется в `session.json` через `_sync_turn(..., knowledge_sources=...)`.
-
-#### Новые инструменты режима `assistant` (`tools=7`, плоские схемы без `anyOf`/`oneOf`)
-- **`get_weather` (`services/weather_service.py`):** read-only погода и прогноз на 1–3 дня через Open-Meteo (без API-ключей), таймаут `5.0` с, поддержка `abort_event`, per-turn кэш, безопасные коды ошибок (`OFFLINE`, `TIMEOUT`, `NOT_FOUND`, `HTTP_ERROR`, `BAD_RESPONSE`, `ABORTED`).
-- **`search_in_files` (`services/pc_inspector.py`):** read-only регистронезависимый поиск подстроки внутри `ASSISTANT_INSPECT_SCOPES` (`workspace`, `docs`, `downloads`, `desktop`) с переиспользованием `SandboxManager.validate_assistant_scope_path`, фильтром `glob`, пропуском бинарных/чувствительных файлов и симлинков, лимитами (`max_files=200`, `max_depth=4`, `max_results <= 20`, `max_output_chars=4000`, `timeout=3.0` с).
-- **`manage_reminders` (`services/memory_db.py`, `services/tool_engine.py`):** `action: "list" | "complete" | "delete"` (разведено с `set_reminder`), `delete_reminder()` и фильтр `include_done` в `get_all_reminders()`, `is_readonly=False` (мутации не кэшируются).
-- **`fetch_webpage` (`services/webpage_fetcher.py`):** read-only загрузка и очистка HTML→текст (`HTMLParser`) с жёсткой **SSRF-защитой** (`http`/`https`, запрет credentials, `localhost`/`.local`/`.internal`, `private`/`loopback`/`link-local`/`reserved`/`multicast`/`unspecified` IP и IPv4-mapped IPv6 до запроса и на каждом шаге ручного редиректа при `allow_redirects=False`), лимитами (`512 КБ`, `500..6000` символов, `5` редиректов, `6.0` с) и кодами `INVALID_URL`, `BLOCKED_HOST`, `TOO_MANY_REDIRECTS`, `UNSUPPORTED_CONTENT`, `TIMEOUT`, `OFFLINE`, `HTTP_ERROR`, `ABORTED`.
-
-#### Фиксы `inspect_pc` и Smart Forget
-- **`workspace` scope (`services/sandbox_manager.py`):** `get_assistant_scope_root("workspace")` теперь возвращает общий `WORKSPACE_DIR` (`C:\NeonRoute\workspace`) вместо несуществующей подпапки сессии `projects/<session_id>`.
-- **Smart Forget (`services/memory_db.py`):** в `handle_memory_command()` добавлены `_NON_MEMORY_DELETE_TARGET_RE` и `_ANAPHORA_ONLY_DELETE_RE`, чтобы команды удаления напоминаний/файлов/папок и голые местоимения (*«Удали эти напоминания»*, *«Удали его»*, *«Удали файл …»*) без явного указания *«из памяти»*/*«факт»* не перехватывались `MemoryDB` и доходили до модели.
-
-#### Тесты
-- Добавлены: `tests/unit/test_weather_service.py`, `tests/unit/test_search_in_files.py`, `tests/unit/test_manage_reminders.py`, `tests/unit/test_fetch_webpage.py`.
-- Расширены: `tests/unit/test_assistant_tool_loop.py` (регрессии `_is_aborted`, безопасные коды `ToolAudit`, кэш/мутации/HUD для всех 7 инструментов), `tests/unit/test_inspect_pc.py`, `tests/ui/test_memory_hud_chip.py`, `tests/unit/test_engineer_tool_specs.py`.
-
----
-
-## Патчлог текущей сессии (2026-12-20)
-
-> **Ключевое обновление:** опциональный нативный tool loop Ассистента для `set_reminder`, read-only `inspect_pc` в фиксированных scope-алиасах и `web_search` с явным офлайн-статусом; сохранение атомарных tool-групп, учёт tool-схем в контекстном бюджете, фоновое исполнение с `abort_event` и централизованное redacted-логирование.
-
-### Что изменилось
-
-#### Нативный tool loop Ассистента
-
-- **Опциональный режим:** нативный вызов инструментов включается флагом `assistant_tools_enabled` (по умолчанию `False`). При выключенном флаге прежний текстовый путь и статический системный префикс не меняются.
-- **Сохранение tool-групп:** история Ассистента нормализуется и триммится атомарными группами `assistant(tool_calls)` + `tool`; ведущая tool-группа не удаляется, а `<TurnContext>` и `messages[0]` остаются статическими.
-- **`set_reminder`:** ограниченный цикл (`max_tool_steps`, по умолчанию два шага с tools) исполняет только разрешённый инструмент, возвращает `INVALID_ARGS` при битых аргументах, `already_scheduled` при дубле в рамках хода и делает принудительный финальный запрос без `tools` при исчерпании лимита. При отмене запроса цикл прекращается до повторного обращения к модели.
-- **DTO, стриминг и fallback:** `ToolCallDTO`/`ChatCompletionResult` разбирают `tool_calls` в streaming и non-streaming ответах; промежуточные tool-calls не эмитят `response_received`, а fallback на запрос без tools при HTTP 400 сужен до явных признаков неподдержки tools/параметров или tool-шаблона.
-- **Совместимость:** инструменты добавлены в нативные schema, но не в системный промпт; мобильный Assistant, `process_manager.py` и `--jinja` в этот патч не входили.
-
-#### Read-only `inspect_pc`
-
-- **Жёсткие scope-алиасы:** доступны только `workspace`, `docs`, `downloads`, `desktop`; произвольный `search_root` не принимается. Allowlist режимов `engineer`/`analysis` не изменён.
-- **Валидация путей:** `SandboxManager` разрешает только относительные пути внутри выбранного корня, отклоняет `..`, абсолютные пути, `.env`/`.git`/`.ssh` и symlink/junction escape за пределы scope.
-- **Лимиты и `truncated`:** до 50 файлов, глубина 3, чтение файла до 128 KiB, фрагмент до 4000 символов, таймаут 3 с. Флаг `truncated` выставляется при срабатывании любого лимита, включая глубину и число файлов.
-
-#### `web_search`
-
-- **Провайдер:** read-only клиент HTML-выдачи DuckDuckGo (без API-ключа) с настраиваемыми таймаутом (по умолчанию 6 с) и лимитом результатов (по умолчанию 5).
-- **Offline/error без падения:** сетевой таймаут и отсутствие соединения возвращают `status: "offline"`, ошибки HTTP/парсера — `status: "error"` и короткое сообщение; цикл Ассистента продолжает работу.
-- **Защита от повторов:** идентичный запрос `(query, scope)` в рамках одного хода обслуживается из per-turn кэша без повторного сетевого вызова; общий лимит шагов цикла сохраняется.
-
-#### Фон, бюджет контекста и аудит
-
-- **Фоновое исполнение:** loop выполняется в существующем фоновом `TaskQueueWorker` (deferred-loop), а новые инструменты получают `abort_event` до входа в `ToolEngine`; `ToolExecutionWorker` не менялся.
-- **Контекстный бюджет:** `TokenBudgetManager` оценивает токены tool-схем, `LMStudioClient.chat_completion()` учитывает их в `est_tokens` до `PromptBudgetExceededError`, а `ContextWindowBuilder.fit_messages_for_tool_budget()` подрезает старые группы перед каждым вызовом, сохраняя последнюю tool-группу. В телеметрию добавлен `tools_rag_tokens`.
-- **Аудит:** `services/tool_audit.py` централизует логирование имени инструмента, статуса, ключей/хэша параметров, длины/хэша результата, длительности и `truncated`; сырые пути, запросы и секреты не пишутся. Для превью/ошибок используется `redact_tool_text()` на базе `sanitize_text()`. Raw-логи текста напоминаний в памяти, движке и legacy-контроллере удалены.
-
-> **Примечание:** для реального `llama-server` нужна проверка chat-template с поддержкой `tools` и роли `tool`; при необходимости задействуется `--jinja`, который в этот патч не добавлялся.
+- **Сохранение `ContextSnapshot` и KV-слота между перезапусками:** очистка KV-слота больше не сбрасывает сохранённый контекст в UI, а `ProcessManager` сохраняет дамп при штатном закрытии и восстанавливает его при совпадении сессии, пути модели, `mtime` и параметров запуска.
+- **Учёт SWA context checkpoint'ов при проверке размера дампа:** устранён ложный отказ восстановления KV-слота для SWA-моделей (например, Gemma-4 12B) — допустимый предел размера дампа теперь включает оценку цепочки checkpoint'ов (`1.5 × KV + SWA_max`).
+- **Стабильность `messages[0]` и точный хэш префикса:** модификаторы `is_excel` / `is_word` вынесены из статического `messages[0]` в `<TurnContext>`, остаточные `system`-сообщения санитайзер вливает в последний `user`, а `Prompt prefix hash` считается по полному тексту `messages[0]`.
 
 ---
 
 ### Технический список изменений (Changelog)
 
-- **Нативный tool loop и контекст (`services/tool_specs.py`, `services/assistant_flow.py`, `services/assistant_prompt_builder.py`, `services/context_window_builder.py`, `services/token_budget_manager.py`, `services/lm_studio.py`, `ui/controllers/assistant_flow_controller.py`, `ui/controllers/chat_flow_controller.py`, `config.py`, `utils/config_manager.py`):**
-  - Добавлены `SET_REMINDER_PARAMETERS_SCHEMA`, `INSPECT_PC_PARAMETERS_SCHEMA`, `WEB_SEARCH_PARAMETERS_SCHEMA`, `build_tool_schema()`, `build_tool_schemas()`, безопасные JSON-парсеры аргументов и allowlist только для `assistant`.
-  - Реализованы `run_assistant_tool_loop()`, `run_assistant_inference_deferred(..., assistant_tools_enabled, max_tool_steps, abort_event)`, per-turn кэш read-only вызовов, дедупликация `(query, scope)` и передача `abort_event` в `ToolEngine`.
-  - В `ToolEngine.execute_tool_call()` добавлены ветки `inspect_pc`/`web_search` и необязательный `abort_event`; `execute_tool()` также принимает его.
-  - Tool-trace из `assistant(tool_calls)` + `tool` сохраняется в `chat_history`/`session["chat_history"]` до синхронизации хода и не добавляется в UI-сообщения напрямую.
-  - `TokenBudgetManager.estimate_tools_tokens()` и `ContextWindowBuilder.fit_messages_for_tool_budget()` учитывают схемы инструментов и усечённые результаты; LM-клиент включает tool-токены в `est_tokens`, `PromptBudgetExceededError` и телеметрию.
-  - `ContextWindowBuilder` и `AssistantPromptBuilder` сохраняют атомарные tool-группы при нормализации strict-шаблонов и тримминге; `messages[0]` не изменяется.
-- **Read-only инструменты (`services/pc_inspector.py`, `services/web_search.py`, `services/sandbox_manager.py`, `services/tool_engine.py`):**
-  - `inspect_pc` ограничен alias-корнями, лимитами обхода/чтения/времени; symlink и junction, ведущие наружу, отклоняются, а `truncated` отражает срабатывание лимитов.
-  - `WebSearchClient`/`search_web()` возвращают `status`, `results`, `truncated` и сообщение об ошибке; сетевые сбои и таймауты не выбрасывают исключение в цикл.
-  - В `config.py`/`DEFAULT_SETTINGS` добавлены `web_search.timeout_seconds` и `web_search.max_results`; `SandboxManager` получил отдельные методы для фиксированных Assistant-scope и не расширял allowlist `engineer`/`analysis`.
-- **Аудит и маскирование (`services/tool_audit.py`, `services/memory_db.py`, `ui/controllers/assistant_flow_controller.py`):**
-  - `log_tool_event()` пишет только метаданные и хэши параметров/результата; `redact_tool_text()` маскирует пользовательские пути, UNC-пути, query-параметры URL и известные токены.
-  - Убраны raw-значения текста/времени напоминаний из логов SQLite, `ToolEngine` и legacy-обработчика `<<TOOL:set_reminder>>`.
-- **Тесты (`tests/unit/test_assistant_tool_loop.py`, `tests/unit/test_tool_history_groups.py`, `tests/unit/test_inspect_pc.py`, `tests/unit/test_web_search.py`, `tests/unit/test_tool_audit.py`, `tests/unit/test_lm_studio.py`, `tests/unit/test_engineer_tool_specs.py`, `tests/unit/test_static_prefix_anchoring.py`, `tests/test_reminders.py`):**
-  - Добавлены проверки tool loop, лимита шагов, дублей, битых аргументов, abort, целостности tool-групп, учёта tool-схем, scope/traversal/symlink/truncated для `inspect_pc`, нормального ответа/таймаута/ошибки/дедупликации `web_search`, redaction логов и неизменности allowlist `engineer`/`analysis`.
-  - Целевой набор Шага 2C: `26 passed, 1 skipped`; расширенный регрессионный набор: `212 passed, 2 skipped`; полный прогон: `1729 passed, 2 skipped, 1 xfailed`.
-
-## Патчлог сессии (2026-12-19)
-
-> **Ключевое обновление:** сохранение `ContextSnapshot` и KV-слота между перезапусками приложения, устойчивость `messages[0]` к переключению Excel/Word-формата и достоверная диагностика изменений системного префикса.
-
-### Что изменилось
-
-#### Сохранение контекста и KV-слота
-
-- **`ContextSnapshot` больше не сбрасывается при остановке LLM и приложении:** сигнал очистки KV-слота теперь инвалидирует только живой `cache_rate`; сохранённый в сессии контекст остаётся доступным после graceful shutdown, Forge-выгрузки и повторного запуска.
-- **KV-слот переживает Forge и перезапуск приложения:** менеджер процессов сохраняет слот при остановке, не удаляет валидный дамп при старте и восстанавливает его только при совпадении сессии, полного пути модели, её mtime и параметров запуска.
-- **Надёжная работа с файлами слотов:** метаданные записываются атомарно после успешного `POST /slots/0?action=save`, недописанные дампы удаляются, а после успешного restore, несовпадения параметров или ошибки удаляются и `.bin`, и `slot_metadata.json`.
-- **Активная сессия и shutdown:** `ShutdownWorker` получает `session_id` до запуска и передаёт его в `ProcessManager.shutdown_all()`, который выполняет одну короткую попытку сохранения слота в пределах watchdog и не стирает уже сохранённый дамп.
-
-#### Стабильность системного промпта и диагностика KV
-
-- **`is_excel` / `is_word` вынесены из статического `messages[0]`:** указание формата ответа теперь добавляется в `<TurnContext>` последнего пользовательского сообщения, поэтому упоминание таблицы или документа в текущем запросе не меняет системный префикс.
-- **Legacy-контракт сохранён:** ветка `static_core_only=False` по-прежнему поддерживает прежнюю сборку полного промпта для legacy-тестов.
-- **Санитайзер strict-шаблонов:** остаточные `system`-сообщения в хвосте больше не дописываются в `messages[0]`, а вливаются в последний `user`-месседж.
-- **`Prompt prefix hash`:** диагностический MD5 считается по полному тексту `messages[0]`, а не по первым 300 символам; в лог выводятся `m0_len` и `m1_len`.
-
-#### Телеметрия статус-бара для режима «Инженер» (DSH)
-
-- **DSH-пайплайн подключён к `TelemetryStore`:** `LMStudioClient.stream_agent_completion` измеряет TTFT, decode/total и разбирает SSE `usage`/`timings` общим helper-ом с `chat_completion`; `DshModelGateway` прокидывает измерения в `DshAgentRuntime`.
-- **Агрегация на ход модели:** `DshAgentRuntime` собирает все LLM-вызовы одного `prompt` в один `TurnMetrics` (`purpose="engineer"`, `is_service=False`), с суммарными токенами, реальным `tokens_per_second`, кэшем и `ContextSnapshot` от финального вызова, а также `steps`/`tool_calls`/`tool_duration_ms` из реальных DSH-событий и существующего нормализатора.
-- **Честные значения:** при отсутствии `usage`/`timings` поля остаются `None`, `usage_source="none"`, UI показывает «—»; идентификатор сессии берётся из NeonRoute, а не из DSH UUID; легаси-путь `SubagentEngineer` не инструментирован.
-
-#### Полоска заполнения контекста и подпись «Системный промт»
-
-- **Составная полоска под заголовком «Контекст»:** в `MetricFlyoutView` добавлен лёгкий `ContextUsageBar` высотой 6 px со скруглёнными краями и сегментами «Системный промт» (мягкий красный), «История / ход» (мягкий синий), «Резерв ответа» (нейтральный серый) и «Свободно» (мягкий зелёный). Полоска показывается только в попапе «Контекст» при наличии данных, обновляется на месте при живых снимках телеметрии и скрывается при `limit <= 0` или инвалидации контекста.
-- **Честная нормализация долей:** в `services/telemetry.py` добавлены `ContextSnapshot.free_tokens` и `context_usage_segments()`. Фактический `used_tokens` считается авторитетным итогом, оценки system/history делят его пропорционально, а резерв и свободное место дополняют шкалу до 100%. При переполнении выставляется `overflow`, и tooltip предупреждает о превышении лимита; сумма сегментов всегда согласована со строкой «Использовано».
-- **Переименование подписи:** `System` заменено на «Системный промт» в обеих ветках попапа; footer остался пустым.
-- **Тема и доступность:** цвета сегментов выбираются по текущей теме (`isDarkTheme()`), полоска перерисовывается при смене палитры и имеет текстовый tooltip с пояснением оценки и резерва.
-
-#### Fluent UI режима «Инженер»: DSH-инструменты, инспектор, статус-бар и спойлеры мыслей
-
-- **Единый реестр представления DSH-инструментов:** добавлен `services/tool_presentation.py` — source of truth для 35 активных и 8 условных инструментов: русские заголовки, `icon_key`, русские статусы, разбор аргументов, сокращение деталей до 60 символов, `ToolStepView`, `resolve_tool_view()` / `resolve_legacy_step_view()`. Для `apply_patch` / `present` учитывается список файлов, для `pwsh` — описание или первая строка команды, для MCP — «Внешний инструмент», для неизвестных — однократное предупреждение в лог и нейтральный fallback.
-- **Карточка задачи, контроллер и история:** нормализатор и DSH-контроллер переведены на структурированный `ToolStepView` и `schema_version = 2`; сохранены `title` / `detail` / `detail_full` / `action_text` / `status` / `is_test_run` / `file_path` / `affected_paths`, обновление шага по `tool/result` и `deliverables/presented`. Убраны дублирующие списки shell-инструментов, сырые имена в approval-диалоге и консольных заголовках, эмодзи и текстовые глифы в заголовках и fallback-сообщениях. `ChatBubbleBuilder` восстанавливает v2-шаги и мигрирует v1 `action_text`; кнопка «В инспектор» показывается только для `completed`-шага с одним существующим текстовым файлом разрешённого типа.
-- **Fluent UI без эмодзи:** карточка Инженера, консоль вывода, спойлеры мыслей и инспектор песочницы переведены на Fluent-иконки, `PlainText`-подписи с elision (`Elided*`) и theme-aware цвета. В `services/thought_styles.py` вместо эмодзи хранятся `icon_key` (`ROBOT`, `SETTING`, `HEART` и др.) с безопасным fallback. Удалён legacy-парсер `<<TOOL:...>>` из карточки.
-- **Инспектор песочницы и статус-бар:** в `workspace_inspector.py` убраны жёсткий `#00F0FF` и фиксированные цветные QSS-статусы: дерево, заголовок и маркер ошибки используют Fluent-иконки, статусы — уровни `InfoBadge` и theme-aware цвета; редактор и подсветка синтаксиса следуют теме, `open_file(..., line=...)` сохранён. В `bottom_status_bar.py` компактные статусы переведены на Fluent-иконки, полные подписи очищаются от эмодзи; в `main_window.py` убран эмодзи из строки режима «Инженер».
-- **Исправление наложения иконки на текст:** в `AdaptiveActionButton` добавлены icon-aware padding-правила для штатного `setIcon` / `iconSize` 13×13, пересчёт `minimumWidth` из `sizeHint()` при `setText()`, смене режима и `setStyleSheet()`. В компактном режиме отображается только отцентрированная иконка, полный текст остаётся в `toolTip`; цвета кнопок и hover-состояния не изменены.
-
----
-
-### Технический список изменений (Changelog)
-
-- **Телеметрия «Инженера» (`services/lm_studio.py`, `services/dsh_model_gateway.py`, `services/dsh_agent_runtime.py`, `ui/controllers/dsh_engineer_controller.py`, `tests/integration/test_dsh_model_gateway.py`, `tests/integration/test_dsh_agent_runtime.py`):**
-  - `stream_agent_completion()` получил `on_call_metrics` и metrics-словарь одного LLM-вызова; общий разбор SSE `usage`/`timings` вынесен в `_apply_sse_usage_and_timings()`.
-  - `DshModelGateway` передаёт колбэк метрик и отслеживает завершение активных upstream-потоков через `wait_for_idle()`.
-  - `DshAgentRuntime` принимает `neonroute_session_id`/`context_limit`/`context_limit_source`, потокобезопасно копит метрики вызовов, агрегирует ход в `finally` и эмитит `TurnMetrics` через `lm_client.generation_telemetry`.
-  - `DshEngineerController` передаёт в рантайм ID инженерной сессии NeonRoute при создании и переиспользовании.
-  - Добавлены тесты на разбор `usage`/`timings`, отсутствие выдуманных нулей, агрегацию нескольких вызовов в один `TurnMetrics` с обновлением `TelemetryStore`, корреляцию с NeonRoute session id (не DSH UUID) и эмит метрик при ошибке после вызова модели.
-- **Сохранение KV-слота и контекста (`services/process_manager.py`, `services/session_manager.py`, `services/telemetry_store.py`, `ui/main_window.py`, `ui/workers/shutdown_worker.py`, `ui/controllers/session_controller.py`):**
-  - `MainWindow._on_kv_cache_invalidated()` оставляет `TelemetryStore.invalidate_context()` только обработчикам реальной смены модели/лимита/сэмплинга; для KV-событий сбрасывается только `invalidate_cache()`.
-  - `ProcessManager.shutdown_all()` получил `session_id` и `preserve_kv_slot`; сохранение при закрытии выполняется с короткими таймаутами (`http_timeout=4.0`, `max_attempts=1`, `idle_timeout_s=1.0`).
-  - `ProcessManager` больше не очищает KV-слоты в `__init__`, не удаляет валидный слот при `start_llama_server_sync()` с `skip_kv_restore=False`, поддерживает `preserve_kv_slot` в `_kill_llama_server_instance()` и не повторяет остановку llama-server из `unload_all_lms_models()` при отсутствии живого процесса.
-  - `_save_kv_slot_for_eviction()` сохраняет `session_id` и нормализованный полный `model_path`, пишет метаданные атомарно через `atomic_write_json()` и удаляет частичный `.bin` при ошибке; `_restore_kv_slot_after_start()` сверяет полный путь и `session_id` и удаляет оба файла после попытки восстановления.
-  - В `ShutdownWorker` удалён прямой `clear_kv_slot_cache()`; `session_id` захватывается в GUI-потоке до старта worker и передаётся в `shutdown_all(..., preserve_kv_slot=True)`. Стартовая привязка к последней сессии больше не удаляет восстановленный слот.
-- **Стабильность `messages[0]` и диагностика (`services/assistant_prompt_builder.py`, `services/context_window_builder.py`, `tests/unit/test_static_prefix_anchoring.py`):**
-  - `AssistantPromptBuilder.build()` исключает `format_modifiers` из `static_core` при `static_core_only=True` и сохраняет прежнее поведение при `static_core_only=False`.
-  - `AssistantPromptBuilder.build_turn_context()` принимает `is_excel` / `is_word` и добавляет `<OutputFormat>...</OutputFormat>` в `<TurnContext>`.
-  - `ContextWindowBuilder` больше не передаёт `is_excel` / `is_word` в статическую сборку системного промпта, но передаёт их в `build_turn_context()`.
-  - `sanitize_messages_for_strict_template()` при остаточных `system`-сообщениях вливает их в последний `user`, а при его отсутствии создаёт `user`-сообщение, не изменяя `messages[0]`.
-  - `Prompt prefix hash` считается по `m0 + "|||" + m1[:300]`; лог использует поля `m0_len` и `m1_len`.
-  - Добавлены тесты на стабильность `messages[0]` при `is_excel` / `is_word`, отсутствие мутации head-system санитайзером и изменение хэша при правке `messages[0]` за пределами первых 300 символов.
-- **Полоска контекста и подпись «Системный промт» (`services/telemetry.py`, `ui/components/bottom_status_bar.py`, `tests/unit/test_telemetry_contracts.py`, `tests/ui/test_bottom_status_bar.py`):**
-  - `ContextSnapshot.free_tokens` считает свободный остаток с клампом отрицательных значений; `context_usage_segments()` возвращает `None` при `limit <= 0`, нормализует сегменты `system` / `history` / `reserve` / `free` к 100% и выставляет флаг `overflow`.
-  - `ContextUsageBar` рисует составную шкалу через `QPainter` / `QPainterPath` с накопленными границами, минимумом 1 px для ненулевых сегментов и мягкой палитрой для тёмной/светлой темы; интегрирован в `MetricFlyoutView` под заголовком вне `_grid`.
-  - `BottomStatusBar._metric_payloads()` добавляет `usage_segments` / `usage_overflow` в контекстный payload и переименовывает `System` → «Системный промт»; `footer` остаётся `""`.
-  - Добавлены тесты на нормализацию (нулевой лимит, переполнение, отрицательные значения, отсутствие оценок), видимость полоски, обновление на месте и сохранение пустого footer.
-- **Fluent UI режима «Инженер» (`services/tool_presentation.py`, `services/dsh_tool_event_normalizer.py`, `services/thought_styles.py`, `ui/common/tool_icons.py`, `ui/common/elided_label.py`, `ui/controllers/dsh_engineer_controller.py`, `ui/widgets/engineer_task_card.py`, `ui/components/thought_spoiler_widget.py`, `ui/components/bubbles/workspace_cards.py`, `ui/builders/chat_bubble_builder.py`, `ui/components/workspace_inspector.py`, `ui/components/bottom_status_bar.py`, `ui/main_window.py`, `tests/unit/test_tool_presentation.py`, `tests/ui/test_engineer_task_card.py`, `tests/ui/test_dsh_engineer_controller.py`, `tests/ui/test_dsh_history_persistence.py`, `tests/ui/test_workspace_inspector_polish.py`, `tests/ui/test_bottom_status_bar.py`, `tests/ui/test_main_window_baseline.py`):**
-  - Добавлены `ToolPresentation`, `InspectorPolicy`, `ToolStepView`, русские статусы, `get_status_icon_key()`, `resolve_tool_view()`, `resolve_legacy_step_view()`, `extract_tool_paths()` и `extract_apply_patch_paths()`; `TOOL_PRESENTATIONS` покрывает 35 активных и 8 условных инструментов, а `ui/common/tool_icons.py` безопасно преобразует `icon_key` в `FluentIcon` с fallback `DEVELOPER_TOOLS`.
-  - Нормализатор и контроллер сохраняют структурированные поля шага и `schema_version = 2`, формируют консольные/дифф-заголовки из русского `view.title`, а `deliverables/presented` обновляет деталь и кнопку инспектора для `present`; для истории реализовано восстановление v2 и миграция v1 через `resolve_legacy_step_view()`.
-  - Карточка Инженера переведена на `SimpleCardWidget`, `FluentIcon` и `Elided*`-подписи, удалён legacy-парсер `<<TOOL:...>>`; `CompactWorkspaceFileBadge` и `DeliverableFilesWidget` работают только с `ToolStepView`, а статус/фаза отображаются русскими подписями. В консоли и спойлерах мыслей убраны текстовые глифы, cyan-QSS и фиксированные цвета; `ThoughtStyleConfig` переведён на `icon_key`.
-  - `WorkspaceInspectorWidget` использует Fluent-иконки в заголовке, дереве, имени файла и номерах строк, `VerificationStatusWidget` — уровни `InfoBadge` вместо фиксированного QSS, а редактор и `PythonHighlighter` — theme-aware палитру без `#00F0FF`; `AdaptiveActionButton` получил очистку legacy-эмодзи, `setIconSize(QSize(13, 13))`, icon-aware padding `31px` слева и пересчёт `sizeHint()` / `minimumSizeHint()` / `minimumWidth` для обычного и компактного режимов.
-  - Добавлены тесты на реестр и иконки, русское склонение и MCP/unknown-fallback, политику инспектора, отсутствие эмодзи и `PlainText`/elision, миграцию v1 → v2, сохранение шагов и `deliverables/presented`, Fluent-статусы/иконки инспектора, компактные action-кнопки и отсутствие эмодзи в строке режима «Инженер».
+- **Нативный tool loop Ассистента и новые инструменты (`services/tool_specs.py`, `assistant_flow.py`, `weather_service.py`, `pc_inspector.py`, `webpage_fetcher.py`, `web_search.py`, `tool_audit.py`, `tool_engine.py`, `memory_db.py`, `sandbox_manager.py`, `assistant_prompt_builder.py`, `context_window_builder.py`, `token_budget_manager.py`, `lm_studio.py`, `ui/controllers/assistant_flow_controller.py`, `chat_flow_controller.py`, `ui/components/chat_message_widget.py`):**
+  - Добавлены плоские схемы и диспетчеризация `_ASSISTANT_TOOL_DISPATCH` для `set_reminder`, `inspect_pc`, `web_search`, `get_weather`, `search_in_files`, `manage_reminders`, `fetch_webpage`.
+  - В `run_assistant_tool_loop()` исправлена проверка `client._is_aborted` на первом шаге (`steps == 0`), добавлены `_estimate_tool_loop_tokens()`, безопасная фильтрация кодов ошибок в `ToolAudit` (`log_tool_event`, `redact_tool_text`) и учёт tool-схем в `TokenBudgetManager.estimate_tools_tokens()` / `ContextWindowBuilder.fit_messages_for_tool_budget()`.
+  - Реализованы `KnowledgeSourceChip` / `KnowledgeHUDWidget` с полями `kind`, `label`, `url`, `title` (без эмодзи) и сохранением `knowledge_sources` в `session.json`.
+  - В `SandboxManager` исправлен `get_assistant_scope_root("workspace")` (возвращает общий `WORKSPACE_DIR`); в `MemoryDB.handle_memory_command()` добавлены `_NON_MEMORY_DELETE_TARGET_RE` и `_ANAPHORA_ONLY_DELETE_RE`; добавлены `delete_reminder()` и `include_done`.
+- **Сжатие контекста DSH (`services/dsh_agent_runtime.py`):**
+  - Добавлены `_build_dsh_compaction_policy()` и `_render_dsh_compaction_patch()` для записи `compaction-basic` в `cordis.patch.yml` с приоритетом явного `context_limit` в `_resolve_generation_profile()` и логированием итоговой политики.
+- **KV-слоты, SWA checkpoint'ы и стабильность префикса (`services/layer_budgeter.py`, `server_config.py`, `process_manager.py`, `telemetry_store.py`, `ui/main_window.py`, `ui/workers/shutdown_worker.py`, `services/assistant_prompt_builder.py`, `context_window_builder.py`):**
+  - Добавлены `LayerBudgeter.estimate_swa_checkpoint_max_mb()` и `ServerConfigResolver.compute_swa_checkpoint_min_step(active_ctx)`; порог проверки KV-дампа в `ProcessManager` обновлён до `1.5 × estimate_kv_cache_mb(...) + estimate_swa_checkpoint_max_mb(...)`.
+  - Реализовано сохранение валидного KV-слота и `ContextSnapshot` через перезапуск приложения (`ShutdownWorker` передаёт `session_id` в `shutdown_all(..., preserve_kv_slot=True)`, атомарная запись `slot_metadata.json`).
+  - `is_excel` / `is_word` перенесены в `<TurnContext>`, `sanitize_messages_for_strict_template()` больше не изменяет `messages[0]`, `Prompt prefix hash` считается по полному `messages[0]`.
+- **Телеметрия DSH, полоска контекста и Fluent UI «Инженера» (`services/telemetry.py`, `lm_studio.py`, `dsh_model_gateway.py`, `dsh_agent_runtime.py`, `tool_presentation.py`, `dsh_tool_event_normalizer.py`, `thought_styles.py`, `ui/common/tool_icons.py`, `elided_label.py`, `ui/components/bottom_status_bar.py`, `workspace_inspector.py`, `thought_spoiler_widget.py`, `bubbles/workspace_cards.py`, `ui/widgets/engineer_task_card.py`, `ui/builders/chat_bubble_builder.py`):**
+  - В `stream_agent_completion()` вынесен `_apply_sse_usage_and_timings()`, `DshModelGateway` отслеживает потоки через `wait_for_idle()`, а `DshAgentRuntime` агрегирует вызовы хода в один `TurnMetrics` с `neonroute_session_id`.
+  - Добавлены `ContextSnapshot.free_tokens`, `context_usage_segments()` и виджет `ContextUsageBar` в `MetricFlyoutView`, подпись `System` переименована в «Системный промт».
+  - Создан `services/tool_presentation.py` (`ToolPresentation`, `ToolStepView`, `schema_version = 2` и миграция v1), переведены карточка Инженера, консоль, спойлеры мыслей, `WorkspaceInspectorWidget` и `BottomStatusBar` на Fluent-иконки и theme-aware палитру; в `AdaptiveActionButton` добавлен icon-aware padding и пересчёт `sizeHint()`.
 
 ## v1.0.1.3-beta (2026-12-19)
 

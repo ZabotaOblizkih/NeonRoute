@@ -45,6 +45,40 @@ def _is_default_model_placeholder(model_name: Optional[str]) -> bool:
     return s.startswith("default") or s == "auto"
 
 
+# Модели, чей chat_template сам поддерживает enable_thinking и канальный формат
+# размышлений. Используется только как fallback, если метаданные GGUF недоступны.
+_NATIVE_CHANNEL_THINKING_FAMILY_FALLBACK = ("gemma-4", "gemma4")
+
+
+def _chat_template_handles_thinking_natively(template: Any) -> bool:
+    """True, если шаблон сам управляет размышлениями через enable_thinking."""
+    if not isinstance(template, str) or not template.strip():
+        return False
+    low = template.lower()
+    return "enable_thinking" in low and (
+        "<|channel>thought" in low or "<|channel>analysis" in low
+    )
+
+
+def _read_gguf_chat_template(model_path: Optional[str]) -> Optional[str]:
+    """Читает tokenizer.chat_template из локального GGUF (без загрузки весов)."""
+    if not model_path:
+        return None
+    try:
+        p = Path(str(model_path))
+        if not p.is_file():
+            return None
+        from services.layer_budgeter import LayerBudgeter
+
+        with open(p, "rb") as f:
+            meta = LayerBudgeter._parse_gguf_header(f)
+        template = meta.get("tokenizer.chat_template")
+        return template if isinstance(template, str) and template.strip() else None
+    except Exception:
+        logger.debug("[LMStudio] Не удалось прочитать tokenizer.chat_template из GGUF", exc_info=True)
+        return None
+
+
 def _new_sse_usage_state() -> Dict[str, Any]:
     """Mutable accumulator for OpenAI-compatible usage/timings across SSE chunks."""
     return {
@@ -365,10 +399,47 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
         self.process_manager: Optional[Any] = None
         self.system_monitor: Optional[Any] = None
         self._reload_lock = threading.Lock()
+        self._native_thinking_cache: Dict[Tuple[str, str], bool] = {}
+        self._native_thinking_cache_lock = threading.Lock()
 
     def set_process_manager(self, pm: Any) -> None:
         """Injects ProcessManager dependency for headless server coordination."""
         self.process_manager = pm
+
+    def _model_uses_native_thinking_control(self, model_name: Optional[str]) -> bool:
+        """Определяет, нужно ли полагаться на enable_thinking шаблона вместо prefill."""
+        name = str(model_name or "").strip()
+        if not name:
+            return False
+
+        pm_path = None
+        if self.process_manager is not None:
+            try:
+                pm_path = getattr(self.process_manager, "current_model_path", None)
+            except Exception:
+                pm_path = None
+        cache_key = (name, str(pm_path or ""))
+        with self._native_thinking_cache_lock:
+            cached = self._native_thinking_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        template = _read_gguf_chat_template(pm_path)
+        if template is not None:
+            native = _chat_template_handles_thinking_natively(template)
+        else:
+            low = name.lower()
+            native = any(k in low for k in _NATIVE_CHANNEL_THINKING_FAMILY_FALLBACK)
+
+        with self._native_thinking_cache_lock:
+            self._native_thinking_cache[cache_key] = native
+        if native:
+            logger.info(
+                "[LMStudio] Chat template модели '%s' нативно управляет размышлениями; "
+                "legacy prefill <think> не добавляется.",
+                name,
+            )
+        return native
 
     def confirmed_loaded_context(self) -> Optional[int]:
         """Return the loaded context only when it was confirmed by a real load/process start."""
@@ -1365,7 +1436,10 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
                     _target_lower = str(active_model_id or "").lower()
                     if any(k in _target_lower for k in THINKING_MODEL_KEYWORDS):
                         has_last_assistant = bool(req_messages and req_messages[-1].get("role") == "assistant")
-                        if not has_last_assistant:
+                        if (
+                            not has_last_assistant
+                            and not self._model_uses_native_thinking_control(active_model_id)
+                        ):
                             req_messages.append({"role": "assistant", "content": "<think>\n\n</think>\n\n"})
                             payload["messages"] = req_messages
             if stop:
