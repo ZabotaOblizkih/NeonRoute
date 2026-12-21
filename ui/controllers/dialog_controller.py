@@ -2,6 +2,7 @@ import os
 import re
 import time
 import shutil
+import threading
 import logging
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -431,8 +432,14 @@ class DialogControllerMixin:
                     ConfigManager.update_setting("model_context_overrides", overrides)
 
                 pm = getattr(self, "process_manager", None)
-                if pm and hasattr(pm, "clear_kv_slot_cache"):
-                    pm.clear_kv_slot_cache()
+                if pm and hasattr(pm, "clear_kv_slot_cache_async"):
+                    pm.clear_kv_slot_cache_async()
+                elif pm and hasattr(pm, "clear_kv_slot_cache"):
+                    threading.Thread(
+                        target=pm.clear_kv_slot_cache,
+                        daemon=True,
+                        name="KVCacheCleanupWorker",
+                    ).start()
                 if pm and hasattr(pm, "is_lm_studio_running") and pm.is_lm_studio_running():
                     if hasattr(pm, "restart_llama_server_async"):
                         pm.restart_llama_server_async()
@@ -501,8 +508,14 @@ class DialogControllerMixin:
 
             if getattr(dlg, "context_changed", False) or getattr(dlg, "was_reset_to_defaults", False):
                 pm = getattr(self, "process_manager", None)
-                if pm and hasattr(pm, "clear_kv_slot_cache"):
-                    pm.clear_kv_slot_cache()
+                if pm and hasattr(pm, "clear_kv_slot_cache_async"):
+                    pm.clear_kv_slot_cache_async()
+                elif pm and hasattr(pm, "clear_kv_slot_cache"):
+                    threading.Thread(
+                        target=pm.clear_kv_slot_cache,
+                        daemon=True,
+                        name="KVCacheCleanupWorker",
+                    ).start()
                 if pm and hasattr(pm, "is_lm_studio_running") and pm.is_lm_studio_running():
                     if hasattr(pm, "restart_llama_server_async"):
                         pm.restart_llama_server_async()

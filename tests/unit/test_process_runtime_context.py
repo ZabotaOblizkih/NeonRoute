@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -66,6 +68,11 @@ def start_harness(tmp_path, monkeypatch):
     monkeypatch.setattr(
         ServerConfigResolver,
         "resolve_swa_checkpoint_args",
+        lambda *_a, **_k: [],
+    )
+    monkeypatch.setattr(
+        ServerConfigResolver,
+        "resolve_chat_reasoning_args",
         lambda *_a, **_k: [],
     )
     monkeypatch.setattr(
@@ -310,3 +317,178 @@ def test_stale_slots_response_does_not_overwrite_server_props(monkeypatch):
     assert pm._runtime_context.source == "server_props"
     assert pm._runtime_context.generation == 6
     assert pm._runtime_context.slots_total == 2
+
+
+def test_process_lock_is_free_while_waiting_for_server_ready(start_harness, monkeypatch, tmp_path):
+    pm = ProcessManager()
+    kv_dir = tmp_path / "kv_slots"
+    kv_dir.mkdir()
+    monkeypatch.setattr(process_manager_module, "KV_SLOTS_DIR", kv_dir)
+
+    wait_entered = threading.Event()
+    release_wait = threading.Event()
+
+    def blocking_wait(**_kwargs):
+        wait_entered.set()
+        assert release_wait.wait(2.0)
+        return True
+
+    monkeypatch.setattr(pm, "_wait_for_server_ready", blocking_wait)
+    monkeypatch.setattr(pm, "_query_runtime_context_from_props", lambda **_kwargs: False)
+    monkeypatch.setattr(pm, "_restore_kv_slot_after_start", MagicMock(return_value=False))
+    monkeypatch.setattr(pm, "_kill_llama_server_instance", MagicMock(return_value=None))
+    monkeypatch.setattr(pm, "inspect_port_occupant", lambda _port: (False, None, None))
+    spawn, _ = _fake_process_factory([4242])
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+
+    start_result = []
+    start_errors = []
+
+    def _run_start():
+        try:
+            start_result.append(pm.start_llama_server_sync(
+                model_identifier=str(start_harness["model"]),
+                context_length=8192,
+                gpu_layers=48,
+                force_restart=True,
+            ))
+        except BaseException as exc:
+            start_errors.append(exc)
+
+    start_thread = threading.Thread(target=_run_start, daemon=True, name="TestLlamaStart")
+    clear_thread = None
+    try:
+        start_thread.start()
+        assert wait_entered.wait(1.0), "startup did not enter the readiness wait"
+
+        clear_done = threading.Event()
+        clear_errors = []
+
+        def _run_clear():
+            try:
+                pm.clear_kv_slot_cache(reason="test_nonblocking")
+            except BaseException as exc:
+                clear_errors.append(exc)
+            finally:
+                clear_done.set()
+
+        started_at = time.monotonic()
+        clear_thread = threading.Thread(target=_run_clear, daemon=True, name="TestKVCacheClear")
+        clear_thread.start()
+        assert clear_done.wait(0.2), "_process_lock blocked clear_kv_slot_cache during readiness wait"
+        assert time.monotonic() - started_at < 0.2
+        assert clear_errors == []
+        clear_thread.join(0.2)
+        assert not clear_thread.is_alive()
+    finally:
+        release_wait.set()
+        start_thread.join(2.0)
+        if clear_thread is not None:
+            clear_thread.join(0.2)
+
+    assert not start_thread.is_alive()
+    assert start_errors == []
+    assert start_result == [True]
+
+
+def test_ready_state_is_emitted_after_post_ready_io(start_harness, monkeypatch):
+    pm = ProcessManager()
+    events = []
+    pm.server_state_changed.connect(lambda state, _message: events.append(f"state:{state}"))
+    pm.lms_status_changed.connect(
+        lambda ok, _message: events.append("lms:True") if ok else None
+    )
+
+    def _fake_wait(**_kwargs):
+        events.append("wait:end")
+        return True
+
+    def _fake_props(**_kwargs):
+        lock_free = pm._process_lock.acquire(blocking=False)
+        if lock_free:
+            pm._process_lock.release()
+        events.append(f"props:lock_free={lock_free}")
+        events.append("props:end")
+        return False
+
+    def _fake_restore(_meta):
+        lock_free = pm._process_lock.acquire(blocking=False)
+        if lock_free:
+            pm._process_lock.release()
+        events.append(f"restore:lock_free={lock_free}")
+        events.append("restore:end")
+        return False
+
+    monkeypatch.setattr(pm, "_wait_for_server_ready", _fake_wait)
+    monkeypatch.setattr(pm, "_query_runtime_context_from_props", _fake_props)
+    monkeypatch.setattr(pm, "_restore_kv_slot_after_start", _fake_restore)
+    monkeypatch.setattr(pm, "_kill_llama_server_instance", MagicMock(return_value=None))
+    monkeypatch.setattr(pm, "inspect_port_occupant", lambda _port: (False, None, None))
+    spawn, _ = _fake_process_factory([4243])
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+
+    assert pm.start_llama_server_sync(
+        model_identifier=str(start_harness["model"]),
+        context_length=8192,
+        gpu_layers=48,
+        force_restart=True,
+    ) is True
+
+    assert "props:lock_free=True" in events
+    assert "restore:lock_free=True" in events
+    assert events.index("props:end") < events.index("state:READY")
+    assert events.index("restore:end") < events.index("state:READY")
+    assert events.index("restore:end") < events.index("lms:True")
+    assert events.index("state:READY") < events.index("lms:True")
+    assert pm.server_state.name == "READY"
+
+
+@pytest.mark.parametrize("stale_stage", ["wait", "props", "restore"])
+def test_stale_generation_after_io_never_becomes_ready(
+    start_harness,
+    monkeypatch,
+    stale_stage,
+):
+    pm = ProcessManager()
+    events = []
+    pm.server_state_changed.connect(lambda state, _message: events.append(f"state:{state}"))
+    pm.lms_status_changed.connect(
+        lambda ok, _message: events.append("lms:True") if ok else None
+    )
+
+    def _fake_wait(**_kwargs):
+        events.append("wait")
+        if stale_stage == "wait":
+            pm._process_generation += 1
+        return True
+
+    def _fake_props(**_kwargs):
+        events.append("props")
+        if stale_stage == "props":
+            pm._process_generation += 1
+        return False
+
+    def _fake_restore(_meta):
+        events.append("restore")
+        if stale_stage == "restore":
+            pm._process_generation += 1
+        return False
+
+    monkeypatch.setattr(pm, "_wait_for_server_ready", _fake_wait)
+    monkeypatch.setattr(pm, "_query_runtime_context_from_props", _fake_props)
+    monkeypatch.setattr(pm, "_restore_kv_slot_after_start", _fake_restore)
+    monkeypatch.setattr(pm, "_kill_llama_server_instance", MagicMock(return_value=None))
+    monkeypatch.setattr(pm, "inspect_port_occupant", lambda _port: (False, None, None))
+    spawn, _ = _fake_process_factory([4244])
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+
+    assert pm.start_llama_server_sync(
+        model_identifier=str(start_harness["model"]),
+        context_length=8192,
+        gpu_layers=48,
+        force_restart=True,
+    ) is False
+
+    assert "state:READY" not in events
+    assert "lms:True" not in events
+    assert pm.server_state.name == "STARTING"

@@ -324,6 +324,88 @@ def test_dialog_controller_open_model_sampling_dialog_no_name_error(qapp, monkey
     win.deleteLater()
 
 
+def test_sampling_dialog_context_change_schedules_kv_cleanup_without_blocking_gui(qapp, monkeypatch):
+    from PyQt6.QtWidgets import QMainWindow
+    from ui.controllers.dialog_controller import DialogControllerMixin
+
+    class FakeDialog:
+        def __init__(self, *args, **kwargs):
+            self.was_reset_to_defaults = False
+            self.context_changed = True
+
+        def exec(self):
+            return True
+
+        def get_sampling_params(self):
+            return {"temperature": 0.70, "min_p": 0.05, "max_tokens": 1024}
+
+        def get_context_override(self):
+            return 8192
+
+    class DummyWindow(DialogControllerMixin, QMainWindow):
+        def __init__(self):
+            super().__init__()
+            self.current_mode = "assistant"
+            self.app_config = {}
+            self.process_manager = MagicMock()
+            self.process_manager.is_lm_studio_running.return_value = False
+            self.current_session = {
+                "id": "sess_1",
+                "mode": "assistant",
+                "sampling_params": {"temperature": 0.70, "min_p": 0.05, "max_tokens": 1024},
+            }
+            self._status_bar = MagicMock()
+            self._invalidated_models = []
+
+        def is_engineer_mode_active(self):
+            return False
+
+        def _resolve_model_for_sampling_dialog(self, mode):
+            return "TestModel-8B.gguf"
+
+        def _save_current_session(self):
+            pass
+
+        def _invalidate_contexts_for_model(self, model_name, reason):
+            self._invalidated_models.append((model_name, reason))
+
+        def _invalidate_session_context(self, session_id, reason):
+            pass
+
+        def statusBar(self):
+            return self._status_bar
+
+    win = DummyWindow()
+    try:
+        monkeypatch.setattr("ui.dialogs.model_sampling_dialog.ModelSamplingDialog", FakeDialog)
+        monkeypatch.setattr(
+            "services.session_manager.get_effective_sampling_params",
+            lambda *args, **kwargs: {
+                "temperature": 0.70,
+                "min_p": 0.05,
+                "max_tokens": 1024,
+            },
+        )
+        monkeypatch.setattr("utils.config_manager.ConfigManager.set_model_sampling_override", MagicMock())
+        monkeypatch.setattr("utils.config_manager.ConfigManager.remove_model_sampling_override", MagicMock())
+        monkeypatch.setattr("utils.config_manager.ConfigManager.update_setting", MagicMock())
+        monkeypatch.setattr(
+            "utils.config_manager.ConfigManager.load_config",
+            staticmethod(lambda: {"model_context_overrides": {}}),
+        )
+
+        win._open_global_model_sampling_dialog()
+        win.process_manager.clear_kv_slot_cache_async.assert_called_once_with()
+        win.process_manager.clear_kv_slot_cache.assert_not_called()
+
+        win.process_manager.clear_kv_slot_cache_async.reset_mock()
+        win._open_model_sampling_dialog()
+        win.process_manager.clear_kv_slot_cache_async.assert_called_once_with()
+        win.process_manager.clear_kv_slot_cache.assert_not_called()
+    finally:
+        win.deleteLater()
+
+
 def test_model_sampling_dialog_autofill_worker_and_ctx_update(qapp, sample_params, monkeypatch):
     """Проверяет клик по btn_autofill с моком воркера, blockSignals, обновление n_ctx и context_changed."""
     dlg = ModelSamplingDialog(
@@ -565,4 +647,3 @@ def test_model_sampling_dialog_global_reset_preserves_default_sampling_mode(qapp
     assert abs(dlg.spin_dry.value() - 0.25) < 0.001
     assert dlg.spin_max_tokens.value() == 2048
     dlg.deleteLater()
-

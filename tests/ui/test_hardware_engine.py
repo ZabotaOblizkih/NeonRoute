@@ -87,8 +87,8 @@ def test_clear_kv_slot_cache_invoked_on_session_switch_and_shutdown_preserves_sl
                 win._create_new_session()
             except RuntimeError:
                 pass
-        win.process_manager.clear_kv_slot_cache.assert_called_once()
-        win.process_manager.clear_kv_slot_cache.reset_mock()
+        win.process_manager.clear_kv_slot_cache_async.assert_called_once_with(reason="session_switch")
+        win.process_manager.clear_kv_slot_cache_async.reset_mock()
 
         with patch("services.session_manager.SessionManager.load_session", return_value=None):
             win._switch_to_session("test-session-id")
@@ -112,3 +112,32 @@ def test_clear_kv_slot_cache_invoked_on_session_switch_and_shutdown_preserves_sl
         session_id="sess-shutdown",
         preserve_kv_slot=True,
     )
+
+
+def test_initial_session_creation_skips_kv_cache_cleanup(qapp):
+    class DummyWindow(QWidget, SessionControllerMixin):
+        def __init__(self):
+            super().__init__()
+            self.current_session = None
+            self.chat_history = []
+            self._is_switching_session = False
+            self.process_manager = MagicMock()
+            self.app_config = {}
+
+        def _clear_chat_widgets(self):
+            pass
+
+        def _remove_greeting_cycler_chip(self):
+            pass
+
+    win = DummyWindow()
+    try:
+        with patch("services.session_manager.SessionManager.create_session", side_effect=RuntimeError("stop")):
+            with pytest.raises(RuntimeError, match="stop"):
+                win._create_new_session("assistant", is_initial=True)
+
+        win.process_manager.clear_kv_slot_cache.assert_not_called()
+        win.process_manager.clear_kv_slot_cache_async.assert_not_called()
+    finally:
+        SandboxManager.set_active_session_id(None)
+        win.deleteLater()

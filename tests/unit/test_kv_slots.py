@@ -6,6 +6,7 @@ and llama-server CLI / crash diagnostics.
 import ctypes
 import json
 import sys
+import threading
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -62,6 +63,23 @@ def test_clear_kv_slot_cache_removes_dump_and_metadata(mock_kv_dir):
     meta_file.write_text('{"dummy": true}', encoding="utf-8")
 
     pm.clear_kv_slot_cache()
+    assert not slot_file.exists()
+    assert not meta_file.exists()
+
+
+def test_clear_kv_slot_cache_async_runs_in_background(mock_kv_dir):
+    pm = ProcessManager()
+    slot_file = mock_kv_dir / "evicted_slot_0.bin"
+    meta_file = mock_kv_dir / "slot_metadata.json"
+    slot_file.write_bytes(b"dummy_slot_data")
+    meta_file.write_text('{"dummy": true}', encoding="utf-8")
+
+    worker = pm.clear_kv_slot_cache_async(reason="async_test")
+    assert isinstance(worker, threading.Thread)
+    assert worker.daemon is True
+    worker.join(timeout=1.0)
+
+    assert not worker.is_alive()
     assert not slot_file.exists()
     assert not meta_file.exists()
 

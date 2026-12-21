@@ -193,6 +193,7 @@ class ProcessManager(QObject):
         self._llama_log_file: Optional[Any] = None
         self._server_state: ServerState = ServerState.STOPPED
         self._process_lock = threading.RLock()
+        self._startup_lock = threading.Lock()
         self._shutdown_event = threading.Event()
         self._lms_exe: Optional[str] = self._locate_lms()
         self._lms_safe_profile_applied: bool = False
@@ -323,9 +324,24 @@ class ProcessManager(QObject):
 
     def _reset_runtime_context(self) -> None:
         """Clear process-scoped context evidence without rolling back the generation counter."""
-        self._runtime_context = RuntimeContextEvidence()
-        self._current_running_pid = None
-        self._current_running_started_at = None
+        with self._process_lock:
+            self._runtime_context = RuntimeContextEvidence()
+            self._current_running_pid = None
+            self._current_running_started_at = None
+
+    def _is_current_llama_launch(self, proc: Any, generation: Optional[int]) -> bool:
+        """Return whether ``proc`` still owns the current process generation."""
+        if proc is None or generation is None:
+            return False
+        try:
+            expected_generation = int(generation)
+        except (TypeError, ValueError):
+            return False
+        with self._process_lock:
+            return (
+                self._llama_process is proc
+                and self._process_generation == expected_generation
+            )
 
     def _register_llama_process(
         self,
@@ -335,19 +351,20 @@ class ProcessManager(QObject):
         context_tokens: int,
     ) -> int:
         """Increment the generation and bind the new process to process_args evidence."""
-        self._process_generation += 1
-        generation = int(self._process_generation)
-        raw_pid = getattr(proc, "pid", None)
-        pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
         started_at = time.time()
-        self._current_running_pid = pid
-        self._current_running_started_at = float(started_at)
-        self._runtime_context = RuntimeContextEvidence(
-            context_tokens=int(context_tokens or 0),
-            source="process_args",
-            generation=generation,
-            slots_total=None,
-        )
+        with self._process_lock:
+            self._process_generation += 1
+            generation = int(self._process_generation)
+            raw_pid = getattr(proc, "pid", None)
+            pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+            self._current_running_pid = pid
+            self._current_running_started_at = float(started_at)
+            self._runtime_context = RuntimeContextEvidence(
+                context_tokens=int(context_tokens or 0),
+                source="process_args",
+                generation=generation,
+                slots_total=None,
+            )
         pid_text = str(pid) if pid is not None else "unknown"
         marker = (
             "\n===== NeonRoute llama-server start: "
@@ -377,31 +394,32 @@ class ProcessManager(QObject):
         slots_total: Optional[int] = None,
     ) -> bool:
         """Apply stronger/current evidence only; stale generations and weaker sources are ignored."""
-        if source not in _RUNTIME_CONTEXT_SOURCE_RANK:
-            return False
-        try:
-            expected_generation = int(generation)
-        except (TypeError, ValueError):
-            return False
-        if expected_generation != int(self._process_generation):
-            return False
+        with self._process_lock:
+            if source not in _RUNTIME_CONTEXT_SOURCE_RANK:
+                return False
+            try:
+                expected_generation = int(generation)
+            except (TypeError, ValueError):
+                return False
+            if expected_generation != int(self._process_generation):
+                return False
 
-        current = self._runtime_context
-        current_rank = _RUNTIME_CONTEXT_SOURCE_RANK.get(str(current.source), -1)
-        candidate_rank = _RUNTIME_CONTEXT_SOURCE_RANK[source]
-        if current.generation == expected_generation and current_rank > candidate_rank:
-            if slots_total is not None:
-                self._runtime_context = replace(current, slots_total=int(slots_total))
-            return False
-        if slots_total is None and current.generation == expected_generation:
-            slots_total = current.slots_total
-        self._runtime_context = RuntimeContextEvidence(
-            context_tokens=max(0, int(context_tokens or 0)),
-            source=source,
-            generation=expected_generation,
-            slots_total=int(slots_total) if slots_total is not None else None,
-        )
-        return True
+            current = self._runtime_context
+            current_rank = _RUNTIME_CONTEXT_SOURCE_RANK.get(str(current.source), -1)
+            candidate_rank = _RUNTIME_CONTEXT_SOURCE_RANK[source]
+            if current.generation == expected_generation and current_rank > candidate_rank:
+                if slots_total is not None:
+                    self._runtime_context = replace(current, slots_total=int(slots_total))
+                return False
+            if slots_total is None and current.generation == expected_generation:
+                slots_total = current.slots_total
+            self._runtime_context = RuntimeContextEvidence(
+                context_tokens=max(0, int(context_tokens or 0)),
+                source=source,
+                generation=expected_generation,
+                slots_total=int(slots_total) if slots_total is not None else None,
+            )
+            return True
 
     @staticmethod
     def _extract_slots_total_from_payload(payload: Any) -> Optional[int]:
@@ -459,18 +477,19 @@ class ProcessManager(QObject):
             expected_generation = int(generation)
         except (TypeError, ValueError):
             return False
-        if expected_generation != self._process_generation:
-            return False
-        slots_total = self._extract_slots_total_from_payload(payload)
-        if slots_total is None:
-            return False
-        current = self._runtime_context
-        if current.generation != expected_generation:
-            return False
-        if current.slots_total == slots_total:
-            return False
-        self._runtime_context = replace(current, slots_total=int(slots_total))
-        return True
+        with self._process_lock:
+            if expected_generation != self._process_generation:
+                return False
+            slots_total = self._extract_slots_total_from_payload(payload)
+            if slots_total is None:
+                return False
+            current = self._runtime_context
+            if current.generation != expected_generation:
+                return False
+            if current.slots_total == slots_total:
+                return False
+            self._runtime_context = replace(current, slots_total=int(slots_total))
+            return True
 
     def _query_runtime_context_from_props(
         self,
@@ -485,8 +504,9 @@ class ProcessManager(QObject):
             expected_generation = int(generation)
         except (TypeError, ValueError):
             return False
-        if expected_generation != int(self._process_generation):
-            return False
+        with self._process_lock:
+            if expected_generation != int(self._process_generation):
+                return False
         try:
             resp = requests.get(f"http://{host}:{port}/props", timeout=1.0)
             if getattr(resp, "status_code", None) != 200:
@@ -526,12 +546,13 @@ class ProcessManager(QObject):
             return False
 
     def _set_server_state(self, new_state: ServerState, message: str = ""):
-        self._server_state = new_state
-        if new_state == ServerState.ERROR and message:
-            self.last_error = message
-        elif new_state == ServerState.READY:
-            self.last_error = None
-        logger.info(f"[ProcessManager.ServerState] {new_state.value}: {message}")
+        with self._process_lock:
+            self._server_state = new_state
+            if new_state == ServerState.ERROR and message:
+                self.last_error = message
+            elif new_state == ServerState.READY:
+                self.last_error = None
+            logger.info(f"[ProcessManager.ServerState] {new_state.value}: {message}")
         self._safe_emit("server_state_changed", new_state.value, message)
 
     def has_headless_server(self) -> bool:
@@ -779,6 +800,27 @@ class ProcessManager(QObject):
                         meta_path.unlink()
                 except OSError as e:
                     logger.warning(f"[ProcessManager] clear_kv_slot_cache не удалось удалить slot_metadata.json: {e}")
+
+    def clear_kv_slot_cache_async(
+        self,
+        keep_filename: Optional[str] = None,
+        *,
+        reason: str = "slot_cache_cleared",
+        emit_signal: bool = True,
+    ) -> threading.Thread:
+        """Run ``clear_kv_slot_cache`` in a daemon thread so GUI callers never wait on I/O."""
+        worker = threading.Thread(
+            target=self.clear_kv_slot_cache,
+            kwargs={
+                "keep_filename": keep_filename,
+                "reason": reason,
+                "emit_signal": emit_signal,
+            },
+            daemon=True,
+            name="KVCacheCleanupWorker",
+        )
+        worker.start()
+        return worker
 
     def erase_kv_slot_sync(self, slot_id: int = 0) -> bool:
         """
@@ -1410,7 +1452,9 @@ class ProcessManager(QObject):
         self,
         host: str = "127.0.0.1",
         port: int = 1234,
-        timeout_s: float = 60.0
+        timeout_s: float = 60.0,
+        proc: Optional[Any] = None,
+        generation: Optional[int] = None,
     ) -> bool:
         """
         Polls GET http://{host}:{port}/v1/models until ready or timeout.
@@ -1419,25 +1463,43 @@ class ProcessManager(QObject):
         """
         models_url = f"http://{host}:{port}/v1/models"
         start_time = time.time()
+        watched_proc = proc if proc is not None else self._process
+        expected_generation: Optional[int] = None
+        if generation is not None:
+            try:
+                expected_generation = int(generation)
+            except (TypeError, ValueError):
+                return False
 
         while time.time() - start_time < timeout_s:
-            proc = self._process
-            if proc is not None and proc.poll() is not None:
-                exit_code = proc.poll()
+            if (
+                expected_generation is not None
+                and not self._is_current_llama_launch(watched_proc, expected_generation)
+            ):
+                return False
+            check_proc = watched_proc if watched_proc is not None else self._process
+            if check_proc is not None and check_proc.poll() is not None:
+                exit_code = check_proc.poll()
                 detail_msg, is_oom = self._extract_llama_startup_error()
-                self.is_oom_failure = is_oom
                 err_msg = f"Процесс llama-server завершился с кодом {exit_code}: {detail_msg}. См. logs/llama_server.log"
                 logger.error(f"[ProcessManager] {err_msg}")
-                self._process = None
-                self._current_running_ngl = None
-                self._current_total_layers = None
-                if hasattr(self, "lm_client") and self.lm_client:
-                    self.lm_client._current_running_ngl = None
-                    self.lm_client._current_total_layers = None
-                self._reset_runtime_context()
-                self._set_server_state(ServerState.ERROR, err_msg)
-                self.last_error = err_msg
-                self.lms_status_changed.emit(False, err_msg)
+                with self._process_lock:
+                    if (
+                        expected_generation is not None
+                        and not self._is_current_llama_launch(check_proc, expected_generation)
+                    ):
+                        return False
+                    self.is_oom_failure = is_oom
+                    self._process = None
+                    self._current_running_ngl = None
+                    self._current_total_layers = None
+                    if hasattr(self, "lm_client") and self.lm_client:
+                        self.lm_client._current_running_ngl = None
+                        self.lm_client._current_total_layers = None
+                    self._reset_runtime_context()
+                    self._set_server_state(ServerState.ERROR, err_msg)
+                    self.last_error = err_msg
+                    self.lms_status_changed.emit(False, err_msg)
                 return False
 
             try:
@@ -1700,7 +1762,7 @@ class ProcessManager(QObject):
     ) -> bool:
         """
         Synchronously launches headless llama-server.exe:
-        - Kills any previous running instance under _process_lock (unless idempotent skip applies)
+        - Serializes launch attempts with _startup_lock and kills any previous running instance
         - Sets state to RESTORING (if is_restore) or STARTING
         - Reads settings from server_config.ini via ServerConfigResolver
         - Resolves binary, model path, CUDA dll dir, and mmproj
@@ -1720,46 +1782,47 @@ class ProcessManager(QObject):
         if self._is_shutdown_requested():
             return False
 
-        with self._process_lock:
-            self.last_error = ""
-            self.is_oom_failure = False
-            self.is_vram_oom_failure = False
-            self.is_host_ram_oom_failure = False
-            self.is_mtp_startup_error = False
-            self.is_custom_server_required = False
-            self.required_server_profile = None
-            self._last_attempted_ngl = None
-            self._last_attempted_mtp = False
-            if force_restart:
-                self._mtp_disabled_fallback_model = None
+        with self._startup_lock:
+            with self._process_lock:
+                self.last_error = ""
+                self.is_oom_failure = False
+                self.is_vram_oom_failure = False
+                self.is_host_ram_oom_failure = False
+                self.is_mtp_startup_error = False
+                self.is_custom_server_required = False
+                self.required_server_profile = None
+                self._last_attempted_ngl = None
+                self._last_attempted_mtp = False
+                if force_restart:
+                    self._mtp_disabled_fallback_model = None
 
-            if (
-                not is_restore
-                and not skip_kv_restore
-                and not force_restart
-                and not getattr(self, "_force_cuda_no_pinned", False)
-                and self._is_same_llama_server_running(
-                    model_identifier=model_identifier,
-                    context_length=context_length,
-                    gpu_layers=gpu_layers,
-                )
-            ):
-                return True
+                if (
+                    not is_restore
+                    and not skip_kv_restore
+                    and not force_restart
+                    and not getattr(self, "_force_cuda_no_pinned", False)
+                    and self._is_same_llama_server_running(
+                        model_identifier=model_identifier,
+                        context_length=context_length,
+                        gpu_layers=gpu_layers,
+                    )
+                ):
+                    return True
 
-            # 1. Grab current running server's ngl for hysteresis before killing
-            was_running = (self._llama_process is not None and self._llama_process.poll() is None)
-            current_running_ngl = None
-            if was_running:
-                val = getattr(self, "_current_running_ngl", None)
-                if isinstance(val, int):
-                    current_running_ngl = val
-                elif hasattr(self, "lm_client") and self.lm_client:
-                    val = getattr(self.lm_client, "_current_running_ngl", None)
+                # 1. Grab current running server's ngl for hysteresis before killing
+                was_running = (self._llama_process is not None and self._llama_process.poll() is None)
+                current_running_ngl = None
+                if was_running:
+                    val = getattr(self, "_current_running_ngl", None)
                     if isinstance(val, int):
                         current_running_ngl = val
-                tot_layers = getattr(self, "_current_total_layers", None)
-                if current_running_ngl is not None and tot_layers is not None and tot_layers > 0:
-                    current_running_ngl = min(int(current_running_ngl), int(tot_layers))
+                    elif hasattr(self, "lm_client") and self.lm_client:
+                        val = getattr(self.lm_client, "_current_running_ngl", None)
+                        if isinstance(val, int):
+                            current_running_ngl = val
+                    tot_layers = getattr(self, "_current_total_layers", None)
+                    if current_running_ngl is not None and tot_layers is not None and tot_layers > 0:
+                        current_running_ngl = min(int(current_running_ngl), int(tot_layers))
 
             # Pre-check: if no model is selected anywhere, stay in STOPPED instead of entering STARTING/ERROR
             pre_target_id = (model_identifier or getattr(self.lm_client, "_last_loaded_model_id", None) or "").strip()
@@ -1791,6 +1854,8 @@ class ProcessManager(QObject):
             self._set_server_state(start_state, start_msg)
             self.lms_status_changed.emit(False, start_msg)
 
+            process_generation: Optional[int] = None
+            llama_proc: Optional[Any] = None
             try:
                 # 3. Load INI config
                 ini_cfg = ServerConfigResolver.load_ini()
@@ -1961,7 +2026,8 @@ class ProcessManager(QObject):
                 elif has_mtp_model and mtp_fallback_disabled:
                     logger.warning(f"[MTP] Для '{Path(model_path).name}' действует fallback без MTP после предыдущего сбоя.")
 
-                self._last_attempted_mtp = mtp_active
+                with self._process_lock:
+                    self._last_attempted_mtp = mtp_active
 
                 # Динамический расчет слоев через LayerBudgeter
                 audit_data: Dict[str, Any] = {}
@@ -2052,15 +2118,17 @@ class ProcessManager(QObject):
 
                     if not can_run:
                         logger.error(f"[ProcessManager] Запуск отменен: {reason}")
-                        self._set_server_state(ServerState.ERROR, reason)
-                        self.last_error = reason
-                        self.lms_status_changed.emit(False, reason)
+                        with self._process_lock:
+                            self.last_error = reason
+                            self._set_server_state(ServerState.ERROR, reason)
+                            self.lms_status_changed.emit(False, reason)
                         return False
 
                     effective_ngl = ngl
                     total_model_layers = audit_data.get("total_layers")
 
-                self._last_attempted_ngl = effective_ngl
+                with self._process_lock:
+                    self._last_attempted_ngl = effective_ngl
 
                 ubatch_size = int(ini_cfg.get("ubatch_size", DEFAULT_LLAMA_UBATCH_SIZE))
                 batch_size = int(ini_cfg.get("batch_size", DEFAULT_LLAMA_BATCH_SIZE))
@@ -2157,6 +2225,7 @@ class ProcessManager(QObject):
 
                 _rotate_if_oversized(log_file_path)
                 self._llama_log_file = open(log_file_path, "a", encoding="utf-8", errors="replace", buffering=1)
+                llama_log_handle = self._llama_log_file
 
                 # 9. Popen with hidden flags
                 startupinfo, flags = _get_win32_hidden_process_flags(create_new_group=True)
@@ -2175,25 +2244,43 @@ class ProcessManager(QObject):
                         ini_cfg.get("parallel_slots", 1),
                         f"on(n={mtp_draft_max})" if mtp_active else "off",
                     )
-                    self._llama_process = subprocess.Popen(
-                        cmd,
-                        cwd=str(server_exe.parent),
-                        env=env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        bufsize=1,
-                        startupinfo=startupinfo,
-                        creationflags=flags
-                    )
+                    with self._process_lock:
+                        if self._server_state != start_state:
+                            logger.info(
+                                "[ProcessManager] Запуск отменён: состояние изменилось на %s.",
+                                self._server_state.value,
+                            )
+                            if self._llama_log_file and not getattr(self._llama_log_file, "closed", True):
+                                try:
+                                    self._llama_log_file.close()
+                                except Exception:
+                                    pass
+                            self._llama_log_file = None
+                            return False
+                        self._llama_process = subprocess.Popen(
+                            cmd,
+                            cwd=str(server_exe.parent),
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            bufsize=1,
+                            startupinfo=startupinfo,
+                            creationflags=flags
+                        )
+                        llama_proc = self._llama_process
                     process_generation = self._register_llama_process(
-                        self._llama_process,
-                        self._llama_log_file,
+                        llama_proc,
+                        llama_log_handle,
                         context_tokens=int(effective_ctx),
                     )
-                    assigned = Win32JobManager.get_instance().assign_process(self._llama_process)
+                    if not self._is_current_llama_launch(llama_proc, process_generation):
+                        return False
+                    assigned = Win32JobManager.get_instance().assign_process(llama_proc)
+                    with self._process_lock:
+                        self._current_running_port = int(port)
                     if assigned:
                         logger.info("[ProcessManager] Процесс llama-server привязан к Windows Job Object (KILL_ON_JOB_CLOSE).")
                     else:
@@ -2250,21 +2337,94 @@ class ProcessManager(QObject):
 
                 threading.Thread(
                     target=_stream_llama_stdout,
-                    args=(self._llama_process, self._llama_log_file, process_generation),
+                    args=(llama_proc, llama_log_handle, process_generation),
                     daemon=True
                 ).start()
 
                 # 11. Polling readiness handshake GET http://{host}:{port}/v1/models (up to 60s)
                 timeout_s = 60.0
                 start_time = time.time()
-                server_ready = self._wait_for_server_ready(host=host, port=port, timeout_s=timeout_s)
+                server_ready = self._wait_for_server_ready(
+                    host=host,
+                    port=port,
+                    timeout_s=timeout_s,
+                    proc=llama_proc,
+                    generation=process_generation,
+                )
 
-                if server_ready:
-                    elapsed = round(time.time() - start_time, 1)
-                    ready_msg = f"Модель {model_path.stem} готова к работе ({elapsed} с)."
-                    logger.info(f"llama-server ready on {host}:{port} in {elapsed}s.")
-                    self._set_server_state(ServerState.READY, ready_msg)
-                    self._safe_emit("lms_status_changed", True, "Сервер LLM запущен.")
+                if not server_ready:
+                    if not self._is_current_llama_launch(llama_proc, process_generation):
+                        return False
+                    if self._server_state != ServerState.ERROR:
+                        err_msg = f"Превышено время ожидания запуска llama-server ({timeout_s} с)."
+                        logger.warning(err_msg)
+                        self._kill_llama_server_instance(preserve_kv_slot=not skip_kv_restore)
+                        with self._process_lock:
+                            if process_generation == self._process_generation:
+                                self._set_server_state(ServerState.ERROR, err_msg)
+                                self._safe_emit("lms_status_changed", False, err_msg)
+                    return False
+
+                # The HTTP port is open, but startup is not committed until runtime
+                # context and KV restoration have finished for the current generation.
+                if (
+                    not self._is_current_llama_launch(llama_proc, process_generation)
+                    or llama_proc.poll() is not None
+                ):
+                    return False
+                self._query_runtime_context_from_props(
+                    host=host,
+                    port=port,
+                    generation=process_generation,
+                    fallback_context_tokens=int(effective_ctx),
+                )
+                if (
+                    not self._is_current_llama_launch(llama_proc, process_generation)
+                    or llama_proc.poll() is not None
+                ):
+                    return False
+
+                # Попытка восстановления сохраненного KV-слота после выгрузки под Forge
+                resolved_p = ServerConfigResolver.resolve_model_path(model_path) or Path(model_path)
+                try:
+                    mtime = os.path.getmtime(resolved_p) if (resolved_p and resolved_p.exists()) else 0.0
+                except OSError:
+                    mtime = 0.0
+                norm_expected_ngl = int(effective_ngl)
+                if total_model_layers and total_model_layers > 0 and norm_expected_ngl >= int(total_model_layers):
+                    norm_expected_ngl = int(total_model_layers)
+
+                expected_meta = {
+                    "model_path": self._normalize_model_path(resolved_p or model_path),
+                    "model_mtime": mtime,
+                    "context_length": int(effective_ctx),
+                    "gpu_layers": norm_expected_ngl,
+                    "kv_cache_type_k": str(ctk),
+                    "kv_cache_type_v": str(ctv),
+                    "flash_attn": str(fa_str),
+                    "mtp_enabled": bool(mtp_active),
+                    "mtp_draft_max": int(mtp_draft_max) if mtp_active else 0,
+                    "session_id": str(self._active_session_id or "").strip(),
+                }
+                if skip_kv_restore:
+                    logger.info("[ProcessManager] Восстановление KV-слота пропущено (skip_kv_restore=True). Кэш очищен.")
+                    self.clear_kv_slot_cache()
+                else:
+                    self._restore_kv_slot_after_start(expected_meta)
+                if (
+                    not self._is_current_llama_launch(llama_proc, process_generation)
+                    or llama_proc.poll() is not None
+                ):
+                    return False
+
+                elapsed = round(time.time() - start_time, 1)
+                ready_msg = f"Модель {model_path.stem} готова к работе ({elapsed} с)."
+                with self._process_lock:
+                    if (
+                        not self._is_current_llama_launch(llama_proc, process_generation)
+                        or llama_proc.poll() is not None
+                    ):
+                        return False
                     self._current_running_ngl = effective_ngl
                     self._current_total_layers = total_model_layers
                     self._current_running_model_path = str(model_path)
@@ -2277,40 +2437,9 @@ class ProcessManager(QObject):
                     self._current_running_mtp_draft_path = str(mtp_draft_path) if (mtp_active and mtp_draft_path) else None
                     self._current_running_port = int(port)
                     self.last_error = None
-                    self._query_runtime_context_from_props(
-                        host=host,
-                        port=port,
-                        generation=process_generation,
-                        fallback_context_tokens=int(effective_ctx),
-                    )
-
-                    # Попытка восстановления сохраненного KV-слота после выгрузки под Forge
-                    resolved_p = ServerConfigResolver.resolve_model_path(model_path) or Path(model_path)
-                    try:
-                        mtime = os.path.getmtime(resolved_p) if (resolved_p and resolved_p.exists()) else 0.0
-                    except OSError:
-                        mtime = 0.0
-                    norm_expected_ngl = int(effective_ngl)
-                    if total_model_layers and total_model_layers > 0 and norm_expected_ngl >= int(total_model_layers):
-                        norm_expected_ngl = int(total_model_layers)
-
-                    expected_meta = {
-                        "model_path": self._normalize_model_path(resolved_p or model_path),
-                        "model_mtime": mtime,
-                        "context_length": int(effective_ctx),
-                        "gpu_layers": norm_expected_ngl,
-                        "kv_cache_type_k": str(ctk),
-                        "kv_cache_type_v": str(ctv),
-                        "flash_attn": str(fa_str),
-                        "mtp_enabled": bool(mtp_active),
-                        "mtp_draft_max": int(mtp_draft_max) if mtp_active else 0,
-                        "session_id": str(self._active_session_id or "").strip(),
-                    }
-                    if skip_kv_restore:
-                        logger.info("[ProcessManager] Восстановление KV-слота пропущено (skip_kv_restore=True). Кэш очищен.")
-                        self.clear_kv_slot_cache()
-                    else:
-                        self._restore_kv_slot_after_start(expected_meta)
+                    logger.info(f"llama-server ready on {host}:{port} in {elapsed}s.")
+                    self._set_server_state(ServerState.READY, ready_msg)
+                    self._safe_emit("lms_status_changed", True, "Сервер LLM запущен.")
                     if hasattr(self, "lm_client") and self.lm_client:
                         self.lm_client._is_model_unloaded = False
                         self.lm_client._last_loaded_model_id = model_path.stem
@@ -2318,20 +2447,21 @@ class ProcessManager(QObject):
                         self.lm_client._current_loaded_ctx_confirmed = True
                         self.lm_client._current_running_ngl = effective_ngl
                         self.lm_client._current_total_layers = total_model_layers
-                    return True
-                else:
-                    if self._server_state != ServerState.ERROR:
-                        err_msg = f"Превышено время ожидания запуска llama-server ({timeout_s} с)."
-                        logger.warning(err_msg)
-                        self._kill_llama_server_instance(preserve_kv_slot=not skip_kv_restore)
-                        self._set_server_state(ServerState.ERROR, err_msg)
-                        self._safe_emit("lms_status_changed", False, err_msg)
-                    return False
+                return True
             except Exception as e:
                 logger.error(f"Error starting llama-server: {e}")
-                self._kill_llama_server_instance(preserve_kv_slot=not skip_kv_restore)
-                self._set_server_state(ServerState.ERROR, str(e))
-                self._safe_emit("lms_status_changed", False, str(e))
+                if (
+                    process_generation is None
+                    or self._is_current_llama_launch(llama_proc, process_generation)
+                ):
+                    self._kill_llama_server_instance(preserve_kv_slot=not skip_kv_restore)
+                    with self._process_lock:
+                        if (
+                            process_generation is None
+                            or process_generation == self._process_generation
+                        ):
+                            self._set_server_state(ServerState.ERROR, str(e))
+                            self._safe_emit("lms_status_changed", False, str(e))
                 return False
 
     def restart_llama_server_async(self):

@@ -190,6 +190,7 @@ class TestMTPPipelineSmoke:
         monkeypatch.setattr(ServerConfigResolver, "resolve_mmproj_for_model", staticmethod(lambda _: None))
         monkeypatch.setattr(ServerConfigResolver, "resolve_mmap_disable_args", staticmethod(lambda *a, **kw: ["--load-mode", "none"]))
         monkeypatch.setattr(ServerConfigResolver, "resolve_mtp_args", staticmethod(lambda *a, **kw: ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]))
+        monkeypatch.setattr(ServerConfigResolver, "resolve_chat_reasoning_args", staticmethod(lambda *a, **kw: []))
 
         hybrid_meta = {
             "total_layers": 32,

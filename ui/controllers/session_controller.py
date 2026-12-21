@@ -312,9 +312,18 @@ class SessionControllerMixin:
             self._sessions_load_generation = getattr(self, "_sessions_load_generation", 0) + 1
         self._turn_bubble = None
         self._current_streaming_widget = None
-        if hasattr(self, "process_manager") and self.process_manager:
+        if not is_initial and hasattr(self, "process_manager") and self.process_manager:
             try:
-                self.process_manager.clear_kv_slot_cache(reason="session_switch")
+                async_clear = getattr(self.process_manager, "clear_kv_slot_cache_async", None)
+                if callable(async_clear):
+                    async_clear(reason="session_switch")
+                else:
+                    threading.Thread(
+                        target=self.process_manager.clear_kv_slot_cache,
+                        kwargs={"reason": "session_switch"},
+                        daemon=True,
+                        name="KVCacheCleanupWorker",
+                    ).start()
             except Exception:
                 pass
         if self.current_session and not is_initial:

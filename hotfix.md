@@ -1,5 +1,75 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: устранение зависания UI при загрузке модели `llama-server` (2026-12-21)
+
+> **Ключевое обновление:** главный поток PyQt6 больше не блокируется на `ProcessManager._process_lock` во время загрузки модели, а `ServerState.READY` публикуется только после завершения post-ready инициализации.
+
+### Что изменилось
+
+#### Сужен захват `_process_lock` (`services/process_manager.py`)
+
+- Запуск сериализуется отдельным `_startup_lock`; `_process_lock` удерживается только для коротких операций с разделяемым состоянием: регистрации процесса и `_process_generation`, обновления `_server_state`, флагов ошибок и ссылки `_llama_process`.
+- `_wait_for_server_ready()`, запрос `/props` и восстановление KV-слота выполняются без удержания `_process_lock`. После каждого I/O-этапа проверяется актуальность `process_generation` и конкретного процесса; при устаревшем поколении состояние не переводится в `READY`.
+- Перед `Popen` под коротким lock проверяется, что запуск не был отменён остановкой или вытеснением.
+
+#### Очистка KV-кэша вынесена из GUI-потока (`services/process_manager.py`, `ui/controllers/session_controller.py`, `ui/controllers/dialog_controller.py`)
+
+- Добавлен `ProcessManager.clear_kv_slot_cache_async()` с фоновым daemon-потоком.
+- При `_create_new_session(..., is_initial=True)` очистка KV-кэша пропускается.
+- Обычное создание сессии и оба GUI-пути сохранения параметров контекста используют асинхронную очистку вместо синхронного захвата `_process_lock` и файлового ввода-вывода.
+
+#### `READY` публикуется после реальной готовности (`services/process_manager.py`)
+
+- После успешного `/v1/models` сервер остаётся в промежуточном состоянии.
+- `ServerState.READY` и `lms_status_changed(True, ...)` испускаются только после завершения `/props`, попытки восстановления KV-слота и повторной проверки актуальности процесса и поколения.
+
+### Тесты
+
+- Новые и изменённые тесты под `pytest-xdist auto`: `12 passed`.
+- Затронутые unit/UI-тесты: `116 passed`.
+- Startup-smoke, MTP, layer budgeter и fault tolerance: `43 passed`.
+- `tests/ui/test_main_window_baseline.py` и `tests/unit/test_lm_studio.py`: `90 passed`.
+- Все проверки проводились с моками и `tmp_path`, без реального запуска `llama-server`.
+
+---
+
+## Патчлог: флаги llama-server, отказ от `<think>`-prefill, сэмплинг DRY/XTC и защита кода в regex (2026-12-21)
+
+> **Ключевое обновление:** запуск `llama-server.exe` получил автодетект и передачу `--jinja` и `--reasoning-format deepseek`, удалён принудительный assistant prefill `<think>\n\n</think>\n\n` из `LMStudioClient`, смягчён дефолтный сэмплинг DRY/XTC в режиме «Ассистент» с устранением хардкода DRY-параметров и исправлена потеря `0.0` у `repetition_penalty`, а фильтрация `<think>`/`</think>` в истории и ответах защищена от вырезания Markdown-блоков кода.
+
+### Что изменилось
+
+#### Флаги запуска `llama-server` (`services/server_config.py`, `services/process_manager.py`)
+
+- Проверена поддержка флагов локальным `llama-server.exe` (`llama.cpp-win-x86_64-nvidia-cuda12-avx2-2.87.0`): бинарник поддерживает `--jinja` и `--reasoning-format` (`none`, `deepseek`, `deepseek-legacy`).
+- Добавлен кэшируемый метод `ServerConfigResolver.resolve_chat_reasoning_args(server_exe, cuda_dir)` по аналогии с `resolve_mtp_args` и `resolve_swa_checkpoint_args`: зондирует `--help`, добавляет `--jinja` и `--reasoning-format deepseek` только при их поддержке бинарником (при недоступности `--help`-пробы возвращает `["--jinja"]`).
+- `ProcessManager.start_llama_server_sync()` добавляет полученные флаги в CLI запуска `llama-server`.
+
+#### Отказ от принудительного `<think>`-prefill (`services/lm_studio.py`)
+
+- Из `LMStudioClient.chat_completion()` удалена автоматическая вставка фейкового сообщения `{"role": "assistant", "content": "<think>\n\n</think>\n\n"}` при `enable_thinking is False` и отсутствии `response_format`.
+- Управление режимом размышлений полностью передано серверу через `--jinja`, `--reasoning-format deepseek` и `chat_template_kwargs: {"enable_thinking": ..., "thinking": ...}`.
+- Обновлены соответствующие ожидания в `tests/unit/test_lm_studio.py`.
+
+#### Сэмплинг DRY / XTC и `repetition_penalty` (`config.py`, `ui/controllers/assistant_flow_controller.py`, `services/lm_studio.py`)
+
+- В `MODE_PROFILES["assistant"]["sampling"]` изменены значения по умолчанию: `dry_multiplier: 0.80 -> 0.20`, `xtc_probability: 0.20 -> 0.00`. Профиль `roleplay` оставлен без изменений.
+- В `AssistantFlowControllerMixin` убран хардкод `dry_base=1.75`, `dry_allowed_length=2`, `dry_penalty_last_n=0`: значения читаются из `eff_sampling`, а дефолты подставляются только при отсутствии ключа или `None`.
+- В `LMStudioClient.chat_completion()` исправлен разбор `rep_val`: оператор `or` заменён на явную проверку `is None`, чтобы `repetition_penalty=0.0` не считалось ложным.
+
+#### Защита Markdown-кода от regex удаления мыслей (`services/context_window_builder.py`, `services/regex_filter.py`)
+
+- В `ContextWindowBuilder.prepare_history_for_llm()` (для `str` и `list`-контента) перед удалением `<think|analyze|thought|reasoning>` добавлено маскирование блоков кода через `TextRegexFilter.mask_markdown_code()` → `TextRegexFilter.strip_thought_blocks(..., mask_code=False)` → `TextRegexFilter.restore_markdown_code()`, чтобы примеры кода в истории не вырезались.
+- Из `TextRegexFilter.mask_markdown_code()` убрано ограничение, отказывавшееся маскировать сниппеты с одиночным `</think>` без открывающего тега — теперь инлайн-код `` `</think>` `` и fenced-блоки с незакрытым `<think>` не вызывают срабатывание `_RE_IMPLICIT_THOUGHT_CLOSE` и не съедают ответ.
+
+### Тесты
+
+- `pytest -q tests/unit/test_lm_studio.py tests/unit/test_markdown_sanitization.py tests/unit/test_thought_stream_parser.py tests/unit/test_per_chat_model_and_thinking.py tests/unit/test_llm_catalog_service.py tests/unit/test_thinking_tokens_and_anti_loop.py tests/ui/test_model_sampling_dialog.py`: `142 passed, 8 warnings`.
+- Прямая проверка на локальном `llama-server.exe`: `ServerConfigResolver.resolve_chat_reasoning_args()` возвращает `['--jinja', '--reasoning-format', 'deepseek']`.
+- Прямая проверка `TextRegexFilter.strip_thought_blocks()` подтвердила сохранение инлайн-кода `` `</think>` `` и fenced-блоков с незакрытым `<think>`.
+
+---
+
 ## Патчлог: «Дела» DSH, потоковый вывод и защита от утечки compaction (2026-12-21)
 
 > **Ключевое обновление:** режим «Инженер» получил штатную per-session панель «Дела» по каноническим `todo/write`-снимкам и детерминированный Fluent-прогресс её выполнения, живой вывод текста и мыслей из loopback-шлюза DSH с attempt-scoped допуском дельт и сверкой с canonical `assistant/message`, а также защиту от попадания служебных compaction-вызовов в ответ, мысли и сохраняемую историю.
