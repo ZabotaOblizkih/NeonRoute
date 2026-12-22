@@ -45,10 +45,8 @@ from qfluentwidgets import (
     PillPushButton,
     ProgressBar,
     StrongBodyLabel,
-    ToolTipFilter,
     ToolTipPosition,
     TransparentToolButton,
-    ToolTip,
     isDarkTheme,
 )
 from qfluentwidgets.components.widgets.flyout import PullUpFlyoutAnimationManager
@@ -65,6 +63,7 @@ from services.telemetry import (
 )
 from services.telemetry_store import TelemetryStore
 from ui.common.tool_icons import get_tool_icon, get_tool_qicon
+from ui.common.tooltip_utils import StatusToolTip, StatusToolTipFilter
 
 logger = logging.getLogger("NeonRoute.BottomStatusBar")
 
@@ -261,27 +260,6 @@ class MetricPillButton(PillPushButton):
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             self.text() or "",
         )
-
-
-class StatusToolTip(ToolTip):
-    """Fluent status-bar tooltip with wrapping and no drop shadow."""
-
-    MAX_TEXT_WIDTH = 360
-
-    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
-        super().__init__(text, parent)
-        if getattr(self, "container", None) is not None:
-            self.container.setGraphicsEffect(None)
-        self.label.setWordWrap(True)
-        self.label.setMaximumWidth(self.MAX_TEXT_WIDTH)
-        self.label.setTextFormat(Qt.TextFormat.PlainText)
-
-
-class StatusToolTipFilter(ToolTipFilter):
-    """Shared Fluent tooltip mechanism for every interactive status-bar item."""
-
-    def _createToolTip(self):  # noqa: N802
-        return StatusToolTip(self.parent().toolTip(), self.parent().window())
 
 
 def _fmt_duration(ms: Optional[float]) -> str:

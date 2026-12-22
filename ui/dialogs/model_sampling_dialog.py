@@ -29,6 +29,7 @@ from qfluentwidgets import (
     SmoothScrollDelegate,
     FluentIcon as FIF,
     IconWidget,
+    ToolTipPosition,
 )
 
 from services.session_manager import get_default_sampling_params
@@ -38,6 +39,7 @@ from ui.common.spinbox_utils import (
     SamplingSpinBox,
     sync_spinbox_lineedit_geometry,
 )
+from ui.common.tooltip_utils import StatusToolTipFilter
 
 logger = logging.getLogger("NeonRoute.ModelSamplingDialog")
 
@@ -389,6 +391,17 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
+        def bind_tooltip(text: str, *widgets: QWidget) -> None:
+            for widget in widgets:
+                widget.setToolTip(text)
+                widget.installEventFilter(
+                    StatusToolTipFilter(
+                        widget,
+                        showDelay=250,
+                        position=ToolTipPosition.TOP,
+                    )
+                )
+
         body_widget = QWidget(self)
         body_widget.setObjectName("SamplingBodyWidget")
         body_layout = QVBoxLayout(body_widget)
@@ -443,9 +456,10 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.btn_autofill.setFixedHeight(32)
         if not self.model_name:
             self.btn_autofill.setEnabled(False)
-            self.btn_autofill.setToolTip("Выберите локальную модель для автонастройки параметров")
+            autofill_tip = "Сначала выберите локальную модель для автонастройки."
         else:
-            self.btn_autofill.setToolTip("Подобрать оптимальные параметры сэмплинга и контекста под модель и режим")
+            autofill_tip = "Автоматически подобрать параметры под выбранную модель и режим."
+        bind_tooltip(autofill_tip, self.btn_autofill)
 
         header_top_row.addLayout(header_box, 1)
         header_top_row.addWidget(self.btn_autofill, 0, Qt.AlignmentFlag.AlignTop)
@@ -492,6 +506,13 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_temp.setSingleStep(5)
         self.slider_temp.setPageStep(10)
         lay_temp.addWidget(self.slider_temp)
+        bind_tooltip(
+            "Насколько разнообразным будет ответ. Меньше — стабильнее и сдержаннее, "
+            "больше — креативнее и неожиданнее.",
+            self.lbl_temp,
+            self.spin_temp,
+            self.slider_temp,
+        )
         scroll_layout.addWidget(card_temp)
 
         # 2. Min-P Card
@@ -518,6 +539,13 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_min_p.setSingleStep(1)
         self.slider_min_p.setPageStep(2)
         lay_min_p.addWidget(self.slider_min_p)
+        bind_tooltip(
+            "Отбрасывает совсем маловероятные продолжения. Чем выше значение, "
+            "тем осторожнее и однообразнее речь; 0 — без фильтра.",
+            self.lbl_min_p,
+            self.spin_min_p,
+            self.slider_min_p,
+        )
         scroll_layout.addWidget(card_min_p)
 
         # 3. Top-P Card
@@ -530,14 +558,15 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         hdr_top_p = QHBoxLayout()
         self.lbl_top_p = QLabel("Ядерная выборка (Top-P):", card_top_p)
         self.lbl_top_p.setProperty("class", "param_label")
-        top_p_tip = "Отсекает длинный хвост маловероятных токенов. 1.00 — выключен (полный охват), 0.90–0.95 — мягкая фильтрация шума."
-        self.lbl_top_p.setToolTip(top_p_tip)
+        top_p_tip = (
+            "Оставляет только достаточно вероятные продолжения. Чем ниже значение, "
+            "тем меньше случайных отступлений; 1.00 — фильтр выключен."
+        )
 
         self.spin_top_p = SamplingDoubleSpinBox(card_top_p)
         self.spin_top_p.setRange(0.10, 1.00)
         self.spin_top_p.setSingleStep(0.01)
         self.spin_top_p.setDecimals(2)
-        self.spin_top_p.setToolTip(top_p_tip)
         hdr_top_p.addWidget(self.lbl_top_p)
         hdr_top_p.addStretch()
         hdr_top_p.addWidget(self.spin_top_p)
@@ -547,8 +576,8 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_top_p.setRange(10, 100)
         self.slider_top_p.setSingleStep(1)
         self.slider_top_p.setPageStep(5)
-        self.slider_top_p.setToolTip(top_p_tip)
         lay_top_p.addWidget(self.slider_top_p)
+        bind_tooltip(top_p_tip, self.lbl_top_p, self.spin_top_p, self.slider_top_p)
         scroll_layout.addWidget(card_top_p)
 
         # 4. Repetition Penalty Card
@@ -575,6 +604,13 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_rep_pen.setSingleStep(1)
         self.slider_rep_pen.setPageStep(5)
         lay_rep.addWidget(self.slider_rep_pen)
+        bind_tooltip(
+            "Заставляет модель реже повторять уже использованные слова. Чем выше значение, "
+            "тем сильнее штраф; слишком большое значение делает речь неестественной.",
+            self.lbl_rep_pen,
+            self.spin_rep_pen,
+            self.slider_rep_pen,
+        )
         scroll_layout.addWidget(card_rep)
 
         # 5. DRY Multiplier Card
@@ -587,14 +623,12 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         hdr_dry = QHBoxLayout()
         self.lbl_dry = QLabel("Штраф шаблонов DRY (Don't Repeat Yourself):", card_dry)
         self.lbl_dry.setProperty("class", "param_label")
-        dry_tip = "Подавляет зацикливание фраз, паразитных оборотов и повторяющихся шаблонов предложений без деградации словарного запаса. 0.0 — выключен."
-        self.lbl_dry.setToolTip(dry_tip)
+        dry_tip = "Не даёт модели зацикливаться на повторяющихся фразах и шаблонах. 0 — выключено."
 
         self.spin_dry = SamplingDoubleSpinBox(card_dry)
         self.spin_dry.setRange(0.00, 1.50)
         self.spin_dry.setSingleStep(0.05)
         self.spin_dry.setDecimals(2)
-        self.spin_dry.setToolTip(dry_tip)
         hdr_dry.addWidget(self.lbl_dry)
         hdr_dry.addStretch()
         hdr_dry.addWidget(self.spin_dry)
@@ -604,8 +638,8 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_dry.setRange(0, 150)
         self.slider_dry.setSingleStep(5)
         self.slider_dry.setPageStep(10)
-        self.slider_dry.setToolTip(dry_tip)
         lay_dry.addWidget(self.slider_dry)
+        bind_tooltip(dry_tip, self.lbl_dry, self.spin_dry, self.slider_dry)
         scroll_layout.addWidget(card_dry)
 
         # 6. XTC Probability Card
@@ -618,14 +652,15 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         hdr_xtc_prob = QHBoxLayout()
         self.lbl_xtc_prob = QLabel("Срез клише XTC (Вероятность):", card_xtc_prob)
         self.lbl_xtc_prob.setProperty("class", "param_label")
-        xtc_prob_tip = "Вероятность исключения самого очевидного шаблонного токена, если он не доминирует абсолютно. 0.00 — выключен, 0.20-0.30 — живая речь."
-        self.lbl_xtc_prob.setToolTip(xtc_prob_tip)
+        xtc_prob_tip = (
+            "Как часто модель пропускает самое очевидное продолжение ради более живого варианта. "
+            "0 — выключено."
+        )
 
         self.spin_xtc_prob = SamplingDoubleSpinBox(card_xtc_prob)
         self.spin_xtc_prob.setRange(0.00, 1.00)
         self.spin_xtc_prob.setSingleStep(0.05)
         self.spin_xtc_prob.setDecimals(2)
-        self.spin_xtc_prob.setToolTip(xtc_prob_tip)
         hdr_xtc_prob.addWidget(self.lbl_xtc_prob)
         hdr_xtc_prob.addStretch()
         hdr_xtc_prob.addWidget(self.spin_xtc_prob)
@@ -635,8 +670,8 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_xtc_prob.setRange(0, 100)
         self.slider_xtc_prob.setSingleStep(5)
         self.slider_xtc_prob.setPageStep(10)
-        self.slider_xtc_prob.setToolTip(xtc_prob_tip)
         lay_xtc_prob.addWidget(self.slider_xtc_prob)
+        bind_tooltip(xtc_prob_tip, self.lbl_xtc_prob, self.spin_xtc_prob, self.slider_xtc_prob)
         scroll_layout.addWidget(card_xtc_prob)
 
         # 7. XTC Threshold Card
@@ -649,14 +684,15 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         hdr_xtc_thresh = QHBoxLayout()
         self.lbl_xtc_thresh = QLabel("Порог уверенности XTC:", card_xtc_thresh)
         self.lbl_xtc_thresh.setProperty("class", "param_label")
-        xtc_thresh_tip = "Порог отсечения: если токен увереннее (1.0 - порог), XTC его сохраняет. Дефолт 0.10 (порог 90%)."
-        self.lbl_xtc_thresh.setToolTip(xtc_thresh_tip)
+        xtc_thresh_tip = (
+            "Насколько уверенной должна быть модель в слове, чтобы XTC его не трогал. "
+            "Чем выше значение, тем больше таких слов."
+        )
 
         self.spin_xtc_thresh = SamplingDoubleSpinBox(card_xtc_thresh)
         self.spin_xtc_thresh.setRange(0.00, 0.50)
         self.spin_xtc_thresh.setSingleStep(0.01)
         self.spin_xtc_thresh.setDecimals(2)
-        self.spin_xtc_thresh.setToolTip(xtc_thresh_tip)
         hdr_xtc_thresh.addWidget(self.lbl_xtc_thresh)
         hdr_xtc_thresh.addStretch()
         hdr_xtc_thresh.addWidget(self.spin_xtc_thresh)
@@ -666,8 +702,13 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_xtc_thresh.setRange(0, 50)
         self.slider_xtc_thresh.setSingleStep(1)
         self.slider_xtc_thresh.setPageStep(5)
-        self.slider_xtc_thresh.setToolTip(xtc_thresh_tip)
         lay_xtc_thresh.addWidget(self.slider_xtc_thresh)
+        bind_tooltip(
+            xtc_thresh_tip,
+            self.lbl_xtc_thresh,
+            self.spin_xtc_thresh,
+            self.slider_xtc_thresh,
+        )
         scroll_layout.addWidget(card_xtc_thresh)
 
         # 8. Max Tokens Card
@@ -693,6 +734,13 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_max_tokens.setSingleStep(64)
         self.slider_max_tokens.setPageStep(256)
         lay_tokens.addWidget(self.slider_max_tokens)
+        bind_tooltip(
+            "Максимальная длина одного ответа. Чем больше значение, тем длиннее может быть ответ "
+            "и тем дольше идёт генерация.",
+            self.lbl_tok,
+            self.spin_max_tokens,
+            self.slider_max_tokens,
+        )
         scroll_layout.addWidget(card_tokens)
 
         # 9. Context Length Card (Adaptive + Manual Override)
@@ -710,8 +758,11 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
 
         self.btn_ctx_auto = PushButton("Авто", card_ctx)
         self.btn_ctx_auto.setObjectName("btn_ctx_auto")
-        self.btn_ctx_auto.setToolTip("Сбросить на автоматически подобранный контекст под вашу GPU/RAM")
         self.btn_ctx_auto.setFixedHeight(28)
+        bind_tooltip(
+            "Вернуть автоматический размер контекста, подобранный под вашу видеокарту и память.",
+            self.btn_ctx_auto,
+        )
 
         self.spin_ctx = SamplingSpinBox(card_ctx)
         self.spin_ctx.setRange(4096, max(4096, self._max_ctx_limit))
@@ -727,6 +778,13 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.slider_ctx.setSingleStep(512)
         self.slider_ctx.setPageStep(2048)
         lay_ctx.addWidget(self.slider_ctx)
+        bind_tooltip(
+            "Сколько последних сообщений и текста модель помнит при ответе. Чем больше контекст, "
+            "тем больше диалога она учитывает, но тем больше памяти требуется.",
+            self.lbl_ctx,
+            self.spin_ctx,
+            self.slider_ctx,
+        )
 
         self.lbl_ctx_forecast = QLabel("", card_ctx)
         self.lbl_ctx_forecast.setObjectName("lbl_ctx_forecast")
@@ -746,17 +804,20 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self.btn_reset = PushButton(FIF.SYNC, "Сбросить по умолчанию", body_widget)
         self.btn_reset.setObjectName("btn_reset")
         self.btn_reset.clicked.connect(self._reset_defaults)
+        bind_tooltip("Вернуть значения по умолчанию для этого режима.", self.btn_reset)
         btn_box.addWidget(self.btn_reset)
 
         btn_box.addStretch()
 
         self.btn_cancel = PushButton("Отмена", body_widget)
         self.btn_cancel.clicked.connect(self.reject)
+        bind_tooltip("Закрыть окно без сохранения изменений.", self.btn_cancel)
         btn_box.addWidget(self.btn_cancel)
 
         self.btn_save = PrimaryPushButton("Сохранить", body_widget)
         self.btn_save.setObjectName("btn_save")
         self.btn_save.clicked.connect(self.accept)
+        bind_tooltip("Сохранить выбранные параметры.", self.btn_save)
         btn_box.addWidget(self.btn_save)
 
         body_layout.addLayout(btn_box)
@@ -799,7 +860,10 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
             self.slider_dry.setEnabled(False)
             self.lbl_dry.setText("Штраф шаблонов DRY: 🔒 0.00 (Режим «⚡ Инженер»)")
             self.lbl_dry.setStyleSheet("color: #00F0FF; font-weight: bold;")
-            dry_eng_tip = "В режиме «⚡ Инженер» сэмплер DRY зафиксирован на 0.00 (выключен) во избежание поломки повторяющихся синтаксических конструкций кода."
+            dry_eng_tip = (
+                "В режиме «Инженер» DRY выключен, чтобы не искажать повторы "
+                "и точные команды в коде."
+            )
             self.spin_dry.setToolTip(dry_eng_tip)
             self.slider_dry.setToolTip(dry_eng_tip)
             self.lbl_dry.setToolTip(dry_eng_tip)
@@ -810,7 +874,10 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
             self.slider_xtc_prob.setEnabled(False)
             self.lbl_xtc_prob.setText("Срез клише XTC: 🔒 0.00 (Режим «⚡ Инженер»)")
             self.lbl_xtc_prob.setStyleSheet("color: #00F0FF; font-weight: bold;")
-            xtc_eng_tip = "В режиме «⚡ Инженер» сэмплер XTC зафиксирован на 0.00 (выключен) во избежание искажения синтаксиса и точных ключевых слов кода."
+            xtc_eng_tip = (
+                "В режиме «Инженер» XTC выключен, чтобы не менять самые вероятные "
+                "слова в коде и командах."
+            )
             self.spin_xtc_prob.setToolTip(xtc_eng_tip)
             self.slider_xtc_prob.setToolTip(xtc_eng_tip)
             self.lbl_xtc_prob.setToolTip(xtc_eng_tip)
@@ -836,7 +903,10 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
         self._on_max_tokens_spin_changed(init_max_tokens)
 
         if getattr(self, "_is_cloud_model", False):
-            cloud_tip = "Параметр специфичен для локального llama-server и игнорируется при отправке в облачный OpenAI API."
+            cloud_tip = (
+                "Параметр действует только для локальной модели. "
+                "Облачный API его не использует."
+            )
             for spin_w, slider_w, lbl_w, base_lbl in (
                 (self.spin_min_p, self.slider_min_p, self.lbl_min_p, "Min-P Sampling:"),
                 (self.spin_rep_pen, self.slider_rep_pen, self.lbl_rep_pen, "Штраф повторов (Repetition Penalty):"),
@@ -853,7 +923,7 @@ class ModelSamplingDialog(IsolatedFramelessDialog):
                 lbl_w.setToolTip(cloud_tip)
             if hasattr(self, "btn_autofill"):
                 self.btn_autofill.setEnabled(False)
-                self.btn_autofill.setToolTip("Автонастройка VRAM недоступна для облачной модели API")
+                self.btn_autofill.setToolTip("Для облачной модели автонастройка недоступна.")
 
         # Инициализация контекста: для сессии — из current_params["context_length"], для глобальных — из model_context_overrides
         init_override = None

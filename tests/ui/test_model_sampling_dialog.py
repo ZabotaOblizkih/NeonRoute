@@ -13,6 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtCore import Qt, QPoint
 from PyQt6.QtGui import QPixmap, QColor, QKeyEvent
 from PyQt6.QtWidgets import QApplication
+from qfluentwidgets import ToolTipPosition
 
 from ui.dialogs.model_sampling_dialog import (
     ModelSamplingDialog,
@@ -20,6 +21,7 @@ from ui.dialogs.model_sampling_dialog import (
     SamplingDoubleSpinBox,
     SamplingSpinBox,
 )
+from ui.common.tooltip_utils import StatusToolTip, StatusToolTipFilter
 
 
 @pytest.fixture(scope="session")
@@ -647,3 +649,116 @@ def test_model_sampling_dialog_global_reset_preserves_default_sampling_mode(qapp
     assert abs(dlg.spin_dry.value() - 0.25) < 0.001
     assert dlg.spin_max_tokens.value() == 2048
     dlg.deleteLater()
+
+
+def _sampling_tooltip_groups(dlg):
+    return {
+        "temperature": (dlg.lbl_temp, dlg.spin_temp, dlg.slider_temp),
+        "min_p": (dlg.lbl_min_p, dlg.spin_min_p, dlg.slider_min_p),
+        "top_p": (dlg.lbl_top_p, dlg.spin_top_p, dlg.slider_top_p),
+        "repeat_penalty": (dlg.lbl_rep_pen, dlg.spin_rep_pen, dlg.slider_rep_pen),
+        "dry": (dlg.lbl_dry, dlg.spin_dry, dlg.slider_dry),
+        "xtc_probability": (dlg.lbl_xtc_prob, dlg.spin_xtc_prob, dlg.slider_xtc_prob),
+        "xtc_threshold": (dlg.lbl_xtc_thresh, dlg.spin_xtc_thresh, dlg.slider_xtc_thresh),
+        "max_tokens": (dlg.lbl_tok, dlg.spin_max_tokens, dlg.slider_max_tokens),
+        "context_length": (dlg.lbl_ctx, dlg.spin_ctx, dlg.slider_ctx),
+    }
+
+
+def _filters_owned_by(widget):
+    return [
+        event_filter
+        for event_filter in widget.findChildren(StatusToolTipFilter)
+        if event_filter.parent() is widget
+    ]
+
+
+def test_model_sampling_dialog_all_settings_have_fluent_help(qapp, sample_params):
+    """У каждой настройки одна понятная подсказка и один общий Fluent-фильтр на элемент."""
+    dlg = ModelSamplingDialog(
+        current_params=sample_params,
+        mode="assistant",
+        is_engineer_mode=False,
+        is_global_defaults=False,
+    )
+    try:
+        for name, widgets in _sampling_tooltip_groups(dlg).items():
+            texts = {widget.toolTip() for widget in widgets}
+            assert len(texts) == 1, f"{name}: подпись, поле и ползунок должны иметь общий текст"
+            text = next(iter(texts))
+            assert text.strip(), f"{name}: пустая подсказка"
+            for widget in widgets:
+                filters = _filters_owned_by(widget)
+                assert len(filters) == 1, f"{name}: ожидался один Fluent-фильтр"
+                assert filters[0].position == ToolTipPosition.TOP
+                assert filters[0]._tooltipDelay == 250
+
+        for name, button in {
+            "autofill": dlg.btn_autofill,
+            "ctx_auto": dlg.btn_ctx_auto,
+            "reset": dlg.btn_reset,
+            "cancel": dlg.btn_cancel,
+            "save": dlg.btn_save,
+        }.items():
+            assert button.toolTip().strip(), f"{name}: пустая подсказка кнопки"
+            assert len(_filters_owned_by(button)) == 1, f"{name}: ожидался один Fluent-фильтр"
+    finally:
+        dlg.deleteLater()
+
+
+def test_model_sampling_dialog_tooltip_uses_flat_fluent_style(qapp, sample_params):
+    """Подсказка диалога — тот же StatusToolTip, что и в статус-баре."""
+    dlg = ModelSamplingDialog(
+        current_params=sample_params,
+        mode="assistant",
+        is_engineer_mode=False,
+        is_global_defaults=False,
+    )
+    try:
+        event_filter = _filters_owned_by(dlg.lbl_top_p)[0]
+        tooltip = event_filter._createToolTip()
+        try:
+            assert isinstance(tooltip, StatusToolTip)
+            assert tooltip.label.text() == dlg.lbl_top_p.toolTip()
+            assert tooltip.label.wordWrap() is True
+            assert tooltip.label.maximumWidth() == StatusToolTip.MAX_TEXT_WIDTH
+            assert tooltip.label.textFormat() == Qt.TextFormat.PlainText
+            assert tooltip.container.graphicsEffect() is None
+            style = tooltip.styleSheet().lower()
+            assert "tooltip>#container" in style
+            assert "#00f0ff" not in style
+        finally:
+            tooltip.close()
+            tooltip.deleteLater()
+    finally:
+        dlg.deleteLater()
+
+
+def test_model_sampling_dialog_engineer_tooltips_explain_locks(qapp, sample_params):
+    """В режиме Инженера подсказки объясняют блокировку простыми словами и не дублируют фильтры."""
+    dlg = ModelSamplingDialog(
+        current_params=sample_params,
+        mode="engineer",
+        is_engineer_mode=True,
+        is_global_defaults=False,
+    )
+    try:
+        for widgets in (
+            (dlg.lbl_dry, dlg.spin_dry, dlg.slider_dry),
+            (dlg.lbl_xtc_prob, dlg.spin_xtc_prob, dlg.slider_xtc_prob),
+        ):
+            texts = {widget.toolTip() for widget in widgets}
+            assert len(texts) == 1
+            text = next(iter(texts))
+            assert "Инженер" in text
+            assert "выключен" in text
+            assert "коде" in text
+            for widget in widgets:
+                assert len(_filters_owned_by(widget)) == 1
+
+        assert dlg.lbl_dry.isEnabled() is True
+        assert dlg.lbl_xtc_prob.isEnabled() is True
+        assert dlg.spin_dry.isEnabled() is False
+        assert dlg.spin_xtc_prob.isEnabled() is False
+    finally:
+        dlg.deleteLater()
