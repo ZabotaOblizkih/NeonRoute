@@ -119,6 +119,16 @@ def _apply_airgap_paths(temp_root: Path) -> None:
             mdb.memory_db.db_path = mapping["MEMORY_DB_PATH"]
 
 
+def _reset_engineer_workspace_setting() -> None:
+    """Не даём выбранной в одном тесте папке протечь в следующие тесты."""
+    from services.engineer_workspace import EngineerWorkspace
+    from utils.config_manager import ConfigManager
+
+    cfg = ConfigManager.load_config()
+    if cfg.get(EngineerWorkspace.CONFIG_KEY):
+        ConfigManager.update_setting(EngineerWorkspace.CONFIG_KEY, "")
+
+
 import sys
 _apply_airgap_paths(_AIRGAP_TEMP_ROOT)
 
@@ -249,6 +259,7 @@ def check_sandbox_state_leak(request):
     from services.sandbox_manager import SandboxManager
     SandboxManager._workspace_dir_override = _AIRGAP_TEMP_ROOT / "workspace"
     SandboxManager.set_active_session_id(None)
+    _reset_engineer_workspace_setting()
     is_xdist_worker = bool(os.environ.get("PYTEST_XDIST_WORKER"))
     before_prod_files = _snapshot_prod_history() if not is_xdist_worker else set()
 
@@ -279,6 +290,7 @@ def check_sandbox_state_leak(request):
         pytest.fail(
             f"УТЕЧКА СОСТОЯНИЯ: Тест '{request.node.name}' оставил незакрытую сессию '{active_sid}'!"
         )
+    _reset_engineer_workspace_setting()
 
     if not is_xdist_worker:
         after_prod_files = _snapshot_prod_history()

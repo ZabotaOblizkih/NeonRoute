@@ -16,6 +16,7 @@ from qfluentwidgets import (
     SimpleCardWidget, BodyLabel, StrongBodyLabel, InfoBadge, MessageBoxBase, LineEdit,
     RoundMenu, Action, isDarkTheme, SmoothScrollDelegate
 )
+from services.engineer_workspace import EngineerWorkspace, EngineerWorkspaceError
 from services.sandbox_manager import SandboxManager
 from ui.common.tool_icons import get_tool_qicon
 
@@ -377,6 +378,7 @@ class WorkspaceInspectorWidget(CardWidget):
     sig_stream_chunk = pyqtSignal(str)             # code_token
     sig_stream_finished = pyqtSignal(str, str)     # filename, final_code
     rename_session_requested = pyqtSignal(str)
+    workspace_change_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -398,9 +400,13 @@ class WorkspaceInspectorWidget(CardWidget):
         self.btn_refresh = TransparentToolButton(FluentIcon.SYNC, self)
         self.btn_refresh.setToolTip("Обновить файлы вручную")
         self.btn_refresh.clicked.connect(self.refresh_files)
+        self.btn_change_workspace = TransparentToolButton(FluentIcon.FOLDER_ADD, self)
+        self.btn_change_workspace.setAccessibleName("Выбрать рабочую папку")
+        self.btn_change_workspace.clicked.connect(self.workspace_change_requested.emit)
 
         header_layout.addWidget(self.title_btn)
         header_layout.addStretch(1)
+        header_layout.addWidget(self.btn_change_workspace)
         header_layout.addWidget(self.btn_refresh)
         main_layout.addLayout(header_layout)
 
@@ -476,12 +482,31 @@ class WorkspaceInspectorWidget(CardWidget):
         self._watcher.directoryChanged.connect(lambda _: self._debounce_timer.start())
         self._watcher.fileChanged.connect(lambda _: self._debounce_timer.start())
         self._init_watcher()
+        self._refresh_workspace_hint()
+
+    def _workspace_dir(self, create: bool = False) -> Optional[Path]:
+        """Текущая общая рабочая папка инженера либо None, если она недоступна."""
+        try:
+            return EngineerWorkspace.get_workspace_dir(create=create)
+        except EngineerWorkspaceError as exc:
+            logger.warning("[WorkspaceInspector] %s", exc)
+            return None
+
+    def _refresh_workspace_hint(self) -> None:
+        try:
+            current = EngineerWorkspace.get_workspace_dir(create=False)
+            hint = f"Выбрать рабочую папку\nСейчас: {current}"
+        except EngineerWorkspaceError as exc:
+            hint = f"Выбрать рабочую папку\n{exc}"
+        self.btn_change_workspace.setToolTip(hint)
+        self.btn_change_workspace.setAccessibleDescription(hint)
 
     def open_workspace_folder(self):
         """Открывает папку текущей песочницы в Проводнике Windows."""
         try:
-            ws_dir = SandboxManager.get_workspace_dir()
-            ws_dir.mkdir(parents=True, exist_ok=True)
+            ws_dir = self._workspace_dir(create=True)
+            if ws_dir is None:
+                return
             import os
             os.startfile(str(ws_dir))
         except Exception as e:
@@ -512,22 +537,53 @@ class WorkspaceInspectorWidget(CardWidget):
     def current_file_path(self, path: Optional[Path]):
         self.active_file_path = path
 
-    def _init_watcher(self):
+    def _init_watcher(self, reset: bool = False):
         """Регистрирует директорию песочницы в наблюдателе (без насильного mkdir)."""
-        ws_dir = SandboxManager.get_workspace_dir(create=False)
-        if not ws_dir.exists():
+        watched = set(self._watcher.directories())
+        if reset:
+            for watched_path in watched:
+                try:
+                    self._watcher.removePath(watched_path)
+                except Exception:
+                    pass
+            watched = set()
+
+        ws_dir = self._workspace_dir(create=False)
+        if ws_dir is None or not ws_dir.exists():
             return
 
-        watched = set(self._watcher.directories())
         ws_str = str(ws_dir.resolve())
         if ws_str not in watched:
-            self._watcher.addPath(ws_str)
+            try:
+                self._watcher.addPath(ws_str)
+            except Exception:
+                pass
+
+    def reset_for_workspace_change(self) -> None:
+        """Показать новую рабочую папку, не оставляя файлов и путей прошлой."""
+        self._debounce_timer.stop()
+        self._init_watcher(reset=True)
+        self._known_files.clear()
+        self.active_file_path = None
+        self.is_dirty = False
+        self.editor.blockSignals(True)
+        self.editor.clear()
+        self.editor.blockSignals(False)
+        self.file_name_lbl.setText("Файл не выбран")
+        self.file_name_lbl.setTextColor(QColor(55, 55, 55), QColor(215, 215, 215))
+        self.file_icon.setIcon(FIF.DOCUMENT)
+        self.file_tree.clear()
+        self.verification_panel.reset_status()
+        self._refresh_workspace_hint()
+        self.refresh_files()
 
     def refresh_files(self):
         """Сканирует workspace, обновляет дерево и автоматически открывает новые файлы."""
         self._init_watcher()
-        ws_dir = SandboxManager.get_workspace_dir()
-        if not ws_dir.exists():
+        ws_dir = self._workspace_dir(create=False)
+        if ws_dir is None or not ws_dir.exists():
+            self.file_tree.clear()
+            self._known_files.clear()
             return
 
         ignored = {".git", "__pycache__", ".pytest_cache", ".neonroute_last_failure.json"}
@@ -542,6 +598,13 @@ class WorkspaceInspectorWidget(CardWidget):
             if r_str not in self._watcher.directories():
                 try:
                     self._watcher.addPath(r_str)
+                except Exception:
+                    pass
+        # Убираем из наблюдения папки, которых уже нет.
+        for watched_dir in list(self._watcher.directories()):
+            if not Path(watched_dir).exists():
+                try:
+                    self._watcher.removePath(watched_dir)
                 except Exception:
                     pass
 
@@ -636,7 +699,9 @@ class WorkspaceInspectorWidget(CardWidget):
         # 3. Скопировать относительный путь (workspace/...)
         if file_path:
             try:
-                ws_dir = SandboxManager.get_workspace_dir()
+                ws_dir = self._workspace_dir(create=False)
+                if ws_dir is None:
+                    raise EngineerWorkspaceError("Рабочая папка недоступна")
                 rel_path = str(file_path.relative_to(ws_dir)).replace("\\", "/")
                 act_copy_rel = Action(FIF.DOCUMENT, "Копировать относительный путь", self)
                 act_copy_rel.triggered.connect(lambda: QApplication.clipboard().setText(rel_path))
@@ -663,7 +728,9 @@ class WorkspaceInspectorWidget(CardWidget):
         menu.addAction(act_copy)
 
         try:
-            ws_dir = SandboxManager.get_workspace_dir()
+            ws_dir = self._workspace_dir(create=False)
+            if ws_dir is None:
+                raise EngineerWorkspaceError("Рабочая папка недоступна")
             rel_path = str(self.active_file_path.relative_to(ws_dir)).replace("\\", "/")
             act_copy_rel = Action(FIF.DOCUMENT, "Копировать относительный путь", self)
             act_copy_rel.triggered.connect(lambda: QApplication.clipboard().setText(rel_path))
@@ -721,8 +788,10 @@ class WorkspaceInspectorWidget(CardWidget):
             return
 
         new_code = self.editor.toPlainText()
+        ws_dir = self._workspace_dir(create=False)
+        if ws_dir is None:
+            return
         self.active_file_path.write_text(new_code, encoding="utf-8")
-        ws_dir = SandboxManager.get_workspace_dir()
         filename = self.active_file_path.name
 
         line_ranges = SandboxManager.get_changed_line_ranges(ws_dir, filename)
@@ -749,7 +818,10 @@ class WorkspaceInspectorWidget(CardWidget):
         if self.is_dirty:
             self.save_manual_edits()
         self.mark_running(f"Тестирование {self.active_file_path.name}...")
-        ws_dir = SandboxManager.get_workspace_dir()
+        ws_dir = self._workspace_dir(create=False)
+        if ws_dir is None:
+            self.show_error(self.active_file_path.name, None, "Рабочая папка недоступна")
+            return
         success, err_type, err_msg, err_line = SandboxManager.verify_single_file(ws_dir, self.active_file_path.name)
         if success:
             self.mark_success()
@@ -774,12 +846,13 @@ class WorkspaceInspectorWidget(CardWidget):
         self.editor.blockSignals(False)
         self.is_dirty = False
 
-    def show_error(self, filename: str, line_num: int, error_msg: str, err_type: str = "Runtime / Syntax"):
+    def show_error(self, filename: str, line_num: Optional[int], error_msg: str, err_type: str = "Runtime / Syntax"):
         if filename:
-            ws_dir = SandboxManager.get_workspace_dir()
-            target = ws_dir / filename
-            if target.is_file() and (not self.active_file_path or self.active_file_path.name != filename):
-                self.open_file(target)
+            ws_dir = self._workspace_dir(create=False)
+            if ws_dir is not None:
+                target = ws_dir / filename
+                if target.is_file() and (not self.active_file_path or self.active_file_path.name != filename):
+                    self.open_file(target)
         if hasattr(self, "verification_panel"):
             self.verification_panel.set_error(err_type, error_msg, line=line_num)
         if hasattr(self, "editor"):

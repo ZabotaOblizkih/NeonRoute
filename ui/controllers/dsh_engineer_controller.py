@@ -81,7 +81,6 @@ class DshEngineerControllerMixin:
         self._dsh_tool_event_normalizer = DshToolEventNormalizer()
         self._dsh_active_turn: Optional[int] = None
         self._dsh_closed_turn: Optional[int] = None
-        self._dsh_workspace_dir: Optional[Path] = None
         self._dsh_ignore_events: bool = False
         self._dsh_turn_stats: Dict[str, int] = {"reasoning_blocks": 0, "text_blocks": 0, "tool_call_blocks": 0}
         self._dsh_live_text_keys: set[tuple[int, int]] = set()
@@ -132,14 +131,16 @@ class DshEngineerControllerMixin:
         session_id = str(current.get("id"))
 
         try:
-            from services.sandbox_manager import SandboxManager
+            from services.engineer_workspace import EngineerWorkspace
 
-            SandboxManager.set_active_session_id(session_id)
-            workspace = SandboxManager.get_workspace_dir(create=True)
+            workspace = EngineerWorkspace.get_workspace_dir(create=True)
             workspace_path = Path(workspace)
             try:
                 from services.git_sandbox import GitSandboxManager
-                GitSandboxManager.init_repo(workspace)
+                # В произвольной выбранной папке не создаём скрытый Git-репозиторий
+                # молча. Существующий репозиторий используем как есть.
+                if EngineerWorkspace.is_default() or (workspace_path / ".git").exists():
+                    GitSandboxManager.init_repo(workspace)
             except Exception as git_exc:
                 logger.warning(f"[DSH-Controller] Не удалось инициализировать Git в песочнице {workspace}: {git_exc}")
         except Exception as exc:
@@ -150,7 +151,6 @@ class DshEngineerControllerMixin:
         self._dsh_session_id = session_id
         self._dsh_worker_owner_session_id = session_id
         self._dsh_session_snapshot = dict(current)
-        self._dsh_workspace_dir = workspace_path
         # До старта нового worker-потока активный DSH-ID сбрасывается:
         # запоздавшие события прошлой DSH-сессии не должны попасть в новый UI-ход.
         self._dsh_active_session_id = None
@@ -182,6 +182,94 @@ class DshEngineerControllerMixin:
         self._dsh_worker_thread = worker
         worker.start()
         return True
+
+    def _on_engineer_workspace_change_requested(self) -> None:
+        """Выбрать другую рабочую папку для всего инженерного режима."""
+        self._ensure_dsh_state()
+        from services.engineer_workspace import EngineerWorkspace, EngineerWorkspaceError
+        from PyQt6.QtWidgets import QDialog, QFileDialog
+        from ui.common.isolated_frameless_dialog import ConfirmDialog
+        from ui.common.toast_helper import toast_warning
+
+        worker = getattr(self, "_dsh_worker_thread", None)
+        if getattr(self, "_dsh_busy", False) or (worker is not None and worker.is_alive()):
+            self._dsh_notify_workspace_change("Дождитесь завершения текущей задачи инженера.")
+            return
+
+        inspector = getattr(self, "_workspace_inspector", None)
+        if inspector is not None and getattr(inspector, "is_dirty", False):
+            dialog = ConfirmDialog(
+                "Несохранённые изменения",
+                "В редакторе есть несохранённые изменения. Сохранить их перед сменой рабочей папки?",
+                self,
+                yes_text="Сохранить",
+                cancel_text="Отмена",
+                discard_text="Не сохранять",
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            if dialog.choice == "save" or dialog.choice == "yes":
+                inspector.save_manual_edits()
+                if getattr(inspector, "is_dirty", False):
+                    return
+
+        try:
+            current = EngineerWorkspace.get_workspace_dir(create=True)
+        except EngineerWorkspaceError:
+            current = EngineerWorkspace.default_dir()
+
+        selected = QFileDialog.getExistingDirectory(
+            self,
+            "Выберите рабочую папку инженера",
+            str(current),
+        )
+        if not selected:
+            return
+
+        try:
+            new_workspace = EngineerWorkspace.validate_candidate(selected)
+            if new_workspace == current.resolve():
+                self._dsh_notify_workspace_change(f"Рабочая папка не изменилась: {new_workspace}")
+                return
+            # Меняем папку только при остановленном агенте. Иначе его процесс
+            # продолжит писать в старую директорию после переключения.
+            self._stop_dsh_engineer_runtime(synchronous=True)
+            EngineerWorkspace.set_workspace_dir(new_workspace)
+        except EngineerWorkspaceError as exc:
+            toast_warning(self, "Не удалось выбрать рабочую папку", str(exc))
+            return
+        except Exception as exc:
+            logger.error("[DSH-Controller] Не удалось сменить рабочую папку: %s", exc, exc_info=True)
+            toast_warning(
+                self,
+                "Не удалось выбрать рабочую папку",
+                f"Папка не изменена: {exc}",
+            )
+            return
+
+        # DSH-сессия привязана к прежней директории. Следующий запрос должен
+        # получить новый контекст DSH, но история диалога NeonRoute сохраняется.
+        self._dsh_runtime_session_id = None
+        self._dsh_active_session_id = None
+        self._dsh_started_sessions.clear()
+        if inspector is not None:
+            reset_view = getattr(inspector, "reset_for_workspace_change", None)
+            if callable(reset_view):
+                reset_view()
+            else:
+                inspector.refresh_files()
+        update_mode_ui = getattr(self, "_update_mode_ui", None)
+        if callable(update_mode_ui):
+            update_mode_ui()
+        self._dsh_notify_workspace_change(f"Рабочая папка изменена: {new_workspace}")
+
+    def _dsh_notify_workspace_change(self, message: str) -> None:
+        try:
+            status_bar = self.statusBar() if hasattr(self, "statusBar") else None
+            if status_bar is not None:
+                status_bar.showMessage(message, 5000)
+        except Exception:
+            logger.debug("[DSH-Controller] Не удалось показать сообщение о рабочей папке.")
 
     @staticmethod
     def _dsh_compose_prompt(
@@ -1443,16 +1531,10 @@ class DshEngineerControllerMixin:
             pass
 
     def _dsh_tool_workspace_dir(self) -> Optional[Path]:
-        workspace = getattr(self, "_dsh_workspace_dir", None)
-        if workspace:
-            try:
-                return Path(workspace)
-            except Exception:
-                return None
         try:
-            from services.sandbox_manager import SandboxManager
+            from services.engineer_workspace import EngineerWorkspace
 
-            return Path(SandboxManager.get_workspace_dir())
+            return Path(EngineerWorkspace.get_workspace_dir(create=False))
         except Exception:
             return None
 

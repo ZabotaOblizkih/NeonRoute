@@ -317,9 +317,9 @@ class DshAgentRuntime:
         initialize_timeout: float = 120.0,
     ) -> None:
         if workspace is None:
-            from services.sandbox_manager import SandboxManager
+            from services.engineer_workspace import EngineerWorkspace
 
-            workspace = SandboxManager.get_workspace_dir()
+            workspace = EngineerWorkspace.get_workspace_dir(create=False)
         self._workspace = Path(workspace).resolve()
         if dsh_home is None:
             from config import BASE_DIR

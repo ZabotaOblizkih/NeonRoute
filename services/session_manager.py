@@ -1271,7 +1271,7 @@ class SessionManager:
         import shutil
         import stat
         import gc
-        from config import WORKSPACE_DIR, OUTPUTS_DIR, AUDIO_DIR
+        from config import OUTPUTS_DIR, AUDIO_DIR
         from services.sandbox_manager import SandboxManager
 
         sid = str(session_id).strip() if session_id else ""
@@ -1374,15 +1374,6 @@ class SessionManager:
                 success = True
             except Exception as e:
                 logger.warning(f"[Cleanup] Ошибка удаления папки медиа {session_dir}: {e}")
-
-        project_dir = (WORKSPACE_DIR / "projects" / sid).resolve()
-        if project_dir.exists() and project_dir.is_dir() and project_dir.parent == (WORKSPACE_DIR / "projects").resolve():
-            try:
-                shutil.rmtree(project_dir, onerror=_force_remove_readonly)
-                success = True
-                logger.info(f"[Cleanup] Удалена рабочая папка проекта инженера: {project_dir}")
-            except Exception as e:
-                logger.warning(f"[Cleanup] Ошибка удаления рабочей папки проекта {project_dir}: {e}")
 
         sess_avatars_dir = CHARACTERS_DIR / "session_avatars"
         if sess_avatars_dir.exists():

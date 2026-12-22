@@ -34,7 +34,7 @@ from qfluentwidgets import FluentTitleBar
 from config import (
     APP_NAME, DEFAULT_LM_STUDIO_URL,
     DEFAULT_FORGE_URL, DEFAULT_TTS_URL,
-    WORKSPACE_DIR, VRAM_MONITOR_INTERVAL_MS
+    VRAM_MONITOR_INTERVAL_MS
 )
 from services.task_queue import TaskQueueWorker, InferenceTask
 from services.lm_studio import LMStudioClient
@@ -1112,6 +1112,11 @@ class MainWindow(
         sidebar_w = 270
 
         if is_engineer:
+            try:
+                from services.engineer_workspace import EngineerWorkspace
+                EngineerWorkspace.get_workspace_dir(create=True)
+            except Exception:
+                pass
             self.workspace_inspector.setVisible(True)
             if hasattr(self.workspace_inspector, "refresh_files"):
                 self.workspace_inspector.refresh_files()
@@ -1205,6 +1210,9 @@ class MainWindow(
         inspector = WorkspaceInspectorWidget(self)
         inspector.setVisible(False)
         inspector.rename_session_requested.connect(self._on_rename_session_requested)
+        inspector.workspace_change_requested.connect(
+            self._on_engineer_workspace_change_requested
+        )
         if hasattr(self, "main_splitter") and self.main_splitter is not None:
             self.main_splitter.addWidget(inspector)
             self.main_splitter.setStretchFactor(2, 0)
@@ -1241,9 +1249,12 @@ class MainWindow(
         if is_eng:
             if hasattr(self, "btn_forge_toggle"):
                 self.btn_forge_toggle.setVisible(False)
-            from services.sandbox_manager import SandboxManager
-            workspace_path = SandboxManager.get_workspace_dir() if hasattr(SandboxManager, "get_workspace_dir") else WORKSPACE_DIR
-            self.statusBar().showMessage(f"Режим: Инженер (Песочница {workspace_path})")
+            from services.engineer_workspace import EngineerWorkspace, EngineerWorkspaceError
+            try:
+                workspace_path = EngineerWorkspace.get_workspace_dir(create=True)
+                self.statusBar().showMessage(f"Режим: Инженер (Рабочая папка {workspace_path})")
+            except EngineerWorkspaceError as exc:
+                self.statusBar().showMessage(f"Режим: Инженер. {exc}")
         elif self.current_mode == "assistant":
             if hasattr(self, "btn_forge_toggle"):
                 self.btn_forge_toggle.setVisible(True)

@@ -8,6 +8,12 @@ import requests
 from services.lm_studio import LMStudioClient
 
 
+@pytest.fixture(autouse=True)
+def _isolated_lm_studio_client(monkeypatch):
+    """Не переиспользовать process_manager/check_health из чужих тестов xdist."""
+    monkeypatch.setattr(LMStudioClient, "_instance", None)
+
+
 def _make_client() -> LMStudioClient:
     client = LMStudioClient("http://127.0.0.1:1234/v1")
     client._last_loaded_model_id = "test-model"

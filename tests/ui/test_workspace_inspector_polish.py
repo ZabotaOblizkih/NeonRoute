@@ -6,7 +6,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import InfoLevel, ScrollBar, SmoothScrollDelegate
 
-from services.sandbox_manager import SandboxManager
+from services.engineer_workspace import EngineerWorkspace
 from ui.components.workspace_inspector import CodeEditorViewer, WorkspaceInspectorWidget
 
 
@@ -27,7 +27,7 @@ def inspector(qapp, monkeypatch, tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.setattr(
-        SandboxManager,
+        EngineerWorkspace,
         "get_workspace_dir",
         classmethod(lambda cls, *args, **kwargs: workspace),
     )

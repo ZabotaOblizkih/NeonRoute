@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from PyQt6.QtWidgets import QDialog
 
+from services.engineer_workspace import EngineerWorkspace
 from services.sandbox_manager import SandboxManager
 from services.tool_presentation import (
     ToolStepView,
@@ -301,7 +302,7 @@ def test_dsh_events_render_through_existing_widget_api():
     assert len(bubble.step_calls) == 1
     assert bubble.step_calls[0]["step_key"] == "call-1"
     assert bubble.step_calls[0]["file_path"] == (
-        SandboxManager.get_workspace_dir() / "victim.txt"
+        EngineerWorkspace.get_workspace_dir() / "victim.txt"
     ).resolve()
     assert bubble.steps["call-1"].status == "completed"
     assert bubble.step_calls[0]["view"].title == "Чтение файла"
@@ -477,7 +478,7 @@ def test_dsh_dispatch_creates_workspace_and_passes_session_snapshot(monkeypatch,
     window.active_lms_model = "engineer-session.gguf"
     workspace = tmp_path / "project"
     monkeypatch.setattr(
-        "services.sandbox_manager.SandboxManager.get_workspace_dir",
+        "services.engineer_workspace.EngineerWorkspace.get_workspace_dir",
         staticmethod(lambda *args, **kwargs: workspace),
     )
     started = {}

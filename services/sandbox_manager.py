@@ -1331,7 +1331,9 @@ class SandboxManager:
         try:
             import subprocess
             if not (ws_dir / ".git").exists():
-                subprocess.run(["git", "init"], cwd=str(ws_dir), check=True, capture_output=True)
+                # Не создаём скрытый репозиторий в произвольно выбранной
+                # пользователем папке. Коммитим только существующий проект.
+                return False
             subprocess.run(["git", "add", filename], cwd=str(ws_dir), check=True, capture_output=True)
 
             comment_clean = user_comment.strip()

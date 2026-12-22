@@ -1396,6 +1396,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "engineer_model_name": "",
     "rp_model_name": "",
     "assistant_model_name": "",
+    "engineer_workspace_dir": "",
     "compute_device_mode": "Auto",
     "background_path": "",
     "background_dim_opacity": 140,

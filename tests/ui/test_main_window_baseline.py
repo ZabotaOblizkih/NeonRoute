@@ -135,7 +135,7 @@ def test_engineer_mode_status_message_has_no_emoji(main_window):
         (text for text in messages if text.startswith("Режим: Инженер")),
         "",
     )
-    assert message.startswith("Режим: Инженер (Песочница ")
+    assert message.startswith("Режим: Инженер (Рабочая папка ")
     assert "\U0001F6E0" not in message
     assert "\u2699" not in message
 

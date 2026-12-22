@@ -74,8 +74,10 @@ class ConfirmDialog(IsolatedFramelessDialog):
         parent: Optional[QWidget] = None,
         yes_text: str = "Да",
         cancel_text: str = "Отмена",
+        discard_text: Optional[str] = None,
     ):
         super().__init__(parent=parent)
+        self.choice = "yes"
         self.setObjectName("ConfirmDialog")
         self.setWindowTitle(f"{title} — NeonRoute" if title else "Подтверждение — NeonRoute")
         self.setMinimumWidth(420)
@@ -129,14 +131,27 @@ class ConfirmDialog(IsolatedFramelessDialog):
         self.yesButton = PrimaryPushButton(yes_text, self)
         self.yesButton.setMinimumWidth(110)
         self.yesButton.setDefault(True)
-        self.yesButton.clicked.connect(self.accept)
+        self.yesButton.clicked.connect(lambda: self._finish_with_choice("yes"))
 
         self.cancelButton = PushButton(cancel_text, self)
         self.cancelButton.setMinimumWidth(110)
-        self.cancelButton.clicked.connect(self.reject)
+        self.cancelButton.clicked.connect(lambda: self._finish_with_choice("cancel"))
 
         btn_row.addWidget(self.yesButton)
+        self.discardButton = None
+        if discard_text:
+            self.discardButton = PushButton(discard_text, self)
+            self.discardButton.setMinimumWidth(110)
+            self.discardButton.clicked.connect(lambda: self._finish_with_choice("discard"))
+            btn_row.addWidget(self.discardButton)
         btn_row.addWidget(self.cancelButton)
         layout.addLayout(btn_row)
 
         self.adjustSize()
+
+    def _finish_with_choice(self, choice: str) -> None:
+        self.choice = choice
+        if choice == "cancel":
+            self.reject()
+        else:
+            self.accept()
