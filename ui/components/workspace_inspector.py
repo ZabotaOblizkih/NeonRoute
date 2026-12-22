@@ -14,7 +14,7 @@ from qfluentwidgets import (
     CardWidget, IconWidget, InfoLevel, TransparentPushButton, TransparentToolButton,
     FluentIcon, FluentIcon as FIF, TreeWidget, CaptionLabel, SubtitleLabel,
     SimpleCardWidget, BodyLabel, StrongBodyLabel, InfoBadge, MessageBoxBase, LineEdit,
-    RoundMenu, Action, isDarkTheme
+    RoundMenu, Action, isDarkTheme, SmoothScrollDelegate
 )
 from services.sandbox_manager import SandboxManager
 from ui.common.tool_icons import get_tool_qicon
@@ -152,6 +152,7 @@ class CodeEditorViewer(QPlainTextEdit):
         font = QFont("Cascadia Code, Consolas, Courier New", 10)
         self.setFont(font)
         self._apply_theme()
+        self._scroll_delegate = SmoothScrollDelegate(self)
 
         self.blockCountChanged.connect(self.updateLineNumberAreaWidth)
         self.updateRequest.connect(self.updateLineNumberArea)

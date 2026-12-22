@@ -2,11 +2,12 @@ import os
 import re
 
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
-from qfluentwidgets import InfoLevel
+from qfluentwidgets import InfoLevel, ScrollBar, SmoothScrollDelegate
 
 from services.sandbox_manager import SandboxManager
-from ui.components.workspace_inspector import WorkspaceInspectorWidget
+from ui.components.workspace_inspector import CodeEditorViewer, WorkspaceInspectorWidget
 
 
 _EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]")
@@ -114,3 +115,38 @@ def test_inspector_fluent_icons_theme_aware_status_and_line_navigation(inspector
     assert panel.badge_status.text() == "Ожидание"
     assert panel.lbl_title.text() == "Статус песочницы: готов к работе"
     assert panel.lbl_details.text() == "Тесты не запускались"
+
+
+def test_code_editor_uses_fluent_scrollbars(qapp):
+    editor = CodeEditorViewer()
+    try:
+        editor.setPlainText("\n".join(f"line {i}: " + "x" * 220 for i in range(120)))
+        editor.resize(520, 300)
+        editor.show()
+        qapp.processEvents()
+
+        delegate = editor._scroll_delegate
+        assert isinstance(delegate, SmoothScrollDelegate)
+        assert editor.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert editor.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert editor.verticalScrollBar().isVisible() is False
+        assert editor.verticalScrollBar().maximum() > 0
+
+        fluent_bars = editor.findChildren(ScrollBar)
+        assert len(fluent_bars) == 2
+        assert delegate.vScrollBar in fluent_bars
+        assert delegate.hScrollBar in fluent_bars
+        assert delegate.vScrollBar.parent() is editor
+        assert delegate.vScrollBar.isVisible() is True
+        assert delegate.vScrollBar.maximum() == editor.verticalScrollBar().maximum()
+
+        delegate.vScrollBar.setValue(50, useAni=False)
+        qapp.processEvents()
+        assert editor.verticalScrollBar().value() == 50
+        editor.verticalScrollBar().setValue(80)
+        qapp.processEvents()
+        assert delegate.vScrollBar.value() == 80
+    finally:
+        editor.close()
+        editor.deleteLater()
+        qapp.processEvents()
