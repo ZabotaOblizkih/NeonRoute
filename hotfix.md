@@ -1,228 +1,50 @@
 # История изменений и релизов NeonRoute
 
-## Патчлог: понятные Fluent-подсказки в настройках текстовой модели (2026-12-22)
+## v1.0.1.5-beta (2026-12-22)
 
-> **Ключевое обновление:** диалог «Настройка текстовой модели…» получил единые понятные подсказки для всех девяти параметров сэмплинга и кнопок, оформленные тем же Fluent-механизмом, что и подсказки статус-бара.
+> **Ключевое обновление:** фоновый пайплайн накопления долгоживущего веб-опыта (`web_cache`) с 3-ступенчатым фильтром и рекурсивной индексацией базы знаний, настоящий потоковый вывод текста и мыслей в режиме «Инженер» (DSH) с панелью **«Дела»** (`todo/write`), детерминированным Fluent-прогрессом и защитой от утечки `compaction`-вызовов, устранение зависания UI при загрузке `llama-server` с автодетектом `--jinja` / `--reasoning-format deepseek`, отказ от принудительного `<think>`-prefill, единые Fluent-подсказки в настройках текстовой модели, удаление устаревшего Skills Hub «Знания инженера» и точная телеметрия runtime-контекста и облачного `Prompt cache` в статус-баре.
 
 ### Что изменилось
 
-#### Общий Fluent-механизм подсказок (`ui/common/tooltip_utils.py`, `ui/components/bottom_status_bar.py`)
+#### Режим «Инженер» (DSH): панель «Дела», живой стриминг и защита от compaction
 
-- Существующие `StatusToolTip` и `StatusToolTipFilter` вынесены из `bottom_status_bar.py` в `ui/common/tooltip_utils.py` без изменения поведения: перенос длинного текста, ограничение ширины 360 px, простой текст без HTML, без тени.
-- Статус-бар и диалог настройки текстовой модели используют один и тот же класс подсказки; новые виды подсказок и отдельные стили не добавлялись.
+- **Панель «Дела» (`todo/write`) и детерминированный прогресс:** в верхней части поля ввода появилась компактная Fluent-пилюля **«Дела»** со счётчиками статусов (`in_progress`, `pending`, `completed`) и раскрываемым списком до 260 px. Бесконечная полоска прогресса убрана из карточки задачи — вместо неё внутри панели «Дела» показывается точный прогресс `completed / total`.
+- **Настоящий потоковый вывод текста и мыслей с защитой от compaction:** шлюз DSH теперь отдаёт дельты текста и рассуждений по мере их поступления из SSE, а область приёма строго привязана к текущей агентной попытке шага (`attempt-scoped`). Служебные вызовы сжатия (`compaction`) и неудачные retry-попытки больше не попадают в видимый ответ, мысли и сохраняемую историю, а спойлер мыслей и автоскролл чата работают плавно без рывков.
+- **Удалён устаревший Skills Hub «Знания инженера»:** из меню, настроек и кодовой базы удалены редактор «Знания инженера», FastEmbed-роутер и иконки архетипов — активный путь DSH использует собственные навыки, а legacy-конвейер больше не зависит от пользовательских архетипов.
 
-#### Подсказки в диалоге настроек текстовой модели (`ui/dialogs/model_sampling_dialog.py`)
+#### Фоновый веб-опыт (`web_cache`) и база знаний
 
-- Для всех девяти настроек — температуры, Min-P, Top-P, штрафа за повторы, DRY, вероятности и порога XTC, максимума токенов и контекстного окна — добавлены или переписаны простыми словами подсказки. Один и тот же текст показывается на подписи, поле ввода и ползунке.
-- К каждому элементу с подсказкой подключён общий Fluent-фильтр с задержкой 250 мс и позиционированием сверху.
-- Динамические подсказки для режима «Инженер» и облачной модели упрощены и продолжают работать поверх заранее установленного фильтра без дублирования. В режиме «Инженер» подсказка на активной подписи объясняет, почему DRY или XTC заблокированы.
-- Добавлены краткие подсказки для кнопок «Автонастройка», «Авто», «Сбросить по умолчанию», «Отмена» и «Сохранить».
+- **Автоматическое накопление долгоживущих веб-знаний (`knowledge_base/web_cache/`):** результаты `web_search` / `fetch_webpage` проходят через устойчивую очередь (`data/web_research_queue/`) и 3-ступенчатый фильтр, отсеивающий одноразовые запросы (погода, курсы, цены на билеты, расписания, пробки, новости дня). Полезные факты дистиллируются в компактные заметки с YAML frontmatter, переиспользуют существующие темы (`topic_slug`) и при превышении 3000 символов автоматически сжимаются.
+- **Рекурсивная индексация и приоритет ручных документов:** база знаний и `KnowledgeWatcher` теперь рекурсивно обходят подкаталоги, очищают YAML frontmatter перед нарезкой на чанки и дают документам из `web_cache/` пониженный множитель приоритета (`0.85`), чтобы ручные заметки из корня всегда ранжировались выше.
 
-### Тесты
+#### Движок LLM (`llama-server`), сэмплинг и защита кода
 
-- Добавлены проверки в `tests/ui/test_model_sampling_dialog.py`: наличие непустой общей подсказки и ровно одного Fluent-фильтра у всех настроек и кнопок, использование `StatusToolTip` с переносом текста и без тени, обновление подсказок для режима «Инженер».
-- `tests/ui/test_model_sampling_dialog.py` и `tests/ui/test_bottom_status_bar.py` → **64 passed**.
-- Связанные тесты геометрии спинбоксов, адаптивного контекста и облачного режима → **3 passed**.
-- `ruff check` по изменённым файлам → без замечаний.
+- **Устранение зависаний UI при загрузке модели:** захват `_process_lock` сужен до коротких операций со счётчиком поколений, `/props` и восстановление KV-слота выполняются без блокировки главного потока PyQt6, `ServerState.READY` публикуется только после реальной готовности, а очистка KV-кэша вынесена в фоновый поток (`clear_kv_slot_cache_async()`).
+- **Автодетект `--jinja` / `--reasoning-format deepseek` и отказ от `<think>`-prefill:** при запуске `llama-server.exe` автоматически зондируется поддержка флагов рассуждений, а принудительная вставка фейкового ответа `<think>\n\n</think>\n\n` удалена из `LMStudioClient`.
+- **Смягчение DRY/XTC и защита Markdown-кода:** в профиле Ассистента дефолты снижены (`dry_multiplier: 0.20`, `xtc_probability: 0.00`), убран хардкод DRY-параметров и исправлена обработка `repetition_penalty=0.0`. Перед вырезанием `<think>`-тегов в истории и ответах блоки кода надёжно маскируются — примеры с инлайн-кодом `` `</think>` `` больше не обрезают ответ.
+
+#### Телеметрия, статус-бар и Fluent-подсказки в настройках
+
+- **Честная телеметрия runtime-контекста и разделение локального/облачного кэша:** ручные лимиты контекста ограничены потолком железа и нативным GGUF, статус-бар учитывает фактический runtime-лимит процесса, отображает `…` во время запроса, `—` при неподтверждённых данных и предупреждает при расхождении `model_id` сервера. Для облачных моделей показывается `Prompt cache`, для локальных — `Кэш` / `KV-кэш`.
+- **Понятные Fluent-подсказки в «Настройке текстовой модели…»:** все 9 параметров сэмплинга и кнопки диалога получили простые текстовые подсказки на общем Fluent-механизме статус-бара (без тени, ширина до 360 px, задержка 250 мс) с пояснением блокировки DRY/XTC в режиме «Инженер».
 
 ---
 
-## Патчлог: удаление устаревшего Skills Hub «Знания инженера» (2026-12-22)
-
-> **Ключевое обновление:** из интерфейса и кодовой базы удалён редактор «Знания инженера» и его FastEmbed-роутер. Активный инженерный путь DSH использует собственные навыки; legacy-конвейер больше не зависит от пользовательских архетипов и их правил.
-
-### Что изменилось
-
-- Удалены пункт верхнего меню и карточка настроек, открывавшие `EngineerSkillsDialog`; удалены сам диалог, его контроллер открытия, `services/engineer_skill_router.py` и пять PNG-иконок из `data/skill_icons/`.
-- Удалены связанные с роутером UI-состояния и меню: подменю «Скиллы разработки» в контекстном меню аватара, сохранение/чтение `active_engineer_skill`, автоматический бейдж архетипа в карточке задачи Инженера.
-- Из legacy-конвейера (`EngineerPlanner`, `SubagentEngineer`, `EngineerContext`, `EngineerPrompts`, `ContextWindowBuilder`) удалены выбор и инъекция пользовательских правил Архитектора/Работяги и метаданные `skill_id`; TDD-ветка по-прежнему определяется форматом артефакта `module`.
-- Из периметра целостности и документации удалены ссылки на `data/skill_icons/`, меню и редактор; актуализированы описание legacy-слоя, навигация и контрактные тесты.
-
-### Тесты
-
-- `pytest -q -n 0 tests/smoke/test_engineer_e2e_smoke.py tests/integration/test_engineer_tdd_pipeline.py tests/unit/test_engineer_audit_routing.py tests/ui/test_engineer_task_card.py tests/ui/test_dsh_engineer_controller.py tests/unit/test_engineer_mixed_cycle.py tests/unit/test_engineer_tool_specs.py tests/unit/test_thinking_tokens_and_anti_loop.py tests/smoke/test_core_lifecycle_e2e_smoke.py tests/ui/test_settings_dialog.py tests/ui/test_dsh_history_persistence.py tests/ui/test_dsh_user_question_dialog.py tests/unit/test_dsh_tool_event_normalizer.py tests/unit/test_dsh_compaction_profile.py tests/integration/test_dsh_agent_runtime.py tests/integration/test_dsh_model_gateway.py tests/ui/test_dsh_todo_panel.py tests/unit/test_integrity_and_updates.py tests/ui/test_controllers_contracts.py` → **196 passed**, 1 warning.
-- Полный прогон `pytest -q` → **1898 passed, 6 skipped, 16 warnings in 83.94s**.
-
----
-
-## Патчлог: фоновый пайплайн накопления веб-опыта (`web_cache`) (2026-12-21)
-
-> **Ключевое обновление:** добавлен фоновый конвейер дистилляции долгоживущих результатов `web_search` / `fetch_webpage` в локальную базу знаний `knowledge_base/web_cache/<topic_slug>.md` с устойчивой очередью `data/web_research_queue/`, 3-ступенчатым фильтром одноразовых запросов, переиспользованием существующих `topic_slug`, оптимизатором сжатия и безопасным восстановлением/завершением.
-
-### Что изменилось
-
-#### Новый модуль `services/web_research_cache.py`
-
-- **Очередь и атомарное хранилище:** сырые результаты `web_search` / `fetch_webpage` сохраняются в `data/web_research_queue/pending_<ts>_<short_id>.json`, а дистиллированные заметки — в `knowledge_base/web_cache/<topic_slug>.md` с YAML frontmatter (`source: web_research`, `topic`, `updated_at`, `urls`). Все записи выполняются атомарно через `.tmp` → `os.replace()`; исходный `pending_*.json` удаляется только после успешного сохранения или `SKIP`.
-- **3-ступенчатый фильтр:**
-  1. Проверка инструментов: пропуск ходов без валидных `web_search` / `fetch_webpage`, `get_weather`-only и завершённых с ошибкой или отменой.
-  2. Категорийные эвристики (`temporal`, `finance_prices`, `logistics_travel`, `weather_nature`, `navigation`) с нормализацией `ё -> е`, порогом длины `< 200` символов, allowlist-исключениями для долгоживущего контекста (`механика`, `гайд`, `как работает`, `обзор`, `сравнение`, `в игре`, `крафт`, `лор`, `сюжет`, `билд`, `характеристики`, `оптимизация`, `настройка`, `архитектура`) и жёстким отсевом `погода` / `прогноз` / `пробки` / `курс`.
-  3. Один вызов LLM (`enable_thinking=False`, `id_slot=None`, `abort_event=task.is_aborted`): явный `SKIP` для цен на билеты/авиабилеты/отели/товары/услуги, расписаний, маршрутов, часов работы, новостей дня, погоды и курсов/котировок, либо JSON `{topic_slug, title, summary}` с санитизацией `topic_slug` в безопасный lowercase `[a-z0-9_]` без path traversal.
-- **Переиспользование тем и оптимизатор:** `_list_existing_topic_slugs()` (до 80 `*.md` в `web_cache/`, новые первыми, без скрытых/временных файлов) передаёт список существующих `topic_slug` в user-промпт дистиллятора, чтобы уточняющие вопросы дополняли существующую заметку вместо создания узких дублей. Если тело заметки превышает `3000` символов, запускается сжатие до `~2000` символов с удалением `<think>`-тегов и проверкой реального уменьшения размера.
-- **Фоновый запуск и отказоустойчивость:** обработка выполняется через глобальный `TaskQueueWorker` с `PRIORITY_LOW`. Реализованы `cleanup_and_resume_on_startup()` (удаление осиротевших `*.tmp` и повторная постановка оставшихся `pending_*.json`) и `wait_for_active_tasks(timeout=3.5)`.
-- **Логирование:** однострочный структурированный формат `[WebResearchCache]` с полями `decision`, `reason` (`ephemeral_keyword:<category>`), `status`, `topic_slug`, `existing_topics`, `action`, `chars_before`/`chars_after`, `duration_ms` без дампа сырого HTML.
-
-#### Рекурсивная индексация, frontmatter и приоритет (`services/markdown_chunker.py`, `services/knowledge_watcher.py`, `services/knowledge_manager.py`, `services/assistant_prompt_builder.py`)
-
-- В `services/markdown_chunker.py` добавлена функция `strip_frontmatter(text) -> tuple[dict, str]`, вызываемая перед нарезкой на чанки и в `KnowledgeManager.extract_triggers()`, чтобы YAML-метаданные не попадали в BM25/dense-индекс и триггеры.
-- `KnowledgeWatcher` переведён на рекурсивный обход подкаталогов (`_scan_files`) с POSIX `relative_path` и динамическим добавлением нескрытых подкаталогов (`web_cache/`) в `QFileSystemWatcher` (игнор `*.tmp`, скрытых файлов и debounce `2000 мс` сохранены).
-- `KnowledgeManager.scan_and_sync()` выполняет рекурсивный обход с фильтром скрытых файлов/папок, хранит POSIX `relative_path` (формируя `chunk_id` вида `web_cache/<slug>.md#c0`), пробрасывает `source` и `frontmatter_updated_at` в `registry.json`. В `delete_file()` и `get_document_knowledge_snippet()` сохраняется подпапка с проверкой `is_relative_to`.
-- В `KnowledgeManager.find_relevant_documents()` добавлен множитель приоритета `0.85` для документов `web_cache/` (после clamping к `1.0`), чтобы ручные документы из корня ранжировались выше.
-- В `AssistantPromptBuilder.build_knowledge_context()` для файлов из `web_cache/` в тег `<Document ...>` добавляются атрибуты `source="web_cache"` и `updated="YYYY-MM-DD"`.
-
-#### Точки интеграции в жизненном цикле (`ui/controllers/assistant_flow_controller.py`, `ui/main_window.py`, `ui/workers/shutdown_worker.py`)
-
-- `AssistantFlowControllerMixin`: постановка задачи в `web_research_cache` после чтения `pending_tool_trace` и до его очистки (`_pending_assistant_tool_trace = None`).
-- `MainWindow._release_startup_barrier()`: вызов `cleanup_and_resume_on_startup()`.
-- `ShutdownWorker.run()`: вызов `wait_for_active_tasks(timeout=3.5)` перед `task_queue.stop()` (в пределах watchdog `8.0` с).
-
-### Тесты
-
-- Добавлен [tests/unit/test_web_research_cache.py](file:///c:/NeonRoute/tests/unit/test_web_research_cache.py) (строго на `tmp_path`, без обращения к рабочим `knowledge_base/` и `data/`):
-  - `pytest tests/unit/test_web_research_cache.py -q` → `7 passed in 2.41s`.
-  - Регрессия по `*knowledge*`, `*chunker*`, `*prompt_builder*`, `*shutdown*` → `2 passed, 8 warnings in 6.33s`.
-
----
-
-## Патчлог: устранение зависания UI при загрузке модели `llama-server` (2026-12-21)
-
-> **Ключевое обновление:** главный поток PyQt6 больше не блокируется на `ProcessManager._process_lock` во время загрузки модели, а `ServerState.READY` публикуется только после завершения post-ready инициализации.
-
-### Что изменилось
-
-#### Сужен захват `_process_lock` (`services/process_manager.py`)
-
-- Запуск сериализуется отдельным `_startup_lock`; `_process_lock` удерживается только для коротких операций с разделяемым состоянием: регистрации процесса и `_process_generation`, обновления `_server_state`, флагов ошибок и ссылки `_llama_process`.
-- `_wait_for_server_ready()`, запрос `/props` и восстановление KV-слота выполняются без удержания `_process_lock`. После каждого I/O-этапа проверяется актуальность `process_generation` и конкретного процесса; при устаревшем поколении состояние не переводится в `READY`.
-- Перед `Popen` под коротким lock проверяется, что запуск не был отменён остановкой или вытеснением.
-
-#### Очистка KV-кэша вынесена из GUI-потока (`services/process_manager.py`, `ui/controllers/session_controller.py`, `ui/controllers/dialog_controller.py`)
-
-- Добавлен `ProcessManager.clear_kv_slot_cache_async()` с фоновым daemon-потоком.
-- При `_create_new_session(..., is_initial=True)` очистка KV-кэша пропускается.
-- Обычное создание сессии и оба GUI-пути сохранения параметров контекста используют асинхронную очистку вместо синхронного захвата `_process_lock` и файлового ввода-вывода.
-
-#### `READY` публикуется после реальной готовности (`services/process_manager.py`)
-
-- После успешного `/v1/models` сервер остаётся в промежуточном состоянии.
-- `ServerState.READY` и `lms_status_changed(True, ...)` испускаются только после завершения `/props`, попытки восстановления KV-слота и повторной проверки актуальности процесса и поколения.
-
-### Тесты
-
-- Новые и изменённые тесты под `pytest-xdist auto`: `12 passed`.
-- Затронутые unit/UI-тесты: `116 passed`.
-- Startup-smoke, MTP, layer budgeter и fault tolerance: `43 passed`.
-- `tests/ui/test_main_window_baseline.py` и `tests/unit/test_lm_studio.py`: `90 passed`.
-- Все проверки проводились с моками и `tmp_path`, без реального запуска `llama-server`.
-
----
-
-## Патчлог: флаги llama-server, отказ от `<think>`-prefill, сэмплинг DRY/XTC и защита кода в regex (2026-12-21)
-
-> **Ключевое обновление:** запуск `llama-server.exe` получил автодетект и передачу `--jinja` и `--reasoning-format deepseek`, удалён принудительный assistant prefill `<think>\n\n</think>\n\n` из `LMStudioClient`, смягчён дефолтный сэмплинг DRY/XTC в режиме «Ассистент» с устранением хардкода DRY-параметров и исправлена потеря `0.0` у `repetition_penalty`, а фильтрация `<think>`/`</think>` в истории и ответах защищена от вырезания Markdown-блоков кода.
-
-### Что изменилось
-
-#### Флаги запуска `llama-server` (`services/server_config.py`, `services/process_manager.py`)
-
-- Проверена поддержка флагов локальным `llama-server.exe` (`llama.cpp-win-x86_64-nvidia-cuda12-avx2-2.87.0`): бинарник поддерживает `--jinja` и `--reasoning-format` (`none`, `deepseek`, `deepseek-legacy`).
-- Добавлен кэшируемый метод `ServerConfigResolver.resolve_chat_reasoning_args(server_exe, cuda_dir)` по аналогии с `resolve_mtp_args` и `resolve_swa_checkpoint_args`: зондирует `--help`, добавляет `--jinja` и `--reasoning-format deepseek` только при их поддержке бинарником (при недоступности `--help`-пробы возвращает `["--jinja"]`).
-- `ProcessManager.start_llama_server_sync()` добавляет полученные флаги в CLI запуска `llama-server`.
-
-#### Отказ от принудительного `<think>`-prefill (`services/lm_studio.py`)
-
-- Из `LMStudioClient.chat_completion()` удалена автоматическая вставка фейкового сообщения `{"role": "assistant", "content": "<think>\n\n</think>\n\n"}` при `enable_thinking is False` и отсутствии `response_format`.
-- Управление режимом размышлений полностью передано серверу через `--jinja`, `--reasoning-format deepseek` и `chat_template_kwargs: {"enable_thinking": ..., "thinking": ...}`.
-- Обновлены соответствующие ожидания в `tests/unit/test_lm_studio.py`.
-
-#### Сэмплинг DRY / XTC и `repetition_penalty` (`config.py`, `ui/controllers/assistant_flow_controller.py`, `services/lm_studio.py`)
-
-- В `MODE_PROFILES["assistant"]["sampling"]` изменены значения по умолчанию: `dry_multiplier: 0.80 -> 0.20`, `xtc_probability: 0.20 -> 0.00`. Профиль `roleplay` оставлен без изменений.
-- В `AssistantFlowControllerMixin` убран хардкод `dry_base=1.75`, `dry_allowed_length=2`, `dry_penalty_last_n=0`: значения читаются из `eff_sampling`, а дефолты подставляются только при отсутствии ключа или `None`.
-- В `LMStudioClient.chat_completion()` исправлен разбор `rep_val`: оператор `or` заменён на явную проверку `is None`, чтобы `repetition_penalty=0.0` не считалось ложным.
-
-#### Защита Markdown-кода от regex удаления мыслей (`services/context_window_builder.py`, `services/regex_filter.py`)
-
-- В `ContextWindowBuilder.prepare_history_for_llm()` (для `str` и `list`-контента) перед удалением `<think|analyze|thought|reasoning>` добавлено маскирование блоков кода через `TextRegexFilter.mask_markdown_code()` → `TextRegexFilter.strip_thought_blocks(..., mask_code=False)` → `TextRegexFilter.restore_markdown_code()`, чтобы примеры кода в истории не вырезались.
-- Из `TextRegexFilter.mask_markdown_code()` убрано ограничение, отказывавшееся маскировать сниппеты с одиночным `</think>` без открывающего тега — теперь инлайн-код `` `</think>` `` и fenced-блоки с незакрытым `<think>` не вызывают срабатывание `_RE_IMPLICIT_THOUGHT_CLOSE` и не съедают ответ.
-
-### Тесты
-
-- `pytest -q tests/unit/test_lm_studio.py tests/unit/test_markdown_sanitization.py tests/unit/test_thought_stream_parser.py tests/unit/test_per_chat_model_and_thinking.py tests/unit/test_llm_catalog_service.py tests/unit/test_thinking_tokens_and_anti_loop.py tests/ui/test_model_sampling_dialog.py`: `142 passed, 8 warnings`.
-- Прямая проверка на локальном `llama-server.exe`: `ServerConfigResolver.resolve_chat_reasoning_args()` возвращает `['--jinja', '--reasoning-format', 'deepseek']`.
-- Прямая проверка `TextRegexFilter.strip_thought_blocks()` подтвердила сохранение инлайн-кода `` `</think>` `` и fenced-блоков с незакрытым `<think>`.
-
----
-
-## Патчлог: «Дела» DSH, потоковый вывод и защита от утечки compaction (2026-12-21)
-
-> **Ключевое обновление:** режим «Инженер» получил штатную per-session панель «Дела» по каноническим `todo/write`-снимкам и детерминированный Fluent-прогресс её выполнения, живой вывод текста и мыслей из loopback-шлюза DSH с attempt-scoped допуском дельт и сверкой с canonical `assistant/message`, а также защиту от попадания служебных compaction-вызовов в ответ, мысли и сохраняемую историю.
-
-### Что изменилось
-
-#### «Дела»: канонический `todo/write` и отдельный прогресс
-
-- **Панель «Дела» (`ui/widgets/dsh_todo_panel.py`, `ui/components/chat_input_panel.py`):** добавлен отдельный верхний слот композера — компактная Fluent-пилюля «Дела» со счётчиками статусов и раскрываемая карточка со скроллом до 260 px. Пункты отображаются по каноническим статусам DSH: `in_progress` — спиннером во время активного хода, `pending` — нейтральной точкой, `completed` — приглушённой Fluent-галочкой.
-- **Источник истины и per-session хранение (`ui/controllers/dsh_engineer_controller.py`):** список обновляется только из `session.event` типа `todo/write` и только полной заменой `data.todos`; пустой массив очищает и скрывает панель. Добавлено ограничение до 100 пунктов и строгая проверка `content`/`status`; несколько `in_progress` допустимы. Снимок хранится по `owner_session_id` в словаре и в поле сессии `dsh_todo_snapshot` (`schema_version: 1`, `owner_session_id`, `todos`, `updated_at`).
-- **Жизненный цикл и изоляция сессий:** `turn/start` очищает показанный снимок сессии; `turn/end` любого вида сохраняет последний принятый список, но останавливает визуальные спиннеры без переписывания статусов; переключение сессии и загрузка истории показывают снимок именно выбранной сессии. События старого worker-а не создают и не изменяют карточки, шаги или «Дела» новой сессии. `tool/call` с `todo_write` по-прежнему остаётся в шагах выполнения, но снимок «Дел» не меняет.
-- **Детерминированный Fluent-прогресс:** бесконечная `IndeterminateProgressBar` удалена из `EngineerTaskCardWidget` и больше не запускается на `turn/start`, `step/start`, `assistant/message`, `tool/call`, `tool/result`, `turn/end`, отмене или teardown. Вместо неё внутри `DshTodoPanel` используется `qfluentwidgets.ProgressBar(useAni=False)`, который появляется только при непустом списке, показывает `completed / total`, скрывается и сбрасывается при `[]`/`None`, сохраняет достигнутое значение после `turn/end` и при смене сессии. Цвета — приглушённый Fluent-синий: `#5C82A8` для светлой темы и `#789DC2` для тёмной; трек — сине-серый `#DCE5EE` / полупрозрачный тёмный сине-серый.
-
-#### Настоящий потоковый вывод текста и мыслей
-
-- **Поток из шлюза (`services/dsh_model_gateway.py`, `services/dsh_agent_runtime.py`):** `DshModelGateway` получил потокобезопасный `delta_callback(chunk_type, text)` и извлекает `text-delta`/`reasoning-delta` из OpenAI-совместимых SSE-чанков по мере их фактического поступления. `DshAgentRuntime` пробрасывает callback из loopback-шлюза; в `MainWindow` добавлен отдельный Qt-сигнал `_sig_dsh_live_delta` с `QueuedConnection`, не смешивающий живые дельты с durable `session.event`.
-- **Попытка шага как область действия (`ui/controllers/dsh_engineer_controller.py`):** приём дельт открывается на `step/start` и разрешён только внутри текущей агентной попытки. `assistant/message` закрывает её после сверки; `assistant/attempt` откатывает preview неудачной попытки и оставляет шаг открытым для retry; `step/end`, `compaction/start`, `turn/end`, отмена, teardown и смена сессии закрывают и очищают попытку. Compaction и дочерние LLM-вызовы во время инструментов больше не попадают в видимый ответ или мысли родительского агента.
-- **Canonical reconciliation вместо глобальных флагов:** live-текст и live-рассуждения накапливаются в отдельных attempt-буферах вместе с baseline до начала попытки. При приходе `assistant/message` они сравниваются с canonical-блоками DSH: совпадение исключает дубли, а любое расхождение откатывает preview к baseline и заново рендерит canonical-сообщение. `assistant/message` также исправлен так, чтобы массив `stream` DSH не трактовался как boolean-флаг. Незакоммиченный preview отбрасывается на `turn/end`/ошибке/отмене и не попадает в сохраняемую историю.
-- **Плавная подача и мысли (`ui/controllers/dsh_engineer_controller.py`, `ui/components/thought_spoiler_widget.py`):** таймер текста переведён на 30 мс с выдачей следующего слова/короткого фрагмента (до 18 символов) вместо блоков по 24 символа; на нормальном `turn/end` остаток финализируется, после чего таймер явно останавливается. `ThoughtSpoilerWidget.append_thought_chunk()` заменяет повторный `setPlainText()` всего текста на инкрементальную вставку через `QTextCursor.insertText()` и прокручивает внутренний скролл вниз только если пользователь уже был внизу. Добавлен безопасный `restore_thought_text()` для отката live-превью; в `EngineerTaskCardWidget` добавлен соответствующий метод отката текста мыслей.
-- **Автоскролл чата (`ui/controllers/chat_flow_controller.py`):** при `_is_at_bottom == True` мелкие потоковые приросты до 48 px больше не вызывают `_sync_scroll_to()` на каждом тике — «липкое дно» подтягивается не чаще ~12 раз/с, не сбрасывая уже идущую плавную прокрутку. При `_is_at_bottom == False` позиция пользователя по-прежнему строго сохраняется.
-
-#### Совместимость и ограничения
-
-- Файлы `bin/dsh/node_modules` не патчились; используется штатный JSON-RPC DSH и существующий loopback-шлюз. `DSH_MESSAGE_SCHEMA_VERSION = 2` не изменялся, todo-снимок хранится отдельным полем сессии со своей версией схемы.
-- Исправление предотвращает новые утечки compaction-выводов и дублирование canonical-сообщений. Уже сохранённые в старых сессиях загрязнённые сообщения автоматически не переписываются.
-
-### Тесты
-
-- Целевые UI-тесты `test_dsh_todo_panel.py`, `test_dsh_engineer_controller.py`, `test_engineer_task_card.py`, `test_dsh_history_persistence.py`: `65 passed, 1 warning`. Покрыты замена/очистка снимка, per-session переключение, прогресс `completed / total`, скрытие и сброс прогресса, отсутствие бесконечной полоски, attempt-scoped gate, compaction между шагами и во время открытой попытки, откат retry, canonical reconciliation и откат мыслей.
-- Дополнительные UI-проверки `test_chat_model_selector.py`, `test_main_window_baseline.py`: `19 passed, 1 warning`.
-- DSH/gateway/runtime и нормализация: `test_dsh_model_gateway.py`, `test_dsh_agent_runtime.py`, `test_dsh_tool_event_normalizer.py`, `test_tool_presentation.py` — `88 passed, 1 warning`.
-- `git diff --check`: успешно, замечаний по пробелам нет.
-
----
-
-## Патчлог: runtime-контекст, телеметрия и статус-бар (2026-12-21)
-
-> **Ключевое обновление:** ручные context-override получили единый потолок по железу и нативному GGUF, runtime-контекст процесса теперь доказывается с поколением и источником, телеметрия LLM хранит pending/known/raw-метрики и расхождение модели сервера, а статус-бар честно показывает отсутствующие данные, облачный prompt cache и реальный свободный контекст.
-
-### Что изменилось
-
-#### Runtime-контекст и потолки ручного override
-
-- **`ModelContextCeiling` и `resolve_manual_context_ceiling()` (`services/context_resolver.py`):** ручной лимит модели ограничивается `HARDWARE_MAX_CONTEXT_LENGTH` и известным `context_length` из GGUF; добавлены флаги `native_ctx_known` и `clamped_by_native`.
-- **`LayerBudgeter.get_manual_context_ceiling()` (`services/layer_budgeter.py`):** единый расчёт потолка для резолвера контекста и оценки VRAM; в лог добавлены `native_ctx_known` и `clamped_by_native`.
-- **`RuntimeContextEvidence` (`services/process_manager.py`):** у runtime-контекста появились `context_tokens`, `source` (`process_args` / `cli_load` / `server_props`), `generation` и `slots_total`. `/props` и `/slots` обновляют свидетельство только для текущего поколения процесса; устаревшие и более слабые источники игнорируются. Наружу доступны `runtime_context` и `_process_generation`.
-- **Тесты:** добавлены `tests/unit/test_context_override_ceiling.py` и `tests/unit/test_process_runtime_context.py`.
-
-#### Телеметрия LLM-вызовов и provenance кэша
-
-- **Идентичность модели (`services/lm_studio.py`):** `server_model_id` извлекается из SSE/JSON отдельно от `requested_model_id`; фиксируется `model_mismatch` с предупреждением в лог. Для локального и DSH-путей сохраняются raw `cache_n`/`prompt_n`, передаются `process_generation` и `runtime_context_source`.
-- **`CacheState` / `build_cache_state()` (`services/telemetry.py`):** добавлены `known`, `pending`, raw `cache_n`/`prompt_n`, `requested_model_id`, `server_model_id`, `model_mismatch`, `process_generation` и `runtime_context_source`. Локальный fallback использует `usage.cached_tokens` только при отсутствии `timings.cache_n` и сохраняет `source="server_usage"`; hit rate никогда не строится из `estimate`. Поддержано явное `pending`-состояние.
-- **`ContextSnapshot` / `TurnMetrics` / `SessionMetrics`:** добавлены pending/request/model mismatch/runtime provenance, `llm_calls` и `aggregation_scope`. `turns` теперь считает ходы по `turn_id`, а `llm_calls` — фактические вызовы; агрегат кэша помечается `total_cached_tokens_known` / `total_cached_tokens_source`. DSH-вызовы явно помечаются scope `dsh_prompt`; схема `SessionMetrics` обновлена с чтением старых версий.
-- **`TelemetryStore.begin_request()` (`services/telemetry_store.py`):** добавлено live `pending`-событие, сохраняющее `configured_limit`, `limit_source`, `model_id`, `backend_kind`, `process_generation`, `request_id` и runtime-source. Pending не персистится; при смене поколения процесса старые cache/context runtime-факты сбрасываются и не восстанавливаются привязкой сессии.
-- **Тесты:** добавлен `tests/unit/test_telemetry_pr2.py`; проверки прогнаны вместе с `tests/unit/test_telemetry_contracts.py` и `tests/unit/test_lm_studio.py`.
-
-#### Статус-бар и отображение контекста
-
-- **Pending/known/reason (`ui/components/bottom_status_bar.py`):** незавершённый запрос показывает `…`, неподтверждённые данные — `—`, валидный `0%` остаётся `0%`; причина выводится в tooltip/detail-лог. Сессионный `Cached` скрывается за `—`, если агрегат не подтверждён.
-- **Локальный и облачный кэш разделены:** облачный бэкенд использует `Prompt cache` и отдельные подписи/tooltip, локальный — `Кэш` и `KV-кэш`.
-- **Фактический runtime-лимит:** при `runtime_limit_tokens > limit_tokens` процент, кольцо, `Свободно`, badge и `ContextUsageBar` считаются от эффективного лимита `max(configured_limit, runtime_limit)`, что устраняет ложный ноль свободного и расхождение с кольцом.
-- **Fallback и mismatch:** `_metric_payloads()` и `_log_metric_details()` берут `model_id`/`backend_kind` из `ContextSnapshot`, если `CacheState` отсутствует; `model_mismatch` отражается в subtitle/tooltip/логе. Для оценок `System/History` под серверный `used_tokens` добавлена явная пометка о нормализации.
-- **Тесты:** расширен `tests/ui/test_bottom_status_bar.py`; добавлены проверки pending/known, cloud/local-подписей, runtime-лимита, fallback/mismatch и нормализации.
-
-### Тесты
-
-- Runtime-контекст и ручные override: целевой прогон — `275 passed, 1 warning`.
-- Телеметрия и LM-клиент: `test_telemetry_pr2.py`, `test_telemetry_contracts.py`, `test_lm_studio.py` — `127 passed, 1 warning`.
-- Статус-бар и телеметрия: `test_bottom_status_bar.py`, `test_telemetry_contracts.py`, `test_telemetry_pr2.py` — `99 passed, 1 warning`; дополнительные потребители статус-бара — `39 passed, 1 warning`.
+### Технический список изменений (Changelog)
+
+- **Панель «Дела» DSH, живой стриминг и canonical reconciliation (`ui/widgets/dsh_todo_panel.py`, `ui/components/chat_input_panel.py`, `ui/controllers/dsh_engineer_controller.py`, `services/dsh_model_gateway.py`, `services/dsh_agent_runtime.py`, `ui/components/thought_spoiler_widget.py`, `ui/controllers/chat_flow_controller.py`):**
+  - Добавлен `DshTodoPanel` с `ProgressBar(useAni=False)` (`completed / total`), обновлением строго из `session.event` (`todo/write`), per-session хранением в `dsh_todo_snapshot` и удалением `IndeterminateProgressBar` из `EngineerTaskCardWidget`.
+  - В `DshModelGateway` и `DshAgentRuntime` добавлен потокобезопасный `delta_callback` (через `_sig_dsh_live_delta` с `QueuedConnection`), attempt-scoped допуск дельт (`step/start` … `assistant/message` / `compaction/start` / `turn/end`), canonical reconciliation с откатом неудачных retry-попыток, плавная выдача текста (30 мс), инкрементальный `ThoughtSpoilerWidget.append_thought_chunk()` / `restore_thought_text()` и троттлинг автоскролла чата.
+- **Фоновый пайплайн `web_cache` и рекурсивная индексация (`services/web_research_cache.py`, `services/markdown_chunker.py`, `services/knowledge_watcher.py`, `services/knowledge_manager.py`, `services/assistant_prompt_builder.py`, `ui/controllers/assistant_flow_controller.py`, `ui/main_window.py`, `ui/workers/shutdown_worker.py`):**
+  - Реализованы очередь `data/web_research_queue/`, атомарная запись в `knowledge_base/web_cache/<topic_slug>.md` с YAML frontmatter, 3-ступенчатый фильтр одноразовых запросов, переиспользование `topic_slug` (до 80 существующих), сжатие заметок > 3000 символов, `cleanup_and_resume_on_startup()` и `wait_for_active_tasks(timeout=3.5)`.
+  - Добавлена `strip_frontmatter()`, рекурсивный обход в `KnowledgeWatcher` и `KnowledgeManager.scan_and_sync()`, пониженный коэффициент `0.85` для `web_cache/` и атрибуты `source="web_cache"` / `updated` в `<Document>`.
+- **Отзывчивость `llama-server`, флаги рассуждений и сэмплинг (`services/process_manager.py`, `services/server_config.py`, `services/lm_studio.py`, `config.py`, `ui/controllers/assistant_flow_controller.py`, `ui/controllers/session_controller.py`, `ui/controllers/dialog_controller.py`, `services/context_window_builder.py`, `services/regex_filter.py`):**
+  - Запуск `llama-server` переведён на отдельный `_startup_lock` с суженным `_process_lock`, `ServerState.READY` публикуется после `/props` и KV restore, добавлен `clear_kv_slot_cache_async()`.
+  - Добавлен кэшируемый `ServerConfigResolver.resolve_chat_reasoning_args()` (`--jinja`, `--reasoning-format deepseek`), удалён автоматический prefill `<think>\n\n</think>\n\n`, смягчены дефолты DRY (`0.20`) / XTC (`0.00`), исправлена проверка `repetition_penalty=0.0` и улучшено маскирование Markdown-кода перед `strip_thought_blocks()`.
+- **Телеметрия, статус-бар, Fluent-подсказки и удаление Skills Hub (`services/context_resolver.py`, `services/layer_budgeter.py`, `services/telemetry.py`, `services/telemetry_store.py`, `ui/components/bottom_status_bar.py`, `ui/common/tooltip_utils.py`, `ui/dialogs/model_sampling_dialog.py`, `services/engineer_skill_router.py`):**
+  - Добавлены `ModelContextCeiling`, `resolve_manual_context_ceiling()`, `RuntimeContextEvidence`, поля `known`/`pending`/`model_mismatch`/`process_generation` в `CacheState` / `ContextSnapshot` / `TurnMetrics`, `TelemetryStore.begin_request()`, разделение `Prompt cache` / `KV-кэш` и учёт эффективного runtime-лимита в `BottomStatusBar`.
+  - `StatusToolTip` и `StatusToolTipFilter` вынесены в `ui/common/tooltip_utils.py` и подключены ко всем 9 параметрам и кнопкам `ModelSamplingDialog` (задержка 250 мс, ширина до 360 px).
+  - Удалены `EngineerSkillsDialog`, `services/engineer_skill_router.py`, `data/skill_icons/`, `active_engineer_skill` и связанные ссылки из меню и legacy-конвейера.
 
 ---
 

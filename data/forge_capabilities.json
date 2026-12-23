@@ -7,7 +7,7 @@
   "cuda_test": {
     "status": "verified",
     "reason": "server_ready: /sdapi/v1/options handshake OK",
-    "checked_at": "2026-12-21T06:38:54.791129+00:00",
+    "checked_at": "2026-12-21T20:03:03.733796+00:00",
     "fingerprint": "driver:621.47|env:py:c:\\neyrogpd\\webui_forge_cu121_torch231\\system\\python\\python.exe|sp:c:\\neyrogpd\\webui_forge_cu121_torch231\\system\\python\\lib\\site-packages|torch_init:1790389498315181800:112622|dist:torch-2.12.0.dev20260408+cu128.dist-info:1790389716870499200:4096|meta:torch-2.12.0.dev20260408+cu128.dist-info:1790389575879716300:31974|torch_version:2.12.0.dev20260408+cu128|tv:torchvision-0.27.0.dev20260407+cu128.dist-info:1790389732952375500:4096|build:c:\\neyrogpd|cmd_args:1723412630247403000:18860",
     "driver": "621.47",
     "environ_complete": true
