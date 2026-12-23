@@ -532,8 +532,12 @@ def resolve_hardware_vram_budget(system_monitor=None, use_cache: bool = True) ->
                 from utils.system_monitor import _detect_windows_gpu_via_registry
                 reg_info = _detect_windows_gpu_via_registry()
                 reg_mb = int(reg_info.get("vram_total_mb", 0) or 0)
+                reg_vendor = str(reg_info.get("vendor", "") or "").strip().lower()
                 if reg_mb > 0:
                     total_vram_gb = round(reg_mb / 1024.0, 1)
+                elif reg_vendor != "nvidia":
+                    # Intel iGPU / CPU-only (VRAM <= 512 МБ): не подставляем 8.0 ГБ по умолчанию
+                    total_vram_gb = 0.0
     except Exception as e:
         logger.debug(f"[VRAMPolicy] Fallback объема VRAM: {e}")
 
@@ -577,8 +581,9 @@ def should_enable_pin_shared_memory(
     включение --pin-shared-memory может спровоцировать Host RAM OOM.
     На AMD/DirectML бэкенде pinned memory часто приводит к ошибкам аллокации и отключается.
     """
-    if str(vendor or "").strip().lower() == "amd":
-        return False, "AMD/DirectML backend: pin-shared-memory отключен для стабильности"
+    if vendor is not None and str(vendor).strip().lower() != "nvidia":
+        v_label = str(vendor).strip().lower() or "unknown"
+        return False, f"Non-NVIDIA backend ({v_label}): pin-shared-memory отключен для стабильности"
 
     if total_ram_gb is None or avail_ram_mb is None:
         try:
@@ -1188,12 +1193,15 @@ def resolve_forge_startup_flags(
     else:
         effective_vendor = hw_vendor
 
+    is_nvidia_cuda = (effective_vendor == "nvidia") and (not is_amd_directml)
+
     flags: List[str] = [
         "--api",
         "--port", "7860",
         "--listen",
     ]
-    if not is_amd_directml:
+    # Белый список: CUDA-флаги включаем только при подтверждённом NVIDIA CUDA бэкенде
+    if is_nvidia_cuda:
         flags.extend([
             "--cuda-malloc",
             "--opt-sdp-attention",

@@ -415,7 +415,7 @@ def create_forge_launcher_bat(forge_root: Path) -> Path:
     # --skip-torch-cuda-test сюда НЕ добавляется: это динамический флаг, которым
     # управляет только resolve_forge_startup_flags() по отпечатку драйвера/окружения.
     forge_root_lower = str(forge_root).lower()
-    if "amdgpu" in forge_root_lower or "directml" in forge_root_lower:
+    if any(k in forge_root_lower for k in ("amdgpu", "directml", "intel", "ipex", "openvino", "cpu")):
         lines.append("set FALLBACK_ARGS=--api --port 7860 --listen --no-download-sd-model --no-hashing --disable-nan-check --skip-install")
     else:
         lines.append("set FALLBACK_ARGS=--api --port 7860 --listen --cuda-malloc --opt-sdp-attention --no-download-sd-model --no-hashing --disable-nan-check --skip-install")

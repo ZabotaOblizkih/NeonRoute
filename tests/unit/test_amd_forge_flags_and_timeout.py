@@ -49,7 +49,7 @@ def test_pin_shared_memory_disabled_for_amd_even_with_ample_ram():
         vendor="amd",
     )
     assert ok is False
-    assert "AMD" in reason
+    assert "amd" in reason.lower()
 
 
 def test_resolve_forge_startup_flags_amd_rx560_4gb(tmp_path, monkeypatch):
@@ -202,3 +202,60 @@ def test_forge_client_txt2img_uses_600s_timeout(tmp_path, monkeypatch):
     assert out_path is not None
     assert recorded_timeouts
     assert recorded_timeouts[0] >= 600
+
+
+@pytest.mark.parametrize("vendor", ["amd", "intel", "cpu", "unknown", ""])
+def test_pin_shared_memory_disabled_for_all_non_nvidia_vendors(vendor):
+    ok, reason = should_enable_pin_shared_memory(
+        llm_active=False,
+        sdxl_fp8_enabled=True,
+        total_ram_gb=32.0,
+        avail_ram_mb=20000,
+        vendor=vendor,
+    )
+    assert ok is False
+    assert "Non-NVIDIA" in reason
+
+
+def test_resolve_hardware_vram_budget_intel_igpu_returns_zero_not_8gb(monkeypatch):
+    """Intel iGPU (registry vram_total_mb=0, no NVML) must return 0.0 GB instead of defaulting to 8.0 GB."""
+    fake_pynvml = MagicMock()
+    fake_pynvml.nvmlInit.side_effect = RuntimeError("NVML Shared Library Not Found")
+    monkeypatch.setitem(__import__("sys").modules, "pynvml", fake_pynvml)
+
+    fake_reg = {"gpu_name": "Intel(R) UHD Graphics 630", "vram_total_mb": 0, "vendor": "intel"}
+    with patch("utils.system_monitor._detect_windows_gpu_via_registry", return_value=fake_reg), \
+         patch("services.layer_budgeter.LayerBudgeter.detect_gpu_topology", return_value=(False, 700)):
+        total_vram_gb, _ = resolve_hardware_vram_budget(system_monitor=None, use_cache=False)
+
+    assert total_vram_gb == 0.0
+
+
+@pytest.mark.parametrize("vendor", ["intel", "cpu", "unknown"])
+def test_resolve_forge_startup_flags_non_nvidia_omits_cuda_and_pin_flags(tmp_path, monkeypatch, vendor):
+    """Allowlist: Intel iGPU / CPU / unknown GPUs must never receive CUDA or pin-shared-memory flags."""
+    forge_dir = _make_mock_forge_dir(tmp_path / f"forge_{vendor}")
+    monkeypatch.setattr("utils.config_manager.ConfigManager.load_config", lambda: {"forge_ad_no_huggingface": False})
+    hw_profile = {"vendor": vendor, "compute_cap": "N/A", "vram_total_mb": 0}
+
+    with patch("services.layer_budgeter.LayerBudgeter.detect_hardware_kv_profile", return_value=hw_profile), \
+         patch("services.art_director.vram_policy.resolve_hardware_vram_budget", return_value=(0.0, 700)):
+        flags, meta = resolve_forge_startup_flags(
+            total_ram_gb=32.0,
+            avail_ram_mb=20000,
+            forge_root=forge_dir,
+            launcher_path=forge_dir / "forge_launcher.bat",
+            skip_install=True,
+            skip_torch_cuda_test=False,
+            allow_nowebui=False,
+        )
+
+    assert "--cuda-malloc" not in flags
+    assert "--opt-sdp-attention" not in flags
+    assert "--pin-shared-memory" not in flags
+    assert "--always-offload-from-vram" in flags
+    assert "--no-half-vae" in flags
+    assert "--vae-in-fp32" in flags
+    assert meta["total_vram_gb"] == 0.0
+    assert meta["pin_shared_memory"] is False
+    assert meta["startup_always_offload"] is True
