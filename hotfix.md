@@ -1,5 +1,12 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: исправление запуска и генерации Forge на видеокартах AMD (DirectML)
+
+- **Определение реального объёма VRAM без NVML (`services/art_director/vram_policy.py`):** при недоступности `pynvml` (`NVML Shared Library Not Found`) `resolve_hardware_vram_budget()` теперь выполняет fallback на реестр Windows (`_detect_windows_gpu_via_registry()`), вместо молчаливого отката на `8.0 GB`. На 4 ГБ AMD GPU теперь корректно срабатывает `total_vram_gb < 6.0` и добавляется `--always-offload-from-vram`.
+- **Адаптивные стартовые флаги Forge для AMD/DirectML (`services/art_director/vram_policy.py`, `services/forge_downloader.py`):** при определении вендора `amd` или пути `amdgpu`/`directml` (например, `webui-amdgpu-forge`) из аргументов запуска и `FALLBACK_ARGS` исключаются `--cuda-malloc`, `--opt-sdp-attention` и `--pin-shared-memory`; в сводку запуска добавлен маркер `backend=amd_directml`. В `should_enable_pin_shared_memory()` добавлен параметр `vendor` с отключением pinned memory для AMD.
+- **Таймаут генерации Forge (`services/forge_client.py`):** общий HTTP-таймаут запроса `/sdapi/v1/txt2img` и `/sdapi/v1/img2img` увеличен со `120` до `600` секунд, чтобы не обрывать живую медленную генерацию на слабых GPU (зависания без прогресса по-прежнему отсекает watchdog `stagnation_timeout=90.0`).
+- **Регрессионные тесты (`tests/unit/test_amd_forge_flags_and_timeout.py`):** добавлено 7 изолированных тестов, проверяющих fallback VRAM без NVML, отключение CUDA/pin флагов на AMD и `webui-amdgpu-forge`, сохранение CUDA-флагов на NVIDIA, `FALLBACK_ARGS` в `forge_launcher.bat` и HTTP-таймаут `>= 600` с в `ForgeClient`.
+
 ## v1.0.1.5-beta (2026-12-22)
 
 > **Ключевое обновление:** фоновый пайплайн накопления долгоживущего веб-опыта (`web_cache`) с 3-ступенчатым фильтром и рекурсивной индексацией базы знаний, настоящий потоковый вывод текста и мыслей в режиме «Инженер» (DSH) с панелью **«Дела»** (`todo/write`), детерминированным Fluent-прогрессом и защитой от утечки `compaction`-вызовов, устранение зависания UI при загрузке `llama-server` с автодетектом `--jinja` / `--reasoning-format deepseek`, отказ от принудительного `<think>`-prefill, единые Fluent-подсказки в настройках текстовой модели, удаление устаревшего Skills Hub «Знания инженера» и точная телеметрия runtime-контекста и облачного `Prompt cache` в статус-баре.

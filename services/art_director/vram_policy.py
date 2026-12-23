@@ -521,11 +521,19 @@ def resolve_hardware_vram_budget(system_monitor=None, use_cache: bool = True) ->
             info = pynvml.nvmlDeviceGetMemoryInfo(system_monitor.gpu_handle)
             total_vram_gb = round(info.total / (1024.0 ** 3), 1)
         elif system_monitor is None:
-            import pynvml
-            pynvml.nvmlInit()
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            total_vram_gb = round(info.total / (1024.0 ** 3), 1)
+            try:
+                import pynvml
+                pynvml.nvmlInit()
+                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                total_vram_gb = round(info.total / (1024.0 ** 3), 1)
+            except Exception as nvml_err:
+                logger.debug(f"[VRAMPolicy] NVML недоступен, пробуем реестр Windows: {nvml_err}")
+                from utils.system_monitor import _detect_windows_gpu_via_registry
+                reg_info = _detect_windows_gpu_via_registry()
+                reg_mb = int(reg_info.get("vram_total_mb", 0) or 0)
+                if reg_mb > 0:
+                    total_vram_gb = round(reg_mb / 1024.0, 1)
     except Exception as e:
         logger.debug(f"[VRAMPolicy] Fallback объема VRAM: {e}")
 
@@ -560,13 +568,18 @@ def should_enable_pin_shared_memory(
     sdxl_fp8_enabled: Optional[bool] = None,
     total_ram_gb: Optional[float] = None,
     avail_ram_mb: Optional[float] = None,
+    vendor: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """Определяет безопасность флага --pin-shared-memory по объему системной RAM.
+    """Определяет безопасность флага --pin-shared-memory по объему системной RAM и вендору GPU.
 
     Page-Locked (pinned) память не выгружается в файл подкачки Windows. На системах
     с <= 16 ГБ RAM при активной/выгруженной в RAM LLM и тяжелых 6.5 ГБ чекпоинтах
     включение --pin-shared-memory может спровоцировать Host RAM OOM.
+    На AMD/DirectML бэкенде pinned memory часто приводит к ошибкам аллокации и отключается.
     """
+    if str(vendor or "").strip().lower() == "amd":
+        return False, "AMD/DirectML backend: pin-shared-memory отключен для стабильности"
+
     if total_ram_gb is None or avail_ram_mb is None:
         try:
             import psutil
@@ -1153,16 +1166,43 @@ def resolve_forge_startup_flags(
     перед каждым запросом через /sdapi/v1/free-vram.
     """
     total_vram_gb, _ = resolve_hardware_vram_budget(system_monitor)
+
+    hw_vendor = ""
+    hw_cap: Tuple[int, int] = (0, 0)
+    try:
+        from services.layer_budgeter import LayerBudgeter
+        hw_profile = LayerBudgeter.detect_hardware_kv_profile()
+        hw_vendor = str(hw_profile.get("vendor", "") or "").strip().lower()
+        hw_cap = _parse_compute_cap(hw_profile.get("compute_cap"))
+    except Exception as e:
+        logger.debug(f"[VRAMPolicy] Ошибка детекции профиля GPU: {e}")
+
+    forge_path_hint = f"{forge_root or ''} {launcher_path or ''}".lower()
+    is_amd_directml = (
+        hw_vendor == "amd"
+        or "amdgpu" in forge_path_hint
+        or "directml" in forge_path_hint
+    )
+    if is_amd_directml:
+        effective_vendor = "amd"
+    else:
+        effective_vendor = hw_vendor
+
     flags: List[str] = [
         "--api",
         "--port", "7860",
         "--listen",
-        "--cuda-malloc",
-        "--opt-sdp-attention",
+    ]
+    if not is_amd_directml:
+        flags.extend([
+            "--cuda-malloc",
+            "--opt-sdp-attention",
+        ])
+    flags.extend([
         "--no-download-sd-model",
         "--no-hashing",
         "--disable-nan-check",
-    ]
+    ])
 
     # Автономный режим запуска (--skip-install): предотвращает зависание pip на pypi.org
     missing_pkgs: List[str] = []
@@ -1257,24 +1297,17 @@ def resolve_forge_startup_flags(
     ad_no_hf_effective = bool(ad_no_huggingface and ad_no_hf_supported)
 
     vae_precision = "fp32"
-    try:
-        from services.layer_budgeter import LayerBudgeter
-        hw_profile = LayerBudgeter.detect_hardware_kv_profile()
-        vendor = str(hw_profile.get("vendor", "")).lower()
-        cap = _parse_compute_cap(hw_profile.get("compute_cap"))
-        if vendor == "nvidia" and cap >= (8, 0):
-            flags.append("--vae-in-bf16")
-            vae_precision = "bf16"
-        else:
-            flags.extend(["--no-half-vae", "--vae-in-fp32"])
-    except Exception as e:
-        logger.debug(f"[VRAMPolicy] Ошибка детекции профиля VAE: {e}")
+    if effective_vendor == "nvidia" and hw_cap >= (8, 0):
+        flags.append("--vae-in-bf16")
+        vae_precision = "bf16"
+    else:
         flags.extend(["--no-half-vae", "--vae-in-fp32"])
 
     pin_ok, pin_reason = should_enable_pin_shared_memory(
         llm_active=llm_active,
         total_ram_gb=total_ram_gb,
         avail_ram_mb=avail_ram_mb,
+        vendor=effective_vendor,
     )
     if pin_ok:
         flags.append("--pin-shared-memory")
@@ -1340,6 +1373,8 @@ def resolve_forge_startup_flags(
 
     meta = {
         "total_vram_gb": total_vram_gb,
+        "gpu_vendor": effective_vendor or "unknown",
+        "amd_directml": is_amd_directml,
         "pin_shared_memory": pin_ok,
         "pin_reason": pin_reason,
         "startup_always_offload": force_startup_offload,
@@ -1468,6 +1503,7 @@ def format_forge_startup_flags_summary(
     cuda_text = format_forge_cuda_test_summary(eff_cuda_summary)
     parts = [
         f"VRAM={vram_gb:.1f}GB",
+        *(["backend=amd_directml"] if startup_meta.get("amd_directml") else []),
         f"ad_no_huggingface={ad_no_hf_val}",
         f"skip_install={skip_inst_val} ({skip_inst_reason})",
         f"cuda_test=[{cuda_text}]",

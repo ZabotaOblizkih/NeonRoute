@@ -1651,10 +1651,13 @@ class ForgeClient(QObject):
             def _send_request(p: dict) -> Optional[requests.Response]:
                 self._checkpoint_unloaded = False
                 t0 = time.time()
+                # Общий HTTP-таймаут увеличен до 600 с, чтобы не обрывать живую
+                # медленную генерацию (например, на AMD RX 560 25 шагов занимают ~150 с).
+                # Зависания без прогресса по-прежнему отсекает watchdog (stagnation_timeout=90s).
                 resp = self._current_session.post(
                     f"{self.base_url}{endpoint}",
                     json=copy.deepcopy(p),
-                    timeout=120
+                    timeout=600
                 )
                 elapsed = time.time() - t0
                 if resp.status_code == 200:
