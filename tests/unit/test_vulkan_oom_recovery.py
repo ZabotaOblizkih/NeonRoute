@@ -49,6 +49,7 @@ def test_extract_llama_startup_error_prefers_specific_oom_line_over_generic_erro
 
     assert is_oom is True
     assert pm.is_vram_oom_failure is True
+    assert "CUDA Out of Memory" in msg
     assert "cudaMalloc failed" in msg
     assert "exiting due to model loading error" not in msg
 

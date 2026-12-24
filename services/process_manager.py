@@ -1370,6 +1370,7 @@ class ProcessManager(QObject):
 
         parsed_message = ""
         is_vram_oom = False
+        is_cuda_oom = False
         is_host_oom = False
 
         host_markers = (
@@ -1385,13 +1386,15 @@ class ProcessManager(QObject):
             "std::bad_alloc",
             "bad_alloc",
         )
-        vram_markers = (
+        cuda_vram_markers = (
             "cudamalloc failed",
+            "cuda out of memory",
+            "failed to allocate cuda",
+        )
+        vram_markers = cuda_vram_markers + (
             "out of device memory",
             "erroroutofdevicememory",
             "outofdevicememory",
-            "cuda out of memory",
-            "failed to allocate cuda",
         )
         generic_markers = (
             "out of memory",
@@ -1406,11 +1409,15 @@ class ProcessManager(QObject):
                 is_host_oom = True
             elif any(m in line_lower for m in vram_markers):
                 is_vram_oom = True
+                if any(m in line_lower for m in cuda_vram_markers):
+                    is_cuda_oom = True
             elif any(m in line_lower for m in generic_markers):
                 if any(hm in line_lower for hm in ("host", "system", "ram", "cpu", "virtual")):
                     is_host_oom = True
                 else:
                     is_vram_oom = True
+                    if "cuda" in line_lower:
+                        is_cuda_oom = True
 
             if "LMSTUDIO_STARTUP_ERROR:" in line_stripped:
                 try:
@@ -1467,7 +1474,8 @@ class ProcessManager(QObject):
         elif is_host_oom:
             final_msg = f"Host RAM Out of Memory: {parsed_message}" if parsed_message else "Host RAM Out of Memory (CUDA_Host buffer / Commit Limit)"
         elif is_vram_oom:
-            final_msg = f"VRAM Out of Memory: {parsed_message}" if parsed_message else "VRAM Out of Memory при инициализации модели"
+            oom_label = "CUDA Out of Memory" if is_cuda_oom else "VRAM Out of Memory"
+            final_msg = f"{oom_label}: {parsed_message}" if parsed_message else f"{oom_label} при инициализации модели"
         elif parsed_message:
             final_msg = f"Ошибка запуска модели: {parsed_message}"
         else:
