@@ -55,6 +55,16 @@ class ModeCoordinator:
     def current_mode(self) -> AppMode:
         return self._current_mode
 
+    def _ensure_dsh_ready(self) -> bool:
+        """Проверяет готовность DSH CLI перед входом в режим «Инженер» и предлагает установку."""
+        from services.dsh_agent_runtime import check_dsh_availability
+
+        if check_dsh_availability().ready:
+            return True
+        from ui.dialogs.dsh_install_dialog import ensure_dsh_available_with_dialog
+
+        return bool(ensure_dsh_available_with_dialog(self.mw))
+
     def transition_to(self, target_mode: AppMode, session_data: Optional[dict] = None) -> bool:
         """
         Главная точка входа смены режима.
@@ -69,6 +79,10 @@ class ModeCoordinator:
             if curr_sess and AppMode.from_session(curr_sess) == target_mode:
                 logger.debug(f"[ModeCoordinator] Уже в режиме {target_mode.value} с соответствующей сессией.")
                 return True
+
+        if target_mode == AppMode.ENGINEER and not self._ensure_dsh_ready():
+            logger.info("[ModeCoordinator] Переход в режим «Инженер» отменён: DSH CLI не установлен.")
+            return False
 
         logger.info(f"[ModeCoordinator] Инициация перехода: {self._current_mode.value} -> {target_mode.value}")
 

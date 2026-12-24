@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
@@ -234,6 +234,102 @@ def _resolve_dsh_paths(
             "Не задан DSH_NODE_EXECUTABLE и node не найден в PATH. Невозможно запустить DSH-рантайм."
         )
     return node, cli_path
+
+
+@dataclass(frozen=True)
+class DshAvailability:
+    installed: bool
+    node_found: bool
+    npm_found: bool
+    install_dir: Optional[Path] = None
+    cli_path: Optional[Path] = None
+    node_executable: str = ""
+    reason: str = ""
+
+    @property
+    def ready(self) -> bool:
+        return self.installed and self.node_found
+
+
+def check_dsh_availability(
+    dsh_install_dir: Optional[Path] = None,
+    dsh_node_executable: Optional[str] = None,
+) -> DshAvailability:
+    """Проверяет наличие DSH CLI и Node.js/npm без запуска дочернего процесса."""
+    npm_exe = shutil.which("npm.cmd") or shutil.which("npm") or ""
+    raw_install = dsh_install_dir or os.environ.get("DSH_INSTALL_DIR") or _default_dsh_install_dir()
+    explicit_node = str(dsh_node_executable or os.environ.get("DSH_NODE_EXECUTABLE") or "").strip()
+    node_exe = explicit_node or (shutil.which("node") or "")
+
+    if not str(raw_install or "").strip():
+        return DshAvailability(
+            installed=False,
+            node_found=bool(node_exe),
+            npm_found=bool(npm_exe),
+            install_dir=None,
+            cli_path=None,
+            node_executable=node_exe,
+            reason=(
+                f"Не задан DSH_INSTALL_DIR и не найден автономный CLI в bin/dsh "
+                f"(ожидается @deepseek-ai/dsh {DSH_EXPECTED_VERSION})."
+            ),
+        )
+
+    try:
+        resolved_node, cli_path = _resolve_dsh_paths(dsh_install_dir, dsh_node_executable)
+    except DshRuntimeError as exc:
+        install = Path(raw_install)
+        cli_candidate = install / "lib" / "bin.js"
+        if not cli_candidate.is_file():
+            cli_candidate = install / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
+        return DshAvailability(
+            installed=cli_candidate.is_file(),
+            node_found=bool(node_exe),
+            npm_found=bool(npm_exe),
+            install_dir=install,
+            cli_path=cli_candidate if cli_candidate.is_file() else None,
+            node_executable=node_exe,
+            reason=str(exc),
+        )
+
+    install = Path(raw_install)
+    cli_ok = cli_path.is_file() or (install / "resources" / "app.asar").is_file()
+    return DshAvailability(
+        installed=cli_ok,
+        node_found=bool(resolved_node),
+        npm_found=bool(npm_exe),
+        install_dir=install,
+        cli_path=cli_path,
+        node_executable=resolved_node,
+        reason="" if cli_ok else f"Точка входа DSH CLI не найдена в {install}.",
+    )
+
+
+def cleanup_incomplete_dsh_install(target_dir: Path, keep_cache: bool = True) -> None:
+    """
+    Удаляет незавершённую установку node_modules (и staging-мусор npm),
+    если CLI (lib/bin.js) отсутствует. Кэш npm сохраняется, чтобы повторная
+    установка переиспользовала уже скачанные пакеты.
+    """
+    if (target_dir / "lib" / "bin.js").is_file() or (
+        target_dir / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
+    ).is_file():
+        return
+
+    node_modules = target_dir / "node_modules"
+    if node_modules.exists():
+        shutil.rmtree(node_modules, ignore_errors=True)
+
+    for entry in target_dir.glob(".npm-*"):
+        if keep_cache and entry.name == ".npm-cache":
+            continue
+        if entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
 
 
 def _dsh_version(node_executable: str, cli_path: Path, cwd: Path) -> str:

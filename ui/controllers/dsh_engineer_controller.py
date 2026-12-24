@@ -131,6 +131,19 @@ class DshEngineerControllerMixin:
         session_id = str(current.get("id"))
 
         try:
+            from services.dsh_agent_runtime import check_dsh_availability
+
+            if not check_dsh_availability().ready:
+                from ui.dialogs.dsh_install_dialog import ensure_dsh_available_with_dialog
+
+                if not ensure_dsh_available_with_dialog(self):
+                    if hasattr(self, "statusBar") and callable(self.statusBar) and self.statusBar():
+                        self.statusBar().showMessage("Режим «Инженер» требует установленный DSH CLI.", 4000)
+                    return False
+        except Exception as exc:
+            logger.warning("[DSH-Controller] Не удалось проверить готовность DSH CLI: %s", exc)
+
+        try:
             from services.engineer_workspace import EngineerWorkspace
 
             workspace = EngineerWorkspace.get_workspace_dir(create=True)
