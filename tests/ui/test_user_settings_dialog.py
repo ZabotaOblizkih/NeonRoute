@@ -281,6 +281,8 @@ def test_knowledge_summary_labels_load_manual_edit_and_noop_guard(qapp, dummy_wi
     assert "ЗНАНИЯ О ВАС" in dialog.lbl_knowledge.text()
     assert hasattr(dialog, "asst_knowledge_input")
     assert hasattr(dialog, "btn_refresh_knowledge")
+    assert dialog.asst_knowledge_input.minimumHeight() == 96
+    assert dialog.asst_knowledge_input.maximumHeight() > 96
 
     # 2. Загрузка активных фактов при открытии, если досье ещё не консолидировано
     loaded_text = dialog.asst_knowledge_input.toPlainText()

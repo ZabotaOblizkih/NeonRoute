@@ -1804,8 +1804,6 @@ class BottomStatusBar(QWidget):
         else:
             cache_hit = "—"
         cache_label = "Prompt cache" if is_cloud_cache else "Кэш"
-        tokens_badge = f"{cache_label} {cache_hit}"
-
         session_cached_known = bool(
             getattr(metrics, "total_cached_tokens_known", False)
         )
@@ -1817,6 +1815,22 @@ class BottomStatusBar(QWidget):
             session_cached_text = _fmt_int(session_cached_value)
         else:
             session_cached_text = "—"
+
+        total_prompt_tokens = max(0, int(metrics.total_prompt_tokens or 0))
+        session_cache_fallback = bool(
+            not cache_pending
+            and not cache_known
+            and session_cached_known
+            and total_prompt_tokens > 0
+        )
+        if session_cache_fallback:
+            session_cache_rate = min(
+                1.0, max(0.0, session_cached_value / total_prompt_tokens)
+            )
+            badge_cache_hit = f"{session_cache_rate * 100.0:.0f}%"
+        else:
+            badge_cache_hit = cache_hit
+        tokens_badge = f"{cache_label} {badge_cache_hit}"
 
         last_cache_row_label = (
             "Prompt cache последнего хода"

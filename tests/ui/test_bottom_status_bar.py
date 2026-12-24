@@ -1471,3 +1471,118 @@ def test_estimate_shares_normalization_is_explicit_in_details_and_tooltip(
         in message
         for message in messages
     )
+
+
+def test_tokens_badge_falls_back_to_session_cache_rate_when_last_turn_unknown(
+    status_window,
+):
+    _win, bar = status_window(width=1280)
+    base = bar.telemetry_store.snapshot()
+    session_with_cached = replace(
+        base.session,
+        session_id="sess-1",
+        total_prompt_tokens=34929,
+        total_completion_tokens=1735,
+        total_cached_tokens=17170,
+        total_cached_tokens_known=True,
+        total_cached_tokens_source="server_usage",
+    )
+
+    # 1. Reloaded session: last-turn cache is None, session cached is known.
+    fallback_snapshot = replace(
+        base,
+        session_id="sess-1",
+        session=session_with_cached,
+        cache=None,
+        revision=base.revision + 1,
+    )
+    payload = bar.metric_payload("tokens", fallback_snapshot)
+    rows = dict(payload["rows"])
+    assert payload["badge"] == "Кэш 49%"
+    assert payload["compact_badge"] == "Кэш 49%"
+    assert rows["Cached (сессия)"] == "17 170"
+    assert rows["Кэш последнего хода"] == "—"
+
+    # 2. Pending request: keep ellipsis, do not fall back.
+    pending = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+        pending=True,
+    )
+    pending_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            fallback_snapshot,
+            cache=pending,
+            revision=fallback_snapshot.revision + 1,
+        ),
+    )
+    assert pending_payload["badge"] == "Кэш …"
+
+    # 3. Unknown session cached: keep em-dash.
+    unknown_session = replace(
+        session_with_cached,
+        total_cached_tokens_known=False,
+        total_cached_tokens_source="partial",
+    )
+    unknown_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            fallback_snapshot,
+            session=unknown_session,
+            revision=fallback_snapshot.revision + 2,
+        ),
+    )
+    assert unknown_payload["badge"] == "Кэш —"
+
+    # 4. Zero total prompt tokens: keep em-dash (avoid division by zero / fake 0%).
+    zero_prompt_session = replace(
+        session_with_cached,
+        total_prompt_tokens=0,
+    )
+    zero_prompt_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            fallback_snapshot,
+            session=zero_prompt_session,
+            revision=fallback_snapshot.revision + 3,
+        ),
+    )
+    assert zero_prompt_payload["badge"] == "Кэш —"
+
+    # 5. Live last-turn cache known: takes priority over session aggregate.
+    live_cache = build_cache_state(
+        session_id="sess-1",
+        model_id="model-a",
+        backend_kind="llama_server",
+        is_cloud=False,
+        cache_n=80,
+        prompt_n=20,
+        cache_n_known=True,
+        prompt_n_known=True,
+        prompt_tokens=100,
+    )
+    live_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            fallback_snapshot,
+            cache=live_cache,
+            revision=fallback_snapshot.revision + 4,
+        ),
+    )
+    assert live_payload["badge"] == "Кэш 80%"
+    assert dict(live_payload["rows"])["Кэш последнего хода"] == "80%"
+
+    # 6. Cloud backend with unknown last-turn cache uses "Prompt cache" label.
+    cloud_unknown = replace(live_cache, backend_kind="cloud", known=False)
+    cloud_payload = bar.metric_payload(
+        "tokens",
+        replace(
+            fallback_snapshot,
+            cache=cloud_unknown,
+            revision=fallback_snapshot.revision + 5,
+        ),
+    )
+    assert cloud_payload["badge"] == "Prompt cache 49%"

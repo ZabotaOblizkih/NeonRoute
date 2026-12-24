@@ -605,14 +605,17 @@ class UserSettingsDialog(IsolatedFramelessDialog):
         layout.addLayout(knowledge_hdr)
 
         self.asst_knowledge_input = TextEdit(widget)
-        self.asst_knowledge_input.setFixedHeight(96)
+        self.asst_knowledge_input.setMinimumHeight(96)
+        self.asst_knowledge_input.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
         self.asst_knowledge_input.setPlaceholderText(
             "Здесь будут накапливаться факты и портрет, которые Элария запоминает из диалогов. "
             "Вы можете отредактировать их вручную..."
         )
-        layout.addWidget(self.asst_knowledge_input)
+        layout.addWidget(self.asst_knowledge_input, 1)
 
-        layout.addStretch()
         scroll.setWidget(widget)
         return scroll
 

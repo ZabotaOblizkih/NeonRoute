@@ -1,5 +1,10 @@
 # История изменений и релизов NeonRoute
 
+## Патчлог: отображение сессионного кэша на кнопке статус-бара
+
+- **Fallback на долю сессионного кэша (`ui/components/bottom_status_bar.py`):** когда кэш последнего хода недоступен (`cache_known=False`, например после перезапуска/перезагрузки сессии, где `last_turn.cache` намеренно сбрасывается), кнопка «Токены и KV-кэш» теперь показывает накопленную долю `total_cached_tokens / total_prompt_tokens` в формате `Кэш {N}%` (`Prompt cache {N}%` для облачных моделей) вместо `Кэш —`. Fallback срабатывает только вне `pending` (во время запроса сохраняется `Кэш …`), при `total_cached_tokens_known=True` и `total_prompt_tokens > 0`; при появлении живого `cache.hit_rate` кнопка автоматически возвращается к нему. Строки попапа `Cached (сессия)` и `Кэш последнего хода` не менялись.
+- **Регрессионные тесты (`tests/ui/test_bottom_status_bar.py`):** добавлен тест `test_tokens_badge_falls_back_to_session_cache_rate_when_last_turn_unknown` (fallback, `pending`, неизвестный сессионный кэш, `total_prompt_tokens=0`, приоритет живого кэша последнего хода и облачный префикс `Prompt cache`).
+
 ## Патчлог: исправление запуска и генерации Forge на видеокартах AMD (DirectML)
 
 - **Определение реального объёма VRAM без NVML (`services/art_director/vram_policy.py`):** при недоступности `pynvml` (`NVML Shared Library Not Found`) `resolve_hardware_vram_budget()` теперь выполняет fallback на реестр Windows (`_detect_windows_gpu_via_registry()`), вместо молчаливого отката на `8.0 GB`. Для Intel iGPU / CPU без дискретного GPU (`vram_total_mb == 0` и `vendor != "nvidia"`) возвращается `0.0 GB`. На 4 ГБ AMD GPU и системах без dGPU корректно срабатывает `total_vram_gb < 6.0` и добавляется `--always-offload-from-vram`.
