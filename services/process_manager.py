@@ -94,6 +94,29 @@ def verify_forge_http_handshake(host: str = "127.0.0.1", port: int = 7860, timeo
         return False
 
 
+def compute_vram_oom_retry_ngl(
+    attempted_ngl: Optional[int],
+    fallback_ngl: Optional[int] = None,
+    model_path: Optional[Any] = None,
+    step: int = 4,
+) -> Optional[int]:
+    """Computes a reduced NGL after a VRAM OOM failure, or None if already at 0."""
+    base_layers = attempted_ngl if attempted_ngl is not None else fallback_ngl
+    if base_layers is None or (isinstance(base_layers, int) and base_layers >= 99):
+        try:
+            from services.layer_budgeter import LayerBudgeter
+            resolved = model_path
+            if resolved and not Path(str(resolved)).exists():
+                resolved = ServerConfigResolver.resolve_model_path(str(resolved), allow_empty_fallback=False)
+            meta = LayerBudgeter.parse_gguf_metadata(resolved) if resolved else {}
+            base_layers = meta.get("total_layers", 48)
+        except Exception:
+            base_layers = 48
+    base_int = int(base_layers)
+    retry_ngl = max(0, base_int - int(step))
+    return retry_ngl if retry_ngl < base_int else None
+
+
 class ServerState(str, Enum):
     """Lifecycle states for local LLM server."""
     STOPPED = "STOPPED"
@@ -1365,6 +1388,8 @@ class ProcessManager(QObject):
         vram_markers = (
             "cudamalloc failed",
             "out of device memory",
+            "erroroutofdevicememory",
+            "outofdevicememory",
             "cuda out of memory",
             "failed to allocate cuda",
         )
@@ -1403,7 +1428,13 @@ class ProcessManager(QObject):
             for line in reversed(lines):
                 l_s = line.strip()
                 l_lower = l_s.lower()
-                if any(marker in l_lower for marker in all_markers) or "error" in l_lower:
+                if any(marker in l_lower for marker in all_markers):
+                    parsed_message = l_s
+                    break
+        if not parsed_message:
+            for line in reversed(lines):
+                l_s = line.strip()
+                if "error" in l_s.lower():
                     parsed_message = l_s
                     break
 
@@ -1436,7 +1467,7 @@ class ProcessManager(QObject):
         elif is_host_oom:
             final_msg = f"Host RAM Out of Memory: {parsed_message}" if parsed_message else "Host RAM Out of Memory (CUDA_Host buffer / Commit Limit)"
         elif is_vram_oom:
-            final_msg = f"CUDA Out of Memory: {parsed_message}" if parsed_message else "CUDA Out of Memory при инициализации модели"
+            final_msg = f"VRAM Out of Memory: {parsed_message}" if parsed_message else "VRAM Out of Memory при инициализации модели"
         elif parsed_message:
             final_msg = f"Ошибка запуска модели: {parsed_message}"
         else:
@@ -1447,6 +1478,37 @@ class ProcessManager(QObject):
         self.is_host_ram_oom_failure = is_host_oom
         is_oom = is_vram_oom or is_host_oom
         return final_msg, is_oom
+
+    def _retry_start_after_vram_oom(
+        self,
+        *,
+        model_identifier: Optional[str],
+        context_length: Optional[int] = None,
+        gpu_layers: Optional[int] = None,
+        force_restart: bool = False,
+    ) -> bool:
+        """Performs one safe NGL step-down retry if the previous start failed with VRAM OOM."""
+        if not bool(getattr(self, "is_vram_oom_failure", False) is True):
+            return False
+        attempted_ngl = getattr(self, "_last_attempted_ngl", None)
+        base_layers = attempted_ngl if attempted_ngl is not None else gpu_layers
+        retry_ngl = compute_vram_oom_retry_ngl(
+            attempted_ngl=attempted_ngl,
+            fallback_ngl=gpu_layers,
+            model_path=model_identifier,
+        )
+        if retry_ngl is None:
+            return False
+        logger.warning(
+            f"[ProcessManager] Обнаружен дефицит/фрагментация VRAM при инициализации модели -> "
+            f"повторный запуск с NGL={retry_ngl} (было {base_layers})"
+        )
+        return self.start_llama_server_sync(
+            model_identifier=model_identifier,
+            context_length=context_length,
+            gpu_layers=retry_ngl,
+            force_restart=force_restart,
+        )
 
     def _wait_for_server_ready(
         self,
@@ -2478,6 +2540,11 @@ class ProcessManager(QObject):
                 except Exception:
                     pass
             ok = self.start_llama_server_sync(model_identifier=target_model, force_restart=True)
+            if not ok:
+                ok = self._retry_start_after_vram_oom(
+                    model_identifier=target_model,
+                    force_restart=True,
+                )
             if ok:
                 self.action_completed.emit("lms_restart", True, "LLM сервер успешно перезапущен.")
             else:
@@ -2526,6 +2593,11 @@ class ProcessManager(QObject):
                 target_model = ini_default
 
             ok = self.start_llama_server_sync(model_identifier=target_model, context_length=target_ctx)
+            if not ok:
+                ok = self._retry_start_after_vram_oom(
+                    model_identifier=target_model,
+                    context_length=target_ctx,
+                )
             if ok:
                 self._safe_emit("action_completed", "lms_start", True, "LLM сервер успешно запущен.")
             else:
@@ -2901,6 +2973,12 @@ class ProcessManager(QObject):
                     context_length=target_context,
                     gpu_layers=ngl
                 )
+                if not ok:
+                    ok = self._retry_start_after_vram_oom(
+                        model_identifier=model_key,
+                        context_length=target_context,
+                        gpu_layers=ngl,
+                    )
                 if ok:
                     self._lms_safe_profile_applied = True
                     self.action_completed.emit("lms_load", True, f"Модель {model_key} готова к работе.")

@@ -1056,19 +1056,14 @@ class LMStudioClient(QObject, metaclass=_SingletonQObjectMeta):
 
                 if not ok and is_vram_oom:
                     attempted_ngl = getattr(self.process_manager, "_last_attempted_ngl", None)
-                    if attempted_ngl is None:
-                        attempted_ngl = ngl
-                    base_layers = attempted_ngl
-                    if base_layers is None or (isinstance(base_layers, int) and base_layers >= 99):
-                        try:
-                            from services.layer_budgeter import LayerBudgeter
-                            meta = LayerBudgeter.parse_gguf_metadata(m_path)
-                            base_layers = meta.get("total_layers", 48)
-                        except Exception:
-                            base_layers = 48
-
-                    retry_ngl = max(0, int(base_layers) - 4)
-                    if retry_ngl < base_layers:
+                    base_layers = attempted_ngl if attempted_ngl is not None else ngl
+                    from services.process_manager import compute_vram_oom_retry_ngl
+                    retry_ngl = compute_vram_oom_retry_ngl(
+                        attempted_ngl=attempted_ngl,
+                        fallback_ngl=ngl,
+                        model_path=m_path,
+                    )
+                    if retry_ngl is not None:
                         logger.warning(
                             f"[LMStudio] Обнаружен дефицит/фрагментация VRAM при инициализации compute-графа -> "
                             f"повторный запуск с NGL={retry_ngl} (было {base_layers})"

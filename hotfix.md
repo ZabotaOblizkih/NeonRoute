@@ -1,16 +1,37 @@
 # История изменений и релизов NeonRoute
 
-## Патчлог: отображение сессионного кэша на кнопке статус-бара
+## Патчлог: распознавание Vulkan OOM и авто-снижение `NGL` при старте `llama-server`
 
-- **Fallback на долю сессионного кэша (`ui/components/bottom_status_bar.py`):** когда кэш последнего хода недоступен (`cache_known=False`, например после перезапуска/перезагрузки сессии, где `last_turn.cache` намеренно сбрасывается), кнопка «Токены и KV-кэш» теперь показывает накопленную долю `total_cached_tokens / total_prompt_tokens` в формате `Кэш {N}%` (`Prompt cache {N}%` для облачных моделей) вместо `Кэш —`. Fallback срабатывает только вне `pending` (во время запроса сохраняется `Кэш …`), при `total_cached_tokens_known=True` и `total_prompt_tokens > 0`; при появлении живого `cache.hit_rate` кнопка автоматически возвращается к нему. Строки попапа `Cached (сессия)` и `Кэш последнего хода` не менялись.
-- **Регрессионные тесты (`tests/ui/test_bottom_status_bar.py`):** добавлен тест `test_tokens_badge_falls_back_to_session_cache_rate_when_last_turn_unknown` (fallback, `pending`, неизвестный сессионный кэш, `total_prompt_tokens=0`, приоритет живого кэша последнего хода и облачный префикс `Prompt cache`).
+- **Распознавание слитных Vulkan-маркеров VRAM OOM (`services/process_manager.py`):** в `ProcessManager._extract_llama_startup_error()` добавлены маркеры `erroroutofdevicememory` и `outofdevicememory`, чтобы ошибка `vk::Queue::submit: ErrorOutOfDeviceMemory` классифицировалась как `is_vram_oom_failure=True` (`VRAM Out of Memory`). Выбор строки ошибки теперь сначала ищет строки с OOM-маркерами и только затем откатывается на общий `"error"`, поэтому в лог и UI попадает реальная причина вместо финального `exiting due to model loading error`.
+- **Единый расчёт и безопасный retry `NGL` при VRAM OOM (`services/process_manager.py`, `services/lm_studio.py`):** вынесен общий хелпер `compute_vram_oom_retry_ngl()` (переиспользован и в `LMStudioClient`), а в `ProcessManager` добавлен однократный `_retry_start_after_vram_oom()` для путей запуска, загрузки и перезапуска (`_run_lms_start`, `_run_lms_load`, `restart_llama_server_async`). Формула `LayerBudgeter` не менялась.
+- **Регрессионные тесты (`tests/unit/test_vulkan_oom_recovery.py`):** добавлено 8 изолированных тестов на классификацию Vulkan/CUDA/Host RAM OOM, приоритет строки с OOM-маркером над generic `"error"`, `compute_vram_oom_retry_ngl()` и однократный retry в `_run_lms_start`, `_run_lms_load`, `restart_llama_server_async`.
 
-## Патчлог: исправление запуска и генерации Forge на видеокартах AMD (DirectML)
+## v1.0.1.6-beta (2026-12-24)
 
-- **Определение реального объёма VRAM без NVML (`services/art_director/vram_policy.py`):** при недоступности `pynvml` (`NVML Shared Library Not Found`) `resolve_hardware_vram_budget()` теперь выполняет fallback на реестр Windows (`_detect_windows_gpu_via_registry()`), вместо молчаливого отката на `8.0 GB`. Для Intel iGPU / CPU без дискретного GPU (`vram_total_mb == 0` и `vendor != "nvidia"`) возвращается `0.0 GB`. На 4 ГБ AMD GPU и системах без dGPU корректно срабатывает `total_vram_gb < 6.0` и добавляется `--always-offload-from-vram`.
-- **Белый список стартовых флагов Forge для NVIDIA CUDA (`services/art_director/vram_policy.py`, `services/forge_downloader.py`):** флаги `--cuda-malloc`, `--opt-sdp-attention` и `--pin-shared-memory` теперь добавляются только при подтверждённом `vendor == "nvidia"`; для AMD/DirectML, Intel iGPU, CPU и `unknown` они исключаются (в сводку для AMD добавлен маркер `backend=amd_directml`). В `FALLBACK_ARGS` (`forge_launcher.bat`) CUDA-флаги также исключены для не-CUDA путей (`amdgpu`, `directml`, `intel`, `ipex`, `openvino`, `cpu`).
-- **Таймаут генерации Forge (`services/forge_client.py`):** общий HTTP-таймаут запроса `/sdapi/v1/txt2img` и `/sdapi/v1/img2img` увеличен со `120` до `600` секунд, чтобы не обрывать живую медленную генерацию на слабых GPU (зависания без прогресса по-прежнему отсекает watchdog `stagnation_timeout=90.0`).
-- **Регрессионные тесты (`tests/unit/test_amd_forge_flags_and_timeout.py`):** добавлено 16 изолированных тестов, проверяющих fallback VRAM без NVML (AMD 4 ГБ и Intel iGPU `0.0 GB`), белый список CUDA/pin флагов (отключение для AMD, Intel, CPU, `unknown` и `webui-amdgpu-forge`, сохранение для NVIDIA), `FALLBACK_ARGS` в `forge_launcher.bat` и HTTP-таймаут `>= 600` с в `ForgeClient`.
+> **Ключевое обновление:** исправление запуска и генерации SD WebUI Forge на видеокартах AMD (DirectML), Intel iGPU и системах без NVML с белым списком CUDA-флагов и увеличенным HTTP-таймаутом до 600 с, а также отображение накопленной доли сессионного кэша на кнопке статус-бара после перезагрузки сессии.
+
+### Что изменилось
+
+#### SD WebUI Forge: поддержка AMD (DirectML) и систем без NVML
+
+- **Определение реального объёма VRAM без NVML:** при недоступности `pynvml` (`NVML Shared Library Not Found`) оценка видеопамяти теперь опирается на реестр Windows (`_detect_windows_gpu_via_registry()`) вместо молчаливого отката на `8.0 GB`. Для Intel iGPU / CPU без дискретного GPU возвращается `0.0 GB`, благодаря чему на 4 ГБ AMD GPU и системах без dGPU корректно срабатывает условие `total_vram_gb < 6.0` и включается `--always-offload-from-vram`.
+- **Белый список CUDA-флагов только для NVIDIA:** флаги `--cuda-malloc`, `--opt-sdp-attention` и `--pin-shared-memory` теперь добавляются строго при подтверждённом `vendor == "nvidia"` и исключаются для AMD/DirectML, Intel iGPU, CPU и `unknown` (включая `FALLBACK_ARGS` в `forge_launcher.bat` для не-CUDA путей). В диагностическую сводку для AMD добавлен маркер `backend=amd_directml`.
+- **Увеличен HTTP-таймаут генерации до 600 секунд:** общий таймаут запросов `/sdapi/v1/txt2img` и `/sdapi/v1/img2img` поднят со `120` до `600` секунд, чтобы медленная живая генерация на слабых GPU не обрывалась раньше времени (зависания без прогресса по-прежнему отсекает `stagnation_timeout=90.0`).
+
+#### Статус-бар: отображение сессионного кэша
+
+- **Fallback на долю сессионного кэша на кнопке «Токены и KV-кэш»:** когда кэш последнего хода недоступен (`cache_known=False`, например после перезапуска или перезагрузки сессии), кнопка показывает накопленную долю `total_cached_tokens / total_prompt_tokens` в формате `Кэш {N}%` (`Prompt cache {N}%` для облачных моделей) вместо `Кэш —`. Во время активного запроса сохраняется `Кэш …`, а при появлении живого `cache.hit_rate` кнопка автоматически возвращается к нему.
+
+---
+
+### Технический список изменений (Changelog)
+
+- **Запуск и генерация Forge на AMD/DirectML и системах без NVML (`services/art_director/vram_policy.py`, `services/forge_downloader.py`, `services/forge_client.py`):**
+  - В `resolve_hardware_vram_budget()` добавлен fallback на `_detect_windows_gpu_via_registry()` при недоступности `pynvml` и возврат `0.0 GB` при `vram_total_mb == 0` и `vendor != "nvidia"`.
+  - Флаги `--cuda-malloc`, `--opt-sdp-attention` и `--pin-shared-memory` ограничены условием `vendor == "nvidia"`; для не-CUDA путей (`amdgpu`, `directml`, `intel`, `ipex`, `openvino`, `cpu`) они также исключены из `FALLBACK_ARGS` в `forge_launcher.bat`, а в сводку для AMD добавлен маркер `backend=amd_directml`.
+  - В `ForgeClient` общий HTTP-таймаут для `/sdapi/v1/txt2img` и `/sdapi/v1/img2img` увеличен со `120` до `600` секунд с сохранением `stagnation_timeout=90.0`.
+- **Fallback сессионного кэша в статус-баре (`ui/components/bottom_status_bar.py`):**
+  - На кнопке «Токены и KV-кэш» при `cache_known=False` вне `pending` добавлен расчёт доли `total_cached_tokens / total_prompt_tokens` (при `total_cached_tokens_known=True` и `total_prompt_tokens > 0`) с возвратом к живому `cache.hit_rate` при его появлении. Строки попапа `Cached (сессия)` и `Кэш последнего хода` оставлены без изменений.
 
 ## v1.0.1.5-beta (2026-12-22)
 
@@ -202,7 +223,7 @@
 #### Облачные LLM-провайдеры по API и переключение моделей «на лету» (Desktop)
 
 - **Прямой транспорт без локального `llama-server`:** при включении глобального облачного режима или выборе облачной модели для конкретного режима запросы направляются напрямую в OpenRouter, OpenAI, Google Gemini (AI Studio), Groq, DeepSeek, Hugging Face или любой OpenAI-compatible URL без запуска локальных весов и без выгрузки SD Forge из VRAM. Фоновая консолидация памяти в простое продолжает работать и в облачном режиме.
-- **Раздельное DPAPI-шифрование ключей и синхронизация каталога:** API-ключ каждого провайдера шифруется средствами Windows DPAPI и хранится независимо от других сервисов, а список доступных облачных моделей в окне **«Выбор моделей по режимам»** (`☁️ [Cloud]`) автоматически синхронизируется с реально заданными и рабочими ключами.
+- **Раздельное DPAPI-шифрование ключей и синхронизация каталога:** API-ключ каждого провайдера шифруется средствами Windows DPAPI и хранится независимо от других сервисов, а список доступных облачных моделей в окне **«Выбор моделей по режимам»** (☁️ [Cloud]`) автоматически синхронизируется с реально заданными и рабочими ключами.
 - **Единый источник правды (SSOT) во всех режимах:** меню «Выбор моделей по режимам» теперь мгновенно определяет активную модель при каждом сообщении в режимах Ассистента, Инженера и Ролевого чата; при выключении облачного тумблера открытая сессия сразу переводится на локальную модель.
 
 #### Облачная генерация изображений и Cloudflare Workers AI
