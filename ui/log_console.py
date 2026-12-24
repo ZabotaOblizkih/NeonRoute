@@ -72,15 +72,44 @@ class QtLogHandler(QObject, logging.Handler):
 
 
 _GLOBAL_QT_HANDLER: Optional[QtLogHandler] = None
+_ABOUT_TO_QUIT_CONNECTED = False
+
+
+def teardown_global_log_handler() -> None:
+    """Снимает QtLogHandler с корневого логгера до уничтожения C++-объекта Qt."""
+    global _GLOBAL_QT_HANDLER, _ABOUT_TO_QUIT_CONNECTED
+    handler = _GLOBAL_QT_HANDLER
+    _GLOBAL_QT_HANDLER = None
+    _ABOUT_TO_QUIT_CONNECTED = False
+    if handler is None:
+        return
+    try:
+        logging.getLogger().removeHandler(handler)
+    except (RuntimeError, ValueError):
+        pass
+    try:
+        handler_list = getattr(logging, "_handlerList", None)
+        if handler_list is not None:
+            handler_list[:] = [ref for ref in handler_list if ref() is not handler]
+    except Exception:
+        pass
 
 
 def setup_global_log_handler() -> QtLogHandler:
     """Инициализирует и регистрирует синглтон QtLogHandler на корневом логгере."""
-    global _GLOBAL_QT_HANDLER
+    global _GLOBAL_QT_HANDLER, _ABOUT_TO_QUIT_CONNECTED
     if _GLOBAL_QT_HANDLER is None:
         _GLOBAL_QT_HANDLER = QtLogHandler()
         _GLOBAL_QT_HANDLER.setLevel(logging.DEBUG)
         logging.getLogger().addHandler(_GLOBAL_QT_HANDLER)
+    if not _ABOUT_TO_QUIT_CONNECTED:
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.aboutToQuit.connect(teardown_global_log_handler)
+                _ABOUT_TO_QUIT_CONNECTED = True
+            except Exception:
+                pass
     return _GLOBAL_QT_HANDLER
 
 

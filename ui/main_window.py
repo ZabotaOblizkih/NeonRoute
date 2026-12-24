@@ -1533,6 +1533,11 @@ class MainWindow(
 
     def _on_shutdown_finished(self):
         logger.info("Graceful shutdown completed. Exiting application.")
+        try:
+            from ui.log_console import teardown_global_log_handler
+            teardown_global_log_handler()
+        except Exception:
+            pass
         self._shutdown_completed = True
         if getattr(self, "_shutdown_worker", None) is not None:
             try:

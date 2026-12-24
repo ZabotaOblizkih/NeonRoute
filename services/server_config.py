@@ -515,6 +515,8 @@ class ServerConfigResolver:
         - Otherwise fallback: default_model from INI -> first model in discover_gguf_models()
         """
         ident_clean = str(model_identifier).strip() if model_identifier is not None else ""
+        if ident_clean.lower().startswith("cloud::"):
+            return None
         if not ident_clean and not allow_empty_fallback:
             ini_cfg = ServerConfigResolver.load_ini()
             default_model = ini_cfg.get("default_model", "").strip()
