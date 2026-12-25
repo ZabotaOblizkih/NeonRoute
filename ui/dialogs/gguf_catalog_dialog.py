@@ -10,10 +10,12 @@ ui/dialogs/gguf_catalog_dialog.py
 
 import configparser
 import logging
+import math
 import os
 import shutil
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -70,6 +72,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "size_mb": 2010.0,
         "modes": ["assistant", "rp"],
         "capabilities": ["tools"],
+        "released_at": "2024-09",
+        "priority_score": 45,
+        "hardware_tags": ["nvidia", "amd", "intel", "cpu"],
         "badge": "Лёгкая универсальная",
         "desc": "Быстрая и компактная модель для мгновенных ответов Эларии, ноутбуков и видеокарт от 4 ГБ VRAM.",
     },
@@ -83,6 +88,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "size_mb": 2010.0,
         "modes": ["engineer", "assistant"],
         "capabilities": ["tools"],
+        "released_at": "2024-11",
+        "priority_score": 50,
+        "hardware_tags": ["nvidia", "amd", "intel", "cpu"],
         "badge": "Лёгкий Инженер",
         "desc": "Компактная специализированная кодовая модель для режима «Инженер» на видеокартах 4–6 ГБ VRAM.",
     },
@@ -99,6 +107,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "mmproj_sha256": "980c9b2f78c04e6cff93d277ada09e768394f112d75db3b4e9dea8a69f9fb904",
         "modes": ["assistant"],
         "capabilities": ["vision", "tools"],
+        "released_at": "2025-02",
+        "priority_score": 70,
+        "hardware_tags": ["nvidia", "amd", "intel", "cpu"],
         "badge": "Компактная Vision",
         "desc": "Компактная мультимодальная модель для анализа изображений, скриншотов и документов (с адаптером mmproj).",
     },
@@ -112,6 +123,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "size_mb": 1930.0,
         "modes": ["assistant", "rp"],
         "capabilities": ["tools"],
+        "released_at": "2024-09",
+        "priority_score": 48,
+        "hardware_tags": ["nvidia", "amd", "intel", "cpu"],
         "badge": "Лёгкая Llama",
         "desc": "Сбалансированная компактная модель от Meta для быстрых диалогов и ролевого чата на бюджетных ПК.",
     },
@@ -125,6 +139,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "size_mb": 4470.0,
         "modes": ["engineer", "assistant"],
         "capabilities": ["tools"],
+        "released_at": "2024-11",
+        "priority_score": 55,
+        "hardware_tags": ["nvidia", "amd", "intel"],
         "badge": "Эталон для Инженера",
         "desc": "Оптимальная модель для генерации Python-кода, автотестов и работы в песочнице на 6–8 ГБ VRAM.",
     },
@@ -141,6 +158,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "mmproj_sha256": "c24a7f5fcfc68286f0a217023b6738e73bea4f11787a43e8238d4bb1b8604cde",
         "modes": ["assistant"],
         "capabilities": ["vision", "tools"],
+        "released_at": "2025-02",
+        "priority_score": 78,
+        "hardware_tags": ["nvidia", "amd", "intel"],
         "badge": "Vision для 8 ГБ",
         "desc": "Точная мультимодальная модель для разбора скриншотов, схем, OCR и фото (скачивается вместе с mmproj).",
     },
@@ -154,6 +174,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "size_mb": 4690.0,
         "modes": ["assistant", "rp"],
         "capabilities": ["tools"],
+        "released_at": "2024-07",
+        "priority_score": 40,
+        "hardware_tags": ["nvidia", "amd", "intel"],
         "badge": "Универсал (Ассистент)",
         "desc": "Надёжная базовая модель от Meta для режима Ассистента, анализа документов и повседневного общения.",
     },
@@ -167,6 +190,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "size_mb": 4690.0,
         "modes": ["rp", "assistant"],
         "capabilities": [],
+        "released_at": "2024-06",
+        "priority_score": 42,
+        "hardware_tags": ["nvidia", "amd", "intel"],
         "badge": "Лучшая для Ролевого чата",
         "desc": "Специализированная ролевая модель для живого отыгрыша карточек персонажей и художественных сцен.",
     },
@@ -180,6 +206,9 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "size_mb": 4800.0,
         "modes": ["engineer", "assistant"],
         "capabilities": ["thinking", "tools"],
+        "released_at": "2025-04",
+        "priority_score": 92,
+        "hardware_tags": ["nvidia", "amd", "intel"],
         "badge": "Думающая (<think>)",
         "desc": "Гибридная модель с глубокими рассуждениями <think> для сложной архитектуры, логики и кода.",
     },
@@ -196,10 +225,15 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "mmproj_sha256": "30c02d056410848227001830866e0a269fcc28aaf8ca971bded494003de9f5a5",
         "modes": ["assistant", "rp", "engineer"],
         "capabilities": ["vision", "tools"],
+        "released_at": "2025-03",
+        "priority_score": 88,
+        "hardware_tags": ["nvidia", "amd", "intel"],
         "badge": "Продвинутая 12B Vision",
         "desc": "Мощная мультимодальная модель для 12–16 ГБ VRAM (на 8 ГБ работает с частичной выгрузкой слоёв в ОЗУ; качается с mmproj).",
     },
 ]
+
+TRUSTED_HF_AUTHORS: Tuple[str, ...] = ("bartowski", "unsloth", "ggml-org", "Qwen")
 
 MODE_LABELS: Dict[str, str] = {
     "assistant": "Ассистент",
@@ -458,6 +492,35 @@ def detect_model_capabilities(
     return [c for c in order if c in caps]
 
 
+def _is_mtp_sidecar_filename(rfilename: str) -> bool:
+    """Распознаёт внешние MTP/draft/dflash адаптеры (не являются самостоятельной моделью)."""
+    low = (rfilename or "").replace("\\", "/").lower()
+    base = low.rsplit("/", 1)[-1]
+    if "/mtp/" in f"/{low}" or base.startswith(("mtp-", "mtp_", "dflash-", "dflash_", "draft-", "draft_", "eagle-", "eagle_")):
+        return True
+    if any(tok in base for tok in ("-mtp.", "_mtp.", "-dflash.", "_dflash.", "-draft.", "_draft.")):
+        return True
+    return False
+
+
+def _is_auxiliary_gguf_filename(rfilename: str) -> bool:
+    """
+    Отсекает служебные/вспомогательные GGUF-файлы (mmproj, MTP/dflash/draft, vision-энкодеры, LoRA),
+    чтобы они не выдавались за самостоятельную основную модель.
+    """
+    low = (rfilename or "").replace("\\", "/").lower()
+    base = low.rsplit("/", 1)[-1]
+    if "-of-00" in low or "mmproj" in low or "imatrix" in base:
+        return True
+    if _is_mtp_sidecar_filename(low):
+        return True
+    if any(seg in f"/{low}" for seg in ("/vision/", "/lora/", "/adapters/", "/projector/")):
+        return True
+    if any(base.startswith(p) for p in ("lora-", "lora_", "adapter-", "adapter_", "projector-", "projector_", "clip-", "clip_")):
+        return True
+    return False
+
+
 def _pick_best_mmproj(candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Выбирает оптимальный mmproj-адаптер (приоритет: q8_0 -> f16 -> bf16 -> прочие, кроме f32 если есть компактнее)."""
     if not candidates:
@@ -484,6 +547,63 @@ def _effective_model_size_mb(item: Dict[str, Any]) -> float:
     base_mb = float(item.get("size_mb") or 0.0)
     mm_mb = float(item.get("mmproj_size_mb") or 0.0)
     return base_mb + mm_mb
+
+
+def _model_recency_priority(item: Dict[str, Any]) -> float:
+    """Возвращает приоритет новизны/поколения модели для сортировки внутри одного tier."""
+    explicit = item.get("priority_score")
+    if isinstance(explicit, (int, float)):
+        return float(explicit)
+
+    released = str(item.get("released_at") or "").strip()
+    if len(released) >= 7:
+        try:
+            year = int(released[:4])
+            month = int(released[5:7])
+            return float((year - 2023) * 24 + month)
+        except ValueError:
+            pass
+
+    low = f"{item.get('title', '')} {item.get('filename', '')} {item.get('repo_id', '')}".lower()
+    if any(k in low for k in ("qwen3.5", "qwen3_5", "gemma-4", "gemma4")):
+        return 100.0
+    if any(k in low for k in ("qwen3", "gemma-3", "gemma3", "deepseek-r1", "deepseek-v3")):
+        return 90.0
+    if any(k in low for k in ("qwen2.5-vl", "qwen_qwen2.5-vl")):
+        return 75.0
+    if any(k in low for k in ("qwen2.5", "llama-3.3", "llama-3.2", "llama-3.1")):
+        return 50.0
+    return 30.0
+
+
+def _compute_hf_fresh_score(
+    last_modified: Any,
+    downloads: int,
+    likes: int,
+    now_dt: Optional[datetime] = None,
+) -> float:
+    """Комбинирует свежесть репозитория и популярность (скачивания + лайки)."""
+    ref = now_dt or datetime.now(timezone.utc)
+    recency_bonus = 0.0
+    dt_obj: Optional[datetime] = None
+    if isinstance(last_modified, datetime):
+        dt_obj = last_modified if last_modified.tzinfo else last_modified.replace(tzinfo=timezone.utc)
+    elif isinstance(last_modified, str) and last_modified.strip():
+        try:
+            raw = last_modified.strip().replace("Z", "+00:00")
+            dt_obj = datetime.fromisoformat(raw)
+            if dt_obj.tzinfo is None:
+                dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+        except Exception:
+            dt_obj = None
+
+    if dt_obj is not None:
+        age_days = max(0.0, (ref - dt_obj).total_seconds() / 86400.0)
+        recency_bonus = max(0.0, 100.0 - min(age_days, 365.0) * (100.0 / 365.0))
+
+    dl_bonus = math.log10(max(0, int(downloads)) + 1) * 12.0
+    like_bonus = math.log10(max(0, int(likes)) + 1) * 8.0
+    return round(recency_bonus + dl_bonus + like_bonus, 2)
 
 
 CAPABILITY_META: Dict[str, Dict[str, Any]] = {
@@ -800,12 +920,11 @@ class _HFSearchWorker(QThread):
 
                 variants: List[Dict[str, Any]] = []
                 mmproj_candidates: List[Dict[str, Any]] = []
+                has_mtp_sidecar = False
                 for s in (info.siblings or []):
                     fn = getattr(s, "rfilename", "") or ""
                     fn_low = fn.lower()
                     if not fn_low.endswith(".gguf"):
-                        continue
-                    if "-of-00" in fn_low:
                         continue
                     sz_bytes = int(getattr(s, "size", 0) or 0)
                     sz_mb = round(sz_bytes / (1024.0 * 1024.0), 1)
@@ -827,6 +946,13 @@ class _HFSearchWorker(QThread):
                                 "sha256": sha256_val,
                             }
                         )
+                        continue
+
+                    if _is_mtp_sidecar_filename(fn):
+                        has_mtp_sidecar = True
+                        continue
+
+                    if _is_auxiliary_gguf_filename(fn):
                         continue
 
                     tier, sort_score, badge, detail = evaluate_model_for_hardware(
@@ -890,6 +1016,8 @@ class _HFSearchWorker(QThread):
                     item_obj["mmproj_filename"] = best_mmproj["filename"]
                     item_obj["mmproj_size_mb"] = best_mmproj["size_mb"]
                     item_obj["mmproj_sha256"] = best_mmproj.get("sha256", "")
+                if has_mtp_sidecar:
+                    item_obj["has_mtp"] = True
                 item_obj["capabilities"] = detect_model_capabilities(item_obj)
                 items.append(item_obj)
 
@@ -901,7 +1029,208 @@ class _HFSearchWorker(QThread):
                 self.results_ready.emit(self.query, [], str(e))
 
 
-def _retire_search_worker(worker: Optional[_HFSearchWorker]):
+class _HFFreshWorker(QThread):
+    """Фоновый поток загрузки свежих GGUF-релизов от доверенных авторов HuggingFace Hub."""
+
+    results_ready = pyqtSignal(list, str)
+
+    def __init__(
+        self,
+        hw_snap: Dict[str, Any],
+        authors: Tuple[str, ...] = TRUSTED_HF_AUTHORS,
+        per_author_limit: int = 5,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.hw_snap = hw_snap
+        self.authors = tuple(authors)
+        self.per_author_limit = max(1, int(per_author_limit))
+        self._aborted = False
+
+    def abort(self):
+        self._aborted = True
+
+    def run(self):
+        if self._aborted:
+            return
+        try:
+            from huggingface_hub import HfApi
+
+            api = HfApi()
+            vram = int(self.hw_snap.get("vram_total_mb") or 0)
+            ram = float(self.hw_snap.get("ram_total_mb") or 16384.0)
+            vendor = str(self.hw_snap.get("vendor") or "nvidia")
+            is_prim = not bool(self.hw_snap.get("is_pure_compute", False))
+            kv_type = str(self.hw_snap.get("kv_cache_type") or "q8_0")
+            now_dt = datetime.now(timezone.utc)
+
+            seen_ids = set()
+            items: List[Dict[str, Any]] = []
+            for author in self.authors:
+                if self._aborted:
+                    return
+                try:
+                    raw_models = list(
+                        api.list_models(
+                            author=author,
+                            filter="gguf",
+                            sort="lastModified",
+                            limit=self.per_author_limit,
+                        )
+                    )
+                except Exception as e:
+                    logger.debug(f"[GGUFCatalog] Fresh HF list failed for {author}: {e}")
+                    continue
+
+                for m in raw_models:
+                    if self._aborted:
+                        return
+                    m_id = str(getattr(m, "id", "") or "")
+                    if not m_id or m_id in seen_ids:
+                        continue
+                    seen_ids.add(m_id)
+                    if getattr(m, "gated", False) or getattr(m, "private", False):
+                        continue
+                    try:
+                        info = api.model_info(m_id, files_metadata=True)
+                    except Exception:
+                        continue
+
+                    variants: List[Dict[str, Any]] = []
+                    mmproj_candidates: List[Dict[str, Any]] = []
+                    has_mtp_sidecar = False
+                    for s in (info.siblings or []):
+                        fn = getattr(s, "rfilename", "") or ""
+                        fn_low = fn.lower()
+                        if not fn_low.endswith(".gguf"):
+                            continue
+                        sz_bytes = int(getattr(s, "size", 0) or 0)
+                        sz_mb = round(sz_bytes / (1024.0 * 1024.0), 1)
+                        if sz_mb <= 15.0:
+                            continue
+
+                        lfs_info = getattr(s, "lfs", None)
+                        sha256_val = ""
+                        if isinstance(lfs_info, dict):
+                            sha256_val = str(lfs_info.get("sha256") or "").strip()
+                        elif lfs_info is not None:
+                            sha256_val = str(getattr(lfs_info, "sha256", "") or "").strip()
+
+                        if "mmproj" in fn_low:
+                            mmproj_candidates.append(
+                                {"filename": fn, "size_mb": sz_mb, "sha256": sha256_val}
+                            )
+                            continue
+
+                        if _is_mtp_sidecar_filename(fn):
+                            has_mtp_sidecar = True
+                            continue
+
+                        if _is_auxiliary_gguf_filename(fn):
+                            continue
+
+                        tier, sort_score, badge, detail = evaluate_model_for_hardware(
+                            sz_mb, vram, ram, vendor, is_prim, kv_type
+                        )
+                        variants.append(
+                            {
+                                "filename": fn,
+                                "size_mb": sz_mb,
+                                "tier": tier,
+                                "sort_score": sort_score,
+                                "q_pref": quant_preference_score(fn),
+                                "badge": badge,
+                                "detail": detail,
+                                "sha256": sha256_val,
+                            }
+                        )
+
+                    if not variants:
+                        continue
+
+                    variants.sort(key=lambda v: (v["tier"], v["q_pref"], v["sort_score"]))
+                    best = variants[0]
+
+                    low_repo = m_id.lower()
+                    if any(k in low_repo for k in ("coder", "code", "starcoder", "deepseek-coder", "qwen3", "r1")):
+                        modes = ["engineer", "assistant"]
+                    elif any(k in low_repo for k in ("rp", "stheno", "lumimaid", "magnum", "roleplay", "story", "mytho")):
+                        modes = ["rp", "assistant"]
+                    else:
+                        modes = ["assistant", "rp", "engineer"]
+
+                    best_mmproj = (
+                        _pick_best_mmproj(mmproj_candidates)
+                        if (is_vision_model_name(m_id) or is_vision_model_name(best["filename"]))
+                        else None
+                    )
+                    eff_tier, eff_score, eff_badge, eff_detail = (
+                        best["tier"],
+                        best["sort_score"],
+                        best["badge"],
+                        best["detail"],
+                    )
+                    if best_mmproj is not None:
+                        eff_tier, eff_score, eff_badge, eff_detail = evaluate_model_for_hardware(
+                            best["size_mb"] + best_mmproj["size_mb"], vram, ram, vendor, is_prim, kv_type
+                        )
+
+                    last_mod = getattr(info, "last_modified", None) or getattr(m, "last_modified", None)
+                    downloads_cnt = int(getattr(m, "downloads", 0) or getattr(info, "downloads", 0) or 0)
+                    likes_cnt = int(getattr(m, "likes", 0) or getattr(info, "likes", 0) or 0)
+                    fresh_score = _compute_hf_fresh_score(last_mod, downloads_cnt, likes_cnt, now_dt=now_dt)
+
+                    released_str = ""
+                    if isinstance(last_mod, datetime):
+                        released_str = last_mod.strftime("%Y-%m")
+                    elif isinstance(last_mod, str) and len(last_mod) >= 7:
+                        released_str = last_mod[:7]
+
+                    repo_short = m_id.split("/")[-1]
+                    fam_parts = [f"HF • {author}"]
+                    if released_str:
+                        fam_parts.append(released_str)
+                    if downloads_cnt > 0:
+                        fam_parts.append(f"{downloads_cnt:,} скач.".replace(",", " "))
+
+                    item_obj: Dict[str, Any] = {
+                        "id": m_id,
+                        "title": repo_short,
+                        "family": " • ".join(fam_parts),
+                        "repo_id": m_id,
+                        "filename": best["filename"],
+                        "size_mb": best["size_mb"],
+                        "sha256": best.get("sha256", ""),
+                        "modes": modes,
+                        "badge": "Свежий релиз HF",
+                        "desc": f"Репозиторий: {m_id} ({len(variants)} вар. квантования)",
+                        "variants": variants,
+                        "tier": eff_tier,
+                        "sort_score": eff_score,
+                        "hw_badge": eff_badge,
+                        "hw_detail": eff_detail,
+                        "priority_score": fresh_score,
+                        "released_at": released_str,
+                        "hardware_tags": ["nvidia", "amd", "intel", "cpu"],
+                    }
+                    if best_mmproj is not None:
+                        item_obj["mmproj_filename"] = best_mmproj["filename"]
+                        item_obj["mmproj_size_mb"] = best_mmproj["size_mb"]
+                        item_obj["mmproj_sha256"] = best_mmproj.get("sha256", "")
+                    if has_mtp_sidecar:
+                        item_obj["has_mtp"] = True
+                    item_obj["capabilities"] = detect_model_capabilities(item_obj)
+                    items.append(item_obj)
+
+            items.sort(key=lambda it: (it["tier"], -float(it.get("priority_score", 0.0)), it["sort_score"]))
+            if not self._aborted:
+                self.results_ready.emit(items, "")
+        except Exception as e:
+            if not self._aborted:
+                self.results_ready.emit([], str(e))
+
+
+def _retire_search_worker(worker: Optional[QThread]):
     """
     Безопасная утилизация поискового потока HuggingFace без риска падения
     'QThread: Destroyed while thread is still running'.
@@ -1408,7 +1737,9 @@ class GGUFCatalogDialog(FramelessDialog):
         self._only_ideal_fit = True
         self._only_vision = False
         self._search_results: Optional[List[Dict[str, Any]]] = None
+        self._fresh_results: Optional[List[Dict[str, Any]]] = None
         self._search_worker: Optional[_HFSearchWorker] = None
+        self._fresh_worker: Optional[_HFFreshWorker] = None
         self._cards_by_filename: Dict[str, _ModelCatalogCard] = {}
 
         self._search_debounce = QTimer(self)
@@ -1686,6 +2017,7 @@ class GGUFCatalogDialog(FramelessDialog):
 
         self.seg_modes = SegmentedWidget(self.body_widget)
         self.seg_modes.addItem("models", "Модели")
+        self.seg_modes.addItem("fresh", "Свежее")
         self.seg_modes.addItem("downloaded", "Скачанные")
         self.seg_modes.addItem("downloading", "Скачивание")
         self.seg_modes.setCurrentItem("models")
@@ -1793,7 +2125,7 @@ class GGUFCatalogDialog(FramelessDialog):
             item["hw_detail"] = detail
             evaluated.append(item)
 
-        evaluated.sort(key=lambda x: (x["tier"], x["sort_score"]))
+        evaluated.sort(key=lambda x: (x["tier"], -_model_recency_priority(x), x["sort_score"]))
         return evaluated
 
     def _clear_cards_layout(self):
@@ -2020,6 +2352,47 @@ class GGUFCatalogDialog(FramelessDialog):
                 f"Скачанные модели (синхронизировано с «Выбор моделей и режимов»): {len(filtered)} шт."
             )
             empty_msg = "Скачанных GGUF-моделей пока нет. Перейдите во вкладку «Модели», чтобы загрузить подходящую модель."
+        elif tab == "fresh":
+            if self._fresh_results is None and self._fresh_worker is None:
+                self._load_fresh_models()
+            if self._fresh_worker is not None:
+                self.lbl_section_status.setText(
+                    "Загрузка свежих GGUF-релизов с HuggingFace (bartowski, unsloth, ggml-org, Qwen)..."
+                )
+                filtered = []
+                empty_msg = "Получение свежих релизов и проверка совместимости с вашим ПК..."
+            else:
+                source_list = list(self._fresh_results or [])
+                q_txt = self.search_input.text().strip().lower()
+                filtered = []
+                for item in source_list:
+                    if q_txt and q_txt not in str(item.get("title", "")).lower() and q_txt not in str(item.get("repo_id", "")).lower():
+                        continue
+                    if self._only_ideal_fit and int(item.get("tier", 0)) > 0:
+                        continue
+                    if self._only_vision and "vision" not in detect_model_capabilities(item, self.models_dir):
+                        continue
+                    filtered.append(item)
+
+                relaxed_notice = ""
+                if not filtered and source_list and self._only_ideal_fit:
+                    filtered = [
+                        it for it in source_list
+                        if int(it.get("tier", 0)) <= 1
+                        and (not q_txt or q_txt in str(it.get("title", "")).lower() or q_txt in str(it.get("repo_id", "")).lower())
+                        and (not self._only_vision or "vision" in detect_model_capabilities(it, self.models_dir))
+                    ]
+                    if filtered:
+                        relaxed_notice = " (показаны модели с частичной выгрузкой в ОЗУ)"
+
+                vision_suffix = " • Vision" if self._only_vision else ""
+                self.lbl_section_status.setText(
+                    f"Свежие релизы HuggingFace{vision_suffix}: подходящих моделей — {len(filtered)}{relaxed_notice}"
+                )
+                empty_msg = (
+                    "Свежих подходящих моделей по текущим фильтрам не найдено. "
+                    "Попробуйте отключить «Оптимизированные» или «Vision»."
+                )
         elif tab == "downloading":
             filtered = self._get_downloading_models_items()
             if self._only_vision:
@@ -2101,7 +2474,27 @@ class GGUFCatalogDialog(FramelessDialog):
 
     def _on_mode_filter_changed(self, route_key: str):
         self._current_mode_filter = "models" if (not route_key or route_key == "all") else route_key
+        if self._current_mode_filter == "fresh" and self._fresh_results is None and self._fresh_worker is None:
+            self._load_fresh_models()
         self._rebuild_cards()
+
+    def _load_fresh_models(self):
+        if self._fresh_worker is not None:
+            _retire_search_worker(self._fresh_worker)
+            self._fresh_worker = None
+        self._fresh_worker = _HFFreshWorker(hw_snap=self.hw_snap, parent=None)
+        self._fresh_worker.results_ready.connect(self._on_fresh_results_ready)
+        self._fresh_worker.start()
+
+    def _on_fresh_results_ready(self, items: list, err_msg: str):
+        self._fresh_worker = None
+        if err_msg:
+            self._fresh_results = []
+            toast_warning(self, "Свежие модели HuggingFace", f"Не удалось загрузить свежие релизы: {err_msg}")
+        else:
+            self._fresh_results = list(items)
+        if self._current_mode_filter == "fresh":
+            self._rebuild_cards()
 
     def _on_ideal_toggle_changed(self, checked: bool):
         self._only_ideal_fit = bool(checked)
@@ -2125,6 +2518,9 @@ class GGUFCatalogDialog(FramelessDialog):
         if self._search_worker is not None:
             _retire_search_worker(self._search_worker)
             self._search_worker = None
+        if self._fresh_worker is not None:
+            _retire_search_worker(self._fresh_worker)
+            self._fresh_worker = None
         self.search_input.blockSignals(True)
         self.search_input.clear()
         self.search_input.blockSignals(False)
@@ -2141,6 +2537,9 @@ class GGUFCatalogDialog(FramelessDialog):
         if self._search_worker is not None:
             _retire_search_worker(self._search_worker)
             self._search_worker = None
+        if self._fresh_worker is not None:
+            _retire_search_worker(self._fresh_worker)
+            self._fresh_worker = None
 
         self.btn_search.setEnabled(False)
         self.btn_search.setText("Поиск...")
@@ -2353,6 +2752,9 @@ class GGUFCatalogDialog(FramelessDialog):
         if self._search_worker is not None:
             _retire_search_worker(self._search_worker)
             self._search_worker = None
+        if self._fresh_worker is not None:
+            _retire_search_worker(self._fresh_worker)
+            self._fresh_worker = None
 
         if self._on_models_changed and self._on_models_changed in _GLOBAL_REFRESH_CALLBACKS:
             try:

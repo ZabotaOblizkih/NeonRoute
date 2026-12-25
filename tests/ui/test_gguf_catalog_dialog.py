@@ -672,3 +672,183 @@ def test_hf_search_worker_attaches_mmproj_for_vision_model():
     assert item["mmproj_filename"] == "mmproj-Qwen2.5-VL-7B-Q8_0.gguf"
     assert "vision" in item["capabilities"]
     assert all("mmproj" not in v["filename"] for v in item["variants"])
+
+
+def test_curated_sorting_prefers_newer_models_within_same_tier(tmp_path):
+    with patch("ui.dialogs.gguf_catalog_dialog.get_system_config_snapshot") as mock_hw, \
+         patch("ui.dialogs.gguf_catalog_dialog.resolve_target_models_dir", return_value=tmp_path), \
+         patch("services.server_config.ServerConfigResolver.discover_gguf_models", return_value={}):
+        mock_hw.return_value = {
+            "gpu_name": "RTX 5050 Laptop GPU",
+            "vendor": "nvidia",
+            "vram_total_mb": 8151,
+            "ram_total_mb": 16065.0,
+            "is_pure_compute": False,
+            "os_reserve_mb": 600,
+            "kv_cache_type": "q8_0",
+            "kv_cache_mb": 602,
+            "usable_vram_mb": 6479.0,
+        }
+        dlg = GGUFCatalogDialog()
+        try:
+            shown = list(dlg._cards_by_filename.keys())
+            assert shown[0] == "Qwen3-8B-Q4_K_M.gguf"
+            assert shown.index("Qwen_Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf") < shown.index(
+                "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
+            )
+            assert shown.index("qwen2.5-coder-7b-instruct-q4_k_m.gguf") < shown.index(
+                "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf"
+            )
+        finally:
+            dlg.close()
+
+
+def test_hf_fresh_worker_and_tab_filtering(tmp_path):
+    from datetime import datetime, timezone
+
+    fake_old = SimpleNamespace(
+        id="bartowski/Old-Model-8B-GGUF",
+        downloads=100,
+        likes=5,
+        gated=False,
+        private=False,
+        last_modified=datetime(2024, 1, 10, tzinfo=timezone.utc),
+    )
+    fake_new_vl = SimpleNamespace(
+        id="Qwen/Qwen3-VL-8B-Instruct-GGUF",
+        downloads=50000,
+        likes=800,
+        gated=False,
+        private=False,
+        last_modified=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+
+    def _model_info(repo_id, files_metadata=True):
+        if "Old-Model" in repo_id:
+            return SimpleNamespace(
+                last_modified=fake_old.last_modified,
+                downloads=100,
+                likes=5,
+                siblings=[SimpleNamespace(rfilename="Old-Model-8B-Q4_K_M.gguf", size=4500 * 1024 * 1024)],
+            )
+        return SimpleNamespace(
+            last_modified=fake_new_vl.last_modified,
+            downloads=50000,
+            likes=800,
+            siblings=[
+                SimpleNamespace(rfilename="Qwen3-VL-8B-Q4_K_M.gguf", size=4500 * 1024 * 1024),
+                SimpleNamespace(rfilename="mmproj-Qwen3-VL-8B-Q8_0.gguf", size=800 * 1024 * 1024),
+            ],
+        )
+
+    def _list_models(author=None, filter=None, sort=None, limit=None):
+        if author == "bartowski":
+            return [fake_old]
+        if author == "Qwen":
+            return [fake_new_vl]
+        return []
+
+    hw_8gb = {
+        "vram_total_mb": 8151,
+        "ram_total_mb": 16065.0,
+        "vendor": "nvidia",
+        "is_pure_compute": False,
+        "kv_cache_type": "q8_0",
+    }
+    captured = {}
+
+    with patch("huggingface_hub.HfApi") as MockApi:
+        inst = MockApi.return_value
+        inst.list_models.side_effect = _list_models
+        inst.model_info.side_effect = _model_info
+
+        worker = cat_mod._HFFreshWorker(hw_snap=hw_8gb)
+        worker.results_ready.connect(lambda items, err: captured.update({"items": items, "err": err}))
+        worker.run()
+
+    assert captured["err"] == ""
+    items = captured["items"]
+    assert len(items) == 2
+    assert items[0]["repo_id"] == "Qwen/Qwen3-VL-8B-Instruct-GGUF"
+    assert items[0]["mmproj_filename"] == "mmproj-Qwen3-VL-8B-Q8_0.gguf"
+    assert "vision" in items[0]["capabilities"]
+    assert "thinking" in items[0]["capabilities"]
+
+    # Fresh tab respects Vision filter using preloaded results without spawning network threads
+    with patch("ui.dialogs.gguf_catalog_dialog.get_system_config_snapshot") as mock_hw, \
+         patch("ui.dialogs.gguf_catalog_dialog.resolve_target_models_dir", return_value=tmp_path), \
+         patch("services.server_config.ServerConfigResolver.discover_gguf_models", return_value={}):
+        mock_hw.return_value = {
+            **hw_8gb,
+            "gpu_name": "RTX 5050 Laptop GPU",
+            "is_pure_compute": False,
+            "os_reserve_mb": 600,
+            "kv_cache_mb": 602,
+            "usable_vram_mb": 6479.0,
+        }
+        dlg = GGUFCatalogDialog()
+        try:
+            dlg._fresh_results = items
+            dlg._on_mode_filter_changed("fresh")
+            assert list(dlg._cards_by_filename.keys()) == ["Qwen3-VL-8B-Q4_K_M.gguf", "Old-Model-8B-Q4_K_M.gguf"]
+            dlg.btn_filter_vision.setChecked(True)
+            assert list(dlg._cards_by_filename.keys()) == ["Qwen3-VL-8B-Q4_K_M.gguf"]
+        finally:
+            dlg.close()
+
+
+def test_hf_workers_exclude_mtp_dflash_and_vision_sidecars():
+    from datetime import datetime, timezone
+
+    fake_repo = SimpleNamespace(
+        id="unsloth/Qwen4-35B-A3B-GGUF",
+        downloads=100000,
+        likes=500,
+        gated=False,
+        private=False,
+        last_modified=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    fake_info = SimpleNamespace(
+        last_modified=fake_repo.last_modified,
+        downloads=100000,
+        likes=500,
+        siblings=[
+            SimpleNamespace(rfilename="MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", size=220 * 1024 * 1024),
+            SimpleNamespace(rfilename="dflash-Qwen4-35B-A3B-Q4_K_M.gguf", size=1750 * 1024 * 1024),
+            SimpleNamespace(rfilename="vision/encoder-Qwen4-Q8_0.gguf", size=900 * 1024 * 1024),
+            SimpleNamespace(rfilename="Qwen4-35B-A3B-Q4_K_M.gguf", size=20000 * 1024 * 1024),
+        ],
+    )
+    hw_8gb = {
+        "vram_total_mb": 8151,
+        "ram_total_mb": 16065.0,
+        "vendor": "nvidia",
+        "is_pure_compute": False,
+        "kv_cache_type": "q8_0",
+    }
+    captured_fresh = {}
+    captured_search = {}
+
+    with patch("huggingface_hub.HfApi") as MockApi:
+        inst = MockApi.return_value
+        inst.list_models.return_value = [fake_repo]
+        inst.model_info.return_value = fake_info
+
+        fw = cat_mod._HFFreshWorker(hw_snap=hw_8gb, authors=("unsloth",))
+        fw.results_ready.connect(lambda items, err: captured_fresh.update({"items": items, "err": err}))
+        fw.run()
+
+        sw = _HFSearchWorker("qwen4", hw_8gb)
+        sw.results_ready.connect(lambda q, items, err: captured_search.update({"items": items, "err": err}))
+        sw.run()
+
+    for res in (captured_fresh, captured_search):
+        assert res["err"] == ""
+        assert len(res["items"]) == 1
+        item = res["items"][0]
+        assert item["filename"] == "Qwen4-35B-A3B-Q4_K_M.gguf"
+        assert item["tier"] == 2  # Не должна маскироваться под tier 0 за счёт мелкого MTP/dflash
+        assert "mtp" in item["capabilities"]
+        assert all("dflash" not in v["filename"].lower() for v in item["variants"])
+        assert all("mtp/" not in v["filename"].lower() for v in item["variants"])
+        assert all("vision/" not in v["filename"].lower() for v in item["variants"])
