@@ -91,7 +91,14 @@ class ModeCoordinator:
         self.mw._is_switching_session = True
         try:
             # ── 1. ФАЗА TEARDOWN (Остановка и очистка уходящего режима) ──
-            self._teardown_current_mode()
+            is_same_mode = (self._current_mode == target_mode)
+            self._teardown_skip_save = was_switching
+            self._teardown_skip_gc = is_same_mode
+            try:
+                self._teardown_current_mode()
+            finally:
+                self._teardown_skip_save = False
+                self._teardown_skip_gc = False
 
             # ── 2. ФАЗА SWITCH (Фиксация состояния) ──
             self._current_mode = target_mode
@@ -140,6 +147,8 @@ class ModeCoordinator:
 
     def _teardown_current_mode(self):
         """Гарантированная остановка активных процессов уходящего режима и изоляция стейта."""
+        skip_save = bool(getattr(self, "_teardown_skip_save", False))
+        skip_gc = bool(getattr(self, "_teardown_skip_gc", False))
         # 1. Безопасная остановка генерации ответа нейросетью
         if hasattr(self.mw, "abort_generation"):
             self.mw.abort_generation()
@@ -157,10 +166,11 @@ class ModeCoordinator:
             self.mw._active_tasks.clear()
 
         # 3. Обязательное сохранение активной сессии перед переключением
-        if getattr(self.mw, "current_session", None):
-            if hasattr(self.mw, "chat_history") and isinstance(self.mw.chat_history, list):
-                self.mw.current_session["chat_history"] = list(self.mw.chat_history)
+        if not skip_save and getattr(self.mw, "current_session", None):
             curr_sess = self.mw.current_session
+            if hasattr(self.mw, "chat_history") and isinstance(self.mw.chat_history, list):
+                if self.mw.chat_history or not curr_sess.get("chat_history"):
+                    curr_sess["chat_history"] = list(self.mw.chat_history)
             current_session_id = curr_sess.get("id")
             from services.session_manager import SessionManager
             SessionManager.set_active_session(curr_sess)
@@ -202,7 +212,8 @@ class ModeCoordinator:
             self.mw._remove_typing_loader()
 
         # 8. Безопасное отложенное планирование сборки мусора после завершения цикла DeferredDelete Qt
-        self._schedule_deferred_gc()
+        if not skip_gc:
+            self._schedule_deferred_gc()
 
     def _schedule_deferred_gc(self):
         """Планирует gc.collect() асинхронно после обработки очереди DeferredDelete/destroyed в Qt."""
@@ -228,6 +239,11 @@ class ModeCoordinator:
                 return
         except Exception:
             pass
+        pm = getattr(self.mw, "process_manager", None)
+        pm_state = getattr(pm, "server_state", None) if pm is not None else None
+        state_name = str(getattr(pm_state, "name", pm_state or "")).upper()
+        if state_name in ("STARTING", "RESTORING", "SWITCHING_MODEL"):
+            return
         gc.collect()
 
     def _teardown_engineer_subsystem(self):

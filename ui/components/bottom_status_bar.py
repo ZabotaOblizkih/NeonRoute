@@ -1510,6 +1510,19 @@ class BottomStatusBar(QWidget):
         svc_layout.setSpacing(4)
         self._service_layout = svc_layout
 
+        self.btn_update_available = AdaptiveActionButton("Обновиться", self.service_cluster)
+        self.btn_update_available.setObjectName("UpdateAvailableButton")
+        self.btn_update_available.setVisible(False)
+        self.btn_update_available.setToolTip("Доступно обновление")
+        self.btn_update_available.installEventFilter(
+            StatusToolTipFilter(self.btn_update_available, showDelay=250, position=ToolTipPosition.TOP)
+        )
+        self.btn_update_available.setStyleSheet(self._action_button_style("#34D399"))
+        if hasattr(self.window, "_open_updates_dialog"):
+            self.btn_update_available.clicked.connect(self.window._open_updates_dialog)
+        self.btn_update_available.full_text_changed.connect(self._on_action_text_changed)
+        svc_layout.addWidget(self.btn_update_available)
+
         self.btn_lms_toggle = AdaptiveActionButton("Старт LLM", self.service_cluster)
         self.btn_forge_toggle = AdaptiveActionButton("Запустить Forge", self.service_cluster)
         self.btn_lms_toggle.setToolTip("Запустить / остановить локальный сервер llama-server.exe (порт 1234)")
@@ -1531,13 +1544,11 @@ class BottomStatusBar(QWidget):
 
         self.pill_lm = ServiceStatusBadge("LLM Server", 1234, self.service_cluster)
         self.pill_forge = ServiceStatusBadge("Forge", 7860, self.service_cluster)
-        self.pill_tts = ServiceStatusBadge("F5-TTS", 5010, self.service_cluster)
-        for pill in (self.pill_lm, self.pill_forge, self.pill_tts):
+        for pill in (self.pill_lm, self.pill_forge):
             pill.label_changed.connect(self._on_service_label_changed)
         svc_layout.addWidget(self.pill_lm)
         svc_layout.addWidget(self.btn_forge_toggle)
         svc_layout.addWidget(self.pill_forge)
-        svc_layout.addWidget(self.pill_tts)
         layout.addWidget(self.service_cluster)
 
     @staticmethod
@@ -1664,12 +1675,31 @@ class BottomStatusBar(QWidget):
         finally:
             self._responsive_busy = False
 
+    def set_update_available(self, available: bool, version: str = "") -> None:
+        """Show or hide the update button in the bottom status bar with a Fluent tooltip."""
+        if not hasattr(self, "btn_update_available") or self.btn_update_available is None:
+            return
+        show = bool(available)
+        clean_ver = str(version or "").strip()
+        if clean_ver and not clean_ver.lower().startswith("v"):
+            clean_ver = f"v{clean_ver}"
+        if show:
+            if clean_ver:
+                tip = f"Доступно обновление {clean_ver}\nНажмите, чтобы открыть окно обновлений"
+            else:
+                tip = "Доступно обновление\nНажмите, чтобы открыть окно обновлений"
+            self.btn_update_available.setToolTip(tip)
+        self.btn_update_available.setVisible(show)
+        self._apply_responsive_mode()
+
     def _set_compact(self, compact: bool) -> None:
         compact = bool(compact)
         self._compact = compact
+        if hasattr(self, "btn_update_available") and self.btn_update_available is not None:
+            self.btn_update_available.set_compact(compact)
         self.btn_lms_toggle.set_compact(compact)
         self.btn_forge_toggle.set_compact(compact)
-        for pill in (self.pill_lm, self.pill_forge, self.pill_tts):
+        for pill in (self.pill_lm, self.pill_forge):
             pill.set_compact(compact)
 
     def _on_action_text_changed(self, _text: str) -> None:
@@ -1713,7 +1743,6 @@ class BottomStatusBar(QWidget):
         for service_id, pill in (
             ("llm_server", self.pill_lm),
             ("forge", self.pill_forge),
-            ("tts", self.pill_tts),
         ):
             state = snapshot.services.get(service_id)
             if isinstance(state, ServiceStateSnapshot):

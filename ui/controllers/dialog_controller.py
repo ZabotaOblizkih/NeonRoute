@@ -268,9 +268,13 @@ class DialogControllerMixin:
         dialog.exec()
 
     def _open_updates_dialog(self):
-        """Opens Updates & Integrity dialog."""
+        """Opens Updates & Integrity dialog, reusing cached background check results if available."""
         from ui.dialogs.updates_dialog import UpdatesDialog
-        dialog = UpdatesDialog(self)
+        dialog = UpdatesDialog(
+            self,
+            initial_report=getattr(self, "_cached_update_report", None),
+            initial_meta=getattr(self, "_cached_update_meta", None),
+        )
         dialog.exec()
 
     def _open_knowledge_manager_dialog(self):

@@ -2949,17 +2949,8 @@ class ProcessManager(QObject):
 
     def load_lms_model_async(self, model_key: str, device_mode: str = "Auto"):
         """Loads a model into memory in background, with graceful CPU fallback on OOM."""
-        model_name = model_key
         if getattr(self, "_is_loading_lms", False):
             logger.info("[ProcessManager] Загрузка модели уже выполняется, дублирующий вызов пропущен.")
-            return
-
-        # Если модель уже в памяти — не дергаем повторную загрузку
-        if hasattr(self, "lm_client") and self.lm_client and self.lm_client.is_model_loaded(model_name):
-            logger.info(f"[ProcessManager] Модель '{model_name}' уже готова к работе.")
-            return
-        elif self.is_lms_model_loaded(model_name):
-            logger.info(f"[ProcessManager] Модель '{model_name}' уже готова к работе.")
             return
 
         self._is_loading_lms = True
@@ -2970,6 +2961,19 @@ class ProcessManager(QObject):
         try:
             if not model_key:
                 return
+
+            # Проверяем готовность уже в фоновом потоке, чтобы не блокировать GUI HTTP/I/O-пробами.
+            # Не запускаем subprocess `lms ps`, если локальный движок/сервер отсутствует.
+            if self.has_headless_server() or getattr(self, "_lms_exe", None) or (
+                hasattr(self, "lm_client") and self.lm_client
+            ):
+                if hasattr(self, "lm_client") and self.lm_client and self.lm_client.is_model_loaded(model_key):
+                    logger.info(f"[ProcessManager] Модель '{model_key}' уже готова к работе.")
+                    return
+                if self.has_headless_server() or getattr(self, "_lms_exe", None):
+                    if self.is_lms_model_loaded(model_key):
+                        logger.info(f"[ProcessManager] Модель '{model_key}' уже готова к работе.")
+                        return
 
             if self.has_headless_server():
                 self._set_server_state(ServerState.SWITCHING_MODEL, f"Загрузка модели '{model_key}'...")

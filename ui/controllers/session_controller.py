@@ -959,7 +959,7 @@ class SessionControllerMixin:
                 _render_and_finalize_chat()
 
             self._check_mode_lock()
-            self.on_active_chat_changed(session_id)
+            self.on_active_chat_changed(session_id, cfg=_sw_cfg)
             self.statusBar().showMessage(f"Загружен диалог: {session_data.get('title', 'Диалог')}", 3000)
             # Гарантированное обновление визуального режима и сплиттера под загруженную сессию
             self._update_mode_ui()
@@ -995,7 +995,7 @@ class SessionControllerMixin:
             return "roleplay"
         return "assistant"
 
-    def _build_chat_model_view_state(self):
+    def _build_chat_model_view_state(self, cfg: Optional[Dict[str, Any]] = None):
         from ui.components.chat_model_selector import (
             ChatModelOption,
             ChatModelViewState,
@@ -1010,8 +1010,11 @@ class SessionControllerMixin:
             is_cloud_model_ref,
         )
 
-        app_cfg = getattr(self, "app_config", None)
-        live_cfg = ConfigManager.load_config() or (dict(app_cfg) if isinstance(app_cfg, dict) else {})
+        if isinstance(cfg, dict) and cfg:
+            live_cfg = cfg
+        else:
+            app_cfg = getattr(self, "app_config", None)
+            live_cfg = ConfigManager.load_config() or (dict(app_cfg) if isinstance(app_cfg, dict) else {})
         if not isinstance(live_cfg, dict):
             live_cfg = {}
 
@@ -1062,8 +1065,21 @@ class SessionControllerMixin:
             _append_opt(cref, get_cloud_model_display_name(cref, live_cfg), is_cloud=True)
 
         try:
-            from services.server_config import ServerConfigResolver
-            discovered = ServerConfigResolver.discover_gguf_models()
+            now_mono = time.monotonic()
+            cached = getattr(self, "_gguf_discovery_cache", None)
+            if (
+                not os.environ.get("PYTEST_CURRENT_TEST")
+                and isinstance(cached, tuple)
+                and len(cached) == 2
+                and (now_mono - cached[0]) < 5.0
+                and isinstance(cached[1], dict)
+            ):
+                discovered = cached[1]
+            else:
+                from services.server_config import ServerConfigResolver
+                discovered = ServerConfigResolver.discover_gguf_models()
+                if isinstance(discovered, dict):
+                    self._gguf_discovery_cache = (now_mono, discovered)
             if isinstance(discovered, dict):
                 for m_key in discovered.keys():
                     _append_opt(str(m_key), format_short_model_name(str(m_key)), is_cloud=False)
@@ -1107,12 +1123,12 @@ class SessionControllerMixin:
             available_models=options,
         )
 
-    def _sync_chat_model_selector_ui(self) -> None:
+    def _sync_chat_model_selector_ui(self, cfg: Optional[Dict[str, Any]] = None) -> None:
         panel = getattr(self, "input_panel", None)
         if panel is None or not hasattr(panel, "set_chat_model_view_state"):
             return
         try:
-            state = self._build_chat_model_view_state()
+            state = self._build_chat_model_view_state(cfg=cfg)
             panel.set_chat_model_view_state(state)
             if hasattr(panel, "set_busy"):
                 panel.set_busy(self._is_generation_busy())
@@ -1225,7 +1241,7 @@ class SessionControllerMixin:
 
         self._sync_chat_model_selector_ui()
 
-    def on_active_chat_changed(self, chat_id: str):
+    def on_active_chat_changed(self, chat_id: str, cfg: Optional[Dict[str, Any]] = None):
         chat = (
             self.current_session
             if (self.current_session and self.current_session.get("id") == chat_id)
@@ -1253,9 +1269,12 @@ class SessionControllerMixin:
             is_cloud_model_ref,
             resolve_session_model,
         )
-        live_cfg = ConfigManager.load_config() or (
-            dict(getattr(self, "app_config", None)) if isinstance(getattr(self, "app_config", None), dict) else {}
-        )
+        if isinstance(cfg, dict) and cfg:
+            live_cfg = cfg
+        else:
+            live_cfg = ConfigManager.load_config() or (
+                dict(getattr(self, "app_config", None)) if isinstance(getattr(self, "app_config", None), dict) else {}
+            )
         char_data = chat.get("character_data") or {}
         char_model = (
             char_data.get("character_model") if isinstance(char_data, dict)
@@ -1274,11 +1293,12 @@ class SessionControllerMixin:
             fallback_model=fallback_model,
         )
 
-        self._sync_chat_model_selector_ui()
+        self._sync_chat_model_selector_ui(cfg=live_cfg)
 
         if self._is_generation_busy():
             if hasattr(self, "_model_switch_timer") and self._model_switch_timer is not None:
                 self._model_switch_timer.stop()
+            self._model_switch_generation = getattr(self, "_model_switch_generation", 0) + 1
             self._pending_switch_model = None
             self._pending_switch_mode = None
             return
@@ -1292,6 +1312,7 @@ class SessionControllerMixin:
         if target_model and current_model != target_model:
             self.active_lms_model = target_model
             logger.info(f"[ModeSwitch] Запланировано переключение модели для '{target_mode}': '{current_model}' -> '{target_model}' (debounce 400ms)")
+            self._model_switch_generation = getattr(self, "_model_switch_generation", 0) + 1
             self._pending_switch_model = target_model
             self._pending_switch_mode = target_mode
             if hasattr(self, "_model_switch_timer") and self._model_switch_timer is not None:
@@ -1302,7 +1323,6 @@ class SessionControllerMixin:
         if self._is_generation_busy():
             return
         target_model = getattr(self, "_pending_switch_model", None)
-        target_mode = getattr(self, "_pending_switch_mode", None)
         if not target_model:
             return
         from utils.config_manager import is_cloud_api_enabled, is_cloud_model_ref
@@ -1310,13 +1330,40 @@ class SessionControllerMixin:
             return
 
         if hasattr(self, "lm_client") and hasattr(self.lm_client, "ensure_model_loaded"):
-            import threading
+            lock = getattr(self, "_model_switch_worker_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._model_switch_worker_lock = lock
+            with lock:
+                if getattr(self, "_model_switch_in_flight", False):
+                    return
+                self._model_switch_in_flight = True
+
             def _switch_worker():
                 try:
-                    logger.info(f"[ModeSwitch] Старт загрузки модели: '{target_model}'")
-                    self.lm_client.ensure_model_loaded(preferred_model=target_model)
-                except Exception as err:
-                    logger.warning(f"[ModeSwitch] Ошибка фонового переключения модели: {err}")
+                    while True:
+                        if self._is_generation_busy():
+                            break
+                        model_to_load = getattr(self, "_pending_switch_model", None)
+                        gen = getattr(self, "_model_switch_generation", 0)
+                        if not model_to_load:
+                            break
+                        if is_cloud_api_enabled(getattr(self, "app_config", None)) or is_cloud_model_ref(model_to_load):
+                            break
+                        try:
+                            logger.info(f"[ModeSwitch] Старт загрузки модели: '{model_to_load}'")
+                            self.lm_client.ensure_model_loaded(preferred_model=model_to_load)
+                        except Exception as err:
+                            logger.warning(f"[ModeSwitch] Ошибка фонового переключения модели: {err}")
+                        # Если за время загрузки пользователь выбрал другую модель — догоняем последнюю
+                        if (
+                            gen == getattr(self, "_model_switch_generation", 0)
+                            or getattr(self, "_pending_switch_model", None) == model_to_load
+                        ):
+                            break
+                finally:
+                    with lock:
+                        self._model_switch_in_flight = False
 
             t = threading.Thread(target=_switch_worker, name="ModelSwitchWorker", daemon=True)
             t.start()

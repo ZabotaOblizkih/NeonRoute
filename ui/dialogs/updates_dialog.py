@@ -38,6 +38,7 @@ from qfluentwidgets import (
     PushButton,
     SmoothScrollDelegate,
     SubtitleLabel,
+    SwitchButton,
 )
 
 from config import APP_VERSION, BASE_DIR
@@ -67,7 +68,12 @@ _DETACHED_WORKERS: set = set()
 class UpdatesDialog(IsolatedFramelessDialog):
     """Модальный диалог проверки и выборочного применения обновлений."""
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        initial_report: Optional[ThreeWayReport] = None,
+        initial_meta: Optional[dict] = None,
+    ):
         super().__init__(parent=parent)
         self.window = parent
         self.setWindowTitle(f"Обновления — NeonRoute v{APP_VERSION}")
@@ -103,6 +109,8 @@ class UpdatesDialog(IsolatedFramelessDialog):
         self._apply_palette()
         self._populate_local_status()
         self._refresh_rollback_button()
+        if initial_report is not None:
+            self._on_check_finished(initial_report, initial_meta or {}, None)
 
     def _resolve_pixmap(self) -> Optional[QPixmap]:
         p = self.logical_parent()
@@ -191,9 +199,31 @@ class UpdatesDialog(IsolatedFramelessDialog):
         layout.setContentsMargins(20, 14, 20, 18)
         layout.setSpacing(12)
 
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(12)
+
         header = SubtitleLabel("Обновления и целостность NeonRoute", body)
         header.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 18px;")
-        layout.addWidget(header)
+        header_row.addWidget(header)
+        header_row.addStretch(1)
+
+        auto_check_lbl = CaptionLabel("Автопроверка обновлений", body)
+        auto_check_lbl.setStyleSheet("color: #CBD5E1; font-size: 12px;")
+        header_row.addWidget(auto_check_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.switch_auto_check = SwitchButton(body)
+        self.switch_auto_check.setObjectName("AutoCheckUpdatesSwitch")
+        self.switch_auto_check.setOnText("")
+        self.switch_auto_check.setOffText("")
+        self.switch_auto_check.setToolTip(
+            "Проверять наличие обновлений в фоне при запуске и показывать плашку уведомления"
+        )
+        self.switch_auto_check.setChecked(self._load_auto_check_setting())
+        self.switch_auto_check.checkedChanged.connect(self._on_auto_check_toggled)
+        header_row.addWidget(self.switch_auto_check, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        layout.addLayout(header_row)
 
         info_card = QFrame(body)
         info_card.setObjectName("InfoCard")
@@ -277,6 +307,31 @@ class UpdatesDialog(IsolatedFramelessDialog):
 
         root_layout.addWidget(body)
 
+    def _load_auto_check_setting(self) -> bool:
+        p = self.logical_parent()
+        if p is not None and isinstance(getattr(p, "app_config", None), dict):
+            return bool(p.app_config.get("auto_check_updates", True))
+        try:
+            from utils.config_manager import ConfigManager
+            return bool(ConfigManager.load_config().get("auto_check_updates", True))
+        except Exception:
+            return True
+
+    def _on_auto_check_toggled(self, checked: bool) -> None:
+        enabled = bool(checked)
+        try:
+            from utils.config_manager import ConfigManager
+            ConfigManager.update_setting("auto_check_updates", enabled)
+        except Exception as e:
+            logger.warning(f"[UpdatesDialog] Не удалось сохранить auto_check_updates: {e}")
+        p = self.logical_parent()
+        if p is not None:
+            if isinstance(getattr(p, "app_config", None), dict):
+                p.app_config["auto_check_updates"] = enabled
+            handler = getattr(p, "_on_auto_check_updates_changed", None)
+            if callable(handler):
+                handler(enabled)
+
     def _populate_local_status(self) -> None:
         report = get_last_integrity_report()
         if report is None:
@@ -356,6 +411,11 @@ class UpdatesDialog(IsolatedFramelessDialog):
         self._current_meta = meta or {}
         self._entry_map = {e.rel_path: e for e in report.entries}
         self.files_list.clear()
+
+        p = self.logical_parent()
+        sync_fn = getattr(p, "_sync_update_state_from_dialog", None) if p is not None else None
+        if callable(sync_fn):
+            sync_fn(report, self._current_meta)
 
         release_body = str(self._current_meta.get("body") or "").strip()
         if release_body:

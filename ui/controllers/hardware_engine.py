@@ -476,7 +476,7 @@ class HardwareEngineMixin:
             self.btn_lms_toggle.setText("⚡ Старт LLM")
             self.btn_lms_toggle.setStyleSheet(BottomStatusBar._action_button_style("#00F0FF"))
         elif action_name == "lms_start" and success:
-            self.statusBar().showMessage(message, 5000)
+            logger.info(f"[HardwareEngine] {message}")
             QTimer.singleShot(1500, self._refresh_models)
         elif "lms" in action_name and success:
             self.statusBar().showMessage(message, 5000)
@@ -588,7 +588,7 @@ class HardwareEngineMixin:
                     self.lm_combo.addItem("default (авто)")
                 self.lm_combo.blockSignals(False)
             if all_models:
-                self.statusBar().showMessage(f"Список моделей LM Studio обновлен ({len(all_models)} доступно).", 2500)
+                logger.info(f"[HardwareEngine] Список моделей LM Studio обновлен ({len(all_models)} доступно).")
         finally:
             self._is_refreshing_models = False
             if hasattr(self, "models_refreshed"):

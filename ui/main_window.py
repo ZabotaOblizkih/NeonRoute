@@ -92,6 +92,7 @@ from services.telemetry_store import TelemetryStore
 from ui.styles import NEON_THEME_QSS
 
 logger = logging.getLogger("NeonRoute.MainWindow")
+_DETACHED_UPDATE_WORKERS: set = set()
 
 class MainWindow(
     FramelessMainWindow,
@@ -643,7 +644,6 @@ class MainWindow(
         self.pill_lm = self.bottom_status_bar.pill_lm
         self.btn_forge_toggle = self.bottom_status_bar.btn_forge_toggle
         self.pill_forge = self.bottom_status_bar.pill_forge
-        self.pill_tts = self.bottom_status_bar.pill_tts
 
     def statusBar(self):  # noqa: N802 (Qt compatibility)
         """Compatibility adapter for ~104 legacy showMessage() call sites."""
@@ -957,7 +957,8 @@ class MainWindow(
 
         from PyQt6.QtCore import QTimer
         QTimer.singleShot(1500, self._check_forge_onboarding)
-        QTimer.singleShot(1200, self._start_local_integrity_check)
+        QTimer.singleShot(4000, self._start_background_update_check)
+        QTimer.singleShot(5000, self._start_local_integrity_check)
 
     def _check_dependencies_async(self, sync: Optional[bool] = None):
         """Проверяет недостающие зависимости в фоновом потоке без блокировки GUI."""
@@ -1019,6 +1020,220 @@ class MainWindow(
             self._integrity_worker.start()
         except Exception as e:
             logger.debug(f"[Integrity] Не удалось запустить фоновую проверку целостности: {e}")
+
+    def _is_auto_check_updates_enabled(self) -> bool:
+        cfg = getattr(self, "app_config", None)
+        if isinstance(cfg, dict):
+            return bool(cfg.get("auto_check_updates", True))
+        return True
+
+    def _start_background_update_check(self) -> None:
+        """Запускает неблокирующую фоновую проверку обновлений на GitHub Releases."""
+        if (
+            getattr(self, "_is_closing", False)
+            or getattr(self, "_shutdown_started", False)
+            or getattr(self, "_shutdown_completed", False)
+            or not self._is_auto_check_updates_enabled()
+        ):
+            return
+        existing = getattr(self, "_update_check_worker", None)
+        if existing is not None:
+            try:
+                if existing.isRunning():
+                    return
+            except RuntimeError:
+                self._update_check_worker = None
+        try:
+            from config import APP_VERSION, BASE_DIR
+            from ui.workers.integrity_worker import RemoteUpdateCheckWorker
+            gen = int(getattr(self, "_update_check_generation", 0)) + 1
+            self._update_check_generation = gen
+            worker = RemoteUpdateCheckWorker(BASE_DIR, APP_VERSION)
+            worker.check_finished.connect(
+                lambda r, m, e, g=gen: self._on_background_update_check_finished(r, m, e, g)
+            )
+            worker.finished.connect(lambda w=worker: self._on_update_worker_thread_finished(w))
+            self._update_check_worker = worker
+            worker.start()
+        except Exception as e:
+            logger.debug(f"[Updater] Не удалось запустить фоновую проверку обновлений: {e}")
+
+    def _on_update_worker_thread_finished(self, worker) -> None:
+        _DETACHED_UPDATE_WORKERS.discard(worker)
+        if getattr(self, "_update_check_worker", None) is worker:
+            self._update_check_worker = None
+        try:
+            worker.deleteLater()
+        except Exception:
+            pass
+
+    def _cancel_and_detach_update_worker(self) -> None:
+        """Отменяет и отцепляет фоновый воркер обновлений без блокировки UI-потока."""
+        self._update_check_generation = int(getattr(self, "_update_check_generation", 0)) + 1
+        worker = getattr(self, "_update_check_worker", None)
+        self._update_check_worker = None
+        if worker is None:
+            return
+        try:
+            if hasattr(worker, "cancel"):
+                worker.cancel()
+        except Exception:
+            pass
+        try:
+            worker.check_finished.disconnect()
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            worker.finished.disconnect()
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            if worker.isRunning():
+                _DETACHED_UPDATE_WORKERS.add(worker)
+
+                def _cleanup_detached(_w=worker) -> None:
+                    _DETACHED_UPDATE_WORKERS.discard(_w)
+                    try:
+                        _w.deleteLater()
+                    except Exception:
+                        pass
+
+                worker.finished.connect(_cleanup_detached)
+                if not worker.isRunning():
+                    _DETACHED_UPDATE_WORKERS.discard(worker)
+            else:
+                worker.deleteLater()
+        except RuntimeError:
+            _DETACHED_UPDATE_WORKERS.discard(worker)
+
+    def _on_background_update_check_finished(self, report, meta, error, generation: int) -> None:
+        if generation != getattr(self, "_update_check_generation", 0):
+            return
+        if (
+            getattr(self, "_is_closing", False)
+            or getattr(self, "_shutdown_started", False)
+            or getattr(self, "_shutdown_completed", False)
+            or not self._is_auto_check_updates_enabled()
+        ):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        if error or report is None:
+            logger.debug(f"[Updater] Фоновая проверка обновлений завершена без результата: {error}")
+            return
+
+        self._cached_update_report = report
+        self._cached_update_meta = dict(meta or {})
+        available = not bool(getattr(report, "is_up_to_date", True))
+        version = str(
+            getattr(report, "remote_version", "") or getattr(report, "remote_tag", "") or ""
+        ).strip()
+
+        bar = getattr(self, "bottom_status_bar", None)
+        if bar is not None and hasattr(bar, "set_update_available"):
+            bar.set_update_available(available, version)
+
+        if available:
+            notify_key = str(getattr(report, "remote_tag", "") or version or "update")
+            if getattr(self, "_notified_update_key", None) != notify_key:
+                self._notified_update_key = notify_key
+                self._show_update_available_banner(version)
+
+    def _show_update_available_banner(self, version: str) -> None:
+        """Показывает неблокирующую Fluent-плашку (InfoBar) внутри главного окна."""
+        try:
+            from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
+            clean_ver = str(version or "").strip()
+            if clean_ver and not clean_ver.lower().startswith("v"):
+                clean_ver = f"v{clean_ver}"
+            content = (
+                f"Версия {clean_ver}"
+                if clean_ver
+                else "Доступна новая версия NeonRoute"
+            )
+            prev_bar = getattr(self, "_update_info_bar", None)
+            if prev_bar is not None:
+                try:
+                    prev_bar.close()
+                except Exception:
+                    pass
+                self._update_info_bar = None
+
+            bar = InfoBar(
+                icon=InfoBarIcon.INFORMATION,
+                title="Доступно обновление",
+                content=content,
+                orient=Qt.Orientation.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=12000,
+                parent=self,
+            )
+            btn_open = PushButton("Обновить", bar)
+
+            def _open_and_close() -> None:
+                try:
+                    bar.close()
+                except Exception:
+                    pass
+                self._open_updates_dialog()
+
+            btn_open.clicked.connect(_open_and_close)
+            bar.addWidget(btn_open)
+            bar.adjustSize()
+            bar.show()
+            self._update_info_bar = bar
+        except Exception as e:
+            logger.debug(f"[Updater] Не удалось показать плашку обновления: {e}")
+
+    def _sync_update_state_from_dialog(self, report, meta: dict) -> None:
+        """Синхронизирует результат ручной проверки из UpdatesDialog со статус-баром."""
+        if report is None:
+            return
+        self._cached_update_report = report
+        self._cached_update_meta = dict(meta or {})
+        bar = getattr(self, "bottom_status_bar", None)
+        if bar is None or not hasattr(bar, "set_update_available"):
+            return
+        if not self._is_auto_check_updates_enabled():
+            bar.set_update_available(False)
+            return
+        available = not bool(getattr(report, "is_up_to_date", True))
+        version = str(
+            getattr(report, "remote_version", "") or getattr(report, "remote_tag", "") or ""
+        ).strip()
+        bar.set_update_available(available, version)
+
+    def _on_auto_check_updates_changed(self, enabled: bool) -> None:
+        """Реакция на переключение auto_check_updates в окне обновлений."""
+        bar = getattr(self, "bottom_status_bar", None)
+        if not enabled:
+            self._cancel_and_detach_update_worker()
+            prev_bar = getattr(self, "_update_info_bar", None)
+            if prev_bar is not None:
+                try:
+                    prev_bar.close()
+                except Exception:
+                    pass
+                self._update_info_bar = None
+            if bar is not None and hasattr(bar, "set_update_available"):
+                bar.set_update_available(False)
+            return
+
+        cached = getattr(self, "_cached_update_report", None)
+        if cached is not None:
+            available = not bool(getattr(cached, "is_up_to_date", True))
+            version = str(
+                getattr(cached, "remote_version", "") or getattr(cached, "remote_tag", "") or ""
+            ).strip()
+            if bar is not None and hasattr(bar, "set_update_available"):
+                bar.set_update_available(available, version)
+        else:
+            self._start_background_update_check()
 
     def _emit_service_state(self, name: str, state: ServiceReadiness, message: str = ""):
         """Потокобезопасно обновляет состояние готовности сервиса в UIContext и уведомляет GUI-поток."""
@@ -1496,6 +1711,8 @@ class MainWindow(
                     self._knowledge_sync_worker.wait(400)
             except Exception:
                 pass
+
+        self._cancel_and_detach_update_worker()
 
         if hasattr(self, "_integrity_worker") and self._integrity_worker:
             try:

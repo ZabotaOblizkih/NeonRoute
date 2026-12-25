@@ -120,7 +120,7 @@ def test_left_group_is_flat_without_borders_and_keeps_geometry(status_window):
         assert "gradient" not in style.lower()
 
     # The right-side service cluster follows the same flat, borderless language.
-    for button in (bar.btn_lms_toggle, bar.btn_forge_toggle):
+    for button in (bar.btn_update_available, bar.btn_lms_toggle, bar.btn_forge_toggle):
         style = button.styleSheet()
         assert button.height() == 24
         assert "background-color: transparent" in style
@@ -130,7 +130,8 @@ def test_left_group_is_flat_without_borders_and_keeps_geometry(status_window):
         assert ":checked" in style
         assert "1px solid" not in style
 
-    for badge in (bar.pill_lm, bar.pill_forge, bar.pill_tts):
+    assert not hasattr(bar, "pill_tts")
+    for badge in (bar.pill_lm, bar.pill_forge):
         style = badge.styleSheet()
         assert badge.height() == 24
         assert "background-color: transparent" in style
@@ -138,6 +139,25 @@ def test_left_group_is_flat_without_borders_and_keeps_geometry(status_window):
         assert "ServiceStatusBadge:hover" in style
         assert "border-radius: 12px" in style
         assert "1px solid" not in style
+
+
+def test_update_button_hidden_by_default_and_shows_tooltip(status_window):
+    _win, bar = status_window(width=1280)
+    assert bar.btn_update_available.isHidden()
+
+    # Order: update button sits to the left of LLM toggle; Forge badge sits at the right edge.
+    idx_update = bar._service_layout.indexOf(bar.btn_update_available)
+    idx_lms = bar._service_layout.indexOf(bar.btn_lms_toggle)
+    idx_forge_pill = bar._service_layout.indexOf(bar.pill_forge)
+    assert 0 <= idx_update < idx_lms < idx_forge_pill
+
+    bar.set_update_available(True, "1.2.3-beta")
+    assert not bar.btn_update_available.isHidden()
+    assert "v1.2.3-beta" in bar.btn_update_available.toolTip()
+    assert "Доступно обновление" in bar.btn_update_available.toolTip()
+
+    bar.set_update_available(False)
+    assert bar.btn_update_available.isHidden()
 
 
 def test_popovers_are_lazy_single_instance_and_cleanup(status_window):
@@ -1020,7 +1040,9 @@ def test_open_popover_updates_from_revision_snapshot(status_window):
 def test_bottom_bar_uses_compact_services_at_1280_and_full_at_1920(status_window):
     win, bar = status_window(width=1280)
     app = QApplication.instance()
-    win.resize(1280, 700)
+    # After removing F5-TTS badge, narrow width (below full sizeHint) must still collapse cleanly.
+    narrow_width = min(1024, max(640, bar._root_layout.sizeHint().width() - 20))
+    win.resize(narrow_width, 700)
     app.processEvents()
     assert bar._compact is True
     assert bar.pill_lm.label.isVisible() is False
