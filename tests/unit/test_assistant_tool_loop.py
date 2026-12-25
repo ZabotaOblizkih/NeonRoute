@@ -661,7 +661,9 @@ def test_search_in_files_cache_audit_and_hud_source(monkeypatch, caplog):
     assert "status=deduplicated" in caplog.text
 
     hud_sources = _build_tool_trace_sources(controller._pending_assistant_tool_trace)
-    assert [(s["kind"], s["label"]) for s in hud_sources] == [("pc", "Поиск: Рабочая папка")]
+    assert [(s["kind"], s["label"]) for s in hud_sources] == [("pc", "Рабочая папка · test_calc.py")]
+    assert hud_sources[0]["scope"] == "workspace"
+    assert hud_sources[0]["path"] == "test_calc.py"
     assert "Совпадений: 1" in hud_sources[0]["snippet"]
 
 

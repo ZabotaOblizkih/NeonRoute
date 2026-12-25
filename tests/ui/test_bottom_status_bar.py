@@ -268,6 +268,73 @@ def test_qt_popup_close_does_not_reopen_the_same_pill(status_window):
         bar.close_popovers()
 
 
+def test_qt_popup_hide_without_close_does_not_reopen_same_pill(status_window):
+    _win, bar = status_window(width=1280)
+    app = QApplication.instance()
+    try:
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers.is_open("session")
+
+        # Qt.Popup dismissal on click-outside can call hide() without closeEvent().
+        popup = bar._popovers._popup
+        popup.hide()
+        app.processEvents()
+        assert bar._popovers._popup is None
+        assert not bar.session_btn.isChecked()
+
+        # The click that dismissed the popup must not immediately reopen it.
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers._popup is None
+        assert not bar.session_btn.isChecked()
+
+        # Next intentional click opens normally.
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers.is_open("session")
+        assert bar.session_btn.isChecked()
+    finally:
+        bar.close_popovers()
+
+
+def test_slow_click_on_anchor_does_not_reopen_after_guard_timeout(status_window, monkeypatch):
+    import time as _time
+    from PyQt6.QtGui import QCursor
+
+    _win, bar = status_window(width=1280)
+    app = QApplication.instance()
+    now = [1000.0]
+    monkeypatch.setattr("ui.components.bottom_status_bar.time.monotonic", lambda: now[0])
+    # Simulate cursor positioned over session_btn when the popup dismisses.
+    btn_center_global = bar.session_btn.mapToGlobal(bar.session_btn.rect().center())
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: btn_center_global))
+    try:
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers.is_open("session")
+
+        popup = bar._popovers._popup
+        popup.hide()
+        app.processEvents()
+        assert bar._popovers._popup is None
+
+        # User holds the mouse button longer than _TOGGLE_REOPEN_GUARD_SECONDS (0.25s).
+        now[0] += 0.50
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers._popup is None
+        assert not bar.session_btn.isChecked()
+
+        # Single-shot guard: subsequent click opens normally.
+        now[0] += 0.10
+        bar.session_btn.click()
+        app.processEvents()
+        assert bar._popovers.is_open("session")
+    finally:
+        bar.close_popovers()
+
+
 def test_metric_flyout_has_no_visible_close_button(qapp):
     view = MetricFlyoutView(
         "session",

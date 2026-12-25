@@ -346,3 +346,75 @@ def test_web_pc_reminder_chips_rendering_and_safe_click(qapp, monkeypatch):
         assert opened_urls == ["https://gismeteo.ru/weather-moscow/"]
     finally:
         hud.deleteLater()
+
+
+def test_pc_source_chip_human_path_tooltip_and_safe_open(qapp, tmp_path, monkeypatch):
+    from services.sandbox_manager import SandboxManager
+    from ui.common.tooltip_utils import StatusToolTipFilter
+    from ui.components.chat_message_widget import (
+        KnowledgeHUDWidget,
+        format_pc_human_path,
+        open_pc_source_location,
+    )
+
+    assert format_pc_human_path("docs", "sub/Рабочий чат.txt") == r"Документы\sub\Рабочий чат.txt"
+    assert format_pc_human_path("downloads", "") == "Загрузки"
+
+    root = tmp_path / "docs_root"
+    root.mkdir()
+    target = root / "Рабочий чат.txt"
+    target.write_text("hello", encoding="utf-8")
+    monkeypatch.setattr(
+        SandboxManager,
+        "get_assistant_scope_root",
+        classmethod(lambda cls, scope: root.resolve()),
+    )
+
+    hud = KnowledgeHUDWidget()
+    try:
+        hud.set_sources(
+            [
+                {
+                    "kind": "pc",
+                    "filename": "search:docs:Рабочий чат.txt",
+                    "label": "Документы · Рабочий чат.txt",
+                    "snippet": "Совпадений: 1, проверено файлов: 10",
+                    "scope": "docs",
+                    "path": "Рабочий чат.txt",
+                    "chunk_id": "docs",
+                }
+            ]
+        )
+        chip = hud.chips[0]
+        assert chip.scope == "docs"
+        assert chip.pc_path == "Рабочий чат.txt"
+        assert chip.tooltip_text.startswith(r"Документы\Рабочий чат.txt")
+        assert any(isinstance(f, StatusToolTipFilter) for f in chip.children())
+    finally:
+        hud.deleteLater()
+
+    # Traversal rejected
+    ok, err = open_pc_source_location("docs", "../outside.txt")
+    assert ok is False
+    assert err
+
+    # Missing file handled gracefully
+    ok, err = open_pc_source_location("docs", "missing.txt")
+    assert ok is False
+    assert "не найден" in err.lower()
+
+    # Existing file triggers properly quoted explorer /select (never quoting '/select,' itself)
+    spawned = []
+    monkeypatch.setattr("ui.components.chat_message_widget.os.name", "nt")
+    monkeypatch.setattr(
+        "ui.components.chat_message_widget._reveal_file_via_shell_api",
+        lambda path: False,
+    )
+    monkeypatch.setattr(
+        "ui.components.chat_message_widget.subprocess.Popen",
+        lambda args: spawned.append(args),
+    )
+    ok, err = open_pc_source_location("docs", "Рабочий чат.txt")
+    assert ok is True
+    assert err == ""
+    assert spawned == [f'explorer.exe /select,"{target.resolve()}"']

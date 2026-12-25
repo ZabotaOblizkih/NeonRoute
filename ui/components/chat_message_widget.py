@@ -6,8 +6,10 @@ Provides:
 3. Re-exports ChatMessageWidget and AssistantChatMessageWidget for unified access.
 """
 
+import os
+import subprocess
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Union
+from typing import List, Dict, Any, Optional, Tuple, Union
 
 from urllib.parse import urlparse
 
@@ -16,21 +18,120 @@ from PyQt6.QtGui import (
     QPainter, QPainterPath, QColor, QLinearGradient, QBrush, QPen, QImage, QDesktopServices
 )
 from PyQt6.QtWidgets import (
-    QWidget, QFrame, QHBoxLayout, QLabel, QLayout, QSizePolicy
+    QWidget, QFrame, QHBoxLayout, QVBoxLayout, QLabel, QLayout, QSizePolicy
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
     FlowLayout,
     IconWidget,
-    ToolTipFilter,
+    InfoBar,
+    InfoBarPosition,
+    PushButton,
     ToolTipPosition,
 )
 
 # Re-exports for clean API and tests
 from ui.common.icon_utils import SafeFIF, safe_fif
+from ui.common.tooltip_utils import StatusToolTipFilter
 from ui.components.chat_bubble import ChatMessageWidget
 from ui.components.assistant_chat_bubble import AssistantChatMessageWidget
 from ui.components.thought_spoiler_widget import ThoughtSpoilerWidget
+
+
+_PC_SCOPE_DISPLAY_NAMES = {
+    "docs": "Документы",
+    "documents": "Документы",
+    "downloads": "Загрузки",
+    "desktop": "Рабочий стол",
+    "workspace": "Рабочая папка",
+}
+
+
+def format_pc_human_path(scope: str, rel_path: str = "") -> str:
+    """Returns a human-readable relative path like 'Документы\\Рабочий чат.txt'."""
+    scope_name = _PC_SCOPE_DISPLAY_NAMES.get(str(scope or "").strip().lower(), str(scope or "ПК").strip())
+    clean_rel = str(rel_path or "").strip().replace("/", "\\").lstrip("\\")
+    if not clean_rel or clean_rel == ".":
+        return scope_name
+    return f"{scope_name}\\{clean_rel}"
+
+
+def _reveal_file_via_shell_api(target: Path) -> bool:
+    """Reveals and selects a file in Windows Explorer via SHOpenFolderAndSelectItems."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        shell32 = ctypes.windll.shell32
+        shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.ILFree.restype = None
+
+        norm_path = os.path.normpath(str(target))
+        pidl = shell32.ILCreateFromPathW(norm_path)
+        if not pidl:
+            return False
+        try:
+            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+            return int(hr) == 0
+        finally:
+            shell32.ILFree(pidl)
+    except Exception:
+        return False
+
+
+def open_pc_source_location(scope: str, rel_path: str = "") -> Tuple[bool, str]:
+    """Safely validates scope/path via SandboxManager and reveals the file or folder."""
+    from services.sandbox_manager import SandboxManager
+
+    scope_norm = str(scope or "").strip().lower()
+    if not scope_norm:
+        return False, "Не указана область расположения файла."
+
+    clean_rel = str(rel_path or "").strip().replace("\\", "/")
+    if clean_rel == ".":
+        clean_rel = ""
+
+    try:
+        root, target = SandboxManager.validate_assistant_scope_path(scope_norm, clean_rel)
+    except PermissionError:
+        return False, "Путь недоступен или выходит за пределы разрешённой области."
+    except FileNotFoundError:
+        return False, "Файл или папка не найдены на диске."
+    except Exception as exc:
+        return False, f"Не удалось открыть путь: {exc}"
+
+    if not target.exists():
+        return False, "Файл или папка не найдены на диске."
+
+    if target.is_file() and os.name == "nt":
+        if _reveal_file_via_shell_api(target):
+            return True, ""
+        try:
+            norm_path = os.path.normpath(str(target))
+            subprocess.Popen(f'explorer.exe /select,"{norm_path}"')
+            return True, ""
+        except Exception as exc:
+            return False, f"Не удалось открыть Проводник: {exc}"
+
+    folder = target if target.is_dir() else target.parent
+    try:
+        if folder.exists():
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+            if opened:
+                return True, ""
+    except Exception as exc:
+        return False, f"Не удалось открыть папку: {exc}"
+    return False, f"Не удалось открыть папку: {root.name}"
 
 
 class KnowledgeSourceChip(QFrame):
@@ -51,6 +152,8 @@ class KnowledgeSourceChip(QFrame):
         label: str = "",
         url: str = "",
         title: str = "",
+        scope: str = "",
+        path: str = "",
         parent: Optional[QWidget] = None
     ):
         super().__init__(parent)
@@ -62,6 +165,10 @@ class KnowledgeSourceChip(QFrame):
         self.is_memory = is_memory
         self.title = str(title or "").strip()
         self.url = self._validate_http_url(url)
+        self.scope = str(scope or "").strip().lower()
+        clean_pc_path = str(path or "").strip().replace("\\", "/")
+        self.pc_path = "" if clean_pc_path in ("", ".") else clean_pc_path
+        self._pc_popup: Optional[QFrame] = None
         normalized_kind = str(kind or "").strip().lower()
         if normalized_kind in (
             "memory",
@@ -247,7 +354,11 @@ class KnowledgeSourceChip(QFrame):
         elif self.kind == "web_status":
             self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
         elif self.kind == "pc":
-            self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
+            if self.scope:
+                human_path = format_pc_human_path(self.scope, self.pc_path)
+                self.tooltip_text = f"{human_path}\n---\n{clean_snip}" if clean_snip else human_path
+            else:
+                self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
         elif self.kind == "weather":
             self.tooltip_text = f"{badge_text}\n---\n{clean_snip}" if clean_snip else badge_text
         elif self.kind == "reminder":
@@ -263,7 +374,7 @@ class KnowledgeSourceChip(QFrame):
                 f"{clean_snip}"
             )
         self.setToolTip(self.tooltip_text)
-        self.installEventFilter(ToolTipFilter(self, showDelay=150, position=ToolTipPosition.TOP))
+        self.installEventFilter(StatusToolTipFilter(self, showDelay=150, position=ToolTipPosition.TOP))
 
     @staticmethod
     def _validate_http_url(raw_url: str) -> str:
@@ -343,11 +454,90 @@ class KnowledgeSourceChip(QFrame):
         painter.drawImage(0, 0, img)
         painter.end()
 
+    def _show_pc_popover(self) -> None:
+        """Shows a compact popup with the human-readable path and an 'Открыть папку' button."""
+        if self._pc_popup is not None:
+            try:
+                self._pc_popup.close()
+                self._pc_popup.deleteLater()
+            except RuntimeError:
+                pass
+            self._pc_popup = None
+
+        popup = QFrame(self.window() if self.window() is not None else None, Qt.WindowType.Popup)
+        popup.setObjectName("PCSourcePopover")
+        popup.setStyleSheet("""
+            #PCSourcePopover {
+                background-color: #1F2430;
+                border: 1px solid rgba(147, 197, 253, 0.35);
+                border-radius: 10px;
+            }
+        """)
+        vbox = QVBoxLayout(popup)
+        vbox.setContentsMargins(12, 10, 12, 10)
+        vbox.setSpacing(6)
+
+        human_path = format_pc_human_path(self.scope, self.pc_path)
+        path_lbl = QLabel(human_path, popup)
+        path_lbl.setWordWrap(True)
+        path_lbl.setMaximumWidth(320)
+        path_lbl.setStyleSheet(
+            "color: #E2E8F0; font-size: 12px; font-weight: 600; "
+            "font-family: 'Segoe UI', 'Inter', sans-serif; background: transparent; border: none;"
+        )
+        vbox.addWidget(path_lbl)
+
+        clean_snip = self.snippet.strip()
+        if clean_snip:
+            snip_lbl = QLabel(clean_snip, popup)
+            snip_lbl.setWordWrap(True)
+            snip_lbl.setMaximumWidth(320)
+            snip_lbl.setStyleSheet(
+                "color: #94A3B8; font-size: 11px; "
+                "font-family: 'Segoe UI', 'Inter', sans-serif; background: transparent; border: none;"
+            )
+            vbox.addWidget(snip_lbl)
+
+        btn_open = PushButton(safe_fif("FOLDER", FIF.DOCUMENT), "Открыть папку", popup)
+
+        def _on_open() -> None:
+            popup.close()
+            ok, err = open_pc_source_location(self.scope, self.pc_path)
+            if not ok and err:
+                try:
+                    InfoBar.warning(
+                        title="Не удалось открыть",
+                        content=err,
+                        orient=Qt.Orientation.Horizontal,
+                        isClosable=True,
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=4000,
+                        parent=self.window(),
+                    )
+                except Exception:
+                    pass
+
+        btn_open.clicked.connect(_on_open)
+        vbox.addWidget(btn_open)
+
+        popup.adjustSize()
+        pos = self.mapToGlobal(self.rect().bottomLeft())
+        popup.move(pos.x(), pos.y() + 4)
+        self._pc_popup = popup
+        popup.show()
+
     def mousePressEvent(self, event):
-        """Для web-чипа с валидным http/https URL открывает ссылку; иначе показывает тултип."""
+        """Для web-чипа открывает ссылку; для pc-чипа со scope — поповер с кнопкой «Открыть папку»."""
         if self.kind == "web" and self.url and event is not None and event.button() == Qt.MouseButton.LeftButton:
             try:
                 QDesktopServices.openUrl(QUrl(self.url))
+                super().mousePressEvent(event)
+                return
+            except Exception:
+                pass
+        if self.kind == "pc" and self.scope and event is not None and event.button() == Qt.MouseButton.LeftButton:
+            try:
+                self._show_pc_popover()
                 super().mousePressEvent(event)
                 return
             except Exception:
@@ -412,7 +602,9 @@ class KnowledgeHUDWidget(QFrame):
             )
             effective_kind = kind or ("memory" if is_mem else "knowledge")
             url = str(s.get("url") or "").strip()
-            key = (effective_kind, url or fn, str(cid))
+            scope = str(s.get("scope") or "").strip().lower()
+            pc_path = str(s.get("path") or "").strip()
+            key = (effective_kind, url or fn, str(cid), scope, pc_path)
             if key in seen:
                 continue
             seen.add(key)
@@ -427,6 +619,8 @@ class KnowledgeHUDWidget(QFrame):
                 label=str(s.get("label") or ""),
                 url=url,
                 title=str(s.get("title") or ""),
+                scope=scope,
+                path=pc_path,
                 parent=self
             )
             self.chips.append(chip)

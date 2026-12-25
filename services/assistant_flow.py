@@ -301,6 +301,19 @@ def _safe_http_url(raw_url: Any) -> Tuple[str, str]:
     return url, domain
 
 
+def _compact_pc_chip_label(short_scope: str, rel_path: str, max_name_chars: int = 24) -> str:
+    """Formats a compact PC chip label like 'Документы · Рабочий чат.txt'."""
+    clean_rel = str(rel_path or "").strip().replace("\\", "/")
+    if clean_rel in ("", "."):
+        return short_scope
+    name = clean_rel.rsplit("/", 1)[-1]
+    if not name:
+        return short_scope
+    if len(name) > max_name_chars:
+        name = name[: max_name_chars - 1].rstrip() + "…"
+    return f"{short_scope} · {name}" if short_scope else name
+
+
 def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     """Извлекает компактные русскоязычные источники (без эмодзи) из assistant tool trace."""
     if not trace or not isinstance(trace, list):
@@ -419,29 +432,37 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
             if not isinstance(payload, dict) or str(payload.get("status") or "").strip().lower() != "ok":
                 continue
             scope = str(payload.get("scope") or "").strip().lower()
-            if scope in pc_seen:
+            raw_rel_path = str(payload.get("path") or "").strip().replace("\\", "/")
+            rel_path = "" if raw_rel_path in ("", ".") else raw_rel_path
+            dedup_key = f"pc:{scope}:{rel_path}" if rel_path else scope
+            if dedup_key in pc_seen:
                 continue
-            pc_seen.add(scope)
-            label = _PC_SCOPE_LABELS.get(scope, f"ПК: {scope}" if scope else "Проверка ПК")
+            pc_seen.add(dedup_key)
+            scope_label = _PC_SCOPE_LABELS.get(scope, f"ПК: {scope}" if scope else "Проверка ПК")
+            short_scope = scope_label.replace("ПК: ", "", 1)
             files = payload.get("files")
             if isinstance(files, list):
+                label = _compact_pc_chip_label(short_scope, rel_path) if rel_path else scope_label
                 detail = f"Найдено элементов: {len(files)}"
             else:
                 rel_name = str(payload.get("name") or "").strip()
-                if not rel_name:
-                    rel_path = str(payload.get("path") or "").strip().replace("\\", "/")
-                    rel_name = rel_path.rsplit("/", 1)[-1] if rel_path else ""
+                if not rel_name and rel_path:
+                    rel_name = rel_path.rsplit("/", 1)[-1]
+                label = _compact_pc_chip_label(short_scope, rel_name or rel_path) if (rel_name or rel_path) else scope_label
                 detail = f"Файл: {rel_name}" if rel_name else "Чтение области выполнено"
-            sources.append(
-                {
-                    "kind": "pc",
-                    "filename": f"pc:{scope or 'ok'}",
-                    "label": label,
-                    "chunk_id": scope or "ok",
-                    "snippet": detail[:300],
-                    "score": 1.0,
-                }
-            )
+            entry: Dict[str, Any] = {
+                "kind": "pc",
+                "filename": f"pc:{scope or 'ok'}:{rel_path}" if rel_path else f"pc:{scope or 'ok'}",
+                "label": label,
+                "chunk_id": scope or "ok",
+                "snippet": detail[:300],
+                "score": 1.0,
+            }
+            if scope:
+                entry["scope"] = scope
+            if rel_path:
+                entry["path"] = rel_path
+            sources.append(entry)
 
         elif name == "search_in_files":
             try:
@@ -451,28 +472,44 @@ def _build_tool_trace_sources(trace: Optional[List[Dict[str, Any]]]) -> List[Dic
             if not isinstance(payload, dict) or str(payload.get("status") or "").strip().lower() != "ok":
                 continue
             scope = str(payload.get("scope") or "").strip().lower()
-            key = f"search:{scope}"
+            matches = payload.get("matches")
+            first_match_path = ""
+            if isinstance(matches, list):
+                for item in matches:
+                    if isinstance(item, dict):
+                        cand_path = str(item.get("path") or "").strip().replace("\\", "/")
+                        if cand_path and cand_path != ".":
+                            first_match_path = cand_path
+                            break
+            key = f"search:{scope}:{first_match_path}" if first_match_path else f"search:{scope}"
             if key in pc_seen:
                 continue
             pc_seen.add(key)
             scope_label = _PC_SCOPE_LABELS.get(scope, f"ПК: {scope}" if scope else "ПК")
             short_scope = scope_label.replace("ПК: ", "", 1)
-            matches = payload.get("matches")
             match_count = len(matches) if isinstance(matches, list) else 0
             scanned = int(payload.get("scanned_files") or 0)
             detail = f"Совпадений: {match_count}, проверено файлов: {scanned}"
             if payload.get("truncated"):
                 detail += " (часть скрыта)"
-            sources.append(
-                {
-                    "kind": "pc",
-                    "filename": key,
-                    "label": f"Поиск: {short_scope}",
-                    "chunk_id": scope or "search",
-                    "snippet": detail[:300],
-                    "score": 1.0,
-                }
+            label = (
+                _compact_pc_chip_label(short_scope, first_match_path)
+                if first_match_path
+                else f"Поиск: {short_scope}"
             )
+            entry = {
+                "kind": "pc",
+                "filename": key,
+                "label": label,
+                "chunk_id": scope or "search",
+                "snippet": detail[:300],
+                "score": 1.0,
+            }
+            if scope:
+                entry["scope"] = scope
+            if first_match_path:
+                entry["path"] = first_match_path
+            sources.append(entry)
 
         elif name == "get_weather":
             try:

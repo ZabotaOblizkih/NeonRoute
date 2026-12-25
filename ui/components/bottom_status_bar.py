@@ -1204,14 +1204,36 @@ class StatusFlyout(Flyout):
         )
         view.apply_available_size(max_width, max_height)
 
+    def _stop_animation(self) -> None:
+        manager = getattr(self, "aniManager", None)
+        ani_group = getattr(manager, "aniGroup", None) if manager is not None else None
+        if ani_group is not None:
+            try:
+                ani_group.stop()
+            except RuntimeError:
+                pass
+
     def open_above(self, anchor: QWidget) -> None:
         self._closed_by_escape = False
+        self._closed_emitted = False
         self._fit_view_to_anchor_screen(anchor)
         self.adjustSize()
         self.show()
         manager = AnchorPullUpFlyoutAnimationManager(self, anchor)
         self.aniManager = manager
         manager.exec(manager.position(anchor))
+
+    def hideEvent(self, event):  # noqa: N802 (Qt API)
+        self._stop_animation()
+        super().hideEvent(event)
+        if not getattr(self, "_closed_emitted", False):
+            self._closed_emitted = True
+            self.closed.emit()
+
+    def closeEvent(self, event):  # noqa: N802 (Qt API)
+        self._stop_animation()
+        self._closed_emitted = True
+        super().closeEvent(event)
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt API)
         if event.key() == Qt.Key.Key_Escape:
@@ -1240,6 +1262,7 @@ class StatusPopoverManager(QWidget):
         self._last_closed_key: Optional[str] = None
         self._last_closed_anchor: Optional[QWidget] = None
         self._last_closed_at: float = 0.0
+        self._last_closed_on_anchor: bool = False
 
     def is_open(self, key: Optional[str] = None) -> bool:
         if self._popup is None:
@@ -1255,6 +1278,7 @@ class StatusPopoverManager(QWidget):
         self._last_closed_key = None
         self._last_closed_anchor = None
         self._last_closed_at = 0.0
+        self._last_closed_on_anchor = False
 
     def clear_toggle_guard(self) -> None:
         self._clear_toggle_guard()
@@ -1264,7 +1288,10 @@ class StatusPopoverManager(QWidget):
         if key != self._last_closed_key or target is not self._last_closed_anchor:
             return False
         closed_at = self._last_closed_at
+        closed_on_anchor = self._last_closed_on_anchor
         self._clear_toggle_guard()
+        if closed_on_anchor:
+            return True
         return (time.monotonic() - closed_at) <= _TOGGLE_REOPEN_GUARD_SECONDS
 
     def toggle(self, key: str, target: QWidget) -> None:
@@ -1315,16 +1342,28 @@ class StatusPopoverManager(QWidget):
         self._reset()
         self._clear_toggle_guard()
 
+    @staticmethod
+    def _cursor_over_widget(widget: Optional[QWidget]) -> bool:
+        if widget is None:
+            return False
+        try:
+            from PyQt6.QtGui import QCursor
+
+            local_pos = widget.mapFromGlobal(QCursor.pos())
+            return bool(widget.rect().contains(local_pos))
+        except Exception:
+            return False
+
     def _on_popup_closed(self) -> None:
-        escaped = bool(
-            getattr(self._popup, "_closed_by_escape", False)
-            if self._popup is not None
-            else False
-        )
+        popup = self._popup
+        if popup is None and self._active_key is None:
+            return
+        escaped = bool(getattr(popup, "_closed_by_escape", False)) if popup is not None else False
         if not escaped and self._active_key is not None and self._target is not None:
             self._last_closed_key = self._active_key
             self._last_closed_anchor = self._target
             self._last_closed_at = time.monotonic()
+            self._last_closed_on_anchor = self._cursor_over_widget(self._target)
         self._reset()
         self.closed.emit()
 
@@ -2313,10 +2352,10 @@ class BottomStatusBar(QWidget):
         if self._popovers.is_open(key):
             self._popovers.close()
             self._popovers.clear_toggle_guard()
+            btn.setChecked(False)
             return
         self._popovers.toggle(key, btn)
-        if not self._popovers.is_open(key):
-            btn.setChecked(False)
+        btn.setChecked(self._popovers.is_open(key))
 
     def _on_popover_closed(self) -> None:
         for btn in self._metric_buttons.values():
