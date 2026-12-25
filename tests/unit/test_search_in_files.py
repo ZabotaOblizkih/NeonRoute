@@ -157,8 +157,16 @@ def test_search_in_files_matches_filenames_first_including_binary_docs(isolated_
     res = search_in_files("рабочий чат", scope="workspace", max_results=10)
 
     assert res["status"] == "ok"
-    assert res["matches"][0] == {"path": "Рабочий чат.txt", "line": 0, "snippet": "[filename match]"}
-    assert res["matches"][1] == {"path": "sub/Рабочий чат.docx", "line": 0, "snippet": "[filename match]"}
+    assert res["matches"][0] == {
+        "path": "Рабочий чат.txt",
+        "line": 0,
+        "snippet": "[filename match; use inspect_pc with this scope and path to read]",
+    }
+    assert res["matches"][1] == {
+        "path": "sub/Рабочий чат.docx",
+        "line": 0,
+        "snippet": "[filename match; use inspect_pc with this scope and path to read]",
+    }
     assert res["matches"][2]["path"] == "other.txt"
     assert res["matches"][2]["line"] == 1
     assert all(m["path"] != "Рабочий чат.dll" for m in res["matches"])

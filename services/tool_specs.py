@@ -288,8 +288,8 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         prompt_signature="",
         exposed_in_prompt_modes=set(),
         description=(
-            "Read-only inspection of a restricted directory alias "
-            "(workspace, docs, downloads, desktop)."
+            "Read-only listing of a directory or reading a local file's text content "
+            "within a restricted alias (workspace, docs, downloads, desktop)."
         ),
         parameters_schema=INSPECT_PC_PARAMETERS_SCHEMA,
     ),
@@ -326,8 +326,8 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         prompt_signature="",
         exposed_in_prompt_modes=set(),
         description=(
-            "Read-only text search inside files within a restricted directory alias "
-            "(workspace, docs, downloads, desktop)."
+            "Read-only search by filename/path and text inside files within a restricted alias "
+            "(workspace, docs, downloads, desktop). Use inspect_pc to read a matched file."
         ),
         parameters_schema=SEARCH_IN_FILES_PARAMETERS_SCHEMA,
     ),
@@ -349,7 +349,10 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         allowed_modes={"assistant"},
         prompt_signature="",
         exposed_in_prompt_modes=set(),
-        description="Read-only fetch of readable text from a public http/https webpage URL.",
+        description=(
+            "Read-only fetch of readable text from a public http/https webpage URL "
+            "(not for local files; use inspect_pc for local files)."
+        ),
         parameters_schema=FETCH_WEBPAGE_PARAMETERS_SCHEMA,
     ),
     "git_checkpoint": ToolSpec(

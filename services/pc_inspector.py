@@ -335,7 +335,11 @@ def search_in_files(
         if len(filename_matches) >= limit:
             truncated = True
             return
-        entry = {"path": rel_posix, "line": 0, "snippet": "[filename match]"}
+        entry = {
+            "path": rel_posix,
+            "line": 0,
+            "snippet": "[filename match; use inspect_pc with this scope and path to read]",
+        }
         entry_cost = len(rel_posix) + len(entry["snippet"]) + 24
         if filename_output_chars + entry_cost > max_output_chars and filename_matches:
             truncated = True
