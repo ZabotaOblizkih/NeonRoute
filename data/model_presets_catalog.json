@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-11T18:22:25Z",
+  "generated_at": "2026-12-25T23:09:46Z",
   "models": [
     {
       "match": {
@@ -714,7 +714,7 @@
         "enable_adetailer": false,
         "enable_hr": true,
         "hires_denoise": 0.4,
-        "hires_upscaler": "R-ESRGAN 4x+ Anime6B",
+        "hires_upscaler": "Latent",
         "hr_scale": 1.5,
         "sampler": "Euler a",
         "scheduler": "Automatic",
