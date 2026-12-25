@@ -668,7 +668,11 @@ class ServerConfigResolver:
             and not is_external_mtp_filename(f.name)
         ]
 
-        vision_keywords = ("vl", "vision", "llava", "pixtral", "minicpm", "internvl", "cogvlm", "moondream", "clip", "ocr")
+        vision_keywords = (
+            "vl", "vision", "llava", "pixtral", "minicpm", "internvl",
+            "cogvlm", "moondream", "clip", "ocr",
+            "gemma-3", "gemma3", "gemma-4", "gemma4",
+        )
         model_name_lower = f"{model_folder.name} {model_path.stem}".lower()
 
         # Case 1: Exactly 1 base model in folder and folder/model has vision indicators

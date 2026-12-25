@@ -32,8 +32,8 @@ def test_hardware_evaluation_matrix():
     # 1. CPU / iGPU (0 MB VRAM, 8 GB RAM): 3B (~2010 MB) -> tier 0, 7B (4470 MB) -> tier 2
     t_3b, _, badge_3b, _ = evaluate_model_for_hardware(2010.0, 0, 8192.0, "intel")
     t_7b, _, badge_7b, _ = evaluate_model_for_hardware(4470.0, 0, 8192.0, "intel")
-    assert t_3b == 0 and "🟢" in badge_3b
-    assert t_7b == 2 and "🔴" in badge_7b
+    assert t_3b == 0 and "Оптимально" in badge_3b
+    assert t_7b == 2 and "тяжёлая" in badge_7b
 
     # 2. 4 GB VRAM (GTX 1650, 16 GB RAM): 3B -> tier 0 (100% VRAM), 7B -> tier 1 (partial RAM)
     t4_3b, _, _, _ = evaluate_model_for_hardware(2010.0, 4096, 16384.0, "nvidia")
@@ -98,7 +98,7 @@ def test_catalog_strict_ideal_filter_and_mode_switching(tmp_path):
             dlg._on_mode_filter_changed("downloaded")
             dl_shown = list(dlg._cards_by_filename.keys())
             assert dl_shown == ["Qwen3-8B-Q4_K_M.gguf"]
-            assert dlg._cards_by_filename["Qwen3-8B-Q4_K_M.gguf"].btn_download.text() == "✅ Установлена"
+            assert dlg._cards_by_filename["Qwen3-8B-Q4_K_M.gguf"].btn_download.text() == "Установлена"
 
             # 3. Вкладка "Скачивание": отображает недокачанный .part файл
             dlg._on_mode_filter_changed("downloading")
@@ -549,10 +549,11 @@ def test_downloading_tab_restores_repo_id_and_url_from_part_meta(tmp_path):
             captured = {}
 
             class _FakeWorker:
-                def __init__(self, url, dest_path, model_title, expected_sha256="", repo_id=""):
+                def __init__(self, url, dest_path, model_title, expected_sha256="", repo_id="", extra_downloads=None):
                     captured["url"] = url
                     captured["repo_id"] = repo_id
                     captured["sha256"] = expected_sha256
+                    captured["extra_downloads"] = extra_downloads
                     self.finished_signal = MagicMock()
                     self.finished = MagicMock()
                     self.progress_signal = MagicMock()
@@ -560,6 +561,9 @@ def test_downloading_tab_restores_repo_id_and_url_from_part_meta(tmp_path):
                     self.last_total = 0
                     self.last_speed_mb = 0.0
                     self.filename = dest_path.name
+                    self.step_index = 1
+                    self.step_count = 1 + len(extra_downloads or [])
+                    self.active_label = ""
 
                 def start(self):
                     pass
@@ -576,3 +580,95 @@ def test_downloading_tab_restores_repo_id_and_url_from_part_meta(tmp_path):
         finally:
             cat_mod._ACTIVE_DOWNLOAD_WORKER = None
             dlg.close()
+
+
+def test_vision_and_mtp_capabilities_and_filter(tmp_path):
+    from services.server_config import ServerConfigResolver
+
+    # 1. detect_model_capabilities covers thinking, vision, tools, mtp
+    caps_qwen_vl = cat_mod.detect_model_capabilities(
+        {
+            "title": "Qwen 2.5 VL 7B Instruct",
+            "filename": "Qwen_Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+            "mmproj_filename": "mmproj-Qwen_Qwen2.5-VL-7B-Instruct-f16.gguf",
+        }
+    )
+    assert "vision" in caps_qwen_vl
+    assert "tools" in caps_qwen_vl
+
+    caps_mtp = cat_mod.detect_model_capabilities(
+        {"title": "DeepSeek R1 Distill", "filename": "deepseek-r1-mtp-q4_k_m.gguf"}
+    )
+    assert "thinking" in caps_mtp
+    assert "mtp" in caps_mtp
+
+    # 2. ServerConfigResolver resolves mmproj for gemma-3 models
+    resolver_dir = tmp_path / "resolver_check"
+    resolver_dir.mkdir()
+    gemma_model = resolver_dir / "google_gemma-3-12b-it-Q4_K_M.gguf"
+    gemma_mmproj = resolver_dir / "mmproj-google_gemma-3-12b-it-f16.gguf"
+    gemma_model.write_bytes(b"GGUF")
+    gemma_mmproj.write_bytes(b"GGUF")
+    assert ServerConfigResolver.resolve_mmproj_for_model(gemma_model) == gemma_mmproj.resolve()
+
+    # 3. Vision filter chip shows only vision models
+    with patch("ui.dialogs.gguf_catalog_dialog.get_system_config_snapshot") as mock_hw, \
+         patch("ui.dialogs.gguf_catalog_dialog.resolve_target_models_dir", return_value=tmp_path), \
+         patch("services.server_config.ServerConfigResolver.discover_gguf_models", return_value={}):
+        mock_hw.return_value = {
+            "gpu_name": "RTX 5050 Laptop GPU",
+            "vendor": "nvidia",
+            "vram_total_mb": 8151,
+            "ram_total_mb": 16065.0,
+            "is_pure_compute": False,
+            "os_reserve_mb": 600,
+            "kv_cache_type": "q8_0",
+            "kv_cache_mb": 602,
+            "usable_vram_mb": 6479.0,
+        }
+        dlg = GGUFCatalogDialog()
+        try:
+            dlg.sw_only_ideal.setChecked(False)
+            dlg.btn_filter_vision.setChecked(True)
+            shown = list(dlg._cards_by_filename.keys())
+            assert "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf" in shown
+            assert "Qwen_Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf" in shown
+            assert "google_gemma-3-12b-it-Q4_K_M.gguf" in shown
+            assert "Llama-3.2-3B-Instruct-Q4_K_M.gguf" not in shown
+        finally:
+            dlg.close()
+
+
+def test_hf_search_worker_attaches_mmproj_for_vision_model():
+    fake_models = [SimpleNamespace(id="org/Qwen2.5-VL-7B-Instruct-GGUF", downloads=5000, gated=False, private=False)]
+    fake_info = SimpleNamespace(
+        siblings=[
+            SimpleNamespace(rfilename="mmproj-Qwen2.5-VL-7B-f16.gguf", size=1200 * 1024 * 1024),
+            SimpleNamespace(rfilename="mmproj-Qwen2.5-VL-7B-Q8_0.gguf", size=800 * 1024 * 1024),
+            SimpleNamespace(rfilename="Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", size=4400 * 1024 * 1024),
+        ]
+    )
+    hw_8gb = {
+        "vram_total_mb": 8151,
+        "ram_total_mb": 16065.0,
+        "vendor": "nvidia",
+        "is_pure_compute": False,
+        "kv_cache_type": "q8_0",
+    }
+    captured = {}
+
+    with patch("huggingface_hub.HfApi") as MockApi:
+        inst = MockApi.return_value
+        inst.list_models.return_value = fake_models
+        inst.model_info.return_value = fake_info
+
+        worker = _HFSearchWorker("qwen2.5 vl", hw_8gb)
+        worker.results_ready.connect(lambda q, items, err: captured.update({"q": q, "items": items, "err": err}))
+        worker.run()
+
+    assert captured["err"] == ""
+    assert len(captured["items"]) == 1
+    item = captured["items"][0]
+    assert item["mmproj_filename"] == "mmproj-Qwen2.5-VL-7B-Q8_0.gguf"
+    assert "vision" in item["capabilities"]
+    assert all("mmproj" not in v["filename"] for v in item["variants"])

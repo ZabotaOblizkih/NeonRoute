@@ -69,7 +69,8 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "sha256": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
         "size_mb": 2010.0,
         "modes": ["assistant", "rp"],
-        "badge": "⚡ Лёгкая универсальная",
+        "capabilities": ["tools"],
+        "badge": "Лёгкая универсальная",
         "desc": "Быстрая и компактная модель для мгновенных ответов Эларии, ноутбуков и видеокарт от 4 ГБ VRAM.",
     },
     {
@@ -81,8 +82,25 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "sha256": "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
         "size_mb": 2010.0,
         "modes": ["engineer", "assistant"],
-        "badge": "🛠️ Лёгкий Инженер",
+        "capabilities": ["tools"],
+        "badge": "Лёгкий Инженер",
         "desc": "Компактная специализированная кодовая модель для режима «Инженер» на видеокартах 4–6 ГБ VRAM.",
+    },
+    {
+        "id": "qwen2.5-vl-3b-instruct",
+        "title": "Qwen 2.5 VL 3B Instruct",
+        "family": "Qwen • 3B Vision",
+        "repo_id": "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF",
+        "filename": "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf",
+        "sha256": "d02fe9b69ad8cadbbd228e387667af66612c44bed29ffc8eb1e7caf9ac486c12",
+        "size_mb": 1840.5,
+        "mmproj_filename": "mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf",
+        "mmproj_size_mb": 805.6,
+        "mmproj_sha256": "980c9b2f78c04e6cff93d277ada09e768394f112d75db3b4e9dea8a69f9fb904",
+        "modes": ["assistant"],
+        "capabilities": ["vision", "tools"],
+        "badge": "Компактная Vision",
+        "desc": "Компактная мультимодальная модель для анализа изображений, скриншотов и документов (с адаптером mmproj).",
     },
     {
         "id": "llama-3.2-3b-instruct",
@@ -93,7 +111,8 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "sha256": "6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff",
         "size_mb": 1930.0,
         "modes": ["assistant", "rp"],
-        "badge": "💬 Лёгкая Llama",
+        "capabilities": ["tools"],
+        "badge": "Лёгкая Llama",
         "desc": "Сбалансированная компактная модель от Meta для быстрых диалогов и ролевого чата на бюджетных ПК.",
     },
     {
@@ -105,8 +124,25 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "sha256": "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c",
         "size_mb": 4470.0,
         "modes": ["engineer", "assistant"],
-        "badge": "🛠️ Эталон для Инженера",
+        "capabilities": ["tools"],
+        "badge": "Эталон для Инженера",
         "desc": "Оптимальная модель для генерации Python-кода, автотестов и работы в песочнице на 6–8 ГБ VRAM.",
+    },
+    {
+        "id": "qwen2.5-vl-7b-instruct",
+        "title": "Qwen 2.5 VL 7B Instruct",
+        "family": "Qwen • 7B Vision",
+        "repo_id": "bartowski/Qwen_Qwen2.5-VL-7B-Instruct-GGUF",
+        "filename": "Qwen_Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+        "sha256": "3f4513330aa7f109922bd701d773575484ae2b4a4090d6511260a2a4f8e3d069",
+        "size_mb": 4466.1,
+        "mmproj_filename": "mmproj-Qwen_Qwen2.5-VL-7B-Instruct-f16.gguf",
+        "mmproj_size_mb": 1291.4,
+        "mmproj_sha256": "c24a7f5fcfc68286f0a217023b6738e73bea4f11787a43e8238d4bb1b8604cde",
+        "modes": ["assistant"],
+        "capabilities": ["vision", "tools"],
+        "badge": "Vision для 8 ГБ",
+        "desc": "Точная мультимодальная модель для разбора скриншотов, схем, OCR и фото (скачивается вместе с mmproj).",
     },
     {
         "id": "llama-3.1-8b-instruct",
@@ -117,7 +153,8 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "sha256": "7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c",
         "size_mb": 4690.0,
         "modes": ["assistant", "rp"],
-        "badge": "💬 Универсал (Ассистент)",
+        "capabilities": ["tools"],
+        "badge": "Универсал (Ассистент)",
         "desc": "Надёжная базовая модель от Meta для режима Ассистента, анализа документов и повседневного общения.",
     },
     {
@@ -129,7 +166,8 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "sha256": "8e98c1953f9c04e060fd9640bbe866685c844363a2360f09099b79c6c9195fc4",
         "size_mb": 4690.0,
         "modes": ["rp", "assistant"],
-        "badge": "🎭 Лучшая для Ролевого чата",
+        "capabilities": [],
+        "badge": "Лучшая для Ролевого чата",
         "desc": "Специализированная ролевая модель для живого отыгрыша карточек персонажей и художественных сцен.",
     },
     {
@@ -141,27 +179,38 @@ CURATED_GGUF_MODELS: List[Dict[str, Any]] = [
         "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
         "size_mb": 4800.0,
         "modes": ["engineer", "assistant"],
-        "badge": "🧠 Думающая (<think>)",
+        "capabilities": ["thinking", "tools"],
+        "badge": "Думающая (<think>)",
         "desc": "Гибридная модель с глубокими рассуждениями <think> для сложной архитектуры, логики и кода.",
     },
     {
         "id": "gemma-3-12b-it",
         "title": "Gemma 3 12B Instruct",
-        "family": "Gemma • 12B",
+        "family": "Gemma • 12B Vision",
         "repo_id": "bartowski/google_gemma-3-12b-it-GGUF",
         "filename": "google_gemma-3-12b-it-Q4_K_M.gguf",
         "sha256": "fc57f67efa46d711c346e587cbef7d049e95f3df8db2eb2271153343ef0acc7b",
         "size_mb": 6960.0,
+        "mmproj_filename": "mmproj-google_gemma-3-12b-it-f16.gguf",
+        "mmproj_size_mb": 814.6,
+        "mmproj_sha256": "30c02d056410848227001830866e0a269fcc28aaf8ca971bded494003de9f5a5",
         "modes": ["assistant", "rp", "engineer"],
-        "badge": "🔥 Продвинутая 12B",
-        "desc": "Мощная модель для видеокарт 12–16 ГБ VRAM (на 8 ГБ работает с частичной выгрузкой слоёв в ОЗУ).",
+        "capabilities": ["vision", "tools"],
+        "badge": "Продвинутая 12B Vision",
+        "desc": "Мощная мультимодальная модель для 12–16 ГБ VRAM (на 8 ГБ работает с частичной выгрузкой слоёв в ОЗУ; качается с mmproj).",
     },
 ]
 
 MODE_LABELS: Dict[str, str] = {
-    "assistant": "💬 Ассистент",
-    "rp": "🎭 Ролевой чат",
-    "engineer": "🛠️ Инженер",
+    "assistant": "Ассистент",
+    "rp": "Ролевой чат",
+    "engineer": "Инженер",
+}
+
+MODE_ICONS: Dict[str, Any] = {
+    "assistant": FIF.CHAT,
+    "rp": FIF.PEOPLE,
+    "engineer": FIF.COMMAND_PROMPT,
 }
 
 
@@ -255,9 +304,9 @@ def evaluate_model_for_hardware(
     """
     Оценивает совместимость модели размера size_mb с конфигурацией пользователя.
     Возвращает кортеж (tier, sort_score, badge_text, detail_text):
-      tier == 0: 🟢 Идеально ложится под текущий конфиг (100% в VRAM, либо оптимальная лёгкая для CPU/iGPU)
-      tier == 1: 🟡 Пойдёт с частичной выгрузкой слоёв в системную ОЗУ (медленнее)
-      tier == 2: 🔴 Слишком тяжёлая для текущего ПК (недостаточно памяти)
+      tier == 0: Идеально ложится под текущий конфиг (100% в VRAM, либо оптимальная лёгкая для CPU/iGPU)
+      tier == 1: Пойдёт с частичной выгрузкой слоёв в системную ОЗУ (медленнее)
+      tier == 2: Слишком тяжёлая для текущего ПК (недостаточно памяти)
     """
     kv_mb = LayerBudgeter.estimate_kv_cache_mb(8192, cache_type=kv_cache_type)
     if vram_total_mb <= 512:
@@ -275,14 +324,14 @@ def evaluate_model_for_hardware(
         return (
             0,
             float(utilization_gap),
-            "🟢 Идеально для вашей GPU",
+            "Идеально для вашей GPU",
             f"100% в VRAM (~{size_mb / 1024:.1f} ГБ из {usable_vram / 1024:.1f} ГБ доступных)",
         )
     elif vram_total_mb <= 512 and size_mb <= 2300 and size_mb <= safe_ram_for_offload:
         return (
             0,
             float(size_mb),
-            "🟢 Оптимально для CPU / iGPU",
+            "Оптимально для CPU / iGPU",
             f"Полностью помещается в ОЗУ (~{size_mb / 1024:.1f} ГБ)",
         )
     elif (size_mb - usable_vram) <= safe_ram_for_offload and size_mb <= (usable_vram + safe_ram_for_offload):
@@ -291,20 +340,20 @@ def evaluate_model_for_hardware(
             return (
                 1,
                 float(size_mb),
-                "🟡 Нагрузка на CPU (медленно)",
+                "Нагрузка на CPU (медленно)",
                 f"Работа целиком в ОЗУ (~{size_mb / 1024:.1f} ГБ)",
             )
         return (
             1,
             float(size_mb - usable_vram),
-            "🟡 Частично в ОЗУ (медленнее)",
+            "Частично в ОЗУ (медленнее)",
             f"В системную ОЗУ выгрузится ~{ram_part_gb:.1f} ГБ весов",
         )
     else:
         return (
             2,
             float(size_mb),
-            "🔴 Слишком тяжёлая для ПК",
+            "Слишком тяжёлая для ПК",
             "Недостаточно VRAM и ОЗУ для безопасного запуска",
         )
 
@@ -337,6 +386,142 @@ def is_thinking_model_name(name: str) -> bool:
     return any(k in low for k in keywords)
 
 
+def is_vision_model_name(name: str) -> bool:
+    low = (name or "").lower()
+    keywords = (
+        "vl", "vision", "llava", "pixtral", "minicpm", "internvl",
+        "cogvlm", "moondream", "gemma-3", "gemma3", "gemma-4", "gemma4",
+    )
+    return any(k in low for k in keywords)
+
+
+def is_tools_model_name(name: str) -> bool:
+    low = (name or "").lower()
+    keywords = (
+        "qwen2.5", "qwen3", "llama-3.1", "llama-3.2", "llama-3.3",
+        "llama3.1", "llama3.2", "llama3.3", "mistral", "gemma-3", "gemma3",
+        "gemma-4", "gemma4", "deepseek", "hermes", "functionary", "toolace",
+    )
+    return any(k in low for k in keywords)
+
+
+def is_mtp_model_name(name: str) -> bool:
+    low = (name or "").lower()
+    keywords = (
+        "mtp", "nextn", "deepseek-v3", "deepseek-r1",
+        "qwen3.5", "qwen3_5", "gemma-4", "gemma4",
+    )
+    return any(k in low for k in keywords)
+
+
+def detect_model_capabilities(
+    model_data: Dict[str, Any],
+    models_dir: Optional[Path] = None,
+) -> List[str]:
+    """Определяет возможности модели (thinking, vision, tools, mtp) для отображения Fluent-плашек."""
+    caps = set()
+    explicit = model_data.get("capabilities")
+    if isinstance(explicit, (list, tuple, set)):
+        for c in explicit:
+            if c in ("thinking", "vision", "tools", "mtp"):
+                caps.add(c)
+
+    title = str(model_data.get("title") or "")
+    filename = str(model_data.get("filename") or "")
+    repo_id = str(model_data.get("repo_id") or "")
+    combined = f"{title} {filename} {repo_id}"
+
+    if is_thinking_model_name(title) or is_thinking_model_name(filename):
+        caps.add("thinking")
+    if model_data.get("mmproj_filename") or is_vision_model_name(combined):
+        caps.add("vision")
+    if explicit is None and is_tools_model_name(combined):
+        caps.add("tools")
+    if model_data.get("has_mtp") or is_mtp_model_name(combined):
+        caps.add("mtp")
+
+    if models_dir is not None and filename:
+        model_path = models_dir / Path(filename).name
+        if model_path.is_file():
+            try:
+                if ServerConfigResolver.resolve_mmproj_for_model(model_path) is not None:
+                    caps.add("vision")
+            except Exception:
+                pass
+            try:
+                if ServerConfigResolver.resolve_mtp_draft_for_model(model_path) is not None:
+                    caps.add("mtp")
+            except Exception:
+                pass
+
+    order = ("thinking", "vision", "tools", "mtp")
+    return [c for c in order if c in caps]
+
+
+def _pick_best_mmproj(candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Выбирает оптимальный mmproj-адаптер (приоритет: q8_0 -> f16 -> bf16 -> прочие, кроме f32 если есть компактнее)."""
+    if not candidates:
+        return None
+
+    def _score(item: Dict[str, Any]) -> Tuple[int, float]:
+        fn = str(item.get("filename") or "").lower()
+        if "q8_0" in fn:
+            prio = 0
+        elif "f16" in fn and "bf16" not in fn:
+            prio = 1
+        elif "bf16" in fn:
+            prio = 2
+        elif "f32" in fn:
+            prio = 4
+        else:
+            prio = 3
+        return (prio, float(item.get("size_mb") or 0.0))
+
+    return sorted(candidates, key=_score)[0]
+
+
+def _effective_model_size_mb(item: Dict[str, Any]) -> float:
+    base_mb = float(item.get("size_mb") or 0.0)
+    mm_mb = float(item.get("mmproj_size_mb") or 0.0)
+    return base_mb + mm_mb
+
+
+CAPABILITY_META: Dict[str, Dict[str, Any]] = {
+    "thinking": {
+        "icon": FIF.ROBOT,
+        "label": "Think",
+        "fg": "#C084FC",
+        "bg": "rgba(168, 85, 247, 0.16)",
+        "brd": "rgba(168, 85, 247, 0.38)",
+        "tooltip": "Думающая модель (поддерживает рассуждения <think>)",
+    },
+    "vision": {
+        "icon": FIF.VIEW,
+        "label": "Vision",
+        "fg": "#38BDF8",
+        "bg": "rgba(56, 189, 248, 0.16)",
+        "brd": "rgba(56, 189, 248, 0.38)",
+        "tooltip": "Мультимодальная модель (поддержка изображений через mmproj)",
+    },
+    "tools": {
+        "icon": FIF.DEVELOPER_TOOLS,
+        "label": "Tools",
+        "fg": "#34D399",
+        "bg": "rgba(16, 185, 129, 0.16)",
+        "brd": "rgba(16, 185, 129, 0.38)",
+        "tooltip": "Поддержка вызова инструментов (function calling)",
+    },
+    "mtp": {
+        "icon": FIF.SPEED_HIGH,
+        "label": "MTP",
+        "fg": "#FBBF24",
+        "bg": "rgba(245, 158, 11, 0.16)",
+        "brd": "rgba(245, 158, 11, 0.38)",
+        "tooltip": "Поддержка Multi-Token Prediction (MTP) для ускорения генерации",
+    },
+}
+
+
 class _GGUFDownloadWorker(QThread):
     """
     Долгоживущий фоновый поток скачивания .gguf модели (parent=None).
@@ -354,6 +539,7 @@ class _GGUFDownloadWorker(QThread):
         model_title: str,
         expected_sha256: str = "",
         repo_id: str = "",
+        extra_downloads: Optional[List[Dict[str, Any]]] = None,
     ):
         super().__init__(parent=None)
         self.url = url
@@ -362,12 +548,16 @@ class _GGUFDownloadWorker(QThread):
         self.model_title = model_title
         self.expected_sha256 = expected_sha256
         self.repo_id = repo_id
+        self.extra_downloads: List[Dict[str, Any]] = list(extra_downloads or [])
         self._cancel_event = threading.Event()
         self._stop_requested = False
         self.stop_reason: str = ""
         self.last_downloaded: int = 0
         self.last_total: int = 0
         self.last_speed_mb: float = 0.0
+        self.step_index: int = 1
+        self.step_count: int = 1 + len(self.extra_downloads)
+        self.active_label: str = ""
 
     def pause(self):
         self.stop_reason = "paused"
@@ -387,63 +577,108 @@ class _GGUFDownloadWorker(QThread):
         return self._cancel_event.is_set()
 
     def _cleanup_part_cache(self):
-        part_path = self.dest_path.with_suffix(self.dest_path.suffix + ".part")
-        meta_path = part_path.with_name(part_path.name + ".meta.json")
-        for p in (part_path, meta_path):
-            try:
-                p.unlink(missing_ok=True)
-            except Exception as e:
-                logger.debug(f"[GGUFCatalog] Не удалось удалить {p.name}: {e}")
+        targets = [self.dest_path]
+        for extra in self.extra_downloads:
+            ep = extra.get("dest_path")
+            if isinstance(ep, Path):
+                targets.append(ep)
+            elif ep:
+                targets.append(Path(str(ep)))
+        for t in targets:
+            part_path = t.with_suffix(t.suffix + ".part")
+            meta_path = part_path.with_name(part_path.name + ".meta.json")
+            for p in (part_path, meta_path):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception as e:
+                    logger.debug(f"[GGUFCatalog] Не удалось удалить {p.name}: {e}")
 
     def run(self):
-        start_ts = time.monotonic()
-        last_emit_ts = 0.0
-        initial_bytes: Optional[int] = None
-
-        def _on_prog(cur: int, tot: int):
-            nonlocal last_emit_ts, initial_bytes
-            now = time.monotonic()
-            if initial_bytes is None:
-                initial_bytes = cur
-            self.last_downloaded = cur
-            self.last_total = tot
-            if now - last_emit_ts >= 0.12 or (tot > 0 and cur >= tot):
-                elapsed = max(0.001, now - start_ts)
-                delta_bytes = max(0, cur - initial_bytes)
-                speed_mb = (delta_bytes / (1024.0 * 1024.0)) / elapsed
-                self.last_speed_mb = speed_mb
-                last_emit_ts = now
-                self.progress_signal.emit(self.filename, cur, tot, speed_mb)
+        tasks: List[Dict[str, Any]] = [
+            {
+                "url": self.url,
+                "dest_path": self.dest_path,
+                "expected_sha256": self.expected_sha256,
+                "label": "",
+            }
+        ]
+        for extra in self.extra_downloads:
+            ep = extra.get("dest_path")
+            if not ep or not extra.get("url"):
+                continue
+            tasks.append(
+                {
+                    "url": str(extra["url"]),
+                    "dest_path": ep if isinstance(ep, Path) else Path(str(ep)),
+                    "expected_sha256": str(extra.get("expected_sha256") or ""),
+                    "label": str(extra.get("label") or "mmproj"),
+                }
+            )
+        self.step_count = len(tasks)
 
         try:
-            logger.info(
-                f"[GGUFCatalog] Старт загрузки «{self.model_title}» ({self.filename}) | "
-                f"expected_sha256={'да' if self.expected_sha256 else 'нет'}"
-            )
-            download_file(
-                url=self.url,
-                dest_path=self.dest_path,
-                progress_callback=_on_prog,
-                timeout=60,
-                max_retries=5,
-                retry_delay=1.0,
-                cancel_event=self._cancel_event,
-                expected_sha256=self.expected_sha256 or None,
-                verify_etag_sha256=True,
-                adaptive_multipart=True,
-                max_connections=6,
-                metadata={
-                    "url": self.url,
-                    "repo_id": self.repo_id,
-                    "model_title": self.model_title,
-                },
-            )
-            logger.info(f"[GGUFCatalog] Загрузка завершена: {self.filename}")
+            for idx, task in enumerate(tasks, start=1):
+                if self._cancel_event.is_set():
+                    raise InterruptedError("Загрузка отменена")
+                self.step_index = idx
+                self.active_label = task["label"]
+                t_dest: Path = task["dest_path"]
+                t_url: str = task["url"]
+                t_sha: str = task["expected_sha256"]
+
+                start_ts = time.monotonic()
+                last_emit_ts = 0.0
+                initial_bytes: Optional[int] = None
+
+                def _on_prog(cur: int, tot: int, _start=start_ts):
+                    nonlocal last_emit_ts, initial_bytes
+                    now = time.monotonic()
+                    if initial_bytes is None:
+                        initial_bytes = cur
+                    self.last_downloaded = cur
+                    self.last_total = tot
+                    if now - last_emit_ts >= 0.12 or (tot > 0 and cur >= tot):
+                        elapsed = max(0.001, now - _start)
+                        delta_bytes = max(0, cur - initial_bytes)
+                        speed_mb = (delta_bytes / (1024.0 * 1024.0)) / elapsed
+                        self.last_speed_mb = speed_mb
+                        last_emit_ts = now
+                        self.progress_signal.emit(self.filename, cur, tot, speed_mb)
+
+                if t_dest.is_file() and t_dest.stat().st_size > 0 and idx == 1 and len(tasks) > 1:
+                    logger.info(f"[GGUFCatalog] Основной файл уже скачан, пропуск шага 1/{len(tasks)}: {t_dest.name}")
+                    continue
+
+                logger.info(
+                    f"[GGUFCatalog] Старт загрузки ({idx}/{len(tasks)}) «{self.model_title}» ({t_dest.name}) | "
+                    f"expected_sha256={'да' if t_sha else 'нет'}"
+                )
+                download_file(
+                    url=t_url,
+                    dest_path=t_dest,
+                    progress_callback=_on_prog,
+                    timeout=60,
+                    max_retries=5,
+                    retry_delay=1.0,
+                    cancel_event=self._cancel_event,
+                    expected_sha256=t_sha or None,
+                    verify_etag_sha256=True,
+                    adaptive_multipart=True,
+                    max_connections=6,
+                    metadata={
+                        "url": t_url,
+                        "repo_id": self.repo_id,
+                        "model_title": self.model_title,
+                    },
+                )
+                logger.info(f"[GGUFCatalog] Загрузка завершена ({idx}/{len(tasks)}): {t_dest.name}")
+
+            msg_extra = " (включая mmproj)" if len(tasks) > 1 else ""
             self.finished_signal.emit(
                 True,
                 self.filename,
                 str(self.dest_path),
-                f"Модель «{self.model_title}» ({self.filename}) успешно скачана в папку models!",
+                f"Модель «{self.model_title}» ({self.filename}){msg_extra} успешно скачана в папку models!",
             )
         except InterruptedError as ie:
             if self._stop_requested:
@@ -564,10 +799,11 @@ class _HFSearchWorker(QThread):
                     continue
 
                 variants: List[Dict[str, Any]] = []
+                mmproj_candidates: List[Dict[str, Any]] = []
                 for s in (info.siblings or []):
                     fn = getattr(s, "rfilename", "") or ""
                     fn_low = fn.lower()
-                    if not fn_low.endswith(".gguf") or "mmproj" in fn_low:
+                    if not fn_low.endswith(".gguf"):
                         continue
                     if "-of-00" in fn_low:
                         continue
@@ -576,15 +812,26 @@ class _HFSearchWorker(QThread):
                     if sz_mb <= 15.0:
                         continue
 
-                    tier, sort_score, badge, detail = evaluate_model_for_hardware(
-                        sz_mb, vram, ram, vendor, is_prim, kv_type
-                    )
                     lfs_info = getattr(s, "lfs", None)
                     sha256_val = ""
                     if isinstance(lfs_info, dict):
                         sha256_val = str(lfs_info.get("sha256") or "").strip()
                     elif lfs_info is not None:
                         sha256_val = str(getattr(lfs_info, "sha256", "") or "").strip()
+
+                    if "mmproj" in fn_low:
+                        mmproj_candidates.append(
+                            {
+                                "filename": fn,
+                                "size_mb": sz_mb,
+                                "sha256": sha256_val,
+                            }
+                        )
+                        continue
+
+                    tier, sort_score, badge, detail = evaluate_model_for_hardware(
+                        sz_mb, vram, ram, vendor, is_prim, kv_type
+                    )
 
                     variants.append(
                         {
@@ -614,26 +861,37 @@ class _HFSearchWorker(QThread):
                 else:
                     modes = ["assistant", "rp", "engineer"]
 
+                best_mmproj = _pick_best_mmproj(mmproj_candidates) if is_vision_model_name(m.id) or is_vision_model_name(best["filename"]) else None
+                eff_tier, eff_score, eff_badge, eff_detail = (best["tier"], best["sort_score"], best["badge"], best["detail"])
+                if best_mmproj is not None:
+                    eff_tier, eff_score, eff_badge, eff_detail = evaluate_model_for_hardware(
+                        best["size_mb"] + best_mmproj["size_mb"], vram, ram, vendor, is_prim, kv_type
+                    )
+
                 downloads_cnt = int(getattr(m, "downloads", 0) or 0)
-                items.append(
-                    {
-                        "id": m.id,
-                        "title": repo_short,
-                        "family": f"HF • {m.id.split('/')[0]} • ⬇ {downloads_cnt:,}".replace(",", " "),
-                        "repo_id": m.id,
-                        "filename": best["filename"],
-                        "size_mb": best["size_mb"],
-                        "sha256": best.get("sha256", ""),
-                        "modes": modes,
-                        "badge": "🔎 HuggingFace GGUF",
-                        "desc": f"Репозиторий: {m.id} ({len(variants)} вар. квантования)",
-                        "variants": variants,
-                        "tier": best["tier"],
-                        "sort_score": best["sort_score"],
-                        "hw_badge": best["badge"],
-                        "hw_detail": best["detail"],
-                    }
-                )
+                item_obj: Dict[str, Any] = {
+                    "id": m.id,
+                    "title": repo_short,
+                    "family": f"HF • {m.id.split('/')[0]} • {downloads_cnt:,} скач.".replace(",", " "),
+                    "repo_id": m.id,
+                    "filename": best["filename"],
+                    "size_mb": best["size_mb"],
+                    "sha256": best.get("sha256", ""),
+                    "modes": modes,
+                    "badge": "HuggingFace GGUF",
+                    "desc": f"Репозиторий: {m.id} ({len(variants)} вар. квантования)",
+                    "variants": variants,
+                    "tier": eff_tier,
+                    "sort_score": eff_score,
+                    "hw_badge": eff_badge,
+                    "hw_detail": eff_detail,
+                }
+                if best_mmproj is not None:
+                    item_obj["mmproj_filename"] = best_mmproj["filename"]
+                    item_obj["mmproj_size_mb"] = best_mmproj["size_mb"]
+                    item_obj["mmproj_sha256"] = best_mmproj.get("sha256", "")
+                item_obj["capabilities"] = detect_model_capabilities(item_obj)
+                items.append(item_obj)
 
             items.sort(key=lambda it: (it["tier"], it["sort_score"]))
             if not self._aborted:
@@ -712,13 +970,39 @@ class _ModelCatalogCard(QFrame):
     def minimumSizeHint(self) -> QSize:
         return QSize(460, 96)
 
+    @staticmethod
+    def _make_chip_widget(
+        icon: Any,
+        text: str,
+        fg: str,
+        bg: str,
+        brd: str,
+        tooltip: str,
+        parent: QWidget,
+    ) -> QFrame:
+        chip = QFrame(parent)
+        chip.setStyleSheet(
+            f"QFrame {{ background-color: {bg}; border: 1px solid {brd}; border-radius: 4px; }}"
+        )
+        chip.setToolTip(tooltip)
+        c_lay = QHBoxLayout(chip)
+        c_lay.setContentsMargins(5, 1, 6, 1)
+        c_lay.setSpacing(4)
+        ic = IconWidget(icon, chip)
+        ic.setFixedSize(12, 12)
+        c_lay.addWidget(ic, 0, Qt.AlignmentFlag.AlignVCenter)
+        lbl = CaptionLabel(text, chip)
+        lbl.setStyleSheet(f"color: {fg}; font-size: 10.5px; font-weight: 600; border: none; background: transparent;")
+        c_lay.addWidget(lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        return chip
+
     def _init_ui(self):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 12, 16, 12)
         lay.setSpacing(6)
 
         top_row = QHBoxLayout()
-        top_row.setSpacing(8)
+        top_row.setSpacing(6)
 
         self.lbl_title = QLabel(self.model_data["title"], self)
         self.lbl_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F8FAFC;")
@@ -731,19 +1015,36 @@ class _ModelCatalogCard(QFrame):
         )
         top_row.addWidget(lbl_fam)
 
-        if is_thinking_model_name(self.model_data["title"]) or is_thinking_model_name(self.model_data["filename"]):
-            lbl_think = CaptionLabel("🧠 <think>", self)
-            lbl_think.setStyleSheet(
-                "color: #C084FC; background-color: rgba(168, 85, 247, 0.16); "
-                "border: 1px solid rgba(168, 85, 247, 0.35); border-radius: 4px; padding: 2px 6px; font-size: 11px;"
-            )
-            top_row.addWidget(lbl_think)
+        caps = detect_model_capabilities(self.model_data, self.models_dir)
+        self.capabilities = caps
+        for cap_key in caps:
+            meta = CAPABILITY_META.get(cap_key)
+            if meta:
+                top_row.addWidget(
+                    self._make_chip_widget(
+                        meta["icon"],
+                        meta["label"],
+                        meta["fg"],
+                        meta["bg"],
+                        meta["brd"],
+                        meta["tooltip"],
+                        self,
+                    )
+                )
 
         top_row.addStretch(1)
 
-        self.lbl_hw_badge = CaptionLabel(self.model_data.get("hw_badge", ""), self)
+        self.hw_badge_frame = QFrame(self)
+        hb_lay = QHBoxLayout(self.hw_badge_frame)
+        hb_lay.setContentsMargins(8, 2, 8, 2)
+        hb_lay.setSpacing(6)
+        self.hw_badge_dot = QLabel(self.hw_badge_frame)
+        self.hw_badge_dot.setFixedSize(8, 8)
+        hb_lay.addWidget(self.hw_badge_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_hw_badge = CaptionLabel(self.model_data.get("hw_badge", ""), self.hw_badge_frame)
+        hb_lay.addWidget(self.lbl_hw_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         self._apply_hw_badge_style(int(self.model_data.get("tier", 0)))
-        top_row.addWidget(self.lbl_hw_badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top_row.addWidget(self.hw_badge_frame, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         lay.addLayout(top_row)
 
@@ -761,8 +1062,8 @@ class _ModelCatalogCard(QFrame):
 
             self.combo_quant = ComboBox(self)
             for v in self._variants:
-                icon = "🟢" if v["tier"] == 0 else ("🟡" if v["tier"] == 1 else "🔴")
-                self.combo_quant.addItem(f"{icon} {v['filename']} ({v['size_mb'] / 1024:.2f} ГБ)")
+                tier_tag = "VRAM" if v["tier"] == 0 else ("ОЗУ" if v["tier"] == 1 else "Тяж.")
+                self.combo_quant.addItem(f"[{tier_tag}] {v['filename']} ({v['size_mb'] / 1024:.2f} ГБ)")
             self.combo_quant.currentIndexChanged.connect(self._on_quant_changed)
             q_row.addWidget(self.combo_quant, 1)
             lay.addLayout(q_row)
@@ -772,14 +1073,34 @@ class _ModelCatalogCard(QFrame):
         btm_row = QHBoxLayout()
         btm_row.setSpacing(10)
 
-        modes_str = " • ".join(MODE_LABELS.get(m, m) for m in self.model_data.get("modes", []))
+        meta_col = QVBoxLayout()
+        meta_col.setSpacing(3)
+
+        modes_row = QHBoxLayout()
+        modes_row.setSpacing(8)
+        for m in self.model_data.get("modes", []):
+            m_lbl_text = MODE_LABELS.get(m, m)
+            m_icon = MODE_ICONS.get(m)
+            m_wrap = QHBoxLayout()
+            m_wrap.setSpacing(3)
+            if m_icon is not None:
+                m_ic = IconWidget(m_icon, self)
+                m_ic.setFixedSize(12, 12)
+                m_wrap.addWidget(m_ic, 0, Qt.AlignmentFlag.AlignVCenter)
+            m_lbl = CaptionLabel(m_lbl_text, self)
+            m_lbl.setStyleSheet("color: #7DD3FC; font-size: 10.5px; font-weight: 500;")
+            m_wrap.addWidget(m_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            modes_row.addLayout(m_wrap)
+        modes_row.addStretch(1)
+        meta_col.addLayout(modes_row)
+
         self.lbl_meta = CaptionLabel("", self)
         self.lbl_meta.setWordWrap(True)
         self.lbl_meta.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.lbl_meta.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 500;")
-        self._modes_str = modes_str
+        self.lbl_meta.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 500;")
         self._update_meta_text()
-        btm_row.addWidget(self.lbl_meta, 1)
+        meta_col.addWidget(self.lbl_meta)
+        btm_row.addLayout(meta_col, 1)
 
         self.btn_download = PrimaryPushButton(FIF.DOWNLOAD, "Скачать", self)
         self.btn_download.setFixedHeight(30)
@@ -828,16 +1149,27 @@ class _ModelCatalogCard(QFrame):
             fg, bg, brd = "#F59E0B", "rgba(245, 158, 11, 0.14)", "rgba(245, 158, 11, 0.40)"
         else:
             fg, bg, brd = "#F87171", "rgba(248, 113, 113, 0.14)", "rgba(248, 113, 113, 0.40)"
+        self.hw_badge_frame.setStyleSheet(
+            f"QFrame {{ background-color: {bg}; border: 1px solid {brd}; border-radius: 5px; }}"
+        )
+        self.hw_badge_dot.setStyleSheet(
+            f"QLabel {{ background-color: {fg}; border: none; border-radius: 4px; }}"
+        )
         self.lbl_hw_badge.setStyleSheet(
-            f"color: {fg}; background-color: {bg}; border: 1px solid {brd}; "
-            f"border-radius: 5px; padding: 2px 8px; font-weight: 600; font-size: 11px;"
+            f"color: {fg}; border: none; background: transparent; font-weight: 600; font-size: 11px;"
         )
 
     def _update_meta_text(self):
         sz_gb = float(self.model_data.get("size_mb", 0.0)) / 1024.0
+        mm_fn = str(self.model_data.get("mmproj_filename") or "").strip()
+        mm_mb = float(self.model_data.get("mmproj_size_mb") or 0.0)
         detail = self.model_data.get("hw_detail", "")
         fn = self.model_data.get("filename", "")
-        self.lbl_meta.setText(f"{self._modes_str}  |  📦 {sz_gb:.2f} ГБ ({fn})  •  {detail}")
+        if mm_fn:
+            mm_gb = mm_mb / 1024.0
+            self.lbl_meta.setText(f"{sz_gb:.2f} ГБ + {mm_gb:.2f} ГБ mmproj ({fn})  •  {detail}")
+        else:
+            self.lbl_meta.setText(f"{sz_gb:.2f} ГБ ({fn})  •  {detail}")
 
     def _on_quant_changed(self, idx: int):
         if 0 <= idx < len(self._variants):
@@ -862,6 +1194,8 @@ class _ModelCatalogCard(QFrame):
             or stem_low in self.installed_files
             or (self.models_dir / fn).is_file()
         )
+        mm_fn = str(self.model_data.get("mmproj_filename") or "").strip()
+        mm_installed = (not mm_fn) or (self.models_dir / Path(mm_fn).name).is_file()
         part_file = self.models_dir / f"{fn}.part"
 
         self.progress_bar.hide()
@@ -869,9 +1203,15 @@ class _ModelCatalogCard(QFrame):
         self.btn_cancel_dl.hide()
         self.btn_download.show()
 
-        if is_installed:
+        if is_installed and mm_installed:
             self.btn_download.setEnabled(False)
-            self.btn_download.setText("✅ Установлена")
+            self.btn_download.setIcon(FIF.CHECKBOX)
+            self.btn_download.setText("Установлена")
+        elif is_installed and not mm_installed:
+            mm_gb = float(self.model_data.get("mmproj_size_mb") or 0.0) / 1024.0
+            self.btn_download.setEnabled(True)
+            self.btn_download.setIcon(FIF.DOWNLOAD)
+            self.btn_download.setText(f"Скачать mmproj ({mm_gb:.1f} ГБ)")
         elif part_file.is_file() and part_file.stat().st_size > 0:
             part_bytes = part_file.stat().st_size
             meta_file = part_file.with_name(part_file.name + ".meta.json")
@@ -888,14 +1228,22 @@ class _ModelCatalogCard(QFrame):
                     pass
             part_mb = part_bytes / (1024.0 * 1024.0)
             self.btn_download.setEnabled(True)
+            self.btn_download.setIcon(FIF.DOWNLOAD)
             self.btn_download.setText(f"Докачать ({part_mb:.0f} МБ уже на диске)")
             self.btn_cancel_dl.show()
         else:
             self.btn_download.setEnabled(True)
-            sz_gb = float(self.model_data.get("size_mb", 0.0)) / 1024.0
+            self.btn_download.setIcon(FIF.DOWNLOAD)
+            sz_gb = _effective_model_size_mb(self.model_data) / 1024.0
             self.btn_download.setText(f"Скачать ({sz_gb:.1f} ГБ)")
 
-    def set_downloading_state(self, downloaded_bytes: int, total_bytes: int, speed_mb_s: float):
+    def set_downloading_state(
+        self,
+        downloaded_bytes: int,
+        total_bytes: int,
+        speed_mb_s: float,
+        step_prefix: str = "",
+    ):
         self.progress_bar.show()
         self.btn_pause_dl.show()
         self.btn_cancel_dl.show()
@@ -905,9 +1253,9 @@ class _ModelCatalogCard(QFrame):
             tot_mb = total_bytes / (1024.0 * 1024.0)
             pct = min(100, int((downloaded_bytes / total_bytes) * 100))
             self.progress_bar.setValue(pct)
-            self.btn_download.setText(f"⏳ {pct}% ({dl_mb:.0f}/{tot_mb:.0f} МБ • {speed_mb_s:.1f} МБ/с)")
+            self.btn_download.setText(f"{step_prefix}{pct}% ({dl_mb:.0f}/{tot_mb:.0f} МБ • {speed_mb_s:.1f} МБ/с)")
         else:
-            self.btn_download.setText(f"⏳ {dl_mb:.0f} МБ ({speed_mb_s:.1f} МБ/с)")
+            self.btn_download.setText(f"{step_prefix}{dl_mb:.0f} МБ ({speed_mb_s:.1f} МБ/с)")
 
     def _on_download_clicked(self):
         self.download_requested.emit(dict(self.model_data))
@@ -1058,6 +1406,7 @@ class GGUFCatalogDialog(FramelessDialog):
         self.models_dir = resolve_target_models_dir()
         self._current_mode_filter = "models"
         self._only_ideal_fit = True
+        self._only_vision = False
         self._search_results: Optional[List[Dict[str, Any]]] = None
         self._search_worker: Optional[_HFSearchWorker] = None
         self._cards_by_filename: Dict[str, _ModelCatalogCard] = {}
@@ -1178,6 +1527,12 @@ class GGUFCatalogDialog(FramelessDialog):
                 color: {palette['btn_hover_text']};
                 font-weight: 600;
             }}
+            PushButton#visionFilterChip:checked {{
+                background-color: rgba(56, 189, 248, 0.22);
+                border: 1px solid rgba(56, 189, 248, 0.75);
+                color: #7DD3FC;
+                font-weight: 600;
+            }}
             PrimaryPushButton {{
                 background-color: {palette['accent']};
                 border: 1px solid {palette['accent']};
@@ -1248,14 +1603,18 @@ class GGUFCatalogDialog(FramelessDialog):
         ram_gb = self.hw_snap["ram_total_mb"] / 1024.0
         kv_type = self.hw_snap["kv_cache_type"].upper()
 
+        hw_icon = IconWidget(FIF.APPLICATION, self.hw_banner)
+        hw_icon.setFixedSize(16, 16)
+        hw_lay.addWidget(hw_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
         if vram_mb > 512:
             hw_txt = (
-                f"🖥️ <b>{gpu_name}</b> ({vram_mb} МБ VRAM)  •  "
-                f"Доступно под 100% GPU: <b>~{usable_mb / 1024:.1f} ГБ</b> (KV: {kv_type})  •  "
+                f"<b>{gpu_name}</b> ({vram_mb} МБ VRAM)  •  "
+                f"Доступно GPU: <b>~{usable_mb / 1024:.1f} ГБ</b>  •  "
                 f"ОЗУ: {ram_gb:.1f} ГБ"
             )
         else:
-            hw_txt = f"🖥️ <b>CPU / iGPU режим</b>  •  ОЗУ: <b>{ram_gb:.1f} ГБ</b>  •  Подбор лёгких моделей до ~2.2 ГБ"
+            hw_txt = f"<b>CPU / iGPU режим</b>  •  ОЗУ: <b>{ram_gb:.1f} ГБ</b>  •  Подбор лёгких моделей до ~2.2 ГБ"
 
         self.lbl_hw_info = BodyLabel(hw_txt, self.hw_banner)
         self.lbl_hw_info.setTextFormat(Qt.TextFormat.RichText)
@@ -1263,7 +1622,11 @@ class GGUFCatalogDialog(FramelessDialog):
         hw_lay.addWidget(self.lbl_hw_info)
         hw_lay.addStretch()
 
-        lbl_folder = CaptionLabel(f"📁 {self.models_dir.name}/", self.hw_banner)
+        folder_icon = IconWidget(FIF.FOLDER, self.hw_banner)
+        folder_icon.setFixedSize(14, 14)
+        hw_lay.addWidget(folder_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        lbl_folder = CaptionLabel(f"{self.models_dir.name}/", self.hw_banner)
         lbl_folder.setToolTip(f"Папка сохранения моделей: {self.models_dir}")
         lbl_folder.setStyleSheet("color: #38BDF8; font-weight: 600;")
         hw_lay.addWidget(lbl_folder)
@@ -1274,6 +1637,10 @@ class GGUFCatalogDialog(FramelessDialog):
         dl_lay = QHBoxLayout(self.active_dl_banner)
         dl_lay.setContentsMargins(14, 8, 14, 8)
         dl_lay.setSpacing(10)
+
+        dl_icon = IconWidget(FIF.CLOUD_DOWNLOAD, self.active_dl_banner)
+        dl_icon.setFixedSize(15, 15)
+        dl_lay.addWidget(dl_icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.lbl_active_dl = CaptionLabel("", self.active_dl_banner)
         self.lbl_active_dl.setStyleSheet("color: #00F0FF; font-weight: 600; font-size: 11.5px;")
@@ -1296,7 +1663,7 @@ class GGUFCatalogDialog(FramelessDialog):
 
         self.search_input = LineEdit(self.body_widget)
         self.search_input.setPlaceholderText(
-            "🔍 Поиск любой модели на HuggingFace (например: qwen 2.5, llama 3, deepseek, mistral)..."
+            "Поиск любой модели на HuggingFace (например: qwen 2.5, llama 3, deepseek, mistral)..."
         )
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._on_search_text_changed)
@@ -1326,6 +1693,15 @@ class GGUFCatalogDialog(FramelessDialog):
         filter_row.addWidget(self.seg_modes)
 
         filter_row.addStretch(1)
+
+        self.btn_filter_vision = PushButton(FIF.VIEW, "Vision", self.body_widget)
+        self.btn_filter_vision.setObjectName("visionFilterChip")
+        self.btn_filter_vision.setCheckable(True)
+        self.btn_filter_vision.setChecked(False)
+        self.btn_filter_vision.setFixedHeight(28)
+        self.btn_filter_vision.setToolTip("Показывать только мультимодальные модели с поддержкой зрения (Vision / mmproj)")
+        self.btn_filter_vision.toggled.connect(self._on_vision_filter_toggled)
+        filter_row.addWidget(self.btn_filter_vision)
 
         lbl_ideal = CaptionLabel("Оптимизированные:", self.body_widget)
         lbl_ideal.setStyleSheet("color: #CBD5E1; font-size: 11.5px;")
@@ -1361,9 +1737,13 @@ class GGUFCatalogDialog(FramelessDialog):
         main_lay.addWidget(self.scroll_area, 1)
 
         footer_row = QHBoxLayout()
-        footer_row.setSpacing(10)
+        footer_row.setSpacing(8)
+        hint_icon = IconWidget(FIF.INFO, self.body_widget)
+        hint_icon.setFixedSize(14, 14)
+        footer_row.addWidget(hint_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
         lbl_foot_hint = CaptionLabel(
-            "💡 При закрытии окна активная загрузка продолжится в фоне автоматически.",
+            "При закрытии окна активная загрузка продолжится в фоне автоматически.",
             self.body_widget,
         )
         lbl_foot_hint.setStyleSheet("color: #64748B; font-size: 11px;")
@@ -1405,7 +1785,7 @@ class GGUFCatalogDialog(FramelessDialog):
         for m in CURATED_GGUF_MODELS:
             item = dict(m)
             tier, sort_score, badge, detail = evaluate_model_for_hardware(
-                float(item["size_mb"]), vram, ram, vendor, is_prim, kv_type
+                _effective_model_size_mb(item), vram, ram, vendor, is_prim, kv_type
             )
             item["tier"] = tier
             item["sort_score"] = sort_score
@@ -1493,7 +1873,7 @@ class GGUFCatalogDialog(FramelessDialog):
                     "filename": fn,
                     "size_mb": sz_mb,
                     "modes": ["assistant", "rp", "engineer"],
-                    "badge": "✅ Скачанная GGUF",
+                    "badge": "Скачанная GGUF",
                     "desc": f"Модель синхронизирована с «Выбор моделей и режимов» ({disp_key}).",
                 }
             item["tier"] = tier
@@ -1543,13 +1923,13 @@ class GGUFCatalogDialog(FramelessDialog):
             item = dict(known) if known else {
                 "id": fn,
                 "title": active.model_title or Path(fn).stem,
-                "family": "⏳ Активная загрузка",
+                "family": "Активная загрузка",
                 "repo_id": "",
                 "filename": fn,
                 "size_mb": sz_mb,
                 "sha256": active.expected_sha256,
                 "modes": ["assistant", "rp", "engineer"],
-                "badge": "⏳ Загружается",
+                "badge": "Загружается",
                 "desc": f"Файл: {fn}",
             }
             item["tier"] = tier
@@ -1601,14 +1981,14 @@ class GGUFCatalogDialog(FramelessDialog):
                     item = {
                         "id": restored_repo or fn,
                         "title": restored_title,
-                        "family": f"HF • {restored_repo.split('/')[0]}" if "/" in restored_repo else "⏸ Недокачанная (.part)",
+                        "family": f"HF • {restored_repo.split('/')[0]}" if "/" in restored_repo else "Недокачанная (.part)",
                         "repo_id": restored_repo,
                         "url": restored_url,
                         "filename": fn,
                         "size_mb": sz_mb,
                         "sha256": restored_sha,
                         "modes": ["assistant", "rp", "engineer"],
-                        "badge": "⏸ На паузе",
+                        "badge": "На паузе",
                         "desc": f"Репозиторий: {restored_repo}" if restored_repo else f"Незавершённая загрузка в папке {self.models_dir.name}/.",
                     }
                 item["tier"] = tier
@@ -1634,14 +2014,18 @@ class GGUFCatalogDialog(FramelessDialog):
                 ]
             else:
                 filtered = source_list
+            if self._only_vision:
+                filtered = [it for it in filtered if "vision" in detect_model_capabilities(it, self.models_dir)]
             self.lbl_section_status.setText(
-                f"✅ Скачанные модели (синхронизировано с «Выбор моделей и режимов»): {len(filtered)} шт."
+                f"Скачанные модели (синхронизировано с «Выбор моделей и режимов»): {len(filtered)} шт."
             )
             empty_msg = "Скачанных GGUF-моделей пока нет. Перейдите во вкладку «Модели», чтобы загрузить подходящую модель."
         elif tab == "downloading":
             filtered = self._get_downloading_models_items()
+            if self._only_vision:
+                filtered = [it for it in filtered if "vision" in detect_model_capabilities(it, self.models_dir)]
             self.lbl_section_status.setText(
-                f"⏳ Активные и недокачанные загрузки: {len(filtered)} шт."
+                f"Активные и недокачанные загрузки: {len(filtered)} шт."
             )
             empty_msg = "Нет активных или приостановленных загрузок."
         else:
@@ -1658,6 +2042,8 @@ class GGUFCatalogDialog(FramelessDialog):
                     continue
                 if self._only_ideal_fit and int(item.get("tier", 0)) > 0:
                     continue
+                if self._only_vision and "vision" not in detect_model_capabilities(item, self.models_dir):
+                    continue
                 filtered.append(item)
 
             relaxed_notice = ""
@@ -1666,18 +2052,20 @@ class GGUFCatalogDialog(FramelessDialog):
                     it for it in source_list
                     if (is_search or not self._is_model_installed(it, installed))
                     and int(it.get("tier", 0)) <= 1
+                    and (not self._only_vision or "vision" in detect_model_capabilities(it, self.models_dir))
                 ]
                 if filtered:
                     relaxed_notice = " (показаны модели с частичной выгрузкой в ОЗУ)"
 
+            vision_suffix = " • Vision" if self._only_vision else ""
             if is_search:
                 q_txt = self.search_input.text().strip()
                 self.lbl_section_status.setText(
-                    f"🔎 Результаты поиска по запросу «{q_txt}»: подходящих моделей — {len(filtered)}{relaxed_notice}"
+                    f"Результаты поиска по запросу «{q_txt}»{vision_suffix}: подходящих моделей — {len(filtered)}{relaxed_notice}"
                 )
             else:
                 self.lbl_section_status.setText(
-                    f"✨ Подобрано для вашей системы (Модели): {len(filtered)} мод.{relaxed_notice}"
+                    f"Подобрано для вашей системы (Модели{vision_suffix}): {len(filtered)} мод.{relaxed_notice}"
                 )
             empty_msg = (
                 "Все подходящие модели из витрины уже скачаны (см. вкладку «Скачанные») "
@@ -1719,6 +2107,10 @@ class GGUFCatalogDialog(FramelessDialog):
         self._only_ideal_fit = bool(checked)
         self._rebuild_cards()
 
+    def _on_vision_filter_toggled(self, checked: bool):
+        self._only_vision = bool(checked)
+        self._rebuild_cards()
+
     def _on_search_text_changed(self, text: str):
         if not text.strip():
             self._search_debounce.stop()
@@ -1752,7 +2144,7 @@ class GGUFCatalogDialog(FramelessDialog):
 
         self.btn_search.setEnabled(False)
         self.btn_search.setText("Поиск...")
-        self.lbl_section_status.setText(f"⏳ Поиск GGUF-моделей «{query}» на HuggingFace и проверка размеров под ваш ПК...")
+        self.lbl_section_status.setText(f"Поиск GGUF-моделей «{query}» на HuggingFace и проверка размеров под ваш ПК...")
 
         self._search_worker = _HFSearchWorker(query=query, hw_snap=self.hw_snap, parent=None)
         self._search_worker.results_ready.connect(self._on_search_results_ready)
@@ -1790,12 +2182,34 @@ class GGUFCatalogDialog(FramelessDialog):
             return
 
         size_mb = float(model_data.get("size_mb", 0.0))
+        mmproj_fn = str(model_data.get("mmproj_filename") or "").strip()
+        mmproj_size_mb = float(model_data.get("mmproj_size_mb") or 0.0)
+        mmproj_sha = str(model_data.get("mmproj_sha256") or "").strip()
         title = model_data.get("title", filename)
 
         dest_path = self.models_dir / Path(filename).name
         part_path = dest_path.with_suffix(dest_path.suffix + ".part")
         already_bytes = part_path.stat().st_size if part_path.is_file() else 0
-        needed_bytes = max(0, int(size_mb * 1024 * 1024) - already_bytes) + (300 * 1024 * 1024)
+        if dest_path.is_file():
+            already_bytes = int(size_mb * 1024 * 1024)
+        total_req_mb = size_mb
+        extra_downloads: List[Dict[str, Any]] = []
+        if mmproj_fn and repo_id:
+            mm_dest = self.models_dir / Path(mmproj_fn).name
+            if not mm_dest.is_file():
+                total_req_mb += mmproj_size_mb
+                mm_part = mm_dest.with_suffix(mm_dest.suffix + ".part")
+                if mm_part.is_file():
+                    already_bytes += mm_part.stat().st_size
+                extra_downloads.append(
+                    {
+                        "url": f"https://huggingface.co/{repo_id}/resolve/main/{mmproj_fn}",
+                        "dest_path": mm_dest,
+                        "expected_sha256": mmproj_sha,
+                        "label": "mmproj",
+                    }
+                )
+        needed_bytes = max(0, int(total_req_mb * 1024 * 1024) - already_bytes) + (300 * 1024 * 1024)
 
         try:
             usage = shutil.disk_usage(str(self.models_dir))
@@ -1819,6 +2233,7 @@ class GGUFCatalogDialog(FramelessDialog):
             model_title=title,
             expected_sha256=expected_sha256,
             repo_id=repo_id,
+            extra_downloads=extra_downloads,
         )
         worker.finished_signal.connect(_on_global_download_finished)
         worker.finished.connect(lambda w=worker: _on_global_download_worker_finished(w))
@@ -1873,19 +2288,24 @@ class GGUFCatalogDialog(FramelessDialog):
         )
 
     def _on_worker_progress(self, filename: str, cur: int, tot: int, speed_mb: float):
+        active = get_active_download_worker()
+        step_prefix = ""
+        if active is not None and active.step_count > 1:
+            lbl = f" {active.active_label}" if active.active_label else ""
+            step_prefix = f"[{active.step_index}/{active.step_count}{lbl}] "
         dl_mb = cur / (1024.0 * 1024.0)
         if tot > 0:
             tot_mb = tot / (1024.0 * 1024.0)
             pct = min(100, int((cur / tot) * 100))
             self.lbl_active_dl.setText(
-                f"⏳ Скачивание {filename}: {pct}% ({dl_mb:.0f} / {tot_mb:.0f} МБ • {speed_mb:.1f} МБ/с)"
+                f"{step_prefix}Скачивание {filename}: {pct}% ({dl_mb:.0f} / {tot_mb:.0f} МБ • {speed_mb:.1f} МБ/с)"
             )
         else:
-            self.lbl_active_dl.setText(f"⏳ Скачивание {filename}: {dl_mb:.0f} МБ ({speed_mb:.1f} МБ/с)")
+            self.lbl_active_dl.setText(f"{step_prefix}Скачивание {filename}: {dl_mb:.0f} МБ ({speed_mb:.1f} МБ/с)")
 
         card = self._cards_by_filename.get(filename)
         if card is not None:
-            card.set_downloading_state(cur, tot, speed_mb)
+            card.set_downloading_state(cur, tot, speed_mb, step_prefix=step_prefix)
 
     def _on_worker_finished_ui(self, success: bool, filename: str, dest_path_str: str, message: str):
         self.active_dl_banner.hide()
