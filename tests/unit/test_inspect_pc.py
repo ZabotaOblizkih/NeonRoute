@@ -163,3 +163,40 @@ def test_tool_engine_passes_abort_event_to_inspect_pc(scoped_root):
     data = json.loads(result.output)
     assert result.success is False
     assert data["status"] == "aborted"
+
+
+def test_directory_listing_filters_system_binary_and_cache_files(scoped_root):
+    for name in (
+        "notes.txt",
+        "photo.png",
+        "archive.zip",
+        "desktop.ini",
+        "Thumbs.db",
+        "app.dll",
+        "setup.exe",
+        "cache.dat",
+        "history.db",
+        "shortcut.lnk",
+        "link.url",
+        "appmanifest_123.acf",
+        "draft.tmp",
+        "backup.bak",
+        "download.part",
+    ):
+        (scoped_root / name).write_text("x", encoding="utf-8")
+
+    result = inspect_pc("workspace", "")
+
+    assert result["status"] == "ok"
+    paths = {entry["path"] for entry in result["files"]}
+    assert paths == {"notes.txt", "photo.png", "archive.zip"}
+
+
+def test_explicit_file_path_is_still_readable_for_filtered_extension(scoped_root):
+    (scoped_root / "notes.bak").write_text("backup content", encoding="utf-8")
+
+    result = inspect_pc("workspace", "notes.bak")
+
+    assert result["status"] == "ok"
+    assert result["kind"] == "file"
+    assert result["content"] == "backup content"

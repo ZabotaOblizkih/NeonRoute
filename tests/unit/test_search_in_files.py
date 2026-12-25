@@ -145,3 +145,20 @@ def test_search_in_files_truncation_and_abort(isolated_scope):
     assert res_abort["status"] == "aborted"
     assert res_abort["error"] == "ABORTED"
     assert res_abort["truncated"] is True
+
+
+def test_search_in_files_matches_filenames_first_including_binary_docs(isolated_scope):
+    (isolated_scope / "Рабочий чат.txt").write_text("привет\n", encoding="utf-8")
+    (isolated_scope / "sub").mkdir()
+    (isolated_scope / "sub" / "Рабочий чат.docx").write_bytes(b"PK\x03\x04\x00binary")
+    (isolated_scope / "other.txt").write_text("обсуждение: рабочий чат сегодня\n", encoding="utf-8")
+    (isolated_scope / "Рабочий чат.dll").write_bytes(b"MZ\x00binary")
+
+    res = search_in_files("рабочий чат", scope="workspace", max_results=10)
+
+    assert res["status"] == "ok"
+    assert res["matches"][0] == {"path": "Рабочий чат.txt", "line": 0, "snippet": "[filename match]"}
+    assert res["matches"][1] == {"path": "sub/Рабочий чат.docx", "line": 0, "snippet": "[filename match]"}
+    assert res["matches"][2]["path"] == "other.txt"
+    assert res["matches"][2]["line"] == 1
+    assert all(m["path"] != "Рабочий чат.dll" for m in res["matches"])

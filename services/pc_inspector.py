@@ -18,6 +18,35 @@ MAX_INSPECT_SNIPPET_CHARS = 4000
 INSPECT_TIMEOUT_SECONDS = 3.0
 
 _SENSITIVE_NAMES = {".env", ".git", ".ssh"}
+_IGNORED_FILE_NAMES = {"desktop.ini", "thumbs.db"}
+_IGNORED_FILE_EXTENSIONS = {
+    ".dll",
+    ".exe",
+    ".so",
+    ".pyd",
+    ".msi",
+    ".bin",
+    ".dat",
+    ".db",
+    ".sqlite",
+    ".qm",
+    ".lnk",
+    ".url",
+    ".acf",
+    ".tmp",
+    ".bak",
+    ".part",
+    ".crdownload",
+    ".cache",
+}
+
+
+def _should_ignore_file(filename: str) -> bool:
+    """Returns True for sensitive, temp, OS-metadata, executable, library, or cache files."""
+    lower = filename.lower()
+    if lower in _SENSITIVE_NAMES or lower in _IGNORED_FILE_NAMES or filename.startswith("~$"):
+        return True
+    return Path(filename).suffix.lower() in _IGNORED_FILE_EXTENSIONS
 
 
 def _aborted(abort_event: Optional[Any]) -> bool:
@@ -147,7 +176,7 @@ def inspect_pc(
             if time.monotonic() > deadline:
                 truncated = True
                 break
-            if name.lower() in _SENSITIVE_NAMES or name.startswith("~$"):
+            if _should_ignore_file(name):
                 continue
             candidate = (current_path / name).resolve()
             try:
@@ -284,10 +313,12 @@ def search_in_files(
         }
 
     needle = query_clean.lower()
-    matches: List[Dict[str, Any]] = []
+    filename_matches: List[Dict[str, Any]] = []
+    content_matches: List[Dict[str, Any]] = []
     scanned_files = 0
     truncated = False
-    output_chars = 0
+    filename_output_chars = 0
+    content_output_chars = 0
     deadline = time.monotonic() + max(0.1, float(timeout_seconds))
 
     def _matches_glob(rel_posix: str, filename: str) -> bool:
@@ -297,8 +328,26 @@ def search_in_files(
             return fnmatch.fnmatch(rel_posix.lower(), glob_norm)
         return fnmatch.fnmatch(filename.lower(), glob_norm)
 
+    def _check_filename_match(rel_posix: str) -> None:
+        nonlocal filename_output_chars, truncated
+        if needle not in rel_posix.lower():
+            return
+        if len(filename_matches) >= limit:
+            truncated = True
+            return
+        entry = {"path": rel_posix, "line": 0, "snippet": "[filename match]"}
+        entry_cost = len(rel_posix) + len(entry["snippet"]) + 24
+        if filename_output_chars + entry_cost > max_output_chars and filename_matches:
+            truncated = True
+            return
+        filename_matches.append(entry)
+        filename_output_chars += entry_cost
+
     def _scan_file(candidate: Path, rel_posix: str) -> None:
-        nonlocal scanned_files, truncated, output_chars
+        nonlocal scanned_files, truncated, content_output_chars
+        _check_filename_match(rel_posix)
+        if len(content_matches) >= limit:
+            return
         try:
             size = candidate.stat().st_size
             if size > max_file_bytes:
@@ -317,12 +366,12 @@ def search_in_files(
             snippet = " ".join(line.split())[:max_snippet_chars]
             entry = {"path": rel_posix, "line": line_no, "snippet": snippet}
             entry_cost = len(rel_posix) + len(snippet) + 24
-            if output_chars + entry_cost > max_output_chars and matches:
+            if content_output_chars + entry_cost > max_output_chars and content_matches:
                 truncated = True
                 return
-            matches.append(entry)
-            output_chars += entry_cost
-            if len(matches) >= limit:
+            content_matches.append(entry)
+            content_output_chars += entry_cost
+            if len(content_matches) >= limit:
                 truncated = True
                 return
 
@@ -338,7 +387,7 @@ def search_in_files(
                     "status": "aborted",
                     "error": "ABORTED",
                     "message": "search aborted",
-                    "matches": matches,
+                    "matches": filename_matches + content_matches,
                     "scanned_files": scanned_files,
                     "truncated": True,
                 }
@@ -366,14 +415,14 @@ def search_in_files(
                         "status": "aborted",
                         "error": "ABORTED",
                         "message": "search aborted",
-                        "matches": matches,
+                        "matches": filename_matches + content_matches,
                         "scanned_files": scanned_files,
                         "truncated": True,
                     }
                 if time.monotonic() > deadline:
                     truncated = True
                     break
-                if name.lower() in _SENSITIVE_NAMES or name.startswith("~$"):
+                if _should_ignore_file(name):
                     continue
                 if scanned_files >= max_files:
                     truncated = True
@@ -406,7 +455,7 @@ def search_in_files(
     return {
         "status": "ok",
         "scope": scope_norm,
-        "matches": matches,
+        "matches": filename_matches + content_matches,
         "scanned_files": scanned_files,
         "truncated": truncated,
     }
